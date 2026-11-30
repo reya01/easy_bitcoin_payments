@@ -1,0 +1,37 @@
+# TEMPORARY diagnostic (removed before merge): is the rc3 image signature readable by the rc1/rc2 update script?
+name: diag-cosign
+on:
+  pull_request:
+    paths: [".github/workflows/diag-cosign.yml"]
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: ./scripts/get-cosign.sh
+      - name: verify like the OLD update.sh does (rc1 as control, rc3 under test)
+        run: |
+          for tag in v0.3.4-rc1 v0.3.4-rc3; do
+            ref="$(curl -fsSL https://github.com/reya01/easy_bitcoin_payments/releases/download/$tag/IMAGE_DIGEST | head -n1)"
+            sha="$(git rev-parse "refs/tags/$tag^{commit}")"
+            echo "=== $tag $ref tagcommit=$sha"
+            ./bin/cosign verify "$ref" \
+              --certificate-identity "https://github.com/reya01/easy_bitcoin_payments/.github/workflows/release.yml@refs/tags/$tag" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com > out-$tag.json 2> err-$tag.txt || { echo "VERIFY FAILED"; head -c 800 err-$tag.txt; }
+            echo "has githubWorkflowSha: $(grep -c githubWorkflowSha out-$tag.json)"
+            echo "printed commit: $(jq -r '[.[]|.optional.githubWorkflowSha // empty]|first // "NONE"' out-$tag.json)"
+            echo "optional keys: $(jq -c '[.[]|(.optional // {})|keys]' out-$tag.json)"
+          done
+      - name: the NEW update.sh way (commit enforced through cosign), right and wrong commit
+        run: |
+          tag=v0.3.4-rc3
+          ref="$(curl -fsSL https://github.com/reya01/easy_bitcoin_payments/releases/download/$tag/IMAGE_DIGEST | head -n1)"
+          sha="$(git rev-parse "refs/tags/$tag^{commit}")"
+          id="https://github.com/reya01/easy_bitcoin_payments/.github/workflows/release.yml@refs/tags/$tag"
+          ./bin/cosign verify "$ref" --certificate-identity "$id" --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-github-workflow-sha "$sha" >/dev/null 2>e1.txt && echo "RIGHT SHA: accepted" || { echo "RIGHT SHA: REFUSED"; head -c 600 e1.txt; }
+          ./bin/cosign verify "$ref" --certificate-identity "$id" --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-github-workflow-sha 0000000000000000000000000000000000000000 >/dev/null 2>e2.txt && echo "WRONG SHA: ACCEPTED (bad)" || echo "WRONG SHA: refused (good)"

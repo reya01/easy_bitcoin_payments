@@ -23,16 +23,7 @@ jobs:
               --certificate-identity "https://github.com/reya01/easy_bitcoin_payments/.github/workflows/release.yml@refs/tags/$tag" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com > out-$tag.json 2> err-$tag.txt || echo "VERIFY FAILED"
             echo "--- stderr"; head -c 1500 err-$tag.txt
-            echo "--- stdout"; python3 -c "
-import json,sys
-t=open('out-$tag.json').read()
-print(len(t),'bytes; has githubWorkflowSha:', 'githubWorkflowSha' in t)
-try:
-    j=json.loads(t)
-    for e in j:
-        print('keys',list(e.keys()))
-        print('optional keys', sorted((e.get('optional') or {}).keys()))
-        print('critical', json.dumps(e.get('critical'))[:300])
-except Exception as ex: print('not json',ex); print(t[:1500])
-"
+            echo "--- stdout"
+            echo "bytes: $(wc -c < out-$tag.json); has githubWorkflowSha: $(grep -c githubWorkflowSha out-$tag.json)"
+            jq -c '.[] | {keys: keys, optional_keys: ((.optional // {}) | keys), critical: .critical}' out-$tag.json | head -c 1500 || head -c 1500 out-$tag.json
           done

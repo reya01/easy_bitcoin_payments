@@ -1,0 +1,38 @@
+# TEMPORARY diagnostic (removed before merge): what does the pinned cosign print for a released image?
+name: diag-cosign
+on:
+  pull_request:
+    paths: [".github/workflows/diag-cosign.yml"]
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./scripts/get-cosign.sh
+      - name: verify rc1 and rc2 like update.sh does
+        run: |
+          ./bin/cosign version 2>&1 | head -12
+          for tag in v0.3.4-rc1 v0.3.4-rc2; do
+            ref="$(curl -fsSL https://github.com/reya01/easy_bitcoin_payments/releases/download/$tag/IMAGE_DIGEST | head -n1)"
+            echo "=== $tag $ref"
+            ./bin/cosign verify "$ref" \
+              --certificate-identity "https://github.com/reya01/easy_bitcoin_payments/.github/workflows/release.yml@refs/tags/$tag" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com > out-$tag.json 2> err-$tag.txt || echo "VERIFY FAILED"
+            echo "--- stderr"; head -c 1500 err-$tag.txt
+            echo "--- stdout"; python3 -c "
+import json,sys
+t=open('out-$tag.json').read()
+print(len(t),'bytes; has githubWorkflowSha:', 'githubWorkflowSha' in t)
+try:
+    j=json.loads(t)
+    for e in j:
+        print('keys',list(e.keys()))
+        print('optional keys', sorted((e.get('optional') or {}).keys()))
+        print('critical', json.dumps(e.get('critical'))[:300])
+except Exception as ex: print('not json',ex); print(t[:1500])
+"
+          done

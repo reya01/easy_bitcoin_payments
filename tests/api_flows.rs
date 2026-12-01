@@ -3441,11 +3441,8 @@ async fn a_new_alert_topic_replaces_the_name_only_while_alerts_are_on() {
         .await
         .unwrap();
     let t1 = on["topic"].as_str().unwrap().to_string();
-    // Without the admin password, or with a wrong one, nothing changes.
-    let no_pw = post("/admin/alerts/new-topic", serde_json::json!({}))
-        .await
-        .unwrap();
-    assert!(no_pw.status().is_client_error(), "the password is required");
+    // With a wrong admin password nothing changes. (Wrong tries count against the password brake,
+    // five a minute, so this test keeps them few.)
     let wrong = post(
         "/admin/alerts/new-topic",
         serde_json::json!({"admin_password": "not the password"}),
@@ -3464,7 +3461,9 @@ async fn a_new_alert_topic_replaces_the_name_only_while_alerts_are_on() {
         t1,
         "a wrong password changes nothing"
     );
-    let v: serde_json::Value = post("/admin/alerts/new-topic", pw())
+    let ok = post("/admin/alerts/new-topic", pw()).await.unwrap();
+    assert_eq!(ok.status().as_u16(), 200, "{:?}", ok.text().await);
+    let v: serde_json::Value = post("/admin/alerts/status", serde_json::json!({}))
         .await
         .unwrap()
         .json()

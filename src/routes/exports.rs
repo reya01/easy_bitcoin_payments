@@ -247,7 +247,7 @@ pub async fn file(
     )
         .into_response();
     if let Some(m) = made {
-        // What had to be left out, so the page can say so.
+        // How many are estimates, and how many have no value, so the page can say so.
         let h = resp.headers_mut();
         for (k, v) in [
             ("x-ebp-included", m.included),

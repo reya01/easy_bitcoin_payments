@@ -594,6 +594,24 @@ async fn accounting_exports_value_payments_by_their_kept_price_and_leave_the_old
         "25,000 sats at 62,000: {text}"
     );
 
+    // No pound price is on record anywhere: every payment is still in the file,
+    // with the amount left blank and a note to look the price up.
+    let gbp = get("/api/v1/admin/exports/quickbooks.csv?currency=GBP", "adm1n")
+        .await
+        .unwrap();
+    assert_eq!(gbp.headers()["x-ebp-included"], "4");
+    assert_eq!(gbp.headers()["x-ebp-estimated"], "0");
+    assert_eq!(gbp.headers()["x-ebp-without-price"], "4");
+    let text = gbp.text().await.unwrap();
+    let rows: Vec<&str> = text.lines().collect();
+    assert_eq!(rows.len(), 5, "{text}");
+    assert!(
+        rows[1..]
+            .iter()
+            .all(|r| r.contains("value not found: please look up the price") && r.ends_with(',')),
+        "{text}"
+    );
+
     // The estimates to check: one row for each guess, with the price used and how.
     let est = get("/api/v1/admin/exports/estimates.csv?currency=USD", "adm1n")
         .await
@@ -722,6 +740,32 @@ async fn a_held_back_transfer_shows_as_sent_once_a_later_transfer_went_out() {
     );
     assert_eq!(later(16_339), ("broadcast".into(), false));
     assert_eq!(later(500), ("failed".into(), false));
+
+    // The transfers file says the same, in a new last column; `status` is as it was.
+    let csv = client
+        .get(format!("{base}/api/v1/admin/settlements.csv"))
+        .header("host", "localhost")
+        .bearer_auth("adm1n")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let row = |sats: &str| {
+        csv.lines()
+            .find(|l| l.contains(&format!(",{sats},")))
+            .unwrap_or_else(|| panic!("no row for {sats}: {csv}"))
+            .to_string()
+    };
+    assert!(csv.lines().next().unwrap().ends_with(",note,sent_later"));
+    assert!(
+        row("168").contains(",waiting,") && row("168").ends_with(",Sent later"),
+        "{csv}"
+    );
+    assert!(row("900").ends_with(','), "still waiting: {csv}");
+    assert!(row("16339").ends_with(','), "{csv}");
+    assert!(row("500").ends_with(','), "{csv}");
 }
 
 #[tokio::test]
@@ -779,7 +823,7 @@ async fn the_transfers_file_lists_transfers_and_upkeep_oldest_first_and_needs_th
     assert_eq!(res.headers()["cache-control"], "no-store");
     let csv = res.text().await.unwrap();
     let lines: Vec<&str> = csv.lines().collect();
-    assert!(lines[0].ends_with("date,type,group,amount_sats,status,destination,txid,fiat_currency,fiat_amount,rate,rate_source,note"));
+    assert!(lines[0].ends_with("date,type,group,amount_sats,status,destination,txid,fiat_currency,fiat_amount,rate,rate_source,note,sent_later"));
     assert_eq!(lines.len(), 4, "a header and three rows: {csv}");
     assert!(lines[1].contains("Routine wallet upkeep,routine upkeep,4000,broadcast"));
     assert!(

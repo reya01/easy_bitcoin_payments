@@ -13,8 +13,10 @@
 //! gets a good-faith estimate instead: the market price kept when an invoice made in
 //! sats was made, or else the nearest bitcoin price on record in that currency (no
 //! more than three days away). Each estimate is labelled "estimated value: please
-//! check" in the file, and listed with how it was priced in the estimates file. Only
-//! a payment with no price on record anywhere near it is left out, and counted.
+//! check" in the file, and listed with how it was priced in the estimates file. A
+//! payment with no price on record anywhere near it is still in the files, with no
+//! value (the amount is left blank) and a note that the owner has to look the price up.
+//! No payment is ever left out.
 //!
 //! Money values are worked out in whole cents with integer arithmetic, never floats.
 
@@ -382,42 +384,52 @@ pub fn estimate_counts(lines: &[Line], points: &[RatePoint], currency: &str) -> 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Made {
     pub csv: String,
+    /// How many payments are in the file (every payment in the chosen dates).
     pub included: usize,
     /// Of those, how many have an estimated value (labelled in the file).
     pub estimated: usize,
-    /// Payments with no price on record near them: left out, to add by hand.
+    /// Of those, how many have no value at all because no price on record is near
+    /// them: the amount is blank and the owner has to look the price up.
     pub without_price: usize,
 }
 
+/// What the file says about a payment that has no value.
+pub const NO_PRICE_TAG: &str = "value not found: please look up the price for this date";
+
+/// Every payment with its value in `currency`, or `None` when no price is on record
+/// near enough to value it. Counts what it finds in `made`.
 fn pick<'a>(
     lines: &'a [Line],
     points: &[RatePoint],
     currency: &str,
     made: &mut Made,
-) -> Vec<Valued<'a>> {
+) -> Vec<(&'a Line, Option<Valued<'a>>)> {
     let mut v = Vec::new();
     for l in lines {
-        match value_in(l, points, currency) {
-            Some(x) => {
-                if x.basis != Basis::Exact {
-                    made.estimated += 1;
-                }
-                v.push(x);
-            }
+        let x = value_in(l, points, currency);
+        match &x {
+            Some(x) if x.basis != Basis::Exact => made.estimated += 1,
+            Some(_) => {}
             None => made.without_price += 1,
         }
+        v.push((l, x));
     }
     made.included = v.len();
     v
 }
 
-/// The description with the estimate label added where the value is a guess.
-fn labelled(x: &Valued) -> String {
-    if x.basis == Basis::Exact {
-        x.line.description.clone()
-    } else {
-        format!("{} ({ESTIMATE_TAG})", x.line.description)
+/// The description with the label added where the value is a guess or is missing.
+fn labelled(l: &Line, x: Option<&Valued>) -> String {
+    match x {
+        Some(x) if x.basis == Basis::Exact => l.description.clone(),
+        Some(_) => format!("{} ({ESTIMATE_TAG})", l.description),
+        None => format!("{} ({NO_PRICE_TAG})", l.description),
     }
+}
+
+/// The amount cell: blank when there is no value.
+fn amount(x: Option<&Valued>) -> String {
+    x.map(|x| fmt_cents(x.cents)).unwrap_or_default()
 }
 
 /// QuickBooks bank-statement file: Date, Description, Amount (money in is positive).
@@ -430,12 +442,12 @@ pub fn quickbooks(
 ) -> Made {
     let mut made = Made::default();
     let mut csv = String::from("Date,Description,Amount\r\n");
-    for x in pick(lines, points, currency, &mut made) {
+    for (l, x) in pick(lines, points, currency, &mut made) {
         csv.push_str(&format!(
             "{},{},{}\r\n",
-            fmt_date(x.line.at, tz, style),
-            csv_cell(&labelled(&x)),
-            fmt_cents(x.cents)
+            fmt_date(l.at, tz, style),
+            csv_cell(&labelled(l, x.as_ref())),
+            amount(x.as_ref())
         ));
     }
     made.csv = csv;
@@ -452,23 +464,24 @@ pub fn xero(
 ) -> Made {
     let mut made = Made::default();
     let mut csv = String::from("Date,Amount,Payee,Description,Reference\r\n");
-    for x in pick(lines, points, currency, &mut made) {
+    for (l, x) in pick(lines, points, currency, &mut made) {
         csv.push_str(&format!(
             "{},{},{},{},{}\r\n",
-            fmt_date(x.line.at, tz, style),
-            fmt_cents(x.cents),
-            csv_cell(&x.line.payee),
-            csv_cell(&labelled(&x)),
-            csv_cell(&x.line.reference)
+            fmt_date(l.at, tz, style),
+            amount(x.as_ref()),
+            csv_cell(&l.payee),
+            csv_cell(&labelled(l, x.as_ref())),
+            csv_cell(&l.reference)
         ));
     }
     made.csv = csv;
     made
 }
 
-/// The estimates to check: one row for each payment whose value in `currency` is a
-/// guess, with the price used and how it was found. The owner checks these against
-/// their own records before using the files for books or taxes.
+/// The payments to check: one row for each payment whose value in `currency` is a
+/// guess (with the price used and how it was found) or could not be found at all (no
+/// value, and a note to look the price up). The owner checks these against their own
+/// records before using the files for books or taxes.
 pub fn estimates(
     lines: &[Line],
     points: &[RatePoint],
@@ -480,23 +493,30 @@ pub fn estimates(
     let mut csv = String::from(
         "\u{feff}date,reference,description,sats,currency,estimated_value,price_per_bitcoin,how_it_was_priced\r\n",
     );
-    for x in pick(lines, points, currency, &mut made) {
-        if x.basis == Basis::Exact {
+    for (l, x) in pick(lines, points, currency, &mut made) {
+        if x.as_ref().is_some_and(|x| x.basis == Basis::Exact) {
             continue;
         }
+        let how = match &x {
+            Some(x) => basis_words(x.basis),
+            None => "no bitcoin price on record within 3 days: please look up the price for this date and fill in the value".to_string(),
+        };
         csv.push_str(&format!(
             "{},{},{},{},{},{},{},{}\r\n",
-            fmt_date(x.line.at, tz, style),
-            csv_cell(&x.line.reference),
-            csv_cell(&x.line.description),
-            x.line.sats,
+            fmt_date(l.at, tz, style),
+            csv_cell(&l.reference),
+            csv_cell(&l.description),
+            l.sats,
             csv_cell(currency),
-            fmt_cents(x.cents),
-            x.rate_cents.map(fmt_cents).unwrap_or_default(),
-            csv_cell(&basis_words(x.basis))
+            amount(x.as_ref()),
+            x.as_ref()
+                .and_then(|x| x.rate_cents)
+                .map(fmt_cents)
+                .unwrap_or_default(),
+            csv_cell(&how)
         ));
     }
-    made.included = made.estimated;
+    made.included = made.estimated + made.without_price;
     made.csv = csv;
     made
 }
@@ -825,19 +845,40 @@ mod tests {
     }
 
     #[test]
-    fn a_payment_with_no_price_on_record_near_it_is_left_out_and_counted() {
+    fn a_payment_with_no_price_on_record_near_it_is_still_in_the_file_with_no_value() {
         let l = sample();
-        // No prices at all.
+        // No prices at all: the two dollar payments are exact, the other two have
+        // no value, and all four are in the file.
         let q = quickbooks(&l, &merged_points(&l, &[]), "USD", 0, DateStyle::Iso);
-        assert_eq!((q.included, q.estimated, q.without_price), (2, 0, 2));
-        assert_eq!(q.csv.lines().count(), 3);
+        assert_eq!((q.included, q.estimated, q.without_price), (4, 0, 2));
+        let rows: Vec<&str> = q.csv.lines().collect();
+        assert_eq!(rows.len(), 5, "{}", q.csv);
+        for r in [rows[3], rows[4]] {
+            assert!(
+                r.contains("(value not found: please look up the price for this date),")
+                    && r.ends_with(','),
+                "the amount is blank and the row says to look the price up: {r}"
+            );
+            assert!(!r.contains("estimated value"), "{r}");
+        }
+        assert!(rows[1].ends_with(",16.75"), "{}", rows[1]);
+        // Xero: the amount (second column) is blank.
+        let x = xero(&l, &merged_points(&l, &[]), "USD", 0, DateStyle::Iso);
+        let rows: Vec<&str> = x.csv.lines().collect();
+        assert_eq!(rows.len(), 5, "{}", x.csv);
+        assert!(
+            rows[3].contains(",,") && rows[3].contains("value not found"),
+            "{}",
+            rows[3]
+        );
+        assert!(rows[3].split(',').nth(1) == Some(""), "{}", rows[3]);
         // A price four days from every payment that needs one is too far.
         let far = merged_points(
             &l,
             &[RatePoint::from_text(1_795_300_000 + 4 * 86_400, "USD", "67000.00").unwrap()],
         );
         let q = quickbooks(&l, &far, "USD", 0, DateStyle::Iso);
-        assert_eq!((q.included, q.estimated, q.without_price), (2, 0, 2));
+        assert_eq!((q.included, q.estimated, q.without_price), (4, 0, 2));
         // Exactly three days from the euro payment (and nearer the other) is used.
         let near = merged_points(
             &l,
@@ -845,6 +886,16 @@ mod tests {
         );
         let q = quickbooks(&l, &near, "USD", 0, DateStyle::Iso);
         assert_eq!((q.included, q.estimated, q.without_price), (4, 2, 0));
+        // The check file lists them too, with no value and what to do.
+        let e = estimates(&l, &merged_points(&l, &[]), "USD", 0, DateStyle::Iso);
+        assert_eq!((e.included, e.estimated, e.without_price), (2, 0, 2));
+        let rows: Vec<&str> = e.csv.lines().collect();
+        assert_eq!(rows.len(), 3, "{}", e.csv);
+        assert!(
+            rows[1].contains(",30000,USD,,,\"no bitcoin price on record within 3 days: please look up the price for this date and fill in the value\""),
+            "{}",
+            rows[1]
+        );
     }
 
     #[test]

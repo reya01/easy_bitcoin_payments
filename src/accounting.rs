@@ -892,7 +892,7 @@ mod tests {
         let rows: Vec<&str> = e.csv.lines().collect();
         assert_eq!(rows.len(), 3, "{}", e.csv);
         assert!(
-            rows[1].contains(",30000,USD,,,\"no bitcoin price on record within 3 days: please look up the price for this date and fill in the value\""),
+            rows[1].contains(",30000,USD,,,no bitcoin price on record within 3 days: please look up the price for this date and fill in the value"),
             "{}",
             rows[1]
         );

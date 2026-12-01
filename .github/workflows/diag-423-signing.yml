@@ -1,0 +1,81 @@
+# TEMPORARY diagnostic (never merged): after the cosign-installer bump (#423), does the release
+# workflow's own signing command still produce the OLDER signature format that every server's
+# older update.sh can read? It signs a throwaway image (in a registry on the runner, not ghcr)
+# and a throwaway file exactly the way release.yml does, then checks them the way rc1's
+# update.sh does and against the real rc3 release as the control.
+name: diag-423-signing
+on:
+  pull_request:
+    paths: [".github/workflows/diag-423-signing.yml"]
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    services:
+      registry:
+        image: registry:2
+        ports: ["5000:5000"]
+    env:
+      IDENT_RE: ^https://github.com/reya01/easy_bitcoin_payments/.github/workflows/diag-423-signing.yml@
+      ISSUER: https://token.actions.githubusercontent.com
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: This test uses the same installer pin as release.yml
+        run: |
+          pin=7e8b541eb2e61bf99390e1afd4be13a184e9ebc5
+          [ "$(grep -c "sigstore/cosign-installer@$pin" .github/workflows/release.yml)" = 2 ]
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+      - name: Which cosign signs
+        run: cosign version
+      - name: A throwaway image in the runner's own registry
+        run: |
+          mkdir t && echo hello > t/f && printf 'FROM scratch\nCOPY f /f\n' > t/Dockerfile
+          docker build -q -t localhost:5000/diag:1 t
+          docker push -q localhost:5000/diag:1
+          docker inspect --format '{{index .RepoDigests 0}}' localhost:5000/diag:1 | tee image-ref.txt
+      - name: Sign it and a file exactly like release.yml does
+        run: |
+          cosign sign --yes "$(cat image-ref.txt)"
+          echo "checksums" > SHA256SUMS
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+      - name: Get the pinned verifier the servers use
+        run: ./scripts/get-cosign.sh && ./bin/cosign version
+      - name: Image signature, checked the way rc1's update.sh checks it
+        run: |
+          ref="$(cat image-ref.txt)"
+          out="$(./bin/cosign verify "$ref" --certificate-identity-regexp "$IDENT_RE" --certificate-oidc-issuer "$ISSUER" 2>err.txt)" || { cat err.txt; exit 1; }
+          printf '%s' "$out" > new-verify.json
+          built_sha="$(printf '%s' "$out" | sed -n 's/.*"githubWorkflowSha" *: *"\([0-9a-f]\{40\}\)".*/\1/p' | head -n 1)"
+          echo "commit the OLD script reads from the signature: ${built_sha:-NONE}"
+          echo "this run's commit:                              $GITHUB_SHA"
+          [ -n "$built_sha" ] && [ "$built_sha" = "$GITHUB_SHA" ]
+          echo "optional keys (new): $(jq -c '[.[]|(.optional // {})|keys]' new-verify.json)"
+      - name: Control, the real rc3 image signature (known good for old servers)
+        run: |
+          ref="$(curl -fsSL https://github.com/reya01/easy_bitcoin_payments/releases/download/v0.3.4-rc3/IMAGE_DIGEST | head -n1)"
+          ./bin/cosign verify "$ref" \
+            --certificate-identity "https://github.com/reya01/easy_bitcoin_payments/.github/workflows/release.yml@refs/tags/v0.3.4-rc3" \
+            --certificate-oidc-issuer "$ISSUER" > rc3-verify.json 2>/dev/null
+          echo "optional keys (rc3): $(jq -c '[.[]|(.optional // {})|keys]' rc3-verify.json)"
+          [ "$(jq -c '[.[]|(.optional // {})|keys]' rc3-verify.json)" = "$(jq -c '[.[]|(.optional // {})|keys]' new-verify.json)" ]
+      - name: The signature is stored the older way (a .sig tag, no new-format bundle)
+        run: |
+          curl -fsS http://localhost:5000/v2/diag/tags/list | tee tags.json; echo
+          jq -e '.tags | map(select(endswith(".sig"))) | length > 0' tags.json
+          dig="$(sed 's/.*@//' image-ref.txt)"
+          curl -fsS -H 'Accept: application/vnd.oci.image.index.v1+json' "http://localhost:5000/v2/diag/referrers/$dig" | tee refs.json; echo
+          ! grep -qi 'sigstore.bundle' refs.json
+      - name: The signed-file bundle has the same shape as rc3's, and verifies
+        run: |
+          curl -fsSL -o rc3-bundle.json https://github.com/reya01/easy_bitcoin_payments/releases/download/v0.3.4-rc3/SHA256SUMS.sigstore.json
+          echo "bundle keys (new): $(jq -c 'keys' SHA256SUMS.sigstore.json)"
+          echo "bundle keys (rc3): $(jq -c 'keys' rc3-bundle.json)"
+          [ "$(jq -c 'keys' SHA256SUMS.sigstore.json)" = "$(jq -c 'keys' rc3-bundle.json)" ]
+          ./bin/cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity-regexp "$IDENT_RE" --certificate-oidc-issuer "$ISSUER" SHA256SUMS

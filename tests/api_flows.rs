@@ -3413,6 +3413,7 @@ async fn a_new_alert_topic_replaces_the_name_only_while_alerts_are_on() {
             .json(&body)
             .send()
     };
+    let pw = || serde_json::json!({"admin_password": "a good long password"});
     // The "alerts moved" notice goes to the alerts server; a nonsense address means it is skipped,
     // so this test never reaches the internet.
     state
@@ -3421,15 +3422,13 @@ async fn a_new_alert_topic_replaces_the_name_only_while_alerts_are_on() {
         .await
         .unwrap();
     // Alerts never turned on: nothing to change.
-    let r = post("/admin/alerts/new-topic", serde_json::json!({}))
-        .await
-        .unwrap();
+    let r = post("/admin/alerts/new-topic", pw()).await.unwrap();
     assert_eq!(r.status().as_u16(), 400);
     // No session, no new topic.
     let anon = client
         .post(format!("{base}/admin/alerts/new-topic"))
         .header("host", "localhost")
-        .json(&serde_json::json!({}))
+        .json(&pw())
         .send()
         .await
         .unwrap();
@@ -3442,7 +3441,30 @@ async fn a_new_alert_topic_replaces_the_name_only_while_alerts_are_on() {
         .await
         .unwrap();
     let t1 = on["topic"].as_str().unwrap().to_string();
-    let v: serde_json::Value = post("/admin/alerts/new-topic", serde_json::json!({}))
+    // Without the admin password, or with a wrong one, nothing changes.
+    let no_pw = post("/admin/alerts/new-topic", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(no_pw.status().is_client_error(), "the password is required");
+    let wrong = post(
+        "/admin/alerts/new-topic",
+        serde_json::json!({"admin_password": "not the password"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrong.status().as_u16(), 400);
+    let still: serde_json::Value = post("/admin/alerts/status", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        still["topic"].as_str().unwrap(),
+        t1,
+        "a wrong password changes nothing"
+    );
+    let v: serde_json::Value = post("/admin/alerts/new-topic", pw())
         .await
         .unwrap()
         .json()
@@ -3475,9 +3497,7 @@ async fn a_new_alert_topic_replaces_the_name_only_while_alerts_are_on() {
     post("/admin/alerts/disable", serde_json::json!({}))
         .await
         .unwrap();
-    let r = post("/admin/alerts/new-topic", serde_json::json!({}))
-        .await
-        .unwrap();
+    let r = post("/admin/alerts/new-topic", pw()).await.unwrap();
     assert_eq!(r.status().as_u16(), 400);
 }
 
@@ -3614,9 +3634,12 @@ async fn the_second_step_guards_resume_the_address_lock_and_alerts_but_never_pau
         .unwrap();
     assert_eq!(
         code_of(
-            post("/admin/alerts/new-topic", serde_json::json!({}))
-                .await
-                .unwrap()
+            post(
+                "/admin/alerts/new-topic",
+                serde_json::json!({"admin_password": "a good long password"})
+            )
+            .await
+            .unwrap()
         ),
         400,
         "a new topic name asks for a code"
@@ -3625,7 +3648,7 @@ async fn the_second_step_guards_resume_the_address_lock_and_alerts_but_never_pau
         code_of(
             post(
                 "/admin/alerts/new-topic",
-                serde_json::json!({"code": codes[3]})
+                serde_json::json!({"admin_password": "a good long password", "code": codes[3]})
             )
             .await
             .unwrap()

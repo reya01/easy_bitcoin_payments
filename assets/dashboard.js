@@ -614,7 +614,7 @@ function renderPhone(box, a, onHome) {
   }));
   // Turning working alerts off, or using an own server, asks for a code, but only
   // while two-step sign-in is on (the box is hidden otherwise, like the others).
-  var cw = field("phone-code", "Code from your authenticator app (needed to turn alerts off, to use your own server, or to make a new topic name)", "tel", "6 digits");
+  var cw = field("phone-code", "Code from your authenticator app (needed to turn alerts off or to use your own server)", "tel", "6 digits");
   cw.className = "needcode" + (twofaOn ? "" : " hidden");
   function phoneCode() { var i = $("phone-code"); return i ? i.value : ""; }
   box.appendChild(cw);
@@ -661,18 +661,36 @@ function renderPhone(box, a, onHome) {
   var ask = phoneBtn("Make a new topic name", function (b) {
     b.disabled = false; ask.classList.add("hidden"); sure.classList.remove("hidden");
   }, true);
-  var sure = el("div", "", "btns hidden");
+  nrow.appendChild(ask);
+  nt.appendChild(nrow);
+  // The same three things, in the same order, as the payout address and the other protected
+  // actions: the admin password, then the code from the authenticator app (only while two-step
+  // sign-in is on; "Use a passkey instead" appears under it by itself), then the buttons.
+  var sure = el("div", "", "hidden"); sure.id = "phone-newtopic-box";
+  var pwf = field("nt-pw", "Admin password", "password");
+  pwf.querySelector("input").autocomplete = "current-password";
+  sure.appendChild(pwf);
+  var ncw = el("div"); ncw.className = "needcode" + (twofaOn ? "" : " hidden");
+  ncw.appendChild(field("nt-code", "Code from your authenticator app (or a backup code)", "tel", "6 digits"));
+  sure.appendChild(ncw);
+  var nmsg = el("p", "", "msg hidden"); nmsg.id = "phone-newtopic-msg";
+  var nbtns = el("div", "", "btns");
   var go = phoneBtn("Yes, change it: I will subscribe my phone to the new name now", function (b) {
-    phoneAct("/admin/alerts/new-topic", { code: phoneCode() }, function (e) {
-      if (e) { b.disabled = false; msg.classList.remove("hidden"); msg.className = "msg bad"; msg.textContent = e.message; return; }
+    nmsg.className = "msg hidden";
+    phoneAct("/admin/alerts/new-topic", { admin_password: $("nt-pw").value, code: $("nt-code").value.trim() }, function (e) {
+      if (e) { b.disabled = false; nmsg.className = "msg bad"; nmsg.textContent = e.message; return; }
       phoneTopicChanged = true; loadPhone(true);
     });
   });
   go.id = "phone-newtopic-go";
-  var cancel = phoneBtn("Cancel", function (b) { b.disabled = false; sure.classList.add("hidden"); ask.classList.remove("hidden"); }, true);
-  sure.appendChild(go); sure.appendChild(cancel);
-  nrow.appendChild(ask); nrow.appendChild(sure);
-  nt.appendChild(nrow);
+  var cancel = phoneBtn("Cancel", function (b) {
+    b.disabled = false; nmsg.className = "msg hidden";
+    $("nt-pw").value = ""; pkShowCodeBox($("nt-code"), true);
+    sure.classList.add("hidden"); ask.classList.remove("hidden");
+  }, true);
+  nbtns.appendChild(go); nbtns.appendChild(cancel);
+  sure.appendChild(nbtns); sure.appendChild(nmsg);
+  nt.appendChild(sure);
   box.appendChild(nt);
 }
 function loadPhone(openSteps) {

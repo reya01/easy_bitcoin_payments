@@ -1239,6 +1239,10 @@ def main():
             want(pr, "new topic shown", p.inner_text("#phone-topic"), "ebp-brandnewtopic456")
             if not p.is_visible("#phone-moved"): pr.append("after the change the owner must be told to subscribe to the new name")
             else: want(pr, "subscribe note", p.inner_text("#phone-moved"), "subscribe to it in the ntfy app now")
+            # Opening the tab again draws the section again; the note must survive that.
+            p.click('#tabs button[data-v="home"]'); p.wait_for_timeout(300)
+            p.click('#tabs button[data-v="alerts"]'); p.wait_for_timeout(500)
+            if not p.is_visible("#phone-moved"): pr.append("the subscribe note must stay until a test alert is sent")
 
         def c_phone_fail(p, pr, calls):
             p.wait_for_timeout(300)

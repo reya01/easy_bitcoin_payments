@@ -591,8 +591,9 @@ function renderPhone(box, a, onHome) {
   var t = el("div", a.topic, "secret"); t.id = "phone-topic"; box.appendChild(t);
   var c = el("button", "Copy"); c.type = "button"; c.setAttribute("data-copy", "phone-topic"); box.appendChild(c);
   box.appendChild(el("p", "Keep this topic private: anyone who knows it could read your alerts.", "muted"));
+  // Kept through re-draws (opening the tab draws it again) until a test alert gets through or
+  // alerts are turned off, so the "subscribe now" note cannot vanish before it is read.
   if (phoneTopicChanged) {
-    phoneTopicChanged = false;
     var moved = el("p", "This is your NEW topic name. Your phone is not getting alerts yet: subscribe to it in the ntfy app now, then press \"Send a test alert\". The old topic name was told that alerts moved and is silent from now on.", "msg bad");
     moved.id = "phone-moved";
     box.appendChild(moved);
@@ -608,6 +609,7 @@ function renderPhone(box, a, onHome) {
       b.disabled = false; msg.classList.remove("hidden");
       msg.className = "msg " + (e ? "bad" : "ok");
       msg.textContent = e ? e.message : "Sent. It should appear on your phone in a few seconds.";
+      if (!e) { phoneTopicChanged = false; var mv = $("phone-moved"); if (mv) mv.remove(); }
     });
   }));
   // Turning working alerts off, or using an own server, asks for a code, but only
@@ -618,7 +620,7 @@ function renderPhone(box, a, onHome) {
   box.appendChild(cw);
   row2.appendChild(phoneBtn("Turn phone alerts off", function (b) {
     phoneAct("/admin/alerts/disable", { code: phoneCode() }, function (e) {
-      if (e) { b.disabled = false; msg.classList.remove("hidden"); msg.className = "msg bad"; msg.textContent = e.message; } else loadPhone();
+      if (e) { b.disabled = false; msg.classList.remove("hidden"); msg.className = "msg bad"; msg.textContent = e.message; } else { phoneTopicChanged = false; loadPhone(); }
     });
   }, true));
   box.appendChild(row2);

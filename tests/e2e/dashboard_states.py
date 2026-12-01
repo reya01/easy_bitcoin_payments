@@ -247,7 +247,6 @@ def main():
             want(pr, "note about estimated payments", note, "2 payments were not priced in EUR")
             want(pr, "note asks the owner to check", note, "estimated value: please check")
             want(pr, "note about a payment with no price near it", note, "1 payment has no bitcoin price on record")
-            if not p.is_visible("#acct-est"): pr.append("the Estimates to check button should show when payments are estimated")
             p.select_option("#acct-cur", "USD")
             want(pr, "note follows the chosen currency", p.inner_text("#acct-note"), "4 payments were not priced in USD")
             if "no bitcoin price on record" in p.inner_text("#acct-note"): pr.append("USD has nothing left out, the note should not say so")
@@ -262,8 +261,6 @@ def main():
             want(pr, "download message", p.inner_text("#acct-msg"), "downloading")
             p.click("#acct-month"); p.wait_for_timeout(300)
             if "/exports/monthly.csv" not in asked[-1]: pr.append(f"monthly statement asked as {asked[-1]}")
-            p.click("#acct-est"); p.wait_for_timeout(300)
-            if "/exports/estimates.csv" not in asked[-1]: pr.append(f"estimates file asked as {asked[-1]}")
 
         ok &= run_case(pw, "Payments: files for bookkeeping list the currencies, say what is left out, and ask with the chosen options", acct_handler, c_acct)
 

@@ -580,6 +580,10 @@ async fn accounting_exports_value_payments_by_their_kept_price_and_leave_the_old
         2,
         "only the guesses are labelled: {text}"
     );
+    assert!(
+        text.contains("67000.00 USD per bitcoin"),
+        "an estimate says which price it used: {text}"
+    );
 
     let xero = get("/api/v1/admin/exports/xero.csv?currency=eur", "adm1n")
         .await
@@ -612,23 +616,14 @@ async fn accounting_exports_value_payments_by_their_kept_price_and_leave_the_old
         "{text}"
     );
 
-    // The estimates to check: one row for each guess, with the price used and how.
-    let est = get("/api/v1/admin/exports/estimates.csv?currency=USD", "adm1n")
-        .await
-        .unwrap();
-    assert_eq!(est.status(), 200);
-    assert_eq!(est.headers()["x-ebp-included"], "2");
-    assert!(est.headers()["content-disposition"]
-        .to_str()
-        .unwrap()
-        .contains("ebp-estimated-prices-usd.csv"));
-    let text = est.text().await.unwrap();
-    assert!(text.contains("how_it_was_priced"), "{text}");
-    assert!(text.contains(",20.10,67000.00,"), "{text}");
-    assert!(text.contains(",3.35,67000.00,"), "{text}");
-    assert!(
-        !text.contains(",16.75,"),
-        "a payment priced in dollars is not an estimate: {text}"
+    // The older "estimates to check" file is gone: each estimate says which price
+    // it used in the file itself.
+    assert_eq!(
+        get("/api/v1/admin/exports/estimates.csv", "adm1n")
+            .await
+            .unwrap()
+            .status(),
+        404
     );
 
     let monthly = get("/api/v1/admin/exports/monthly.csv?currency=USD", "adm1n")

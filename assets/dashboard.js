@@ -995,10 +995,9 @@ function acctNote() {
   var c = $("acct-cur").value || "", info = ACCT.by[c] || {};
   var est = Number(info.estimated) || 0, none = Number(info.not_valued) || 0;
   var t = "Each payment's value is the price it was made at. In QuickBooks or Xero, import the file into a bank account you keep for bitcoin payments.";
-  if (est) t += " " + est + (est === 1 ? " payment was" : " payments were") + " not priced in " + c + " (made in sats, or priced in another currency), so " + (est === 1 ? "its value is" : "their values are") + " a good-faith estimate from the bitcoin price at about that time. " + (est === 1 ? "It is" : "They are") + " in the files, labelled \"estimated value: please check\". Please check " + (est === 1 ? "it" : "them") + " against your own records before you use the files for your books or taxes. \"Estimates to check\" lists each one and how it was priced.";
+  if (est) t += " " + est + (est === 1 ? " payment was" : " payments were") + " not priced in " + c + " (made in sats, or priced in another currency), so " + (est === 1 ? "its value is" : "their values are") + " a good-faith estimate from the bitcoin price at about that time. " + (est === 1 ? "It is" : "They are") + " in the files, labelled \"estimated value: please check\". Please check " + (est === 1 ? "it" : "them") + " against your own records before you use the files for your books or taxes. Each one says in the file which price it used.";
   if (none) t += " " + none + (none === 1 ? " payment has" : " payments have") + " no bitcoin price on record within 3 days to estimate from. " + (none === 1 ? "It is" : "They are") + " still in the files, with the amount left blank and a note to look the price up for that date: please fill in " + (none === 1 ? "its value" : "their values") + " by hand.";
   $("acct-note").textContent = t;
-  $("acct-est").classList.toggle("hidden", !est);
 }
 function loadAcct() {
   if (ACCT.loaded) return;
@@ -1040,7 +1039,7 @@ function acctDownload(btnId, kind, prefix) {
       var msg = "Your file is downloading.";
       if (x.inc !== null) {
         msg += " " + x.inc + (x.inc === "1" ? " payment" : " payments") + " in it.";
-        if (x.est && kind !== "estimates.csv") msg += " " + x.est + (x.est === 1 ? " of them has" : " of them have") + " an estimated value (a good-faith guess, labelled in the file): please check " + (x.est === 1 ? "it" : "them") + " against your own records.";
+        if (x.est) msg += " " + x.est + (x.est === 1 ? " of them has" : " of them have") + " an estimated value (a good-faith guess, labelled in the file): please check " + (x.est === 1 ? "it" : "them") + " against your own records.";
         if (x.none) msg += " " + x.none + (x.none === 1 ? " payment has" : " payments have") + " no bitcoin price on record within 3 days, so " + (x.none === 1 ? "its" : "their") + " amount is blank and the row says to look the price up: please fill " + (x.none === 1 ? "it" : "them") + " in by hand.";
       }
       say("acct-msg", msg);
@@ -1081,7 +1080,6 @@ $("doc-save").addEventListener("click", function () {
 $("acct-qb").addEventListener("click", function () { acctDownload("acct-qb", "quickbooks.csv", "ebp-quickbooks-"); });
 $("acct-xero").addEventListener("click", function () { acctDownload("acct-xero", "xero.csv", "ebp-xero-"); });
 $("acct-month").addEventListener("click", function () { acctDownload("acct-month", "monthly.csv", "ebp-monthly-statement-"); });
-$("acct-est").addEventListener("click", function () { acctDownload("acct-est", "estimates.csv", "ebp-estimated-prices-"); });
 $("tcsv-go").addEventListener("click", function () { downloadCsv("tcsv-go", "tcsv-msg", "/api/v1/admin/settlements.csv", "ebp-transfers-"); });
 
 var ALERT_WHY = {

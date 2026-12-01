@@ -182,7 +182,7 @@ pub async fn summary(
     })))
 }
 
-/// `GET /api/v1/admin/exports/{kind}` with kind `quickbooks.csv`, `xero.csv`, `estimates.csv` or `monthly.csv`.
+/// `GET /api/v1/admin/exports/{kind}` with kind `quickbooks.csv`, `xero.csv` or `monthly.csv`.
 pub async fn file(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -212,10 +212,6 @@ pub async fn file(
         "xero.csv" => {
             let m = accounting::xero(&lines, &points, &currency, tz, style);
             (m.csv.clone(), "ebp-xero", Some(m))
-        }
-        "estimates.csv" => {
-            let m = accounting::estimates(&lines, &points, &currency, tz, style);
-            (m.csv.clone(), "ebp-estimated-prices", Some(m))
         }
         "monthly.csv" => {
             let transfers: Vec<(i64, i64)> = transfers

@@ -13,7 +13,7 @@
 //! gets a good-faith estimate instead: the market price kept when an invoice made in
 //! sats was made, or else the nearest bitcoin price on record in that currency (no
 //! more than three days away). Each estimate is labelled "estimated value: please
-//! check" in the file, and listed with how it was priced in the estimates file. A
+//! check" in the file, followed by the price used and how it was found. A
 //! payment with no price on record anywhere near it is still in the files, with no
 //! value (the amount is left blank) and a note that the owner has to look the price up.
 //! No payment is ever left out.
@@ -346,7 +346,7 @@ pub fn value_in<'a>(l: &'a Line, points: &[RatePoint], currency: &str) -> Option
     })
 }
 
-/// In words, for the estimates file and the page.
+/// In words, for the label on an estimate.
 pub fn basis_words(b: Basis) -> String {
     match b {
         Basis::Exact => "the price it was made at".to_string(),
@@ -419,10 +419,27 @@ fn pick<'a>(
 }
 
 /// The description with the label added where the value is a guess or is missing.
-fn labelled(l: &Line, x: Option<&Valued>) -> String {
+/// An estimate says which price it used and how it was found, so it can be checked.
+fn labelled(l: &Line, x: Option<&Valued>, currency: &str) -> String {
     match x {
         Some(x) if x.basis == Basis::Exact => l.description.clone(),
-        Some(_) => format!("{} ({ESTIMATE_TAG})", l.description),
+        Some(x) => {
+            let price = x
+                .rate_cents
+                .map(|r| {
+                    format!(
+                        ", {} {} per bitcoin",
+                        fmt_cents(r),
+                        currency.to_ascii_uppercase()
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                "{} ({ESTIMATE_TAG}; {}{price})",
+                l.description,
+                basis_words(x.basis)
+            )
+        }
         None => format!("{} ({NO_PRICE_TAG})", l.description),
     }
 }
@@ -446,7 +463,7 @@ pub fn quickbooks(
         csv.push_str(&format!(
             "{},{},{}\r\n",
             fmt_date(l.at, tz, style),
-            csv_cell(&labelled(l, x.as_ref())),
+            csv_cell(&labelled(l, x.as_ref(), currency)),
             amount(x.as_ref())
         ));
     }
@@ -470,53 +487,10 @@ pub fn xero(
             fmt_date(l.at, tz, style),
             amount(x.as_ref()),
             csv_cell(&l.payee),
-            csv_cell(&labelled(l, x.as_ref())),
+            csv_cell(&labelled(l, x.as_ref(), currency)),
             csv_cell(&l.reference)
         ));
     }
-    made.csv = csv;
-    made
-}
-
-/// The payments to check: one row for each payment whose value in `currency` is a
-/// guess (with the price used and how it was found) or could not be found at all (no
-/// value, and a note to look the price up). The owner checks these against their own
-/// records before using the files for books or taxes.
-pub fn estimates(
-    lines: &[Line],
-    points: &[RatePoint],
-    currency: &str,
-    tz: i64,
-    style: DateStyle,
-) -> Made {
-    let mut made = Made::default();
-    let mut csv = String::from(
-        "\u{feff}date,reference,description,sats,currency,estimated_value,price_per_bitcoin,how_it_was_priced\r\n",
-    );
-    for (l, x) in pick(lines, points, currency, &mut made) {
-        if x.as_ref().is_some_and(|x| x.basis == Basis::Exact) {
-            continue;
-        }
-        let how = match &x {
-            Some(x) => basis_words(x.basis),
-            None => "no bitcoin price on record within 3 days: please look up the price for this date and fill in the value".to_string(),
-        };
-        csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{}\r\n",
-            fmt_date(l.at, tz, style),
-            csv_cell(&l.reference),
-            csv_cell(&l.description),
-            l.sats,
-            csv_cell(currency),
-            amount(x.as_ref()),
-            x.as_ref()
-                .and_then(|x| x.rate_cents)
-                .map(fmt_cents)
-                .unwrap_or_default(),
-            csv_cell(&how)
-        ));
-    }
-    made.included = made.estimated + made.without_price;
     made.csv = csv;
     made
 }
@@ -802,14 +776,15 @@ mod tests {
         // record (30,000 sats at 67,000 = 20.10), and labelled.
         assert!(
             rows[3].contains("order wc-e1")
-                && rows[3].contains("(estimated value: please check)")
+                && rows[3].contains("(estimated value: please check; nearest price on record, about 27 hours before the payment, 67000.00 USD per bitcoin)")
                 && rows[3].ends_with(",20.10"),
             "{}",
             rows[3]
         );
         // The payment made in sats (5,000 sats at 67,000 = 3.35), and labelled.
         assert!(
-            rows[4].contains("(estimated value: please check)") && rows[4].ends_with(",3.35"),
+            rows[4].contains("(estimated value: please check; nearest price on record")
+                && rows[4].ends_with(",3.35"),
             "{}",
             rows[4]
         );
@@ -886,16 +861,6 @@ mod tests {
         );
         let q = quickbooks(&l, &near, "USD", 0, DateStyle::Iso);
         assert_eq!((q.included, q.estimated, q.without_price), (4, 2, 0));
-        // The check file lists them too, with no value and what to do.
-        let e = estimates(&l, &merged_points(&l, &[]), "USD", 0, DateStyle::Iso);
-        assert_eq!((e.included, e.estimated, e.without_price), (2, 0, 2));
-        let rows: Vec<&str> = e.csv.lines().collect();
-        assert_eq!(rows.len(), 3, "{}", e.csv);
-        assert!(
-            rows[1].contains(",30000,USD,,,no bitcoin price on record within 3 days: please look up the price for this date and fill in the value"),
-            "{}",
-            rows[1]
-        );
     }
 
     #[test]
@@ -970,22 +935,9 @@ mod tests {
     }
 
     #[test]
-    fn the_estimates_file_lists_only_the_guesses_with_the_price_used() {
+    fn estimates_are_counted_per_currency() {
         let l = sample();
         let pts = sample_points(&l);
-        let e = estimates(&l, &pts, "USD", 0, DateStyle::Iso);
-        assert_eq!((e.included, e.estimated), (2, 2));
-        let rows: Vec<&str> = e.csv.lines().collect();
-        assert_eq!(rows.len(), 3, "{}", e.csv);
-        assert!(rows[0].starts_with("\u{feff}date,reference,description,sats,currency,estimated_value,price_per_bitcoin,how_it_was_priced"));
-        assert!(
-            rows[1].contains(
-                ",30000,USD,20.10,67000.00,\"nearest price on record, about 27 hours before the payment\""
-            ),
-            "{}",
-            rows[1]
-        );
-        assert!(rows[2].contains(",5000,USD,3.35,67000.00,"), "{}", rows[2]);
         assert_eq!(estimate_counts(&l, &pts, "USD"), (2, 0));
         assert_eq!(estimate_counts(&l, &pts, "EUR"), (3, 0));
         // No pound price anywhere: nothing to estimate from, so all four have no value.

@@ -271,6 +271,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/alerts/status", post(alerts::get))
         .route("/admin/alerts/enable", post(alerts::enable))
         .route("/admin/alerts/disable", post(alerts::disable))
+        .route("/admin/alerts/new-topic", post(alerts::new_topic))
         .route("/admin/alerts/test", post(alerts::test))
         .route("/admin/alerts/activity", post(alerts::activity))
         .route("/admin/reconcile/status", post(reconcile::status))

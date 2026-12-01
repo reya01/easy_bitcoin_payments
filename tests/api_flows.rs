@@ -3400,6 +3400,88 @@ async fn payment_summary_setting_defaults_to_daily_and_can_be_changed() {
 }
 
 #[tokio::test]
+async fn a_new_alert_topic_replaces_the_name_only_while_alerts_are_on() {
+    let (base, state, _store_id, _key) = serve().await;
+    let client = reqwest::Client::new();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let post = |path: &str, body: serde_json::Value| {
+        client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&body)
+            .send()
+    };
+    // The "alerts moved" notice goes to the alerts server; a nonsense address means it is skipped,
+    // so this test never reaches the internet.
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::settings::set(c, "alerts_server", "not-a-server"))
+        .await
+        .unwrap();
+    // Alerts never turned on: nothing to change.
+    let r = post("/admin/alerts/new-topic", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    // No session, no new topic.
+    let anon = client
+        .post(format!("{base}/admin/alerts/new-topic"))
+        .header("host", "localhost")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(anon.status().as_u16() == 401 || anon.status().as_u16() == 403);
+
+    let on: serde_json::Value = post("/admin/alerts/enable", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t1 = on["topic"].as_str().unwrap().to_string();
+    let v: serde_json::Value = post("/admin/alerts/new-topic", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t2 = v["topic"].as_str().unwrap().to_string();
+    assert_ne!(t1, t2, "the name changes");
+    assert!(t2.starts_with("ebp-") && t2.len() >= 30);
+    assert_eq!(v["state"], "on", "alerts stay on");
+    // The status view agrees, and the name is stable afterwards.
+    let s: serde_json::Value = post("/admin/alerts/status", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s["topic"].as_str().unwrap(), t2);
+    // Off and on again keeps the NEW name.
+    post("/admin/alerts/disable", serde_json::json!({}))
+        .await
+        .unwrap();
+    let again: serde_json::Value = post("/admin/alerts/enable", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(again["topic"].as_str().unwrap(), t2);
+    // Off: nothing to change.
+    post("/admin/alerts/disable", serde_json::json!({}))
+        .await
+        .unwrap();
+    let r = post("/admin/alerts/new-topic", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+}
+
+#[tokio::test]
 async fn the_second_step_guards_resume_the_address_lock_and_alerts_but_never_pause_and_only_when_on(
 ) {
     use easy_bitcoin_payments::totp;
@@ -3521,6 +3603,34 @@ async fn the_second_step_guards_resume_the_address_lock_and_alerts_but_never_pau
             .unwrap()
         ),
         400
+    );
+    // A new topic name would silence alerts on the owner's phone if an attacker chose it, so it
+    // asks for a code too. (The alerts server is set to nonsense so the "alerts moved" notice is
+    // skipped and the test makes no network call.)
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::settings::set(c, "alerts_server", "not-a-server"))
+        .await
+        .unwrap();
+    assert_eq!(
+        code_of(
+            post("/admin/alerts/new-topic", serde_json::json!({}))
+                .await
+                .unwrap()
+        ),
+        400,
+        "a new topic name asks for a code"
+    );
+    assert_eq!(
+        code_of(
+            post(
+                "/admin/alerts/new-topic",
+                serde_json::json!({"code": codes[3]})
+            )
+            .await
+            .unwrap()
+        ),
+        200
     );
     assert_eq!(
         code_of(
@@ -3773,6 +3883,7 @@ async fn malformed_requests_never_cause_server_errors() {
         "/admin/alerts/enable",
         "/admin/alerts/disable",
         "/admin/alerts/activity",
+        "/admin/alerts/new-topic",
         "/admin/reconcile/status",
         "/admin/reconcile/done",
         "/admin/2fa/status",

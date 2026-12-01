@@ -7,6 +7,8 @@
 //! * `POST /admin/alerts/disable`  — opt out (a code is needed only to turn off
 //!   alerts that are working, and only when two-step sign-in is on)
 //! * `POST /admin/alerts/activity` — how to hear about payments: daily (default), each or off
+//! * `POST /admin/alerts/new-topic` — replace the topic name (needs a code when two-step sign-in
+//!   is on; the old topic is told that alerts moved; the phone must subscribe again)
 //! * `POST /admin/alerts/test`     — send a test alert
 
 use axum::extract::State;
@@ -119,6 +121,20 @@ pub async fn disable(
         check_second_step(&state, &headers, req.code).await?;
     }
     state.db.call(|c| al::disable(c)).await?;
+    view(&state).await
+}
+
+pub async fn new_topic(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DisableRequest>,
+) -> Result<Json<Value>, AppError> {
+    require_session(&state, &headers).await?;
+    // Moving alerts to a name the owner's phone is not subscribed to would silence them, which is
+    // what an attacker wants, so this asks for the second step (when it is on), like turning
+    // working alerts off.
+    check_second_step(&state, &headers, req.code).await?;
+    al::move_to_new_topic(&state.db).await?;
     view(&state).await
 }
 

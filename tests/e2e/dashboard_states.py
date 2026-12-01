@@ -1199,12 +1199,14 @@ def main():
             state = {"s": "undecided"}
             def h(path, req, calls):
                 if path == "/admin/alerts/status":
-                    return 200, {"state": state["s"], "server": "https://ntfy.sh", "default_server": "https://ntfy.sh", "topic": "ebp-faketopic123", "activity": "daily"}
+                    return 200, {"state": state["s"], "server": "https://ntfy.sh", "default_server": "https://ntfy.sh", "topic": state.get("topic", "ebp-faketopic123"), "activity": "daily"}
                 if path == "/admin/alerts/enable":
                     if fail: return 500, {"error": {"message": "Could not reach the alerts server."}}
                     state["s"] = "on"; return 200, {"ok": True}
                 if path == "/admin/alerts/disable":
                     state["s"] = "off"; return 200, {"ok": True}
+                if path == "/admin/alerts/new-topic":
+                    state["topic"] = "ebp-brandnewtopic456"; return 200, {"ok": True}
                 return signed_in(path, req, calls)
             return h
 
@@ -1219,6 +1221,24 @@ def main():
             want(pr, "steps are shown", p.inner_text("#phone-set"), "install the free")
             if p.locator("#phone-set img").count(): pr.append("no QR code in the phone-alert steps (a scanner cannot open ntfy:// links)")
             want(pr, "tap link kept", p.inner_text("#phone-set"), "open in ntfy")
+            # A new topic name: a clear warning first, two deliberate steps, and nothing is sent
+            # until the second one.
+            p.click("#phone-newtopic > summary"); p.wait_for_timeout(200)
+            want(pr, "new-topic warning", p.inner_text("#phone-newtopic"), "your phone will stop getting alerts until you subscribe it to the new name")
+            want(pr, "new-topic warning says the old name goes silent", p.inner_text("#phone-newtopic"), "anyone who knew the old name hears nothing")
+            if p.is_visible("#phone-newtopic-go"): pr.append("the confirm button must stay hidden until the owner asks for a new topic")
+            p.click("#phone-newtopic button:text-is(\"Make a new topic name\")"); p.wait_for_timeout(200)
+            if not p.is_visible("#phone-newtopic-go"): pr.append("asking for a new topic should show the confirm button")
+            if any(c[1] == "/admin/alerts/new-topic" for c in calls): pr.append("nothing may be sent before the owner confirms")
+            p.click("#phone-newtopic button:text-is(\"Cancel\")"); p.wait_for_timeout(200)
+            if p.is_visible("#phone-newtopic-go"): pr.append("Cancel should hide the confirm button")
+            if any(c[1] == "/admin/alerts/new-topic" for c in calls): pr.append("Cancel must send nothing")
+            p.click("#phone-newtopic button:text-is(\"Make a new topic name\")"); p.wait_for_timeout(200)
+            p.click("#phone-newtopic-go"); p.wait_for_timeout(700)
+            if not any(c[1] == "/admin/alerts/new-topic" for c in calls): pr.append("confirming should ask the server for a new topic")
+            want(pr, "new topic shown", p.inner_text("#phone-topic"), "ebp-brandnewtopic456")
+            if not p.is_visible("#phone-moved"): pr.append("after the change the owner must be told to subscribe to the new name")
+            else: want(pr, "subscribe note", p.inner_text("#phone-moved"), "subscribe to it in the ntfy app now")
 
         def c_phone_fail(p, pr, calls):
             p.wait_for_timeout(300)

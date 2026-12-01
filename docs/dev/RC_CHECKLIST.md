@@ -77,7 +77,9 @@ that release's cut checklist on the test server. Still open:
 4. Tag the new version (for example `v0.3.2-rc2`) on `main` and push it.
    Right after the release, move the **last release** baseline of the CI
    `upgrade` job (`.github/workflows/ci.yml`, matrix entry `last release`) to the
-   new tag, so every later change is tested as an update from what people run. The
+   new tag, so every later change is tested as an update from what people run. Move
+   the tag in `deploy/shop-cloud-init.yaml` (the `git clone --branch` line) the same
+   way, so the shop recipe starts from a released script and never from `main`. The
    `-rcN` suffix makes the workflow
    publish a **pre-release**, which GitHub's "latest" and the dashboard's update
    notice both ignore. Install an rc by explicit version, not `latest`.

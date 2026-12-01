@@ -23,5 +23,7 @@ packages:
   - git
   - curl
 runcmd:
-  - [ sh, -c, "git clone --depth 1 --branch main https://github.com/reya01/easy_bitcoin_payments.git /opt/ebp-shop" ]
+  # A release tag, never `main`: a droplet must run a script that has been released, not whatever
+  # was last merged. Moved to each new release by docs/dev/RC_CHECKLIST.md.
+  - [ sh, -c, "git clone --depth 1 --branch v0.3.4-rc3 https://github.com/reya01/easy_bitcoin_payments.git /opt/ebp-shop" ]
   - [ sh, -c, "set -a; . /etc/ebp-shop.env; set +a; /opt/ebp-shop/scripts/shop-setup.sh > /var/log/shop-setup.log 2>&1" ]

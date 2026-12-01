@@ -21,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
-import http.cookiejar
+from http.cookiejar import CookieJar
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -471,7 +471,7 @@ def main():
         old_page = wpcli("option", "get", "woocommerce_checkout_page_id")
         wpcli("option", "update", "woocommerce_checkout_page_id", page)
         try:
-            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
 
             def fetch(url, form=None):
                 req = urllib.request.Request(url, data=urllib.parse.urlencode(form).encode() if form else None)

@@ -1383,6 +1383,10 @@ def main():
                     return 200, {"state": alerts, "server": "https://ntfy.sh", "default_server": "https://ntfy.sh", "topic": "ebp-faketopic123", "activity": "daily"}
                 if path == "/admin/alerts/disable": return 200, {"ok": True}
                 if path == "/admin/alerts/new-topic": return 200, {"ok": True}
+                # The Settings card reads the passkey list too, and the page keeps "passkeys are on"
+                # from the last answer, so this must agree with the session above.
+                if path == "/admin/passkeys/status":
+                    return 200, {"two_step_on": twofa, "passkeys": [KEY] if passkeys else [], "max": 10, "unavailable": None}
                 return signed_in(path, req, calls)
             return h
 

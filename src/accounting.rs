@@ -855,7 +855,7 @@ mod tests {
         assert_eq!(rows.len(), 5, "{}", q.csv);
         for r in [rows[3], rows[4]] {
             assert!(
-                r.contains("(value not found: please look up the price for this date),")
+                r.contains("(value not found: please look up the price for this date)\",")
                     && r.ends_with(','),
                 "the amount is blank and the row says to look the price up: {r}"
             );

@@ -78,7 +78,7 @@ def main():
     procs.append(subprocess.Popen([sys.executable, os.path.join(HERE, "fake_barkd.py"), str(FAKE_PORT), TOKEN],
                                   stdout=f, stderr=subprocess.STDOUT, cwd=tmp))
     wait_for(lambda: http("GET", f"http://127.0.0.1:{FAKE_PORT}/ping")[0] == 200, "fake barkd")
-    http("POST", f"http://127.0.0.1:{FAKE_PORT}/api/v1/wallet/create", {"mnemonic": None})
+    http("POST", f"http://127.0.0.1:{FAKE_PORT}/api/v1/wallet/create", {"network": "signet"})
     env = {
         "PATH": os.environ["PATH"],
         "EBP_BIND_ADDR": f"127.0.0.1:{EBP_PORT}",

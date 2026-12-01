@@ -271,7 +271,6 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/alerts/status", post(alerts::get))
         .route("/admin/alerts/enable", post(alerts::enable))
         .route("/admin/alerts/disable", post(alerts::disable))
-        .route("/admin/alerts/new-topic", post(alerts::new_topic))
         .route("/admin/alerts/test", post(alerts::test))
         .route("/admin/alerts/activity", post(alerts::activity))
         .route("/admin/reconcile/status", post(reconcile::status))
@@ -338,6 +337,8 @@ pub fn router(state: AppState) -> Router {
                 // work as root, so it shares it too.
                 .route("/admin/update/check", post(update_helper::check))
                 .route("/admin/update/apply", post(update_helper::apply))
+                // A new phone-alert topic name checks the admin password and a code too.
+                .route("/admin/alerts/new-topic", post(alerts::new_topic))
                 // BRAKED-GROUP-END
                 // An overall cap that does not depend on trusting any client
                 // address (covers a misconfigured proxy setup). Added first so

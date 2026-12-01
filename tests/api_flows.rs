@@ -532,6 +532,9 @@ async fn accounting_exports_value_payments_by_their_kept_price_and_leave_the_old
     assert_eq!(summary["payments"], 4);
     assert_eq!(summary["without_price"], 1);
     assert_eq!(summary["currencies"][0]["code"], "USD");
+    // In dollars the euro payment and the one made in sats would be estimates.
+    assert_eq!(summary["currencies"][0]["estimated"], 2);
+    assert_eq!(summary["currencies"][0]["not_valued"], 0);
 
     let qb = get(
         "/api/v1/admin/exports/quickbooks.csv?dates=us&tz=0",
@@ -540,9 +543,11 @@ async fn accounting_exports_value_payments_by_their_kept_price_and_leave_the_old
     .await
     .unwrap();
     assert_eq!(qb.status(), 200);
-    assert_eq!(qb.headers()["x-ebp-included"], "2");
-    assert_eq!(qb.headers()["x-ebp-other-currency"], "1");
-    assert_eq!(qb.headers()["x-ebp-without-price"], "1");
+    // Every payment is in the file: two at the price they were made at, and two
+    // (the euro one and the one made in sats) as labelled estimates.
+    assert_eq!(qb.headers()["x-ebp-included"], "4");
+    assert_eq!(qb.headers()["x-ebp-estimated"], "2");
+    assert_eq!(qb.headers()["x-ebp-without-price"], "0");
     assert!(qb.headers()["content-disposition"]
         .to_str()
         .unwrap()
@@ -559,14 +564,54 @@ async fn accounting_exports_value_payments_by_their_kept_price_and_leave_the_old
         rows.iter().any(|r| r.ends_with(",6.70")),
         "part paid at the kept price: {text}"
     );
+    // 30,000 sats at the 67,000 on record, and 5,000 sats made in sats.
+    assert!(
+        rows.iter()
+            .any(|r| r.ends_with(",20.10") && r.contains("estimated value: please check")),
+        "{text}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.ends_with(",3.35") && r.contains("estimated value: please check")),
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("estimated value: please check").count(),
+        2,
+        "only the guesses are labelled: {text}"
+    );
 
     let xero = get("/api/v1/admin/exports/xero.csv?currency=eur", "adm1n")
         .await
         .unwrap();
-    assert_eq!(xero.headers()["x-ebp-included"], "1");
+    assert_eq!(xero.headers()["x-ebp-included"], "4");
+    assert_eq!(xero.headers()["x-ebp-estimated"], "3");
     let text = xero.text().await.unwrap();
     assert!(text.starts_with("Date,Amount,Payee,Description,Reference"));
     assert!(text.contains("2026-11-18,18.60,"), "{text}");
+    assert!(
+        text.contains("2026-11-18,15.50,"),
+        "25,000 sats at 62,000: {text}"
+    );
+
+    // The estimates to check: one row for each guess, with the price used and how.
+    let est = get("/api/v1/admin/exports/estimates.csv?currency=USD", "adm1n")
+        .await
+        .unwrap();
+    assert_eq!(est.status(), 200);
+    assert_eq!(est.headers()["x-ebp-included"], "2");
+    assert!(est.headers()["content-disposition"]
+        .to_str()
+        .unwrap()
+        .contains("ebp-estimated-prices-usd.csv"));
+    let text = est.text().await.unwrap();
+    assert!(text.contains("how_it_was_priced"), "{text}");
+    assert!(text.contains(",20.10,67000.00,"), "{text}");
+    assert!(text.contains(",3.35,67000.00,"), "{text}");
+    assert!(
+        !text.contains(",16.75,"),
+        "a payment priced in dollars is not an estimate: {text}"
+    );
 
     let monthly = get("/api/v1/admin/exports/monthly.csv?currency=USD", "adm1n")
         .await
@@ -575,7 +620,7 @@ async fn accounting_exports_value_payments_by_their_kept_price_and_leave_the_old
         .await
         .unwrap();
     assert!(
-        monthly.contains("2026-11,4,70000,23.45,USD,1,1,5000,1,40000"),
+        monthly.contains("2026-11,4,70000,23.45,USD,1,1,5000,1,40000,2,23.45,46.90,0,0"),
         "{monthly}"
     );
 
@@ -5636,6 +5681,79 @@ async fn the_invoices_tab_is_owner_only_off_by_default_and_numbers_invoices() {
         get("/api/v1/admin/invoices").send().await.unwrap().status(),
         200
     );
+}
+
+/// An invoice made in sats keeps the day's USD price next to it, so the bookkeeping
+/// files can show a labelled estimate later; with no price on hand it keeps nothing
+/// and the invoice is made all the same. One priced in a currency needs no estimate.
+#[tokio::test]
+async fn a_sats_invoice_keeps_the_days_usd_price_for_the_bookkeeping_files() {
+    async fn made_with(rates: RateService, body: serde_json::Value) -> Option<serde_json::Value> {
+        let client = reqwest::Client::new();
+        let (base, state, _store, _key) = serve_with_rates(Config::default(), rates).await;
+        let (cookie, csrf) = owner_session(&base, &state).await;
+        let post = |path: &str, body: serde_json::Value| {
+            client
+                .post(format!("{base}{path}"))
+                .header("host", "localhost")
+                .header("cookie", &cookie)
+                .header("x-ebp-csrf", &csrf)
+                .json(&body)
+        };
+        let on = post(
+            "/api/v1/admin/invoices/enabled",
+            serde_json::json!({"enabled": true}),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(on.status(), 200);
+        let res = post("/api/v1/admin/invoices", body).send().await.unwrap();
+        assert_eq!(res.status(), 201);
+        let made: serde_json::Value = res.json().await.unwrap();
+        let id = made["id"].as_str().unwrap().to_string();
+        let meta: String = state
+            .db
+            .call(move |c| {
+                Ok(c.query_row(
+                    "SELECT metadata_json FROM invoices WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&meta)
+            .unwrap()
+            .get("est_price")
+            .cloned()
+    }
+
+    // In sats, with a price on hand: the USD price is kept.
+    let kept = made_with(
+        RateService::seeded_for_tests(&[("USD", 40_000.0)]),
+        serde_json::json!({"sats": 25_000}),
+    )
+    .await
+    .expect("the price should be kept");
+    assert_eq!(kept["currency"], "USD");
+    assert_eq!(kept["rate"], "40000.00");
+    assert!(kept["at"].as_i64().is_some_and(|t| t > 0), "{kept}");
+
+    // In sats, with no price: nothing is kept, and the invoice still works.
+    assert!(
+        made_with(RateService::new(), serde_json::json!({"sats": 25_000}))
+            .await
+            .is_none()
+    );
+
+    // Priced in euros: the invoice itself holds the price, so nothing extra is kept.
+    assert!(made_with(
+        RateService::seeded_for_tests(&[("USD", 40_000.0), ("EUR", 36_000.0)]),
+        serde_json::json!({"fiat": {"amount": "10.00", "currency": "EUR"}}),
+    )
+    .await
+    .is_none());
 }
 
 /// Seconds since 1970 from the server's RFC 3339 times (UTC, "Z").

@@ -8,9 +8,13 @@
 //! These are new files next to the existing CSV downloads, which are not changed.
 //! Nothing new is stored: each payment's value comes from the price kept with its
 //! invoice when it was made (an invoice priced in a currency keeps its amount and
-//! the bitcoin price used). An invoice made in sats has no price kept, so it cannot
-//! be given a value: it is left out of the QuickBooks and Xero files (so they import
-//! cleanly) and counted, and the monthly statement still lists its sats.
+//! the bitcoin price used). Every paid invoice is in the files. A payment that was
+//! not priced in the chosen currency (made in sats, or priced in another currency)
+//! gets a good-faith estimate instead: the market price kept when an invoice made in
+//! sats was made, or else the nearest bitcoin price on record in that currency (no
+//! more than three days away). Each estimate is labelled "estimated value: please
+//! check" in the file, and listed with how it was priced in the estimates file. Only
+//! a payment with no price on record anywhere near it is left out, and counted.
 //!
 //! Money values are worked out in whole cents with integer arithmetic, never floats.
 
@@ -127,9 +131,29 @@ pub struct Line {
     /// The invoice's own currency, when it was priced in one.
     pub currency: Option<String>,
     pub value_cents: Option<i128>,
+    /// The market price kept when an invoice made in sats was made: currency,
+    /// cents per bitcoin, and when. This is not a price the owner set.
+    pub kept: Option<(String, i128, i64)>,
     pub description: String,
     pub payee: String,
     pub reference: String,
+}
+
+/// The market price kept in an invoice's `metadata_json` when it was made in sats
+/// (`est_price`: currency, rate and time), if any.
+fn kept_price(inv: &Invoice) -> Option<(String, i128, i64)> {
+    let v: serde_json::Value = serde_json::from_str(&inv.metadata_json).ok()?;
+    let e = v.get("est_price")?;
+    let currency = e.get("currency")?.as_str()?.trim().to_ascii_uppercase();
+    if currency.len() != 3 {
+        return None;
+    }
+    let rate = cents(e.get("rate")?.as_str()?).filter(|r| *r > 0)?;
+    let at = e
+        .get("at")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(inv.created_at);
+    Some((currency, rate, at))
 }
 
 /// The payments (invoices with counted sats), oldest first. `labels` are the
@@ -163,6 +187,7 @@ pub fn lines(
                 sats: inv.paid_sats,
                 currency: inv.fiat_currency.clone().filter(|c| !c.is_empty()),
                 value_cents: value_cents(inv),
+                kept: kept_price(inv),
                 description: format!(
                     "Bitcoin payment, {what} ({} sats)",
                     group_digits(inv.paid_sats)
@@ -197,40 +222,220 @@ pub fn in_range(l: &Line, tz: i64, from: Option<&str>, to: Option<&str>) -> bool
     from.is_none_or(|f| day.as_str() >= f) && to.is_none_or(|t| day.as_str() <= t)
 }
 
+/// A bitcoin price on record: when, in which currency, and cents per bitcoin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RatePoint {
+    pub at: i64,
+    pub currency: String,
+    pub cents_per_btc: i128,
+}
+
+impl RatePoint {
+    /// From stored text such as "59083.19". `None` unless it is a plain positive
+    /// decimal and the currency is a three-letter code.
+    pub fn from_text(at: i64, currency: &str, rate: &str) -> Option<RatePoint> {
+        let cents_per_btc = cents(rate).filter(|c| *c > 0)?;
+        let currency = currency.trim().to_ascii_uppercase();
+        if currency.len() != 3 {
+            return None;
+        }
+        Some(RatePoint {
+            at,
+            currency,
+            cents_per_btc,
+        })
+    }
+}
+
+/// The recorded prices plus the prices kept with invoices made in sats, in a fixed
+/// order (so the nearest price is always the same one). Call it with ALL the
+/// payments, before choosing dates, so a price just outside the dates still counts.
+pub fn merged_points(lines: &[Line], points: &[RatePoint]) -> Vec<RatePoint> {
+    let mut v: Vec<RatePoint> = points.to_vec();
+    for l in lines {
+        if let Some((c, rate, at)) = &l.kept {
+            v.push(RatePoint {
+                at: *at,
+                currency: c.clone(),
+                cents_per_btc: *rate,
+            });
+        }
+    }
+    v.sort_by(|a, b| {
+        (a.at, &a.currency, a.cents_per_btc).cmp(&(b.at, &b.currency, b.cents_per_btc))
+    });
+    v
+}
+
+/// How a payment's value in the chosen currency was reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basis {
+    /// The price the payment was made at, in the chosen currency.
+    Exact,
+    /// The market price kept when an invoice made in sats was made.
+    Kept,
+    /// The nearest bitcoin price on record: `secs` after (positive) or before
+    /// (negative) the payment.
+    Nearest { secs: i64 },
+}
+
+/// A payment with its value in the chosen currency.
+#[derive(Debug, Clone)]
+pub struct Valued<'a> {
+    pub line: &'a Line,
+    pub cents: i128,
+    pub basis: Basis,
+    /// Cents per bitcoin used, for an estimate.
+    pub rate_cents: Option<i128>,
+}
+
+/// The furthest a recorded price may be from a payment to be used as an estimate.
+pub const MAX_GAP_SECS: i64 = 3 * 86_400;
+
+/// What the label for an estimate says in the files.
+pub const ESTIMATE_TAG: &str = "estimated value: please check";
+
+fn sats_at(sats: i64, rate_cents: i128) -> i128 {
+    (i128::from(sats) * rate_cents + 50_000_000) / 100_000_000
+}
+
+/// The value of one payment in `currency`: exact when it was priced in that
+/// currency, otherwise an estimate from the price kept with it or the nearest price
+/// on record (`points` as returned by [`merged_points`]). `None` when there is none.
+pub fn value_in<'a>(l: &'a Line, points: &[RatePoint], currency: &str) -> Option<Valued<'a>> {
+    if let (Some(c), Some(v)) = (&l.currency, l.value_cents) {
+        if c.eq_ignore_ascii_case(currency) {
+            return Some(Valued {
+                line: l,
+                cents: v,
+                basis: Basis::Exact,
+                rate_cents: None,
+            });
+        }
+    }
+    if l.sats <= 0 {
+        return None;
+    }
+    if let Some((c, rate, _)) = &l.kept {
+        if c.eq_ignore_ascii_case(currency) {
+            return Some(Valued {
+                line: l,
+                cents: sats_at(l.sats, *rate),
+                basis: Basis::Kept,
+                rate_cents: Some(*rate),
+            });
+        }
+    }
+    let mut best: Option<(i64, &RatePoint)> = None;
+    for p in points
+        .iter()
+        .filter(|p| p.currency.eq_ignore_ascii_case(currency))
+    {
+        let gap = (p.at - l.at).abs();
+        if gap <= MAX_GAP_SECS && best.is_none_or(|(g, _)| gap < g) {
+            best = Some((gap, p));
+        }
+    }
+    best.map(|(_, p)| Valued {
+        line: l,
+        cents: sats_at(l.sats, p.cents_per_btc),
+        basis: Basis::Nearest { secs: p.at - l.at },
+        rate_cents: Some(p.cents_per_btc),
+    })
+}
+
+/// In words, for the estimates file and the page.
+pub fn basis_words(b: Basis) -> String {
+    match b {
+        Basis::Exact => "the price it was made at".to_string(),
+        Basis::Kept => "market price kept when the invoice was made".to_string(),
+        Basis::Nearest { secs } => {
+            let h = secs.abs() / 3600;
+            if h == 0 {
+                "nearest price on record, within the hour".to_string()
+            } else {
+                format!(
+                    "nearest price on record, about {h} hour{} {} the payment",
+                    if h == 1 { "" } else { "s" },
+                    if secs < 0 { "before" } else { "after" }
+                )
+            }
+        }
+    }
+}
+
+/// How many payments have an estimated value in `currency`, and how many have no
+/// value at all (no price on record near them).
+pub fn estimate_counts(lines: &[Line], points: &[RatePoint], currency: &str) -> (usize, usize) {
+    let (mut estimated, mut none) = (0, 0);
+    for l in lines {
+        match value_in(l, points, currency) {
+            Some(v) if v.basis != Basis::Exact => estimated += 1,
+            Some(_) => {}
+            None => none += 1,
+        }
+    }
+    (estimated, none)
+}
+
 /// What a bookkeeping file holds and what it had to leave out.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Made {
     pub csv: String,
     pub included: usize,
-    /// Payments in another currency than the one chosen.
-    pub other_currency: usize,
-    /// Payments with no price kept (made in sats).
+    /// Of those, how many have an estimated value (labelled in the file).
+    pub estimated: usize,
+    /// Payments with no price on record near them: left out, to add by hand.
     pub without_price: usize,
 }
 
-fn pick<'a>(lines: &'a [Line], currency: &str, made: &mut Made) -> Vec<(&'a Line, i128)> {
+fn pick<'a>(
+    lines: &'a [Line],
+    points: &[RatePoint],
+    currency: &str,
+    made: &mut Made,
+) -> Vec<Valued<'a>> {
     let mut v = Vec::new();
     for l in lines {
-        match (&l.currency, l.value_cents) {
-            (Some(c), Some(val)) if c.eq_ignore_ascii_case(currency) => v.push((l, val)),
-            (Some(c), _) if !c.eq_ignore_ascii_case(currency) => made.other_currency += 1,
-            _ => made.without_price += 1,
+        match value_in(l, points, currency) {
+            Some(x) => {
+                if x.basis != Basis::Exact {
+                    made.estimated += 1;
+                }
+                v.push(x);
+            }
+            None => made.without_price += 1,
         }
     }
     made.included = v.len();
     v
 }
 
+/// The description with the estimate label added where the value is a guess.
+fn labelled(x: &Valued) -> String {
+    if x.basis == Basis::Exact {
+        x.line.description.clone()
+    } else {
+        format!("{} ({ESTIMATE_TAG})", x.line.description)
+    }
+}
+
 /// QuickBooks bank-statement file: Date, Description, Amount (money in is positive).
-pub fn quickbooks(lines: &[Line], currency: &str, tz: i64, style: DateStyle) -> Made {
+pub fn quickbooks(
+    lines: &[Line],
+    points: &[RatePoint],
+    currency: &str,
+    tz: i64,
+    style: DateStyle,
+) -> Made {
     let mut made = Made::default();
     let mut csv = String::from("Date,Description,Amount\r\n");
-    for (l, val) in pick(lines, currency, &mut made) {
+    for x in pick(lines, points, currency, &mut made) {
         csv.push_str(&format!(
             "{},{},{}\r\n",
-            fmt_date(l.at, tz, style),
-            csv_cell(&l.description),
-            fmt_cents(val)
+            fmt_date(x.line.at, tz, style),
+            csv_cell(&labelled(&x)),
+            fmt_cents(x.cents)
         ));
     }
     made.csv = csv;
@@ -238,27 +443,76 @@ pub fn quickbooks(lines: &[Line], currency: &str, tz: i64, style: DateStyle) -> 
 }
 
 /// Xero bank-statement file: Date, Amount, Payee, Description, Reference.
-pub fn xero(lines: &[Line], currency: &str, tz: i64, style: DateStyle) -> Made {
+pub fn xero(
+    lines: &[Line],
+    points: &[RatePoint],
+    currency: &str,
+    tz: i64,
+    style: DateStyle,
+) -> Made {
     let mut made = Made::default();
     let mut csv = String::from("Date,Amount,Payee,Description,Reference\r\n");
-    for (l, val) in pick(lines, currency, &mut made) {
+    for x in pick(lines, points, currency, &mut made) {
         csv.push_str(&format!(
             "{},{},{},{},{}\r\n",
-            fmt_date(l.at, tz, style),
-            fmt_cents(val),
-            csv_cell(&l.payee),
-            csv_cell(&l.description),
-            csv_cell(&l.reference)
+            fmt_date(x.line.at, tz, style),
+            fmt_cents(x.cents),
+            csv_cell(&x.line.payee),
+            csv_cell(&labelled(&x)),
+            csv_cell(&x.line.reference)
         ));
     }
     made.csv = csv;
     made
 }
 
+/// The estimates to check: one row for each payment whose value in `currency` is a
+/// guess, with the price used and how it was found. The owner checks these against
+/// their own records before using the files for books or taxes.
+pub fn estimates(
+    lines: &[Line],
+    points: &[RatePoint],
+    currency: &str,
+    tz: i64,
+    style: DateStyle,
+) -> Made {
+    let mut made = Made::default();
+    let mut csv = String::from(
+        "\u{feff}date,reference,description,sats,currency,estimated_value,price_per_bitcoin,how_it_was_priced\r\n",
+    );
+    for x in pick(lines, points, currency, &mut made) {
+        if x.basis == Basis::Exact {
+            continue;
+        }
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{}\r\n",
+            fmt_date(x.line.at, tz, style),
+            csv_cell(&x.line.reference),
+            csv_cell(&x.line.description),
+            x.line.sats,
+            csv_cell(currency),
+            fmt_cents(x.cents),
+            x.rate_cents.map(fmt_cents).unwrap_or_default(),
+            csv_cell(&basis_words(x.basis))
+        ));
+    }
+    made.included = made.estimated;
+    made.csv = csv;
+    made
+}
+
 /// Monthly statement: per month, the payments and their value in `currency`, what
 /// could not be valued in it, and the transfers to the owner's own wallet
-/// (`transfers`: (time, sats) of transfers that went out).
-pub fn monthly(lines: &[Line], transfers: &[(i64, i64)], currency: &str, tz: i64) -> String {
+/// (`transfers`: (time, sats) of transfers that went out). The first columns are as
+/// they always were (`value` counts only values from the price each payment was made
+/// at); the columns after `transfer_sats` add the estimates.
+pub fn monthly(
+    lines: &[Line],
+    points: &[RatePoint],
+    transfers: &[(i64, i64)],
+    currency: &str,
+    tz: i64,
+) -> String {
     #[derive(Default)]
     struct Month {
         payments: u64,
@@ -269,6 +523,10 @@ pub fn monthly(lines: &[Line], transfers: &[(i64, i64)], currency: &str, tz: i64
         unpriced_sats: i64,
         transfers: u64,
         transfer_sats: i64,
+        estimated: u64,
+        estimated_value: i128,
+        not_valued: u64,
+        not_valued_sats: i64,
     }
     let mut months: BTreeMap<String, Month> = BTreeMap::new();
     for l in lines {
@@ -283,6 +541,17 @@ pub fn monthly(lines: &[Line], transfers: &[(i64, i64)], currency: &str, tz: i64
                 m.unpriced_sats += l.sats;
             }
         }
+        match value_in(l, points, currency) {
+            Some(x) if x.basis != Basis::Exact => {
+                m.estimated += 1;
+                m.estimated_value += x.cents;
+            }
+            Some(_) => {}
+            None => {
+                m.not_valued += 1;
+                m.not_valued_sats += l.sats;
+            }
+        }
     }
     for (at, sats) in transfers {
         let m = months.entry(month_key(*at, tz)).or_default();
@@ -291,11 +560,11 @@ pub fn monthly(lines: &[Line], transfers: &[(i64, i64)], currency: &str, tz: i64
     }
     let cur = csv_cell(currency);
     let mut csv = String::from(
-        "\u{feff}month,payments,received_sats,value,currency,payments_in_other_currencies,payments_without_price,sats_without_price,transfers_to_your_wallet,transfer_sats\r\n",
+        "\u{feff}month,payments,received_sats,value,currency,payments_in_other_currencies,payments_without_price,sats_without_price,transfers_to_your_wallet,transfer_sats,estimated_payments,estimated_value,value_with_estimates,payments_not_valued,sats_not_valued\r\n",
     );
     for (k, m) in months {
         csv.push_str(&format!(
-            "{k},{},{},{},{cur},{},{},{},{},{}\r\n",
+            "{k},{},{},{},{cur},{},{},{},{},{},{},{},{},{},{}\r\n",
             m.payments,
             m.sats,
             fmt_cents(m.value),
@@ -303,7 +572,12 @@ pub fn monthly(lines: &[Line], transfers: &[(i64, i64)], currency: &str, tz: i64
             m.unpriced,
             m.unpriced_sats,
             m.transfers,
-            m.transfer_sats
+            m.transfer_sats,
+            m.estimated,
+            fmt_cents(m.estimated_value),
+            fmt_cents(m.value + m.estimated_value),
+            m.not_valued,
+            m.not_valued_sats
         ));
     }
     csv
@@ -466,17 +740,37 @@ mod tests {
         lines(&invs, &labels)
     }
 
+    /// Prices on record next to the sample: 67,000 dollars when the two dollar
+    /// invoices were made, 62,000 euros when the euro invoice was made.
+    fn sample_points(l: &[Line]) -> Vec<RatePoint> {
+        merged_points(
+            l,
+            &[
+                RatePoint::from_text(1_794_999_940, "USD", "67000.00").unwrap(),
+                RatePoint::from_text(1_795_099_940, "usd", "67000.00").unwrap(),
+                RatePoint::from_text(1_795_199_940, "EUR", "62000.00").unwrap(),
+            ],
+        )
+    }
+
     #[test]
-    fn quickbooks_and_xero_files_have_their_columns_and_leave_out_what_they_cannot_value() {
+    fn quickbooks_and_xero_files_have_their_columns_and_include_every_payment_with_estimates_labelled(
+    ) {
         let l = sample();
+        let pts = sample_points(&l);
         assert_eq!(l.len(), 4, "the unpaid invoice is not a payment");
-        let q = quickbooks(&l, "USD", 0, DateStyle::Us);
+        let q = quickbooks(&l, &pts, "USD", 0, DateStyle::Us);
         let rows: Vec<&str> = q.csv.lines().collect();
         assert_eq!(rows[0], "Date,Description,Amount");
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 5, "every payment is in the file: {}", q.csv);
         assert!(
             rows[1].ends_with(",16.75") && rows[1].contains("order wc-w1"),
             "{}",
+            rows[1]
+        );
+        assert!(
+            !rows[1].contains("estimated"),
+            "a payment priced in dollars is not an estimate: {}",
             rows[1]
         );
         assert!(
@@ -484,9 +778,24 @@ mod tests {
             "{}",
             rows[2]
         );
-        assert_eq!((q.included, q.other_currency, q.without_price), (2, 1, 1));
+        // The euro payment, valued in dollars at the nearest dollar price on
+        // record (30,000 sats at 67,000 = 20.10), and labelled.
+        assert!(
+            rows[3].contains("order wc-e1")
+                && rows[3].contains("(estimated value: please check)")
+                && rows[3].ends_with(",20.10"),
+            "{}",
+            rows[3]
+        );
+        // The payment made in sats (5,000 sats at 67,000 = 3.35), and labelled.
+        assert!(
+            rows[4].contains("(estimated value: please check)") && rows[4].ends_with(",3.35"),
+            "{}",
+            rows[4]
+        );
+        assert_eq!((q.included, q.estimated, q.without_price), (4, 2, 0));
 
-        let x = xero(&l, "usd", 0, DateStyle::Intl);
+        let x = xero(&l, &pts, "usd", 0, DateStyle::Intl);
         let rows: Vec<&str> = x.csv.lines().collect();
         assert_eq!(rows[0], "Date,Amount,Payee,Description,Reference");
         assert!(
@@ -499,8 +808,137 @@ mod tests {
             "the invoice number is the reference: {}",
             rows[2]
         );
-        let e = xero(&l, "EUR", 0, DateStyle::Iso);
-        assert_eq!((e.included, e.other_currency, e.without_price), (1, 2, 1));
+        // In euros the euro payment is exact and the other three are estimates
+        // (25,000 sats at 62,000 = 15.50; 10,000 = 6.20; 5,000 = 3.10).
+        let e = xero(&l, &pts, "EUR", 0, DateStyle::Iso);
+        assert_eq!((e.included, e.estimated, e.without_price), (4, 3, 0));
+        assert!(
+            e.csv.contains(",15.50,") && e.csv.contains(",18.60,"),
+            "{}",
+            e.csv
+        );
+        assert!(
+            e.csv.contains(",6.20,") && e.csv.contains(",3.10,"),
+            "{}",
+            e.csv
+        );
+    }
+
+    #[test]
+    fn a_payment_with_no_price_on_record_near_it_is_left_out_and_counted() {
+        let l = sample();
+        // No prices at all.
+        let q = quickbooks(&l, &merged_points(&l, &[]), "USD", 0, DateStyle::Iso);
+        assert_eq!((q.included, q.estimated, q.without_price), (2, 0, 2));
+        assert_eq!(q.csv.lines().count(), 3);
+        // A price four days from every payment that needs one is too far.
+        let far = merged_points(
+            &l,
+            &[RatePoint::from_text(1_795_300_000 + 4 * 86_400, "USD", "67000.00").unwrap()],
+        );
+        let q = quickbooks(&l, &far, "USD", 0, DateStyle::Iso);
+        assert_eq!((q.included, q.estimated, q.without_price), (2, 0, 2));
+        // Exactly three days from the euro payment (and nearer the other) is used.
+        let near = merged_points(
+            &l,
+            &[RatePoint::from_text(1_795_200_000 + MAX_GAP_SECS, "USD", "67000.00").unwrap()],
+        );
+        let q = quickbooks(&l, &near, "USD", 0, DateStyle::Iso);
+        assert_eq!((q.included, q.estimated, q.without_price), (4, 2, 0));
+    }
+
+    #[test]
+    fn the_price_kept_when_an_invoice_was_made_in_sats_comes_before_the_nearest_price() {
+        let mut k = inv("k1", 5_000, 5_000, None, 1_795_300_000);
+        k.metadata_json = r#"{"est_price":{"currency":"USD","rate":"60000.00","source":"median(x)","at":1795299000}}"#.into();
+        let l = lines(&[k], &HashMap::new());
+        // A nearer price on record exists (67,000), but the kept one is used.
+        let pts = merged_points(
+            &l,
+            &[RatePoint::from_text(1_795_300_000, "USD", "67000.00").unwrap()],
+        );
+        let v = value_in(&l[0], &pts, "USD").unwrap();
+        assert_eq!(v.cents, 300, "5,000 sats at 60,000");
+        assert_eq!(v.basis, Basis::Kept);
+        assert_eq!(v.rate_cents, Some(6_000_000));
+        // In another currency the kept dollar price does not apply.
+        assert!(value_in(&l[0], &pts, "EUR").is_none());
+        // The kept price is itself a price on record for other payments.
+        let other = inv(
+            "o1",
+            10_000,
+            10_000,
+            Some(("EUR", "6.20", "62000.00")),
+            1_795_300_500,
+        );
+        let l2 = lines(&[other], &HashMap::new());
+        let mut both = l.clone();
+        both.extend(l2);
+        let pts = merged_points(&both, &[]);
+        let v = value_in(&both[1], &pts, "USD").unwrap();
+        assert_eq!(v.cents, 600, "10,000 sats at the kept 60,000");
+        assert_eq!(
+            v.basis,
+            Basis::Nearest {
+                secs: 1_795_299_000 - 1_795_300_500
+            }
+        );
+        // A broken kept price is ignored.
+        for bad in [
+            r#"{"est_price":{"currency":"USD","rate":"abc"}}"#,
+            r#"{"est_price":{"currency":"US","rate":"60000.00"}}"#,
+            r#"{"est_price":{"currency":"USD","rate":"0"}}"#,
+            r#"{"est_price":"x"}"#,
+            "not json",
+        ] {
+            let mut k = inv("k2", 5_000, 5_000, None, 1_795_300_000);
+            k.metadata_json = bad.into();
+            assert!(lines(&[k], &HashMap::new())[0].kept.is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_estimate_says_how_it_was_priced() {
+        assert_eq!(basis_words(Basis::Exact), "the price it was made at");
+        assert_eq!(
+            basis_words(Basis::Kept),
+            "market price kept when the invoice was made"
+        );
+        assert_eq!(
+            basis_words(Basis::Nearest { secs: -100_060 }),
+            "nearest price on record, about 27 hours before the payment"
+        );
+        assert_eq!(
+            basis_words(Basis::Nearest { secs: 3_600 }),
+            "nearest price on record, about 1 hour after the payment"
+        );
+        assert_eq!(
+            basis_words(Basis::Nearest { secs: 1_800 }),
+            "nearest price on record, within the hour"
+        );
+    }
+
+    #[test]
+    fn the_estimates_file_lists_only_the_guesses_with_the_price_used() {
+        let l = sample();
+        let pts = sample_points(&l);
+        let e = estimates(&l, &pts, "USD", 0, DateStyle::Iso);
+        assert_eq!((e.included, e.estimated), (2, 2));
+        let rows: Vec<&str> = e.csv.lines().collect();
+        assert_eq!(rows.len(), 3, "{}", e.csv);
+        assert!(rows[0].starts_with("\u{feff}date,reference,description,sats,currency,estimated_value,price_per_bitcoin,how_it_was_priced"));
+        assert!(
+            rows[1].contains(
+                ",30000,USD,20.10,67000.00,\"nearest price on record, about 27 hours before the payment\""
+            ),
+            "{}",
+            rows[1]
+        );
+        assert!(rows[2].contains(",5000,USD,3.35,67000.00,"), "{}", rows[2]);
+        assert_eq!(estimate_counts(&l, &pts, "USD"), (2, 0));
+        assert_eq!(estimate_counts(&l, &pts, "EUR"), (3, 0));
+        // No pound price anywhere: nothing to estimate from, so all four have no value.
+        assert_eq!(estimate_counts(&l, &pts, "GBP"), (0, 4));
     }
 
     #[test]
@@ -520,24 +958,33 @@ mod tests {
             )],
             &labels,
         );
-        let x = xero(&l, "USD", 0, DateStyle::Iso);
+        let x = xero(&l, &[], "USD", 0, DateStyle::Iso);
         assert!(x.csv.contains("'=HYPERLINK"), "{}", x.csv);
     }
 
     #[test]
     fn the_monthly_statement_adds_up_by_month() {
         let l = sample();
-        let csv = monthly(
-            &l,
-            &[(1_795_050_000, 20_000), (1_795_350_000, 9_000)],
-            "USD",
-            0,
-        );
+        let transfers = [(1_795_050_000, 20_000), (1_795_350_000, 9_000)];
+        let csv = monthly(&l, &sample_points(&l), &transfers, "USD", 0);
         let rows: Vec<&str> = csv.lines().collect();
         assert!(rows[0].contains("month,payments,received_sats,value,currency"));
-        // All of the sample falls in November 2026.
+        assert!(rows[0].ends_with(
+            "transfer_sats,estimated_payments,estimated_value,value_with_estimates,payments_not_valued,sats_not_valued"
+        ));
+        // All of the sample falls in November 2026. The first columns are as they
+        // always were; the estimates (20.10 and 3.35) come after them.
         assert_eq!(rows.len(), 2, "{csv}");
-        assert_eq!(rows[1], "2026-11,4,70000,23.45,USD,1,1,5000,2,29000");
+        assert_eq!(
+            rows[1],
+            "2026-11,4,70000,23.45,USD,1,1,5000,2,29000,2,23.45,46.90,0,0"
+        );
+        // With no prices on record to estimate from, the two are counted instead.
+        let csv = monthly(&l, &merged_points(&l, &[]), &transfers, "USD", 0);
+        assert_eq!(
+            csv.lines().nth(1).unwrap(),
+            "2026-11,4,70000,23.45,USD,1,1,5000,2,29000,0,0.00,23.45,2,35000"
+        );
     }
 
     #[test]

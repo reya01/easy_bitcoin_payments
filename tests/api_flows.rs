@@ -3501,6 +3501,59 @@ async fn a_new_alert_topic_replaces_the_name_only_while_alerts_are_on() {
 }
 
 #[tokio::test]
+async fn right_tries_are_free_at_the_password_brake_and_wrong_ones_are_capped() {
+    // The brake lets a client make five wrong tries a minute (see ratelimit.rs). A try that
+    // succeeds is given back on the screens that prove the password, so the owner doing many
+    // things in a row is never held up, while wrong tries stay counted.
+    let (base, state, _store_id, _key) = serve().await;
+    let client = reqwest::Client::new();
+    // Signing in is one counted try (a sign-in is never given back).
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let post = |path: &str, body: serde_json::Value| {
+        client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&body)
+            .send()
+    };
+    // The "alerts moved" notice is skipped (nonsense server), so no network call is made.
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::settings::set(c, "alerts_server", "not-a-server"))
+        .await
+        .unwrap();
+    post("/admin/alerts/enable", serde_json::json!({}))
+        .await
+        .unwrap();
+    let right = || serde_json::json!({"admin_password": "a good long password"});
+    let wrong = || serde_json::json!({"admin_password": "not the password at all"});
+
+    // Twelve right tries in a row: all succeed, none held up.
+    for i in 0..12 {
+        let r = post("/admin/alerts/new-topic", right()).await.unwrap();
+        assert_eq!(
+            r.status().as_u16(),
+            200,
+            "right try {i} must not be held up"
+        );
+    }
+    // Wrong tries still count: with the sign-in that is five in the minute, so the fifth is
+    // answered normally (400) and the sixth is refused (429)...
+    for i in 0..4 {
+        let r = post("/admin/alerts/new-topic", wrong()).await.unwrap();
+        assert_eq!(r.status().as_u16(), 400, "wrong try {i}");
+    }
+    let r = post("/admin/alerts/new-topic", wrong()).await.unwrap();
+    assert_eq!(r.status().as_u16(), 429, "the wrong tries are capped");
+    // ...and once capped, even the right password waits: a guesser who stops at the limit and
+    // then gets lucky learns nothing.
+    let r = post("/admin/alerts/new-topic", right()).await.unwrap();
+    assert_eq!(r.status().as_u16(), 429, "held until the window rolls");
+}
+
+#[tokio::test]
 async fn the_second_step_guards_resume_the_address_lock_and_alerts_but_never_pause_and_only_when_on(
 ) {
     use easy_bitcoin_payments::totp;

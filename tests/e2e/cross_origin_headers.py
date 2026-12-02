@@ -39,10 +39,23 @@ def invoice(ret):
             "expires_at_unix": int(time.time()) + 600, "lightning": None, "test_mode": True}
 
 
+def loopback_names():
+    """Three different hostnames for this machine, so each is its own origin: 127.0.0.1, .2 and .3
+    (all loopback, all count as secure, no name lookup). Systems that only know 127.0.0.1 use localhost."""
+    import socket
+    names = ["127.0.0.1", "127.0.0.2", "127.0.0.3"]
+    try:
+        for n in names[1:]:
+            t = socket.socket(); t.bind((n, 0)); t.close()
+        return names
+    except OSError:
+        return ["127.0.0.1", "localhost", "[::1]"]
+
+
 class Site:
     """A tiny local website. `answer(path, site)` returns (status, content type, body bytes, extra headers)."""
 
-    def __init__(self, host, answer):
+    def __init__(self, host, answer, port=0):
         site = self
         self.hits, self.answer = [], answer
 
@@ -62,7 +75,8 @@ class Site:
             def log_message(self, *a):
                 pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        # all addresses, so the same server can also be reached under a second name (the "own address" case)
+        self.server = ThreadingHTTPServer(("0.0.0.0", port), H)
         self.port = self.server.server_address[1]
         self.origin = f"http://{host}:{self.port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -107,9 +121,12 @@ def shop_answer(path, site):
 
 class World:
     def __init__(self, pw, paid_after=1):
-        self.ebp = Site("localhost", ebp_answer)        # localhost and 127.0.0.1 are different origins,
-        self.shop = Site("127.0.0.1", shop_answer)      # and both count as secure, so the opener policy applies
+        names = loopback_names()
+        self.alias_host = names[2]                      # a second name for EBP (own address next to the backup address)
+        self.ebp = Site(names[0], ebp_answer)           # different hostnames are different origins, and loopback
+        self.shop = Site(names[1], shop_answer)         # counts as secure, so the opener policy applies
         self.ebp.shop_origin, self.shop.ebp_origin = self.shop.origin, self.ebp.origin
+        self.ebp_alias = f"http://{self.alias_host}:{self.ebp.port}"
         self.ebp.status_calls, self.ebp.paid_after = 0, paid_after
         self.b = pw.chromium.launch()
         self.ctx = self.b.new_context(viewport={"width": 390, "height": 800})
@@ -133,6 +150,21 @@ def complaints(world):
 results = []
 
 
+def until(page, js, secs=8.0):
+    """Poll a yes/no expression in the page until it is true or the time is up. (Playwright's own
+    "wait for this script to be true" evaluates a string, which the page's strict policy blocks;
+    evaluate() is fine.)"""
+    end = time.time() + secs
+    while time.time() < end:
+        if page.evaluate(js):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+ALL_LOADED = "(function (sel) { var l = document.querySelectorAll(sel); return l.length > 0 && Array.prototype.every.call(l, function (i) { return i.complete && i.naturalWidth > 0; }); })"
+
+
 def check(name, problems):
     print(("FAIL  " if problems else "PASS  ") + name + ("  -> " + "; ".join(problems) if problems else ""))
     results.append(not problems)
@@ -151,13 +183,13 @@ def journey(w, start, label):
     hdr = {k.lower(): v for k, v in docs[-1].headers.items()} if docs else {}
     for k in ("cross-origin-opener-policy", "cross-origin-resource-policy"):
         if hdr.get(k) != "same-origin": pr.append(f"the checkout page lacks {k}: same-origin (saw {hdr.get(k)})")
-    p.wait_for_function("document.querySelector('#qr img') !== null", timeout=5000)
-    bad = p.evaluate("Array.prototype.filter.call(document.querySelectorAll('#qr img'), function (i) { return !(i.complete && i.naturalWidth > 0); }).length")
-    if bad: pr.append("the QR picture did not load")
-    p.wait_for_function("document.querySelector('#mascot') && !document.querySelector('#mascot').classList.contains('hidden')", timeout=15000)
-    bad = p.evaluate("Array.prototype.filter.call(document.querySelectorAll('#mascot img'), function (i) { return !(i.complete && i.naturalWidth > 0); }).length")
-    n = p.evaluate("document.querySelectorAll('#mascot img').length")
-    if bad or n < 1: pr.append(f"mascot pictures: {n} found, {bad} did not load")
+    if not until(p, ALL_LOADED + "('#qr img')", 5): pr.append("the QR picture did not appear and load")
+    if not until(p, "!!document.querySelector('#mascot') && !document.querySelector('#mascot').classList.contains('hidden')", 15):
+        pr.append("the page never showed the mascot after payment")
+    # The pictures start loading when the mascot is shown, so give them a moment: a picture that is
+    # still blocked after 5 seconds is a failure, one that is merely slow is not.
+    if not until(p, ALL_LOADED + "('#mascot img')", 5):
+        pr.append("the mascot pictures did not load: " + str(p.evaluate("Array.prototype.map.call(document.querySelectorAll('#mascot img'), function (i) { return [i.src.slice(-24), i.complete, i.naturalWidth]; })")))
     if "paid" not in p.inner_text("#status").lower(): pr.append("the page should say paid: " + p.inner_text("#status"))
     pr += [f"console: {m}" for m in complaints(w)] + [f"page error: {e}" for e in w.errors]
     check(f"{label}: the checkout shows, the QR and the mascot load, nothing complains", pr)
@@ -175,7 +207,7 @@ def journey(w, start, label):
     p.close()
 
 
-EMBED_JS = """async (origin) => {
+EMBED_JS = """async ([origin, v]) => {
     var r = {};
     var load = function (tag, attr, url, extra) {
         return new Promise(function (ok) {
@@ -185,11 +217,11 @@ EMBED_JS = """async (origin) => {
             setTimeout(function () { ok('timeout'); }, 4000);
         });
     };
-    r.image = await load('img', 'src', origin + '/assets/mascot/dj.png');
-    r.script = await load('script', 'src', origin + '/assets/checkout.js');
-    r.style = await load('link', 'href', origin + '/assets/checkout.css', {rel: 'stylesheet'});
-    try { await fetch(origin + '/i/inv_cors1/json', {mode: 'no-cors'}); r.noCors = 'readable'; } catch (e) { r.noCors = 'blocked'; }
-    try { await fetch(origin + '/i/inv_cors1/json'); r.cors = 'readable'; } catch (e) { r.cors = 'blocked'; }
+    r.image = await load('img', 'src', origin + '/assets/mascot/dj.png?v=' + v);
+    r.script = await load('script', 'src', origin + '/assets/checkout.js?v=' + v);
+    r.style = await load('link', 'href', origin + '/assets/checkout.css?v=' + v, {rel: 'stylesheet'});
+    try { await fetch(origin + '/i/inv_cors1/json?v=' + v, {mode: 'no-cors'}); r.noCors = 'readable'; } catch (e) { r.noCors = 'blocked'; }
+    try { await fetch(origin + '/i/inv_cors1/json?v=' + v); r.cors = 'readable'; } catch (e) { r.cors = 'blocked'; }
     return r;
 }"""
 
@@ -231,7 +263,7 @@ def main():
         # 6. The protection is real: another website cannot embed or read our files.
         s = w.page(); s.goto(w.shop.origin + "/plain")
         pr = []
-        out = s.evaluate(EMBED_JS, EBP)
+        out = s.evaluate(EMBED_JS, [EBP, 'a'])
         for k in ("image", "script", "style"):
             if out[k] != "blocked": pr.append(f"another website should not be able to embed our {k} (got {out[k]})")
         if out["noCors"] != "blocked": pr.append("a no-cors request from another website should be blocked")
@@ -243,18 +275,32 @@ def main():
         pr = []
         w.ebp.answer = lambda path, site: ebp_answer(path, site, headers={})
         s2 = w.page(); s2.goto(w.shop.origin + "/plain2")
-        ctl = s2.evaluate(EMBED_JS, EBP)
+        ctl = s2.evaluate(EMBED_JS, [EBP, 'b'])
         if ctl["image"] != "loaded": pr.append(f"control: without the headers the picture should load (got {ctl['image']})")
         if ctl["script"] != "loaded": pr.append(f"control: without the headers the script should load (got {ctl['script']})")
         w.ebp.answer = ebp_answer
         check("control: without the headers another website can embed our picture and script (so the test above can tell)", pr)
+
+        # 6c. The same EBP under a second name (the own address next to the backup address): the checkout
+        # works on either, and each name's page only uses its own files.
+        pr = []
+        w.ebp.status_calls = 0; w.ebp.paid_after = 99
+        for label, origin in (("first name", EBP), ("second name", w.ebp_alias)):
+            q = w.page(); q.goto(f"{origin}/i/{INV}")
+            if not until(q, ALL_LOADED + "('#qr img')", 5): pr.append(f"{label}: the QR picture did not appear and load")
+            if "Waiting for your payment" not in q.inner_text("#status"): pr.append(f"{label}: the checkout should show: {q.inner_text('#status')}")
+            others = q.evaluate("performance.getEntriesByType('resource').map(function (e) { return e.name; }).filter(function (n) { return n.indexOf(location.origin) !== 0 && n.indexOf('data:') !== 0; })")
+            if others: pr.append(f"{label}: the page loaded things from another origin: {others}")
+            q.close()
+        pr += [f"console: {m}" for m in complaints(w)]
+        check("the same EBP under two names (own address and backup address): the checkout works on both, using only its own files", pr)
 
         # 7. A popup opened by the shop onto EBP: the page still works, the link back is cut.
         pr = []
         with s.expect_popup() as pop:
             s.evaluate("(u) => { window.__w = window.open(u, '_blank'); }", EBP + f"/i/{INV}")
         po = pop.value; po.wait_for_load_state()
-        po.wait_for_function("document.querySelector('#status') && document.querySelector('#status').textContent.length > 0", timeout=8000)
+        if not until(po, "!!document.querySelector('#status') && document.querySelector('#status').textContent.length > 0", 8): pr.append("the popup never showed the checkout")
         if po.evaluate("window.opener") is not None: pr.append("the popup should have no handle back to the shop (opener policy)")
         if not s.evaluate("window.__w === null || window.__w.closed"): pr.append("the shop should not keep a live handle on the popup")
         if "Waiting for your payment" not in po.inner_text("#status"): pr.append("the checkout should still work in a popup: " + po.inner_text("#status"))

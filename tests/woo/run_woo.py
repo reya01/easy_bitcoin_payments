@@ -36,6 +36,8 @@ TOKEN = "woo-token"
 NET = "woonet"
 WP_IMAGE = os.environ.get("EBP_WOO_WP_IMAGE") or "wordpress:latest"
 WC_VERSION = os.environ.get("EBP_WOO_WC_VERSION") or ""
+if WC_VERSION == "latest":
+    WC_VERSION = ""
 tmp = tempfile.mkdtemp(prefix="ebp-woo-")
 procs, results = [], []
 
@@ -93,6 +95,19 @@ def step(name):
         return fn
 
     return deco
+
+
+def diag(label, body):
+    """When a checkout page is not what we expect, say what it is (shown in the CI log)."""
+    html = body.decode(errors="replace") if isinstance(body, bytes) else body
+    title = re.search(r"<title>(.*?)</title>", html, re.S)
+    text = re.sub(r"\s+", " ", re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.S))
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    print(f"      DIAG {label}: {len(html)} bytes; title={title.group(1).strip() if title else None!r}; "
+          f"payment_method={html.count('payment_method')}; ebp={html.count('ebp')}; "
+          f"wc-block-checkout={html.count('wc-block-checkout')}; woocommerce-checkout={html.count('woocommerce-checkout')}; "
+          f"text[:500]={text.strip()[:500]!r}", flush=True)
 
 
 def wpcli(*args):
@@ -175,6 +190,8 @@ def main():
     wpcli("plugin", "install", "woocommerce", "--activate", *([f"--version={WC_VERSION}"] if WC_VERSION else []))
     print("      WordPress " + wpcli("core", "version") + ", WooCommerce " + wpcli("plugin", "get", "woocommerce", "--field=version")
           + ", PHP " + wpcli("eval", "echo PHP_VERSION;"), flush=True)
+    print("      WC() version: " + wpcli("eval", "echo WC()->version;") + "; plugins: "
+          + wpcli("plugin", "list", "--fields=name,status,version", "--format=csv").replace("\n", " | "), flush=True)
     wpcli("plugin", "activate", "ebp-bitcoin")
     wpcli("option", "update", "woocommerce_currency", "USD")
     wpcli("option", "update", "woocommerce_ebp_bitcoin_settings", json.dumps({
@@ -201,6 +218,8 @@ def main():
         page_id = wpcli("option", "get", "woocommerce_checkout_page_id")
         code, _, body = http("GET", f"{wp}/?page_id={page_id}")
         assert code == 200, code
+        if b"ebp-bitcoin-blocks" not in body:
+            diag("block checkout page", body)
         assert b"ebp-bitcoin-blocks" in body, "block script handle missing from the checkout page"
 
     @step("checkout via the Store API redirects to the EBP checkout page")
@@ -485,6 +504,8 @@ def main():
             assert code == 200, code
             code, html = fetch(f"{wp}/?page_id={page}")
             assert code == 200, code
+            if "payment_method_ebp_bitcoin" not in html:
+                diag("classic checkout page", html)
             assert "payment_method_ebp_bitcoin" in html, "the classic checkout does not list Bitcoin"
             nonce = re.search(r'woocommerce-process-checkout-nonce"[^>]*?value="([^"]+)"', html)
             assert nonce, "no checkout nonce on the classic checkout page"

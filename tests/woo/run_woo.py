@@ -190,7 +190,17 @@ def main():
     wpcli("plugin", "install", "woocommerce", "--activate", *([f"--version={WC_VERSION}"] if WC_VERSION else []))
     print("      WordPress " + wpcli("core", "version") + ", WooCommerce " + wpcli("eval", "echo WC()->version;")
           + ", PHP " + wpcli("eval", "echo PHP_VERSION;"), flush=True)
-    wpcli("plugin", "activate", "ebp-bitcoin")
+    # Turn the plugin on and make sure it stays on. WooCommerce finishes its own set-up in the
+    # background right after it is installed, and a write from that can undo an activation
+    # made at the same moment, so check a few seconds later and activate again if needed.
+    for attempt in range(1, 7):
+        said = wpcli("plugin", "activate", "ebp-bitcoin")
+        time.sleep(4)
+        active = wpcli("plugin", "list", "--status=active", "--field=name").split()
+        print(f"      activate ebp-bitcoin (try {attempt}): {said.strip()!r}; active now: {active}", flush=True)
+        if "ebp-bitcoin" in active:
+            break
+    assert "ebp-bitcoin" in active, "the plugin would not stay active"
     wpcli("option", "update", "woocommerce_currency", "USD")
     wpcli("option", "update", "woocommerce_ebp_bitcoin_settings", json.dumps({
         "enabled": "yes", "title": "Bitcoin", "description": "Pay with Bitcoin",

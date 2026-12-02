@@ -1,8 +1,8 @@
-# TEMPORARY diagnostic (removed before merge): is the rc3 image signature readable by the rc1/rc2 update script?
+# TEMPORARY diagnostic (never merged): verify the v0.3.4-rc4 release the way the OLD and the NEW update.sh do.
 name: diag-cosign
 on:
-  pull_request:
-    paths: [".github/workflows/diag-cosign.yml"]
+  push:
+    branches: [diag-rc3-signature]
 permissions:
   contents: read
 jobs:
@@ -13,10 +13,13 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - run: git fetch --tags --force origin
       - run: ./scripts/get-cosign.sh
-      - name: verify like the OLD update.sh does (rc1 as control, rc3 under test)
+      - name: cosign version
+        run: ./bin/cosign version | head -12
+      - name: verify like the OLD update.sh does (rc3 as control, rc4 under test)
         run: |
-          for tag in v0.3.4-rc1 v0.3.4-rc3; do
+          for tag in v0.3.4-rc3 v0.3.4-rc4; do
             ref="$(curl -fsSL https://github.com/reya01/easy_bitcoin_payments/releases/download/$tag/IMAGE_DIGEST | head -n1)"
             sha="$(git rev-parse "refs/tags/$tag^{commit}")"
             echo "=== $tag $ref tagcommit=$sha"
@@ -29,9 +32,22 @@ jobs:
           done
       - name: the NEW update.sh way (commit enforced through cosign), right and wrong commit
         run: |
-          tag=v0.3.4-rc3
+          tag=v0.3.4-rc4
           ref="$(curl -fsSL https://github.com/reya01/easy_bitcoin_payments/releases/download/$tag/IMAGE_DIGEST | head -n1)"
           sha="$(git rev-parse "refs/tags/$tag^{commit}")"
           id="https://github.com/reya01/easy_bitcoin_payments/.github/workflows/release.yml@refs/tags/$tag"
           ./bin/cosign verify "$ref" --certificate-identity "$id" --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-github-workflow-sha "$sha" >/dev/null 2>e1.txt && echo "RIGHT SHA: accepted" || { echo "RIGHT SHA: REFUSED"; head -c 600 e1.txt; }
           ./bin/cosign verify "$ref" --certificate-identity "$id" --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-github-workflow-sha 0000000000000000000000000000000000000000 >/dev/null 2>e2.txt && echo "WRONG SHA: ACCEPTED (bad)" || echo "WRONG SHA: refused (good)"
+      - name: the checksum file signature, and the files against it
+        run: |
+          tag=v0.3.4-rc4
+          mkdir dl && cd dl
+          for f in SHA256SUMS SHA256SUMS.sigstore.json IMAGE_DIGEST ebp-x86_64-unknown-linux-musl.tar.gz ebp-x86_64-unknown-linux-musl.build-info.txt ebp-bitcoin-woocommerce.zip; do
+            curl -fsSL -o "$f" "https://github.com/reya01/easy_bitcoin_payments/releases/download/$tag/$f"
+          done
+          ../bin/cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity "https://github.com/reya01/easy_bitcoin_payments/.github/workflows/release.yml@refs/tags/$tag" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com && echo "CHECKSUM SIGNATURE: valid"
+          sha256sum -c SHA256SUMS
+          echo "image digest asset: $(head -n1 IMAGE_DIGEST)"
+          echo "cert identity/commit in bundle:"; jq -r '.verificationMaterial.certificate.rawBytes' SHA256SUMS.sigstore.json | base64 -d | openssl x509 -inform DER -noout -text 2>/dev/null | grep -i "github.com/reya01\|Workflow SHA\|1.3.6.1.4.1.57264.1.3\|Issuer" | head -8

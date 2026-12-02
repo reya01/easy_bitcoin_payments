@@ -190,15 +190,15 @@ def main():
     wpcli("plugin", "install", "woocommerce", "--activate", *([f"--version={WC_VERSION}"] if WC_VERSION else []))
     print("      WordPress " + wpcli("core", "version") + ", WooCommerce " + wpcli("eval", "echo WC()->version;")
           + ", PHP " + wpcli("eval", "echo PHP_VERSION;"), flush=True)
-    # A new WooCommerce store starts in "coming soon" mode, which shows every visitor a
-    # holding page instead of the cart and checkout. A shop that takes orders has launched.
-    wpcli("option", "update", "woocommerce_coming_soon", "no")
     wpcli("plugin", "activate", "ebp-bitcoin")
     wpcli("option", "update", "woocommerce_currency", "USD")
     wpcli("option", "update", "woocommerce_ebp_bitcoin_settings", json.dumps({
         "enabled": "yes", "title": "Bitcoin", "description": "Pay with Bitcoin",
         "server_url": f"http://host.docker.internal:{EBP_PORT}", "api_key": api_key, "webhook_secret": secret,
     }), "--format=json")
+    # A new WooCommerce store starts in "coming soon" mode, which shows every visitor a
+    # holding page instead of the cart and checkout. A shop that takes orders has launched.
+    wpcli("option", "update", "woocommerce_coming_soon", "no")
     pid = wpcli("post", "create", "--post_type=product", "--post_title=Test Mug", "--post_status=publish", "--porcelain")
     wpcli("post", "meta", "update", pid, "_regular_price", "10.00")
     wpcli("post", "meta", "update", pid, "_price", "10.00")

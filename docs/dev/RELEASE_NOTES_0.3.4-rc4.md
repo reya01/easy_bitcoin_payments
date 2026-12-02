@@ -15,6 +15,7 @@ This is a release candidate. Try it with play money first, and with small amount
 - **The QuickBooks, Xero and monthly statement files now include every payment.** Settings, Payments, bookkeeping files. Before, a payment made in sats (an invoice from the Invoices tab, or a shop order priced in another currency) was left out unless you had priced it in the currency you chose. Now each one is in the files with a value worked out from the bitcoin price on record nearest to when it was made (within 3 days; an invoice's own kept price comes first), and its description ends with **"estimated value: please check"** and says which price it used. **These values are good-faith guesses, not exact. Check them against your own records before you use the files for your books or taxes.** A payment with no price on record within 3 days is still in the files: its amount is blank and the description says "value not found: please look up the price for this date". The page counts those so you can fill them in. The monthly statement keeps every column it had and adds five at the end; its `value` column still holds only exact values.
 - **An invoice made in sats now keeps the day's USD price next to it,** so its value can be shown later without guessing. It changes nothing about what is owed or how a payment is counted. Invoices made before this update are estimated from the nearest price on record instead.
 - **The transfers file says "Sent later"** for a held-back transfer that went out afterwards (a new last column, `sent_later`; `status` and every other column are unchanged).
+- **The doctor report (Settings, Get help) says "Sent later"** for a held-back transfer that went out afterwards, instead of "waiting" for ever. Only the report's wording changed.
 - **You can make a new phone-alert topic name.** Alerts tab, Phone alerts, "Make a new topic name". For when the old name got out (a screenshot, a shared screen) or a lost phone is still subscribed. A red warning comes first, and nothing happens until you ask for your admin password, your authenticator code (or a passkey) and press the second button. **Your phone stops getting alerts until you subscribe it to the new name**, so do it on your phone right away and press "Send a test alert". The old topic gets one last message saying alerts moved. Problems that are still open are announced again on the new topic.
 - **A stored bitcoin price with an impossible number of digits can no longer give a wrong value in the files.** It is skipped (the nearest usable price is used, or the payment says "value not found"). The price list for the files is also read in a fixed order, so a very large shop gets the same file every time.
 - **The license names the copyright holder** (Adam Rey, 2026), and the base images and one CI tool were updated.
@@ -28,6 +29,7 @@ Then, on your WooCommerce site: Plugins, Add New Plugin, Upload Plugin, choose `
 ### Known limits (also in `docs/KNOWN_ISSUES.md`)
 
 - Estimated values in the bookkeeping files are estimates. Please check them.
+- A small difference between what was received and what reached your wallet (311 sats in the owner's test run) is explained in `docs/KNOWN_ISSUES.md`.
 - Use your own address and Invoices are in testing.
 - Emergency withdrawal is lightly tested on real money.
 - 0.3.4-rc2 cannot be installed with the Update button from an older version. Use rc3 or this release.
@@ -52,7 +54,7 @@ On a desktop. "Payment server" means your EBP admin page; "WooCommerce site" mea
    - Type the right password, then the code from your authenticator app (or press "Use a passkey instead"), then press the red-warning confirm button. The page shows the NEW topic name and a red note to subscribe your phone to it.
    - On your phone, subscribe to the new name in the ntfy app, then press **Send a test alert**: it arrives, and the red note goes away.
    - The old topic got one last message, "Alerts moved to a new topic".
-9. **Get help** (Settings, last section): the doctor report shows version 0.3.4-rc4, all checks OK, and the wallet and invoice counts match what you expect.
+9. **Get help** (Settings, last section): the doctor report shows version 0.3.4-rc4, all checks OK, and the wallet and invoice counts match what you expect. The 168-sat transfer from 25 November says "sent later" there (it used to say "waiting").
 
 ## After the tag (Claude)
 

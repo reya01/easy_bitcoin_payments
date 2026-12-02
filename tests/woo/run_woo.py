@@ -188,10 +188,12 @@ def main():
     wpcli("core", "install", f"--url={wp}", "--title=Woo", "--admin_user=admin", "--admin_password=pw-admin-1",
           "--admin_email=a@example.com", "--skip-email")
     wpcli("plugin", "install", "woocommerce", "--activate", *([f"--version={WC_VERSION}"] if WC_VERSION else []))
-    print("      WordPress " + wpcli("core", "version") + ", WooCommerce " + wpcli("plugin", "get", "woocommerce", "--field=version")
+    print("      WordPress " + wpcli("core", "version") + ", WooCommerce " + wpcli("eval", "echo WC()->version;")
           + ", PHP " + wpcli("eval", "echo PHP_VERSION;"), flush=True)
-    print("      WC() version: " + wpcli("eval", "echo WC()->version;") + "; plugins: "
-          + wpcli("plugin", "list", "--fields=name,status,version", "--format=csv").replace("\n", " | "), flush=True)
+    # A new WooCommerce store starts in "coming soon" mode, which shows every visitor a
+    # holding page instead of the cart and checkout. A shop that takes orders has launched.
+    wpcli("option", "update", "woocommerce_coming_soon", "no")
+    wpcli("option", "update", "woocommerce_store_pages_only", "no")
     wpcli("plugin", "activate", "ebp-bitcoin")
     wpcli("option", "update", "woocommerce_currency", "USD")
     wpcli("option", "update", "woocommerce_ebp_bitcoin_settings", json.dumps({

@@ -193,7 +193,6 @@ def main():
     # A new WooCommerce store starts in "coming soon" mode, which shows every visitor a
     # holding page instead of the cart and checkout. A shop that takes orders has launched.
     wpcli("option", "update", "woocommerce_coming_soon", "no")
-    wpcli("option", "update", "woocommerce_store_pages_only", "no")
     wpcli("plugin", "activate", "ebp-bitcoin")
     wpcli("option", "update", "woocommerce_currency", "USD")
     wpcli("option", "update", "woocommerce_ebp_bitcoin_settings", json.dumps({
@@ -211,6 +210,9 @@ def main():
     @step("WooCommerce lists Bitcoin as an available payment method")
     def _():
         gws = wpcli("eval", "echo implode(',', array_keys(WC()->payment_gateways()->get_available_payment_gateways()));")
+        if "ebp_bitcoin" not in gws:
+            print("      DIAG gateways: " + wpcli("eval", "foreach (WC()->payment_gateways()->payment_gateways() as $id => $g) { echo $id.'='.$g->enabled.'/'.($g->is_available() ? 'available' : 'unavailable').' '; } echo ' | currency='.get_woocommerce_currency().' | settings='.json_encode(get_option('woocommerce_ebp_bitcoin_settings'));")
+                  + " | plugins: " + wpcli("plugin", "list", "--fields=name,status,version", "--format=csv").replace("\n", " | "), flush=True)
         assert "ebp_bitcoin" in gws, gws
 
     @step("block checkout script is registered for the Bitcoin method")

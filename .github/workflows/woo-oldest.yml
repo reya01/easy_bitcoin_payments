@@ -2,8 +2,10 @@
 #
 # Every pull request already tests the plugin on the newest versions (see ci.yml). This runs the
 # same checks, weekly and when started by hand (Actions -> woo-oldest -> Run workflow), on
-# WordPress 6.2 with PHP 7.4 and WooCommerce 8.0.0: the "Requires at least" in the plugin's
-# readme. It is not part of pull request checks because it needs old docker images and a full
+# WordPress 6.2 and WooCommerce 8.0.0: the "Requires at least" in the plugin's readme. It runs on
+# PHP 8.0, the oldest PHP the official WordPress 6.2 image is still published with (the PHP 7.4
+# images of WordPress 6.2 are gone from Docker Hub), so the plugin's "Requires PHP: 7.4" is not
+# tested here. We stay on current PHP versions on purpose. It is not part of pull request checks because it needs old docker images and a full
 # build, and a shop on an old version is no reason to hold a pull request.
 name: woo-oldest
 
@@ -14,7 +16,7 @@ on:
     inputs:
       wp_image:
         description: "WordPress docker image (default: the oldest supported)"
-        default: "wordpress:6.2-php7.4"
+        default: "wordpress:6.2-php8.0-apache"
       wc_version:
         description: "WooCommerce version, or latest (default: the oldest supported)"
         default: "8.0.0"
@@ -35,8 +37,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release binary
         run: cargo build --release
-      - name: WooCommerce end-to-end test on WordPress 6.2 / PHP 7.4 / WooCommerce 8.0.0
+      - name: WooCommerce end-to-end test on WordPress 6.2 / PHP 8.0 / WooCommerce 8.0.0
         env:
-          EBP_WOO_WP_IMAGE: ${{ inputs.wp_image || 'wordpress:6.2-php7.4' }}
+          EBP_WOO_WP_IMAGE: ${{ inputs.wp_image || 'wordpress:6.2-php8.0-apache' }}
           EBP_WOO_WC_VERSION: ${{ inputs.wc_version || '8.0.0' }}
         run: python3 tests/woo/run_woo.py target/release/ebp

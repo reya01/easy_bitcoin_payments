@@ -587,14 +587,31 @@ function renderPhone(box, a, onHome) {
   }
   var host = a.server.replace(/^https?:\/\//, "");
   box.appendChild(el("p", "1. On your phone, install the free \"ntfy\" app (App Store or Google Play).", "muted"));
-  box.appendChild(el("p", "2. Open it, tap +, and type this topic name exactly" + (a.server !== a.default_server ? " (and use the server " + host + ")" : "") + ":", "muted"));
-  var t = el("div", a.topic, "secret"); t.id = "phone-topic"; box.appendChild(t);
-  var c = el("button", "Copy"); c.type = "button"; c.setAttribute("data-copy", "phone-topic"); box.appendChild(c);
-  box.appendChild(el("p", "Keep this topic private: anyone who knows it could read your alerts.", "muted"));
+  box.appendChild(el("p", "2. Open it, tap +, and type this topic name exactly (press \"Show topic name\" to see it)" + (a.server !== a.default_server ? ", and use the server " + host : "") + ":", "muted"));
+  // The topic name is a secret: anyone who knows it can read the alerts. It stays hidden until the
+  // owner presses Show, and is hidden again every time this section is drawn (opening the tab,
+  // saving a server, a new topic), so a screenshot or a shared screen does not give it away. While
+  // it is hidden the name is not on the page at all, only dots; Copy uses the name kept here.
+  var topicDots = "••••••••••••••••";
+  var topicShown = false;
+  var t = el("div", topicDots, "secret"); t.id = "phone-topic"; box.appendChild(t);
+  var trow = el("div", "", "btns");
+  var showTopic = el("button", "Show topic name"); showTopic.type = "button"; showTopic.id = "phone-topic-show";
+  showTopic.addEventListener("click", function () {
+    topicShown = !topicShown;
+    t.textContent = topicShown ? a.topic : topicDots;
+    showTopic.textContent = topicShown ? "Hide topic name" : "Show topic name";
+  });
+  var c = el("button", "Copy"); c.type = "button"; c.id = "phone-topic-copy";
+  c.addEventListener("click", function () {
+    if (navigator.clipboard) navigator.clipboard.writeText(a.topic).then(function () { c.textContent = "Copied"; });
+  });
+  trow.appendChild(showTopic); trow.appendChild(c); box.appendChild(trow);
+  box.appendChild(el("p", "Keep this topic private: anyone who knows it could read your alerts. It stays hidden here until you press Show, so a screenshot or a shared screen does not give it away.", "muted"));
   // Kept through re-draws (opening the tab draws it again) until a test alert gets through or
   // alerts are turned off, so the "subscribe now" note cannot vanish before it is read.
   if (phoneTopicChanged) {
-    var moved = el("p", "This is your NEW topic name. Your phone is not getting alerts yet: subscribe to it in the ntfy app now, then press \"Send a test alert\". The old topic name was told that alerts moved and is silent from now on.", "msg bad");
+    var moved = el("p", "This is your NEW topic name (press \"Show topic name\" above to see it). Your phone is not getting alerts yet: subscribe to it in the ntfy app now, then press \"Send a test alert\". The old topic name was told that alerts moved and is silent from now on.", "msg bad");
     moved.id = "phone-moved";
     box.appendChild(moved);
   }

@@ -1497,6 +1497,11 @@ def main():
             return json.loads([c for c in calls if c[1] == path][-1][2] or "{}")
 
         def open_folds(p):
+            # The Alerts rows are drawn when the server's answer arrives. On a slow machine that is
+            # after the tab opens, and drawing them again would close anything opened too early.
+            if p.is_visible("#v-alerts") or p.locator("#phone-set").count():
+                try: p.wait_for_selector("#phone-main, #phone-set button", state="attached", timeout=10000)
+                except Exception: pass
             p.evaluate("document.querySelectorAll('#v-set details.fold, #v-alerts details.fold, #keylock-box').forEach(function(d){d.open=true})")
 
         def c_resume_off(p, pr, calls):

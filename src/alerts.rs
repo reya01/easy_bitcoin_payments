@@ -154,6 +154,14 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
         _ => None,
     }
 }
+
+/// A notice that only brings good news. It goes out like "All good again": a green check mark at
+/// normal priority, never the warning sign and loud buzz kept for things that need a look. Every
+/// other notice (and any new one, until it is listed here) stays a warning.
+pub fn notice_is_good_news(name: &str) -> bool {
+    matches!(name, "invoice_paid")
+}
+
 /// A still-active problem is repeated at most this often.
 pub const REPEAT_SECS: i64 = 24 * 3600;
 const CHECK_INTERVAL_SECS: u64 = 60;
@@ -496,6 +504,17 @@ fn load_announced(conn: &Connection) -> Result<HashMap<String, i64>, AppError> {
 
 // ------------------------------------------------------------------ sending
 
+/// How a message looks on the phone: the ntfy priority and the tag that becomes its small icon.
+/// A problem (urgent) is a high-priority warning sign; everything else is a normal-priority green
+/// check mark.
+fn ntfy_style(urgent: bool) -> (&'static str, &'static str) {
+    if urgent {
+        ("high", "warning")
+    } else {
+        ("default", "white_check_mark")
+    }
+}
+
 /// Post one message to ntfy. Errors are returned, never panicked on.
 pub async fn send(
     server: &str,
@@ -517,18 +536,12 @@ pub async fn send(
             .dns_resolver(std::sync::Arc::new(crate::webhook::PublicOnlyResolver));
     }
     let client = builder.build().map_err(|e| e.to_string())?;
+    let (priority, tag) = ntfy_style(urgent);
     let resp = client
         .post(format!("{}/{}", server.trim_end_matches('/'), topic))
         .header("Title", title)
-        .header("Priority", if urgent { "high" } else { "default" })
-        .header(
-            "Tags",
-            if urgent {
-                "warning"
-            } else {
-                "white_check_mark"
-            },
-        )
+        .header("Priority", priority)
+        .header("Tags", tag)
         .body(body.to_string())
         .send()
         .await
@@ -691,7 +704,7 @@ async fn tick(
         let Some((title, body)) = notice_text(&name) else {
             continue;
         };
-        if let Err(e) = send(&server, &topic, title, body, true).await {
+        if let Err(e) = send(&server, &topic, title, body, !notice_is_good_news(&name)).await {
             tracing::warn!(error = %e, "could not send a phone notice");
             db.call(move |c| queue_notice(c, &name)).await?;
         }
@@ -883,6 +896,41 @@ mod tests {
         assert_eq!(coin_expiry_warn_secs(Some(600)), COIN_EXPIRY_FLOOR_SECS);
         assert_eq!(coin_expiry_warn_secs(None), 2 * 3600);
         assert_eq!(coin_expiry_warn_secs(Some(0)), 2 * 3600);
+    }
+
+    #[test]
+    fn a_paid_invoice_is_a_green_check_and_every_other_notice_stays_a_warning() {
+        // Good news is a green check at normal priority, the same look as "All good again".
+        assert!(notice_is_good_news("invoice_paid"));
+        assert_eq!(ntfy_style(false), ("default", "white_check_mark"));
+        // Anything that needs a look keeps the warning sign and the high priority.
+        assert_eq!(ntfy_style(true), ("high", "warning"));
+        // Every other notice that exists is still a warning, and an unknown or new name is too.
+        for name in [
+            "payout_requested",
+            "payout_dropped",
+            "payout_changed",
+            "wallet_update_needed",
+            "transfer_unknown",
+            "payment_not_saved",
+            "own_address_problem",
+            "own_address_backup_soon",
+            "own_address_backup_retired",
+            "invoice_paid_late",
+            "exit_started",
+            "exit_claimed",
+            "exit_claimed_new_address",
+            "exit_leftover_sent",
+            "a_notice_added_later",
+        ] {
+            assert!(!notice_is_good_news(name), "{name} must stay a warning");
+        }
+        // The good-news notice really exists, and says nothing that sounds like a problem.
+        let (title, body) = notice_text("invoice_paid").unwrap();
+        let t = format!("{title} {body}").to_lowercase();
+        for scary in ["warning", "problem", "failed", "attention", "wrong"] {
+            assert!(!t.contains(scary), "{scary} in a good-news notice: {t}");
+        }
     }
 
     #[tokio::test]

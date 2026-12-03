@@ -1,0 +1,15 @@
+name: probe-wp-tags
+on:
+  push:
+    branches: [tmp-probe-wp-tags]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Which WordPress image tags exist
+        run: |
+          for t in 6.2-php7.4-apache 6.2.2-php7.4-apache 6.2-php8.0-apache 6.2.2-php8.0-apache 6.2-php8.1-apache 6.2.2-php8.1-apache 6.3-php8.1-apache 6.4-php8.1-apache 6.5-php8.1-apache 6.6-php8.1-apache 6.7-php8.1-apache 6.8-php8.1-apache 6.2-php7.4 php7.4-apache 6.2 6.2.2 6.3.5-php7.4-apache 6.4.5-php8.1-apache; do
+            if docker manifest inspect wordpress:$t >/dev/null 2>&1; then echo "EXISTS  $t"; else echo "missing $t"; fi
+          done

@@ -69,6 +69,17 @@ def jhttp(*a, **k):
         return code, hdr, b.decode(errors="replace")
 
 
+def add_item(wp, pid, h):
+    """Add the product to the Store API cart. WooCommerce can answer with a fresh cart token and
+    nonce (older versions do); the next call must use them, so they replace the ones in `h`."""
+    code, rh, r = jhttp("POST", f"{wp}/?rest_route=/wc/store/v1/cart/add-item", {"id": int(pid), "quantity": 1}, h)
+    for k in ("Nonce", "Cart-Token"):
+        v = rh.get(k) or rh.get(k.lower())
+        if v:
+            h[k] = v
+    return code, rh, r
+
+
 def wait_for(fn, what, timeout=60, every=1):
     end, last = time.time() + timeout, None
     while time.time() < end:
@@ -213,7 +224,12 @@ def main():
     wpcli("post", "meta", "update", pid, "_regular_price", "10.00")
     wpcli("post", "meta", "update", pid, "_price", "10.00")
     wpcli("post", "meta", "update", pid, "_virtual", "yes")
+    wpcli("post", "meta", "update", pid, "_stock_status", "instock")
+    wpcli("post", "meta", "update", pid, "_manage_stock", "no")
+    wpcli("post", "meta", "update", pid, "_visibility", "visible")
     wpcli("eval", f"wp_set_object_terms({pid}, 'simple', 'product_type');")
+
+    print("      DIAG product: " + wpcli("eval", f"$p = wc_get_product({pid}); echo ($p->is_purchasable() ? 'purchasable' : 'NOT purchasable') . ', stock=' . $p->get_stock_status() . ', price=' . $p->get_price() . ', woocommerce ' . WC()->version;"), flush=True)
 
     state = {}
 
@@ -243,7 +259,7 @@ def main():
         nonce = hdr.get("Nonce") or hdr.get("nonce")
         token = hdr.get("Cart-Token") or hdr.get("cart-token")
         h = {"Nonce": nonce, "Cart-Token": token}
-        code, _, r = jhttp("POST", f"{wp}/?rest_route=/wc/store/v1/cart/add-item", {"id": int(pid), "quantity": 1}, h)
+        code, _, r = add_item(wp, pid, h)
         assert code in (200, 201), (code, str(r)[:300])
         addr = {"first_name": "Ada", "last_name": "Lovelace", "address_1": "1 Main St", "city": "Austin",
                 "state": "TX", "postcode": "78701", "country": "US", "email": "ada@example.com", "phone": ""}
@@ -381,7 +397,7 @@ def main():
     def _():
         code, hdr, _c = jhttp("GET", f"{wp}/?rest_route=/wc/store/v1/cart")
         h = {"Nonce": hdr.get("Nonce") or hdr.get("nonce"), "Cart-Token": hdr.get("Cart-Token") or hdr.get("cart-token")}
-        code, _, r = jhttp("POST", f"{wp}/?rest_route=/wc/store/v1/cart/add-item", {"id": int(pid), "quantity": 1}, h)
+        code, _, r = add_item(wp, pid, h)
         assert code in (200, 201), (code, str(r)[:300])
         addr = {"first_name": "Grace", "last_name": "Hopper", "address_1": "2 Main St", "city": "Austin",
                 "state": "TX", "postcode": "78701", "country": "US", "email": "grace@example.com", "phone": ""}
@@ -406,7 +422,7 @@ def main():
         # shop then remembers only the newest; an older one can still be paid.
         code, hdr, _c = jhttp("GET", f"{wp}/?rest_route=/wc/store/v1/cart")
         h = {"Nonce": hdr.get("Nonce") or hdr.get("nonce"), "Cart-Token": hdr.get("Cart-Token") or hdr.get("cart-token")}
-        code, _, r = jhttp("POST", f"{wp}/?rest_route=/wc/store/v1/cart/add-item", {"id": int(pid), "quantity": 1}, h)
+        code, _, r = add_item(wp, pid, h)
         assert code in (200, 201), (code, str(r)[:300])
         addr = {"first_name": "Mary", "last_name": "Jackson", "address_1": "4 Main St", "city": "Austin",
                 "state": "TX", "postcode": "78701", "country": "US", "email": "mj@example.com", "phone": ""}
@@ -427,7 +443,7 @@ def main():
     def _():
         code, hdr, _c = jhttp("GET", f"{wp}/?rest_route=/wc/store/v1/cart")
         h = {"Nonce": hdr.get("Nonce") or hdr.get("nonce"), "Cart-Token": hdr.get("Cart-Token") or hdr.get("cart-token")}
-        code, _, r = jhttp("POST", f"{wp}/?rest_route=/wc/store/v1/cart/add-item", {"id": int(pid), "quantity": 1}, h)
+        code, _, r = add_item(wp, pid, h)
         assert code in (200, 201), (code, str(r)[:300])
         addr = {"first_name": "Katherine", "last_name": "Johnson", "address_1": "3 Main St", "city": "Austin",
                 "state": "TX", "postcode": "78701", "country": "US", "email": "kj@example.com", "phone": ""}
@@ -470,7 +486,7 @@ def main():
         """A customer checks out with Bitcoin through the Store API; returns (order id, invoice id)."""
         code, hdr, _c = jhttp("GET", cart_url)
         h = {"Nonce": hdr.get("Nonce") or hdr.get("nonce"), "Cart-Token": hdr.get("Cart-Token") or hdr.get("cart-token")}
-        code, _, r = jhttp("POST", f"{wp}/?rest_route=/wc/store/v1/cart/add-item", {"id": int(pid), "quantity": 1}, h)
+        code, _, r = add_item(wp, pid, h)
         assert code in (200, 201), (code, str(r)[:300])
         a = addr_for(first, f"{first.lower()}@example.com")
         code, _, r = jhttp("POST", f"{wp}/?rest_route=/wc/store/v1/checkout", {

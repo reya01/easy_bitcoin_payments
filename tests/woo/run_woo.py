@@ -261,6 +261,12 @@ def main():
         h = {"Nonce": nonce, "Cart-Token": token}
         code, _, r = add_item(wp, pid, h)
         assert code in (200, 201), (code, str(r)[:300])
+        code2, _, again = jhttp("GET", f"{wp}/?rest_route=/wc/store/v1/cart", headers=h)
+        print(f"      DIAG cart after add-item: add answered {code} with items_count={r.get('items_count') if isinstance(r, dict) else r!r}; "
+              f"reading it back answered {code2} with items_count={again.get('items_count') if isinstance(again, dict) else str(again)[:120]!r}; "
+              f"token sent={'yes' if h.get('Cart-Token') else 'no'}; "
+              f"tables: " + wpcli("db", "query", "SHOW TABLES LIKE '%woocommerce_sessions'", "--skip-column-names") + "; "
+              f"WordPress {wpcli('core', 'version')}, PHP " + wpcli("eval", "echo PHP_VERSION;"), flush=True)
         addr = {"first_name": "Ada", "last_name": "Lovelace", "address_1": "1 Main St", "city": "Austin",
                 "state": "TX", "postcode": "78701", "country": "US", "email": "ada@example.com", "phone": ""}
         code, _, r = jhttp("POST", f"{wp}/?rest_route=/wc/store/v1/checkout", {

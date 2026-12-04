@@ -723,7 +723,7 @@ mod tests {
     async fn a_fresh_lightning_invoice_is_offered_only_ten_minutes_after_the_old_one_ran_out() {
         // Made up, valid checksum, zero signature: created 1,764,000,000 with no
         // expiry field, so it runs out after BOLT11's default hour.
-        const BOLT11: &str = "lntbs1p5jfqgqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqcdayrt";
+        const BOLT11: &str = "lntbs1p5jfqgqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqcdayrt";
         const T: i64 = 1_764_000_000;
         let db = crate::db::Db::open(":memory:").unwrap();
         let inv = db

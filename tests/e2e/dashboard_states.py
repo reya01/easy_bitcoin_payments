@@ -1505,7 +1505,17 @@ def main():
             if p.is_visible("#v-alerts") or p.locator("#phone-set").count():
                 try: p.wait_for_selector("#phone-main, #phone-set button", state="attached", timeout=10000)
                 except Exception: pass
-            p.evaluate("document.querySelectorAll('#v-set details.fold, #v-alerts details.fold, #keylock-box').forEach(function(d){d.open=true})")
+            try: p.wait_for_load_state("networkidle", timeout=5000)
+            except Exception: pass
+            # A late answer can draw the rows again, closed. Open them, then check a few times that
+            # they stayed open before the case clicks inside them.
+            js = "document.querySelectorAll('#v-set details.fold, #v-alerts details.fold, #keylock-box').forEach(function(d){d.open=true})"
+            closed = "[...document.querySelectorAll('#v-set details.fold, #v-alerts details.fold')].some(function(d){return d.offsetParent !== null && !d.open})"
+            p.evaluate(js)
+            for _ in range(6):
+                p.wait_for_timeout(300)
+                if not p.evaluate(closed): break
+                p.evaluate(js)
 
         def c_resume_off(p, pr, calls):
             p.wait_for_timeout(500)

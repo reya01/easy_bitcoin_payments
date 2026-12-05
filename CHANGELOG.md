@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- CI text only: the weekly barkd check's issue now points at the recipe that exists, `docs/dev/BARKD_0_9_0_UPGRADE.md` (it named a page from before the move to 0.9).
 ## 0.3.5-rc1 — check that your server runs the real release, Home in your own currency, money received and milestones, a weekly summary, your logo on the checkout, a backup reminder (4 December 2026)
 
 **No breaking changes and no database change.** The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too: the zip is attached to the release. In the plugin only the version number and the stated minimums changed (WordPress 6.8, PHP 8.1, WooCommerce 10.6).

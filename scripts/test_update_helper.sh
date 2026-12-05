@@ -169,12 +169,13 @@ request "{\"action\":\"verify\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; help
 v() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' updates/status/verify.json "$1"; }
 [ "$(v state)" = verified ] && [ "$(v code)" = ok ] || fail "verify: $(cat updates/status/verify.json)"
 [ "$(v digest)" = "$DIGEST_OK" ] || fail "verify names the digest it checked"
-[ "$(field state)" = done ] || fail "verify must not touch the update card's status: $(status)"
+[ "$(field state)" = "done" ] || fail "verify must not touch the update card's status: $(status)"
 [ ! -e updates/inbox/request.json ] || fail "verify request not used up"
 [ ! -f "$work/start.log" ] || fail "verify restarted the server"
 grep -q '"helper_version":2' updates/status/helper.json || fail "helper version 2 announces verify"
 echo "ok  verify: answered in its own file, nothing changed, update status untouched"
-export FAKE_RUNNING_DIGESTS="ghcr.io/reya01/easy_bitcoin_payments@sha256:$(rep d 64)"
+FAKE_RUNNING_DIGESTS="ghcr.io/reya01/easy_bitcoin_payments@sha256:$(rep d 64)"
+export FAKE_RUNNING_DIGESTS
 request "{\"action\":\"verify\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper
 [ "$(v state)" = refused ] && [ "$(v code)" = running_mismatch ] || fail "verify mismatch: $(cat updates/status/verify.json)"
 echo "ok  verify: a different running image is reported"

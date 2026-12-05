@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Your logo and colour now also show on your payment server's own screens, and the logo on the checkout page is larger** (64px tall instead of 40px so it is easy to see). Your logo replaces the orange dot in the top bar across Home and all admin tabs, and your chosen colour applies to primary buttons with automatic light/dark text contrast. Updating or removing them in Settings takes effect right away. Display only; no database change.
+
 ## 0.3.5-rc1 — check that your server runs the real release, Home in your own currency, money received and milestones, a weekly summary, your logo on the checkout, a backup reminder (4 December 2026)
 
 **No breaking changes and no database change.** The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too: the zip is attached to the release. In the plugin only the version number and the stated minimums changed (WordPress 6.8, PHP 8.1, WooCommerce 10.6).

@@ -179,3 +179,11 @@ details.more>summary::-webkit-details-marker{display:none}details.more>summary::
 .odk{min-width:7.5em;color:var(--muted);font-size:.9em}
 .odv{flex:1;word-break:break-all}
 button.small{padding:4px 10px;font-size:.85em}
+.cheer{position:relative;overflow:hidden}.coins{position:absolute;inset:0;pointer-events:none}.coins i{position:absolute;bottom:-14px;width:14px;height:14px;border-radius:50%;background:var(--accent);border:2px solid var(--line);animation:coin-up 1.6s ease-out forwards}
+@keyframes coin-up{to{transform:translateY(-140px);opacity:0}}
+@media(prefers-reduced-motion:reduce){.coins{display:none}}
+button.linkish{background:none;border:none;box-shadow:none;padding:4px 0;color:var(--muted);text-decoration:underline;font-size:.9rem;min-height:auto}
+.milestone{position:relative;overflow:hidden}.milestone .ms-h{font-size:1.25rem;font-weight:700}.milestone .cheer-text{flex:1;min-width:0}.milestone .ms-close{white-space:nowrap}
+.confetti{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:50}.confetti i{position:absolute;top:-12px;width:8px;height:14px;border-radius:2px;opacity:.9;animation:confetti-fall linear forwards}
+@keyframes confetti-fall{to{transform:translateY(105vh) rotate(720deg)}}
+@media(prefers-reduced-motion:reduce){.confetti{display:none}}

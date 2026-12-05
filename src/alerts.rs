@@ -18,9 +18,12 @@
 //!   payment) or `off`. Messages carry counts only, never amounts or addresses.
 //! * `alerts_activity_cursor` / `alerts_activity_digest_at` — where the last
 //!   per-payment / daily message left off.
+//! * `alerts_weekly` — `on` (the default) or `off`: a short summary every Monday afternoon (UTC)
+//!   with counts only (payments, transfers to the owner's wallet, things that need a look).
+//! * `alerts_weekly_sent_at` — when the last weekly summary went out.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -60,8 +63,23 @@ pub fn coin_expiry_warn_secs(renewal_trigger_secs: Option<i64>) -> i64 {
 /// check (comma-separated names, see [`notice_text`]).
 const NOTICES_KEY: &str = "alert_notices";
 
-/// Queue a one-off phone notice (sent within a minute if alerts are on).
+/// Wakes the alert loop the moment a notice is queued, so "An invoice was paid" reaches the phone in
+/// seconds instead of waiting for the next once-a-minute check. The minute timer stays as the safety
+/// net: a wake that is missed, or a send that fails, is picked up by the next check.
+static WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+/// A moment for the work that queued the notice to finish before it is sent.
+const NOTICE_WAKE_DELAY_SECS: u64 = 1;
+
+/// Queue a one-off phone notice (sent within seconds if alerts are on).
 pub fn queue_notice(conn: &Connection, name: &str) -> Result<(), AppError> {
+    store_notice(conn, name)?;
+    WAKE.notify_one();
+    Ok(())
+}
+
+/// Write a notice into the queue without waking the sender. Used to put back a notice whose send
+/// failed: waking for that would retry every second while ntfy is down, and the next check retries.
+fn store_notice(conn: &Connection, name: &str) -> Result<(), AppError> {
     let mut list: Vec<String> = settings::get(conn, NOTICES_KEY)?
         .unwrap_or_default()
         .split(',')
@@ -131,6 +149,10 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
             "Your backup address was given up",
             "Your own address has worked for 30 days, so the free sslip.io backup address was given up. Your shop and admin page use your own address.",
         )),
+        "milestone" => Some((
+            "Your shop reached a new milestone",
+            "Open your dashboard, Home, to see it. (No amounts are sent in alerts.)",
+        )),
         "invoice_paid_late" => Some((
             "An invoice was paid late",
             "Money arrived for one of the invoices you made on the Invoices tab after it stopped taking payments. It is in your wallet. Open your dashboard, Invoices or Alerts, to see which one.",
@@ -154,6 +176,14 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
         _ => None,
     }
 }
+
+/// A notice that only brings good news. It goes out like "All good again": a green check mark at
+/// normal priority, never the warning sign and loud buzz kept for things that need a look. Every
+/// other notice (and any new one, until it is listed here) stays a warning.
+pub fn notice_is_good_news(name: &str) -> bool {
+    matches!(name, "invoice_paid" | "milestone")
+}
+
 /// A still-active problem is repeated at most this often.
 pub const REPEAT_SECS: i64 = 24 * 3600;
 const CHECK_INTERVAL_SECS: u64 = 60;
@@ -389,6 +419,79 @@ pub fn activity_message(
     }
 }
 
+/// Settings key for the weekly summary switch, and when it last went out.
+pub const WEEKLY_KEY: &str = "alerts_weekly";
+const WEEKLY_SENT_KEY: &str = "alerts_weekly_sent_at";
+/// The weekly summary goes out on Mondays from this hour (UTC): morning in the Americas,
+/// afternoon in Europe.
+const WEEKLY_HOUR_UTC: i64 = 14;
+
+/// The weekly summary is on unless the owner turned it off.
+pub fn weekly_on(conn: &Connection) -> Result<bool, AppError> {
+    Ok(settings::get(conn, WEEKLY_KEY)?.as_deref() != Some("off"))
+}
+
+pub fn set_weekly(conn: &Connection, on: bool) -> Result<(), AppError> {
+    settings::set(conn, WEEKLY_KEY, if on { "on" } else { "off" })
+}
+
+/// Is a weekly summary due? On a Monday from the set hour (UTC), and not if one went out in the
+/// last six days. Pure.
+pub fn weekly_due(now: i64, last_sent: Option<i64>) -> bool {
+    let day = now.div_euclid(86_400);
+    let monday = (day + 3).rem_euclid(7) == 0; // 1 January 1970 was a Thursday
+    let hour = now.rem_euclid(86_400) / 3600;
+    monday && hour >= WEEKLY_HOUR_UTC && last_sent.is_none_or(|t| now - t >= 6 * 86_400)
+}
+
+/// The weekly summary: counts only, never amounts or addresses. Returns title, body and whether
+/// it should look like a problem (only when something needs a look). Pure.
+pub fn weekly_message(payments: i64, transfers: i64, needs_you: i64) -> (String, String, bool) {
+    let s = |n: i64| if n == 1 { "" } else { "s" };
+    let title = if payments == 0 {
+        "A quiet week: no payments".to_string()
+    } else {
+        format!("Your week: {payments} payment{}", s(payments))
+    };
+    let sent = if transfers == 0 {
+        "No transfers to your wallet this week.".to_string()
+    } else {
+        format!("{transfers} transfer{} went to your wallet.", s(transfers))
+    };
+    let look = if needs_you == 0 {
+        "Nothing needs you.".to_string()
+    } else {
+        format!(
+            "{needs_you} thing{} need{} a look: open your dashboard, Home.",
+            s(needs_you),
+            if needs_you == 1 { "s" } else { "" }
+        )
+    };
+    (
+        title,
+        format!("{sent} {look} (No amounts are sent in alerts.)"),
+        needs_you > 0,
+    )
+}
+
+/// The counts for the weekly summary, over the last seven days.
+fn weekly_counts(conn: &Connection, now: i64) -> Result<(i64, i64, i64), AppError> {
+    let since = now - 7 * 86_400;
+    let transfers: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM settlements
+         WHERE kind LIKE 'sweep%' AND status IN ('broadcast', 'done', 'confirmed') AND created_at >= ?1",
+        [since],
+        |r| r.get(0),
+    )?;
+    let open_payments: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM unmatched_payments WHERE resolved_at IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    let active = load_announced(conn)?.values().filter(|v| **v > 0).count() as i64;
+    Ok((paid_since(conn, since)?, transfers, open_payments + active))
+}
+
 pub fn state(conn: &Connection) -> Result<State, AppError> {
     Ok(match settings::get(conn, "alerts_state")?.as_deref() {
         Some("on") => State::On,
@@ -462,6 +565,27 @@ pub fn disable(conn: &Connection) -> Result<(), AppError> {
     settings::set(conn, "alerts_state", "off")
 }
 
+/// Replace the topic name with a new random one (the owner's answer to "my topic name got out" or
+/// "a lost phone is still subscribed"). Only for alerts that are on. Returns the OLD topic, so the
+/// caller can tell it that alerts have moved, and the new one.
+///
+/// Anything still wrong is announced again, once, on the new topic: the new phone has not heard
+/// about problems that were announced before, and "alert once, repeat daily" would leave it
+/// waiting up to a day. The payment-activity position is kept, so no old payment is announced again.
+pub fn change_topic(conn: &Connection) -> Result<(String, String), AppError> {
+    if state(conn)? != State::On {
+        return Err(AppError::BadRequest("turn phone alerts on first".into()));
+    }
+    let old =
+        topic(conn)?.ok_or_else(|| AppError::BadRequest("turn phone alerts on first".into()))?;
+    let new = new_topic();
+    settings::set(conn, "alerts_topic", &new)?;
+    for r in rules(&Observation::default()) {
+        settings::set(conn, &format!("alert.active.{}", r.key), "0")?;
+    }
+    Ok((old, new))
+}
+
 fn load_announced(conn: &Connection) -> Result<HashMap<String, i64>, AppError> {
     let mut m = HashMap::new();
     for r in rules(&Observation::default()) {
@@ -474,6 +598,17 @@ fn load_announced(conn: &Connection) -> Result<HashMap<String, i64>, AppError> {
 }
 
 // ------------------------------------------------------------------ sending
+
+/// How a message looks on the phone: the ntfy priority and the tag that becomes its small icon.
+/// A problem (urgent) is a high-priority warning sign; everything else is a normal-priority green
+/// check mark.
+fn ntfy_style(urgent: bool) -> (&'static str, &'static str) {
+    if urgent {
+        ("high", "warning")
+    } else {
+        ("default", "white_check_mark")
+    }
+}
 
 /// Post one message to ntfy. Errors are returned, never panicked on.
 pub async fn send(
@@ -496,18 +631,12 @@ pub async fn send(
             .dns_resolver(std::sync::Arc::new(crate::webhook::PublicOnlyResolver));
     }
     let client = builder.build().map_err(|e| e.to_string())?;
+    let (priority, tag) = ntfy_style(urgent);
     let resp = client
         .post(format!("{}/{}", server.trim_end_matches('/'), topic))
         .header("Title", title)
-        .header("Priority", if urgent { "high" } else { "default" })
-        .header(
-            "Tags",
-            if urgent {
-                "warning"
-            } else {
-                "white_check_mark"
-            },
-        )
+        .header("Priority", priority)
+        .header("Tags", tag)
         .body(body.to_string())
         .send()
         .await
@@ -536,6 +665,36 @@ pub async fn send_test(db: &Db) -> Result<(), AppError> {
     .map_err(|e| AppError::BadRequest(format!("could not send the test alert: {e}")))
 }
 
+/// `POST /admin/alerts/new-topic` helper: say on the OLD topic that alerts have moved (so a phone
+/// that is still subscribed, or a surprised owner, learns of it), then switch. The notice never
+/// contains the new name, and a failed send never stops the change: the owner may be changing the
+/// topic precisely because the old one no longer works.
+pub async fn move_to_new_topic(db: &Db) -> Result<(), AppError> {
+    let (server, old) = db
+        .call(|c| {
+            Ok((
+                server(c).ok().and_then(|s| validate_server(&s).ok()),
+                topic(c)?,
+            ))
+        })
+        .await?;
+    let old = old.ok_or_else(|| AppError::BadRequest("turn phone alerts on first".into()))?;
+    if let Some(server) = server {
+        if let Err(e) = send(
+            &server,
+            &old,
+            "Alerts moved to a new topic",
+            "Your payment server now sends alerts to a new topic name. This one will be silent from now on. If you did not ask for this, sign in and check your alert settings.",
+            true,
+        )
+        .await
+        {
+            tracing::warn!(reason = %e, "could not tell the old alert topic that alerts moved");
+        }
+    }
+    db.call(|c| change_topic(c).map(|_| ())).await
+}
+
 // ------------------------------------------------------------------- engine
 
 fn observe_db(conn: &Connection, now: i64) -> Result<(bool, i64), AppError> {
@@ -560,15 +719,57 @@ fn observe_db(conn: &Connection, now: i64) -> Result<(bool, i64), AppError> {
     Ok((failed, unresolved))
 }
 
-/// Background loop; does nothing unless the merchant turned alerts on.
+/// Background loop; does nothing unless the merchant turned alerts on. The full check runs once a
+/// minute; a queued notice (a paid invoice, a payout address change) wakes it sooner and is sent
+/// within a second or two.
 pub async fn run(db: Db, wallet: Arc<dyn WalletAdapter>) {
     let mut down_since: Option<i64> = None;
+    let every = Duration::from_secs(CHECK_INTERVAL_SECS);
+    // A fixed schedule, so a run of notices cannot push the full check back for ever.
+    let mut next_check = tokio::time::Instant::now() + every;
     loop {
-        tokio::time::sleep(Duration::from_secs(CHECK_INTERVAL_SECS)).await;
-        if let Err(e) = tick(&db, &wallet, &mut down_since).await {
-            tracing::warn!(error = %e, "phone alerts check failed");
+        tokio::select! {
+            _ = tokio::time::sleep_until(next_check) => {
+                if let Err(e) = tick(&db, &wallet, &mut down_since).await {
+                    tracing::warn!(error = %e, "phone alerts check failed");
+                }
+                next_check = tokio::time::Instant::now() + every;
+            }
+            _ = WAKE.notified() => {
+                tokio::time::sleep(Duration::from_secs(NOTICE_WAKE_DELAY_SECS)).await;
+                if let Err(e) = send_notices_now(&db).await {
+                    tracing::warn!(error = %e, "could not send a phone notice");
+                }
+            }
         }
     }
+}
+
+/// Send the queued one-off notices now: only that part of the check, with no wallet questions in
+/// the way. Does nothing unless alerts are on (the full check drops notices while they are off).
+async fn send_notices_now(db: &Db) -> Result<(), AppError> {
+    if db.call(|c| state(c)).await? != State::On {
+        return Ok(());
+    }
+    let (server, topic) = db
+        .call(|c| Ok((validate_server(&server(c)?)?, topic(c)?)))
+        .await?;
+    let Some(topic) = topic else { return Ok(()) };
+    flush_notices(db, &server, &topic).await
+}
+
+/// Take every queued notice and send it. A failed send is queued again for the next full check.
+async fn flush_notices(db: &Db, server: &str, topic: &str) -> Result<(), AppError> {
+    for name in db.call(|c| take_notices(c)).await? {
+        let Some((title, body)) = notice_text(&name) else {
+            continue;
+        };
+        if let Err(e) = send(server, topic, title, body, !notice_is_good_news(&name)).await {
+            tracing::warn!(error = %e, "could not send a phone notice");
+            db.call(move |c| store_notice(c, &name)).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn tick(
@@ -634,17 +835,19 @@ async fn tick(
     let Some(topic) = topic else { return Ok(()) };
     let server = server?;
 
+    // A new milestone of money received (first payment, 100,000 sats, ...): queued as a notice,
+    // so it goes out with the others below. The first check only remembers where things stand.
+    db.call(|c| {
+        if crate::milestones::check_and_record(c)? {
+            store_notice(c, "milestone")?;
+        }
+        Ok(())
+    })
+    .await?;
+
     // One-off notices (a payout address change). A failed send is queued
     // again for the next check.
-    for name in db.call(|c| take_notices(c)).await? {
-        let Some((title, body)) = notice_text(&name) else {
-            continue;
-        };
-        if let Err(e) = send(&server, &topic, title, body, true).await {
-            tracing::warn!(error = %e, "could not send a phone notice");
-            db.call(move |c| queue_notice(c, &name)).await?;
-        }
-    }
+    flush_notices(db, &server, &topic).await?;
 
     for d in decisions {
         match send(&server, &topic, &d.title, &d.body, d.urgent).await {
@@ -708,12 +911,80 @@ async fn tick(
             Err(e) => tracing::warn!(error = %e, "could not send a payment summary"),
         }
     }
+
+    // The weekly summary (on by default): counts only.
+    let weekly = db
+        .call(|c| {
+            let now = now_unix();
+            let last = settings::get(c, WEEKLY_SENT_KEY)?.and_then(|v| v.parse::<i64>().ok());
+            if !weekly_on(c)? || !weekly_due(now, last) {
+                return Ok(None);
+            }
+            Ok(Some((now, weekly_counts(c, now)?)))
+        })
+        .await?;
+    if let Some((now, (payments, transfers, needs_you))) = weekly {
+        let (title, body, urgent) = weekly_message(payments, transfers, needs_you);
+        match send(&server, &topic, &title, &body, urgent).await {
+            Ok(()) => {
+                db.call(move |c| settings::set(c, WEEKLY_SENT_KEY, &now.to_string()))
+                    .await?
+            }
+            Err(e) => tracing::warn!(error = %e, "could not send the weekly summary"),
+        }
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_weekly_summary_is_due_on_monday_afternoon_utc_once_a_week() {
+        let monday_2pm = 1_796_047_200; // Monday 30 November 2026, 14:00 UTC
+        assert!(weekly_due(monday_2pm, None));
+        assert!(!weekly_due(monday_2pm - 1, None), "not before the hour");
+        assert!(!weekly_due(monday_2pm + 86_400, None), "not on Tuesday");
+        assert!(
+            weekly_due(monday_2pm + 9 * 3600, None),
+            "later on Monday is fine"
+        );
+        assert!(!weekly_due(monday_2pm + 600, Some(monday_2pm)), "once");
+        assert!(
+            weekly_due(monday_2pm + 7 * 86_400, Some(monday_2pm)),
+            "next Monday again"
+        );
+    }
+
+    #[test]
+    fn the_weekly_summary_counts_and_never_says_an_amount() {
+        let (t, b, urgent) = weekly_message(12, 3, 0);
+        assert_eq!(t, "Your week: 12 payments");
+        assert_eq!(
+            b,
+            "3 transfers went to your wallet. Nothing needs you. (No amounts are sent in alerts.)"
+        );
+        assert!(!urgent, "good news is a green check");
+        let (t, b, urgent) = weekly_message(1, 1, 1);
+        assert_eq!(t, "Your week: 1 payment");
+        assert!(b.starts_with("1 transfer went to your wallet. 1 thing needs a look"));
+        assert!(urgent);
+        let (t, b, _) = weekly_message(0, 0, 2);
+        assert_eq!(t, "A quiet week: no payments");
+        assert!(b.contains("No transfers to your wallet this week. 2 things need a look"));
+        assert!(!b.contains("sats"));
+    }
+
+    #[test]
+    fn the_weekly_summary_is_on_until_turned_off() {
+        let c = Connection::open_in_memory().unwrap();
+        assert!(weekly_on(&c).unwrap());
+        set_weekly(&c, false).unwrap();
+        assert!(!weekly_on(&c).unwrap());
+        set_weekly(&c, true).unwrap();
+        assert!(weekly_on(&c).unwrap());
+    }
 
     #[test]
     fn turning_alerts_back_on_starts_counting_from_now() {
@@ -834,6 +1105,71 @@ mod tests {
         assert_eq!(coin_expiry_warn_secs(Some(0)), 2 * 3600);
     }
 
+    #[test]
+    fn a_milestone_is_good_news_and_says_no_amount() {
+        assert!(notice_is_good_news("milestone"));
+        let (title, body) = notice_text("milestone").unwrap();
+        assert!(
+            !title
+                .chars()
+                .chain(body.chars())
+                .any(|c| c.is_ascii_digit()),
+            "alerts never carry amounts"
+        );
+    }
+
+    #[test]
+    fn a_paid_invoice_is_a_green_check_and_every_other_notice_stays_a_warning() {
+        // Good news is a green check at normal priority, the same look as "All good again".
+        assert!(notice_is_good_news("invoice_paid"));
+        assert_eq!(ntfy_style(false), ("default", "white_check_mark"));
+        // Anything that needs a look keeps the warning sign and the high priority.
+        assert_eq!(ntfy_style(true), ("high", "warning"));
+        // Every other notice that exists is still a warning, and an unknown or new name is too.
+        for name in [
+            "payout_requested",
+            "payout_dropped",
+            "payout_changed",
+            "wallet_update_needed",
+            "transfer_unknown",
+            "payment_not_saved",
+            "own_address_problem",
+            "own_address_backup_soon",
+            "own_address_backup_retired",
+            "invoice_paid_late",
+            "exit_started",
+            "exit_claimed",
+            "exit_claimed_new_address",
+            "exit_leftover_sent",
+            "a_notice_added_later",
+        ] {
+            assert!(!notice_is_good_news(name), "{name} must stay a warning");
+        }
+        // The good-news notice really exists, and says nothing that sounds like a problem.
+        let (title, body) = notice_text("invoice_paid").unwrap();
+        let t = format!("{title} {body}").to_lowercase();
+        for scary in ["warning", "problem", "failed", "attention", "wrong"] {
+            assert!(!t.contains(scary), "{scary} in a good-news notice: {t}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_queued_notice_wakes_the_alert_loop_at_once() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|c| queue_notice(c, "invoice_paid")).await.unwrap();
+        // The wake is stored, so this returns at once. (Other tests queue notices too and only ever
+        // add to it, so it cannot be missed.)
+        tokio::time::timeout(Duration::from_secs(5), WAKE.notified())
+            .await
+            .expect("a queued notice must wake the sender, not wait for the minute timer");
+        // Putting a notice back after a failed send must keep it, in the same order.
+        db.call(|c| store_notice(c, "payout_changed"))
+            .await
+            .unwrap();
+        let queued = db.call(|c| take_notices(c)).await.unwrap();
+        assert_eq!(queued, vec!["invoice_paid", "payout_changed"]);
+    }
+
     #[tokio::test]
     async fn payout_notices_are_queued_once_and_taken_once() {
         let db = Db::open(":memory:").unwrap();
@@ -929,6 +1265,44 @@ mod tests {
             enable(conn, None)?;
             assert_eq!(topic(conn)?.unwrap(), t1);
             assert_eq!(server(conn)?, DEFAULT_SERVER);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_topic_replaces_the_old_one_only_while_alerts_are_on_and_announces_open_problems_again(
+    ) {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            // Never turned on: nothing to change.
+            assert!(change_topic(conn).is_err());
+            enable(conn, None)?;
+            let t1 = topic(conn)?.unwrap();
+            let key = rules(&Observation::default())[0].key;
+            settings::set(conn, &format!("alert.active.{key}"), "1700000000")?;
+            settings::set(conn, "alerts_activity_cursor", "1699999999")?;
+            let (old, new) = change_topic(conn)?;
+            assert_eq!(old, t1);
+            assert_ne!(new, t1);
+            assert!(new.starts_with("ebp-") && new.len() >= 30);
+            assert_eq!(topic(conn)?.unwrap(), new);
+            assert_eq!(state(conn)?, State::On);
+            assert_eq!(
+                settings::get(conn, &format!("alert.active.{key}"))?.as_deref(),
+                Some("0"),
+                "a problem still open is announced again on the new topic"
+            );
+            assert_eq!(
+                settings::get(conn, "alerts_activity_cursor")?.as_deref(),
+                Some("1699999999"),
+                "old payments are not announced again"
+            );
+            // Turned off: nothing to change, and the stored name is left alone.
+            disable(conn)?;
+            assert!(change_topic(conn).is_err());
+            assert_eq!(topic(conn)?.unwrap(), new);
             Ok(())
         })
         .await

@@ -2,10 +2,12 @@ pub mod admin;
 pub mod admin_session;
 pub mod alerts;
 pub mod backup;
+pub mod brand;
 pub mod checkout;
 pub mod checkout_rails;
 pub mod dashboard;
 pub mod deliveries;
+pub mod display_currency;
 pub mod doctor;
 pub mod exit;
 pub mod exports;
@@ -167,6 +169,8 @@ pub fn router(state: AppState) -> Router {
         .route("/i/{id}/json", get(checkout::invoice_json))
         .route("/i/{id}/status", get(checkout::status))
         .route("/i/{id}/rails", get(checkout_rails::rails))
+        // The shop's logo on the checkout page, served from here (no outside site).
+        .route("/brand/logo", get(brand::logo))
         .layer(middleware::from_fn_with_state(
             limiter,
             crate::ratelimit::limit,
@@ -273,6 +277,21 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/alerts/disable", post(alerts::disable))
         .route("/admin/alerts/test", post(alerts::test))
         .route("/admin/alerts/activity", post(alerts::activity))
+        .route("/admin/alerts/weekly", post(alerts::weekly))
+        .route("/admin/brand/status", post(brand::get))
+        .route("/admin/brand/accent", post(brand::set_accent))
+        .route("/admin/display-currency", post(display_currency::set))
+        .route("/admin/brand/logo/remove", post(brand::remove_logo))
+        // The logo picture: a larger upload than the 64 KB default, read only once signed in.
+        .route(
+            "/admin/brand/logo",
+            post(brand::set_logo)
+                .layer(DefaultBodyLimit::max(crate::brand::MAX_LOGO_BYTES + 1024))
+                .layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    signed_in_only,
+                )),
+        )
         .route("/admin/reconcile/status", post(reconcile::status))
         .route("/admin/reconcile/done", post(reconcile::done))
         .route("/admin/2fa/status", post(twofa::status))
@@ -337,6 +356,9 @@ pub fn router(state: AppState) -> Router {
                 // work as root, so it shares it too.
                 .route("/admin/update/check", post(update_helper::check))
                 .route("/admin/update/apply", post(update_helper::apply))
+                .route("/admin/update/verify", post(update_helper::verify))
+                // A new phone-alert topic name checks the admin password and a code too.
+                .route("/admin/alerts/new-topic", post(alerts::new_topic))
                 // BRAKED-GROUP-END
                 // An overall cap that does not depend on trusting any client
                 // address (covers a misconfigured proxy setup). Added first so
@@ -427,6 +449,13 @@ async fn security_headers(
         ("x-content-type-options", "nosniff"),
         ("x-frame-options", "DENY"),
         ("referrer-policy", "no-referrer"),
+        // Nobody else's page may keep a handle on ours after opening it (a popup or a
+        // link), and nobody else's page may embed our files or read them through
+        // browser side channels. EBP opens no popups and is embedded nowhere: the shop
+        // plugin sends the customer here by a plain redirect, and the server-to-server
+        // calls are not browsers. Gap-filling like the others: a handler's own value wins.
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "same-origin"),
         (
             "content-security-policy",
             "default-src 'none'; script-src 'self'; \

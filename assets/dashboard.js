@@ -155,6 +155,80 @@ function apiCall(method, path, body) {
     });
 }
 
+// Your checkout's look: a logo (PNG, JPEG or WebP, under 200 KB; the server checks the file itself)
+// and an accent colour, both shown on the page where customers pay. Design only.
+function loadBrand() {
+  var box = $("brand-card"); if (!box) return;
+  api("POST", "/admin/brand/status", {}).then(function (b) { renderBrand(b || {}); }).catch(function (e) {
+    clear(box); box.appendChild(el("p", e.message, "bad"));
+  });
+}
+function renderBrand(b) {
+  var box = $("brand-card"); clear(box);
+  var msg = el("p", "", "msg hidden"); msg.id = "brand-msg";
+  function say(t, bad) { msg.textContent = t; msg.className = "msg " + (bad ? "bad" : "ok"); }
+  box.appendChild(el("p", "Customers see this at the top of the payment page, next to your shop's name. Leave it empty for the standard look.", "muted"));
+  // Logo
+  box.appendChild(el("h3", "Logo", ""));
+  if (b.logo) {
+    var pv = document.createElement("img"); pv.src = b.logo; pv.alt = "Your logo"; pv.id = "brand-logo-preview";
+    pv.style.height = "48px"; pv.style.maxWidth = "200px"; pv.style.objectFit = "contain"; pv.style.display = "block"; pv.style.margin = "6px 0";
+    box.appendChild(pv);
+  }
+  var file = document.createElement("input"); file.type = "file"; file.id = "brand-logo-file"; file.accept = "image/png,image/jpeg,image/webp";
+  box.appendChild(file);
+  box.appendChild(el("p", "A PNG, JPEG or WebP picture under 200 KB. A wide logo on a clear background looks best.", "muted"));
+  var row = el("div", "", "btns");
+  var up = el("button", b.logo ? "Use this picture instead" : "Use this picture", "primary"); up.type = "button"; up.id = "brand-logo-save";
+  up.addEventListener("click", function () {
+    var f = file.files && file.files[0];
+    if (!f) { say("Choose a picture first.", true); return; }
+    if (f.size > 200 * 1024) { say("That picture is too big. Use one under 200 KB.", true); return; }
+    up.disabled = true;
+    fetch("/admin/brand/logo", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/octet-stream", "x-ebp-csrf": csrf }, body: f })
+      .then(function (r) {
+        return r.text().then(function (t) {
+          var j = null; try { j = JSON.parse(t); } catch (e) {}
+          if (r.status === 401) { signedOut(); throw new Error("Please sign in again."); }
+          if (r.status === 413) throw new Error("That picture is too big. Use one under 200 KB.");
+          if (!r.ok) throw new Error((j && j.error && j.error.message) || "The picture was not saved. Try again.");
+          return j;
+        });
+      })
+      .then(function (j) { renderBrand(j || {}); say2("Saved. Your logo is on the payment page now."); })
+      .catch(function (e) { up.disabled = false; say(e.message, true); });
+  });
+  row.appendChild(up);
+  if (b.logo) {
+    var rm = el("button", "Remove the logo", ""); rm.type = "button"; rm.id = "brand-logo-remove";
+    rm.addEventListener("click", function () {
+      api("POST", "/admin/brand/logo/remove", {}).then(function (j) { renderBrand(j || {}); say2("Removed. The payment page shows the standard look."); }).catch(function (e) { say(e.message, true); });
+    });
+    row.appendChild(rm);
+  }
+  box.appendChild(row);
+  // Colour
+  box.appendChild(el("h3", "Colour", ""));
+  var col = document.createElement("input"); col.type = "color"; col.id = "brand-accent"; col.value = b.accent || "#ff8a00";
+  box.appendChild(col);
+  var row2 = el("div", "", "btns");
+  var sv = el("button", "Save this colour", "primary"); sv.type = "button"; sv.id = "brand-accent-save";
+  sv.addEventListener("click", function () {
+    api("POST", "/admin/brand/accent", { accent: col.value }).then(function (j) { renderBrand(j || {}); say2("Saved. Buttons on the payment page use your colour now."); }).catch(function (e) { say(e.message, true); });
+  });
+  row2.appendChild(sv);
+  if (b.accent) {
+    var rs = el("button", "Back to the standard orange", ""); rs.type = "button"; rs.id = "brand-accent-reset";
+    rs.addEventListener("click", function () {
+      api("POST", "/admin/brand/accent", { accent: null }).then(function (j) { renderBrand(j || {}); say2("Back to the standard orange."); }).catch(function (e) { say(e.message, true); });
+    });
+    row2.appendChild(rs);
+  }
+  box.appendChild(row2);
+  box.appendChild(msg);
+  function say2(t) { var m = $("brand-msg"); if (m) { m.textContent = t; m.className = "msg ok"; } }
+}
+
 // Settings sections start folded; open the one a link or button is sending the owner to.
 function openFold(id) {
   try { var e = $(id); var d = e && e.closest("details.fold"); if (d) d.open = true; } catch (x) {}
@@ -166,6 +240,7 @@ function foldSettings() {
 }
 function show(name) {
   if (name !== "set") foldSettings();
+  if (name !== "alerts") phoneStepsWanted = false;
   views.forEach(function (v) { $("v-" + v).classList.toggle("hidden", v !== name); });
   var tabs = document.querySelectorAll("#tabs button");
   for (var i = 0; i < tabs.length; i++) tabs[i].classList.toggle("on", tabs[i].getAttribute("data-v") === name);
@@ -175,7 +250,7 @@ function show(name) {
   if (name === "alerts") loadAlerts();
   if (name === "hooks") { PAGE.deliveries = 0; loadDeliveries(); loadKeylock(); }
   // The emergency answer is fetched ahead, so the section is usually ready when it is opened.
-  if (name === "set") { PAGE.audit = 0; loadAudit(); loadPayout(); loadExit(); loadInvSettings(); loadAddress(); } else odStopPoll();
+  if (name === "set") { PAGE.audit = 0; loadAudit(); loadPayout(); loadExit(); loadInvSettings(); loadAddress(); loadBrand(); } else odStopPoll();
   if (name === "home" || name === "set" || name === "alerts") loadPhone();
   if (name === "home" || name === "set") loadTwofa();
   if (name === "home") loadRecon();
@@ -242,7 +317,8 @@ var UPD_REASONS = {
   no_running_version: "The helper could not read which version runs now, so it refused (it never skips the check against going backwards). Try again in a minute.",
   arch: "The signed image is only built for x86-64 servers. Update from the Console: run cd /opt/ebp, then ./scripts/update.sh --from-source.",
   checkout_failed: "The EBP folder could not switch to the release's files (it may have local changes). Update from the Console to see why.",
-  start_failed: "The new version did not start, so the old image setting was put back. In the Console run ./scripts/start.sh, then ask for help."
+  start_failed: "The new version did not start, so the old image setting was put back. In the Console run ./scripts/start.sh, then ask for help.",
+  unexpected: "The update helper stopped before it finished. Try again in a minute."
 };
 function updReason(code) { return UPD_REASONS[code] || ("The update helper stopped (" + (code || "unknown reason") + ")."); }
 function updLink(text, href) { var a = el("a", text); a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer"; return a; }
@@ -268,6 +344,66 @@ function renderVersionRow(v) {
   r.appendChild(right);
   var old = $("version-row"); if (old && old.parentNode) old.parentNode.removeChild(old);
   h.appendChild(r);
+  var oldv = $("verify-line"); if (oldv && oldv.parentNode) oldv.parentNode.removeChild(oldv);
+  var vl = verifyLine(v); if (vl) h.appendChild(vl);
+}
+
+// "Is this server running exactly its signed release?" The update helper (outside EBP) compares
+// the image that is running with the one this project's release workflow signed for this
+// version, and checks that signature. Only when the owner asks; it changes nothing.
+var VER = { timer: null, until: 0, id: "" };
+function verifyLine(v) {
+  if (!v.helper_can_verify) return null;
+  var st = v.verify_status && v.verify_status.version === v.current ? v.verify_status : null;
+  var box = el("div", "", "check verify"); box.id = "verify-line";
+  var btn = el("button", st ? "Check again" : "Check that this server runs the real release", "linkish"); btn.type = "button"; btn.id = "verify-start";
+  btn.addEventListener("click", verifyStart);
+  var fresh = st && st.state === "checking" && (Date.now() / 1000 - st.at) < 300;
+  if (st && st.state === "checking" && !fresh && !VER.timer) st = { state: "failed", code: "unexpected", digest: "", at: st.at };
+  if (VER.timer || fresh) {
+    box.appendChild(el("div", "Checking that this server runs its signed release. This takes up to a minute.", "muted"));
+    if (!VER.timer) verifyPoll();
+    return box;
+  }
+  if (!st) { box.appendChild(btn); return box; }
+  var short = st.digest ? " (image " + st.digest.slice(0, 15) + "\u2026" + st.digest.slice(-6) + ")" : "";
+  if (st.state === "verified") {
+    box.appendChild(el("div", "\u2713 Runs exactly the signed " + v.current + " release" + short, "ok"));
+    box.appendChild(el("div", "Checked " + new Date(st.at * 1000).toLocaleString() + ". A signature shows who built it, not that it has no bugs.", "muted"));
+  } else if (st.code === "running_mismatch") {
+    box.appendChild(el("div", "\u2715 This server is NOT running the signed " + v.current + " release", "bad"));
+    box.appendChild(el("div", "Something changed the program this server runs. Pause new payments (Settings, Pause payments), do not change any settings, and ask for help.", "muted"));
+  } else if (st.code === "built_locally") {
+    box.appendChild(el("div", "This server runs a copy built on this computer, so there is no signed release to compare it with.", "muted"));
+  } else {
+    box.appendChild(el("div", "! The check could not finish", "warn"));
+    box.appendChild(el("div", st.code === "not_running" ? "The payment server was not running." : updReason(st.code), "muted"));
+  }
+  box.appendChild(btn);
+  return box;
+}
+function verifyStart() {
+  var b = $("verify-start"); if (b) b.disabled = true;
+  api("POST", "/admin/update/verify", {}).then(function (r) {
+    VER.id = (r && r.request_id) || ""; VER.until = Date.now() + 180000;
+    verifyPoll();
+    loadVersion();
+  }).catch(function (e) {
+    var l = $("verify-line"); if (b) b.disabled = false;
+    if (l) { var m = el("div", e.message, "bad"); l.appendChild(m); }
+  });
+}
+function verifyPoll() {
+  if (VER.timer) clearTimeout(VER.timer);
+  VER.timer = setTimeout(function () {
+    VER.timer = null;
+    api("GET", "/api/v1/admin/version").then(function (v) {
+      var st = v.verify_status;
+      var waiting = Date.now() < VER.until && (!st || st.state === "checking" || (VER.id && st.request_id && st.request_id !== VER.id));
+      if (waiting) { VER.timer = setTimeout(function () { VER.timer = null; verifyPoll(); }, 0); }
+      renderVersionRow(v);
+    }).catch(function () { /* try again on the next look at Home */ });
+  }, 3000);
 }
 
 function renderUpdate(v) {
@@ -481,16 +617,65 @@ function pollApply() {
 }
 
 // ---- Weekly check against your own wallet ----
-// Dollars per bitcoin, from the server (null = unknown or turned off: then only sats are shown).
+// Dollars per bitcoin, from the server (null = unknown or turned off). Used where an amount is
+// judged in dollars (the "is this a large invoice?" question), not for showing money.
 var USD = null;
+// The owner's own currency for showing money next to sats: {code, rate} from the server, or null
+// when its price is unknown (then only sats are shown). Display only; chosen in Settings.
+var FIAT = null;
+// The server's whole answer about it ({code, source, per_btc, choices}), for Settings.
+var DISPLAY = null;
+var CUR_NAMES = { USD: "US dollar", EUR: "Euro", GBP: "British pound", CHF: "Swiss franc", CAD: "Canadian dollar", AUD: "Australian dollar", JPY: "Japanese yen" };
+// Settings, "Your currency": which money Home shows next to sats. Display only: what customers
+// pay, how orders are priced and the bookkeeping files do not change.
+var CUR_SAVED = null;
+function renderCurrency(msg) {
+  var box = $("cur-card"); if (!box) return;
+  // Home redraws this after a save: keep the "Saved" line for a few seconds.
+  if (msg) CUR_SAVED = { text: msg, until: Date.now() + 8000 };
+  else if (CUR_SAVED && Date.now() < CUR_SAVED.until) msg = CUR_SAVED.text;
+  clear(box);
+  var d = DISPLAY;
+  if (!d || !d.choices) { box.appendChild(el("p", "This server is too old to choose a currency. Update it from Home first.", "muted")); return; }
+  var name = function (c) { return (CUR_NAMES[c] || c) + " (" + c + ")"; };
+  if ($("cur-sub")) $("cur-sub").textContent = "Showing " + name(d.code) + " next to sats.";
+  var auto = d.source === "shop" ? "Automatic: " + name(d.code) + ", the currency your shop's orders are priced in"
+    : d.source === "default" ? "Automatic: US dollar until your shop has orders in a currency" : "Automatic (your shop's currency)";
+  box.appendChild(el("p", "Pick the money shown next to sats on Home, in invoices and in messages here. It only changes what you see: what customers pay, how your orders are priced and your bookkeeping files stay the same."));
+  var lab = el("label", "Show amounts in"); lab.htmlFor = "cur-select";
+  var sel = document.createElement("select"); sel.id = "cur-select";
+  var o = document.createElement("option"); o.value = ""; o.textContent = auto; sel.appendChild(o);
+  d.choices.forEach(function (c) { var x = document.createElement("option"); x.value = c; x.textContent = name(c); sel.appendChild(x); });
+  sel.value = d.source === "chosen" ? d.code : "";
+  box.appendChild(lab); box.appendChild(sel);
+  var note = el("p", "", "msg" + (msg ? " ok" : " hidden")); note.id = "cur-msg"; if (msg) note.textContent = msg;
+  if (!(d.per_btc > 0)) { note.className = "msg warn"; note.textContent = "There is no recent bitcoin price for " + d.code + " right now, so only sats are shown until there is."; }
+  box.appendChild(note);
+  sel.addEventListener("change", function () {
+    sel.disabled = true;
+    api("POST", "/admin/display-currency", { currency: sel.value || null }).then(function (j) {
+      DISPLAY = j; FIAT = j && j.per_btc > 0 ? { code: j.code, rate: Number(j.per_btc) } : null;
+      renderCurrency("Saved. Amounts now show in " + name(j.code) + ".");
+      loadHome();
+    }).catch(function (e) { sel.disabled = false; var m = $("cur-msg"); if (m) { m.textContent = e.message; m.className = "msg bad"; } });
+  });
+}
+// "€0.38" for an amount in sats, in the owner's currency at the given (or Home's) price; "" when
+// no price is known. Below the smallest coin it says "<€0.01" ("<¥1" for yen).
+function fiatOf(n, code, rate) {
+  code = code || (FIAT && FIAT.code); rate = rate || (FIAT && FIAT.rate);
+  n = Math.abs(Number(n));
+  if (!code || !(rate > 0) || !isFinite(n)) return "";
+  var f;
+  try { f = new Intl.NumberFormat("en-US", { style: "currency", currency: code }); } catch (e) { return ""; }
+  var dp = f.resolvedOptions().maximumFractionDigits, v = n / 1e8 * rate, least = Math.pow(10, -dp);
+  return v > 0 && v < least ? "<" + f.format(least) : f.format(v);
+}
 // "1,000 sats ($0.40)". Same wording rules as the checkout page and the server's messages.
 function fmtSats(n) {
   n = Number(n);
-  var out = n.toLocaleString("en-US") + " sats";
-  if (!(USD > 0) || !isFinite(n)) return out;
-  var usd = Math.abs(n) / 1e8 * USD;
-  var txt = usd > 0 && usd < 0.01 ? "<$0.01" : "$" + usd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  return out + " (" + (n < 0 ? "-" : "") + txt + ")";
+  var out = n.toLocaleString("en-US") + " sats", txt = fiatOf(n);
+  return txt ? out + " (" + txt + ")" : out;
 }
 function loadRecon() {
   api("POST", "/admin/reconcile/status", {}).then(function (r) {
@@ -545,8 +730,24 @@ function phoneBtn(label, fn, plain) {
 function phoneAct(path, body, done) {
   api("POST", path, body || {}).then(function (r) { done(null, r); }).catch(function (e) { done(e); });
 }
+// A folded row like the ones in Settings: a title and one sentence, closed until it is pressed.
+function phoneFold(id, title, sentence) {
+  var d = document.createElement("details"); d.className = "fold"; d.id = id;
+  var sm = document.createElement("summary"), fx = el("span", "", "fx");
+  fx.appendChild(el("span", title, "ft")); fx.appendChild(el("span", sentence, "fs"));
+  sm.appendChild(fx); d.appendChild(sm);
+  return d;
+}
+var phoneTopicChanged = false;
+// True from the moment the owner asks for the phone steps (Set up, or a new topic) until they leave
+// the Alerts tab. Opening the tab draws the rows again, and without this the row they just asked
+// for would be drawn closed.
+var phoneStepsWanted = false;
 function renderPhone(box, a, onHome) {
   clear(box);
+  // The Alerts tab shows the question and the "off" note in a card; once alerts are on it shows
+  // three folded rows instead, and the rows are the cards.
+  if (!onHome) box.classList.add("card");
   if (a.state === "undecided") {
     box.appendChild(el("strong", "Get alerts on your phone?"));
     box.appendChild(el("p", "If something needs you (the payment wallet is unreachable, a payment can't be matched to an order, a withdrawal fails) we can send a short message to your phone. Messages never contain amounts or addresses. It's free and takes about a minute.", "muted"));
@@ -584,16 +785,58 @@ function renderPhone(box, a, onHome) {
     box.appendChild(b2);
     return;
   }
+  box.classList.remove("card");
   var host = a.server.replace(/^https?:\/\//, "");
-  box.appendChild(el("p", "1. On your phone, install the free \"ntfy\" app (App Store or Google Play).", "muted"));
-  box.appendChild(el("p", "2. Open it, tap +, and type this topic name exactly" + (a.server !== a.default_server ? " (and use the server " + host + ")" : "") + ":", "muted"));
-  var t = el("div", a.topic, "secret"); t.id = "phone-topic"; box.appendChild(t);
-  var c = el("button", "Copy"); c.type = "button"; c.setAttribute("data-copy", "phone-topic"); box.appendChild(c);
-  box.appendChild(el("p", "Keep this topic private: anyone who knows it could read your alerts.", "muted"));
+  // Three rows, all closed until the owner opens one (like Settings): the phone steps, an own ntfy
+  // server, a new topic name. Each row holds its own boxes and messages, so nothing it needs sits
+  // inside another row that may be closed.
+  var main = phoneFold("phone-main", "Connect your phone and test it", "Install the ntfy app, add your topic name, send a test alert, and choose what you hear about.");
+  if (phoneStepsWanted && !onHome) main.open = true;
+  var m = el("div", "", "card"); main.appendChild(m);
+  box.appendChild(main);
+  m.appendChild(el("p", "1. On your phone, install the free \"ntfy\" app (App Store or Google Play).", "muted"));
+  m.appendChild(el("p", "2. Open it, tap +, and type this topic name exactly (press \"Show topic name\" to see it)" + (a.server !== a.default_server ? ", and use the server " + host : "") + ":", "muted"));
+  // The topic name is a secret: anyone who knows it can read the alerts. It stays hidden until the
+  // owner presses Show, and is hidden again every time this section is drawn (opening the tab,
+  // saving a server, a new topic), so a screenshot or a shared screen does not give it away. While
+  // it is hidden the name is not on the page at all, only dots; Copy uses the name kept here.
+  var topicDots = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
+  var topicShown = false;
+  var t = el("div", topicDots, "secret"); t.id = "phone-topic"; m.appendChild(t);
+  var trow = el("div", "", "btns");
+  var showTopic = el("button", "Show topic name"); showTopic.type = "button"; showTopic.id = "phone-topic-show";
+  showTopic.addEventListener("click", function () {
+    topicShown = !topicShown;
+    t.textContent = topicShown ? a.topic : topicDots;
+    showTopic.textContent = topicShown ? "Hide topic name" : "Show topic name";
+  });
+  var c = el("button", "Copy"); c.type = "button"; c.id = "phone-topic-copy";
+  c.addEventListener("click", function () {
+    if (navigator.clipboard) navigator.clipboard.writeText(a.topic).then(function () { c.textContent = "Copied"; });
+  });
+  trow.appendChild(showTopic); trow.appendChild(c); m.appendChild(trow);
+  m.appendChild(el("p", "Keep this topic private: anyone who knows it could read your alerts. It stays hidden here until you press Show, so a screenshot or a shared screen does not give it away.", "muted"));
+  // Kept through re-draws (opening the tab draws it again) until a test alert gets through or
+  // alerts are turned off, so the "subscribe now" note cannot vanish before it is read.
+  if (phoneTopicChanged) {
+    var moved = el("p", "This is your NEW topic name. Your phone is not getting alerts yet: open \"Connect your phone and test it\" below, press \"Show topic name\", subscribe to it in the ntfy app now, then press \"Send a test alert\". The old topic name was told that alerts moved and is silent from now on.", "msg bad");
+    moved.id = "phone-moved";
+    // Outside the rows, so it stays in view even while they are closed.
+    box.insertBefore(moved, main);
+  }
   var link = "ntfy://" + host + "/" + a.topic;
   var q = el("p", "On the same phone as the ntfy app, you can instead tap: ", "muted");
-  var ln = el("a", "open in ntfy"); ln.href = link; q.appendChild(ln);
-  box.appendChild(q);
+  // No href: an address holding the topic would show in a computer browser's status bar on hover.
+  // The address is only made when the link is pressed.
+  var ln = el("a", "open in ntfy"); ln.id = "phone-open-ntfy";
+  ln.setAttribute("role", "link"); ln.tabIndex = 0; ln.style.cursor = "pointer";
+  function openNtfy(ev) {
+    if (ev.type === "keydown" && ev.key !== "Enter") return;
+    ev.preventDefault(); window.location.href = link;
+  }
+  ln.addEventListener("click", openNtfy); ln.addEventListener("keydown", openNtfy);
+  q.appendChild(ln);
+  m.appendChild(q);
   var msg = el("p", "", "msg hidden"); msg.id = "phone-msg";
   var row2 = el("div", "", "btns");
   row2.appendChild(phoneBtn("Send a test alert", function (b) {
@@ -601,22 +844,23 @@ function renderPhone(box, a, onHome) {
       b.disabled = false; msg.classList.remove("hidden");
       msg.className = "msg " + (e ? "bad" : "ok");
       msg.textContent = e ? e.message : "Sent. It should appear on your phone in a few seconds.";
+      if (!e) { phoneTopicChanged = false; var mv = $("phone-moved"); if (mv) mv.remove(); }
     });
   }));
-  // Turning working alerts off, or using an own server, asks for a code, but only
-  // while two-step sign-in is on (the box is hidden otherwise, like the others).
-  var cw = field("phone-code", "Code from your authenticator app (needed to turn alerts off or to use your own server)", "tel", "6 digits");
+  // Turning working alerts off asks for a code, but only while two-step sign-in is on (the box is
+  // hidden otherwise, like the others). The own-server row has its own code box.
+  var cw = field("phone-code", "Code from your authenticator app (needed to turn alerts off)", "tel", "6 digits");
   cw.className = "needcode" + (twofaOn ? "" : " hidden");
   function phoneCode() { var i = $("phone-code"); return i ? i.value : ""; }
-  box.appendChild(cw);
+  m.appendChild(cw);
   row2.appendChild(phoneBtn("Turn phone alerts off", function (b) {
     phoneAct("/admin/alerts/disable", { code: phoneCode() }, function (e) {
-      if (e) { b.disabled = false; msg.classList.remove("hidden"); msg.className = "msg bad"; msg.textContent = e.message; } else loadPhone();
+      if (e) { b.disabled = false; msg.classList.remove("hidden"); msg.className = "msg bad"; msg.textContent = e.message; } else { phoneTopicChanged = false; loadPhone(); }
     });
   }, true));
-  box.appendChild(row2);
-  box.appendChild(msg);
-  var al = document.createElement("label"); al.textContent = "Tell me about payments"; al.setAttribute("for", "phone-activity"); box.appendChild(al);
+  m.appendChild(row2);
+  m.appendChild(msg);
+  var al = document.createElement("label"); al.textContent = "Tell me about payments"; al.setAttribute("for", "phone-activity"); m.appendChild(al);
   var sel = document.createElement("select"); sel.id = "phone-activity";
   [["daily", "Once a day (recommended)"], ["each", "Every payment"], ["off", "Not at all"]].forEach(function (o) {
     var op = document.createElement("option"); op.value = o[0]; op.textContent = o[1]; if (a.activity === o[0]) op.selected = true; sel.appendChild(op);
@@ -627,20 +871,78 @@ function renderPhone(box, a, onHome) {
       msg.textContent = e ? e.message : "Saved. These messages only say how many payments arrived, never amounts.";
     });
   });
-  box.appendChild(sel);
-  box.appendChild(el("p", "Once a day means one short message, and only on days with payments. It reminds you to compare with your own wallet. Messages never contain amounts or addresses.", "muted"));
-  var d = document.createElement("details");
-  d.appendChild(el("summary", "Use my own ntfy server (advanced)"));
-  var inp = document.createElement("input"); inp.type = "text"; inp.id = "phone-server"; inp.placeholder = "https://ntfy.example.com";
-  d.appendChild(inp);
-  var sv = phoneBtn("Save server", function (b) {
-    phoneAct("/admin/alerts/enable", { server: inp.value, code: phoneCode() }, function (e) {
-      b.disabled = false;
-      if (e) { msg.classList.remove("hidden"); msg.className = "msg bad"; msg.textContent = e.message; } else loadPhone();
+  m.appendChild(sel);
+  m.appendChild(el("p", "Once a day means one short message, and only on days with payments. It reminds you to compare with your own wallet. Messages never contain amounts or addresses.", "muted"));
+  var wk = document.createElement("label"); wk.style.display = "block"; wk.style.margin = "12px 0";
+  var wb = document.createElement("input"); wb.type = "checkbox"; wb.id = "phone-weekly"; wb.checked = a.weekly !== "off";
+  wk.appendChild(wb); wk.appendChild(document.createTextNode(" A short summary every Monday: how many payments and transfers, and whether anything needs you"));
+  wb.addEventListener("change", function () {
+    phoneAct("/admin/alerts/weekly", { on: wb.checked }, function (e) {
+      msg.classList.remove("hidden"); msg.className = "msg " + (e ? "bad" : "ok");
+      msg.textContent = e ? e.message : (wb.checked ? "Saved. The summary comes on Monday afternoon (UTC), counts only." : "Saved. No Monday summary.");
+      if (e) wb.checked = !wb.checked;
     });
+  });
+  m.appendChild(wk);
+  var own = phoneFold("phone-ownserver", "Use my own ntfy server (advanced)", "Only if you run your own ntfy server instead of the free one.");
+  var ob = el("div", "", "card"); own.appendChild(ob);
+  ob.appendChild(field("phone-server", "Your ntfy server address", "text", "https://ntfy.example.com"));
+  var ocw = field("phone-server-code", "Code from your authenticator app", "tel", "6 digits");
+  ocw.className = "needcode" + (twofaOn ? "" : " hidden");
+  ob.appendChild(ocw);
+  var omsg = el("p", "", "msg hidden"); omsg.id = "phone-server-msg";
+  var obtn = el("div", "", "btns");
+  obtn.appendChild(phoneBtn("Save server", function (b) {
+    omsg.className = "msg hidden";
+    phoneAct("/admin/alerts/enable", { server: $("phone-server").value, code: $("phone-server-code").value }, function (e) {
+      b.disabled = false;
+      if (e) { omsg.className = "msg bad"; omsg.textContent = e.message; } else loadPhone();
+    });
+  }, true));
+  ob.appendChild(obtn); ob.appendChild(omsg);
+  box.appendChild(own);
+  // A new topic name, for when the old one got out (a screenshot, a shared screen) or a lost phone
+  // is still subscribed. It stops alerts reaching the phone until it subscribes again, so the
+  // warning comes first and nothing happens until the owner presses the second, red button.
+  var ntf = phoneFold("phone-newtopic", "Make a new topic name", "If the old name got out, or a phone was lost.");
+  var nt = el("div", "", "card"); ntf.appendChild(nt);
+  nt.appendChild(el("p", "Warning: your phone will stop getting alerts until you subscribe it to the new name. Do it on your phone right after you press the button, and then press \"Send a test alert\". We send one last message to the old topic saying that alerts moved, and nothing more after that, so anyone who knew the old name hears nothing from now on.", "msg bad"));
+  nt.appendChild(el("p", "If you do nothing after pressing it, you will not hear about problems with your payments on your phone. You will only see them here.", "muted"));
+  var nrow = el("div", "", "btns");
+  var ask = phoneBtn("Make a new topic name", function (b) {
+    b.disabled = false; ask.classList.add("hidden"); sure.classList.remove("hidden");
   }, true);
-  d.appendChild(sv);
-  box.appendChild(d);
+  nrow.appendChild(ask);
+  nt.appendChild(nrow);
+  // The same three things, in the same order, as the payout address and the other protected
+  // actions: the admin password, then the code from the authenticator app (only while two-step
+  // sign-in is on; "Use a passkey instead" appears under it by itself), then the buttons.
+  var sure = el("div", "", "hidden"); sure.id = "phone-newtopic-box";
+  var pwf = field("nt-pw", "Admin password", "password");
+  pwf.querySelector("input").autocomplete = "current-password";
+  sure.appendChild(pwf);
+  var ncw = el("div"); ncw.className = "needcode" + (twofaOn ? "" : " hidden");
+  ncw.appendChild(field("nt-code", "Code from your authenticator app (or a backup code)", "tel", "6 digits"));
+  sure.appendChild(ncw);
+  var nmsg = el("p", "", "msg hidden"); nmsg.id = "phone-newtopic-msg";
+  var nbtns = el("div", "", "btns");
+  var go = phoneBtn("Yes, change it: I will subscribe my phone to the new name now", function (b) {
+    nmsg.className = "msg hidden";
+    phoneAct("/admin/alerts/new-topic", { admin_password: $("nt-pw").value, code: $("nt-code").value.trim() }, function (e) {
+      if (e) { b.disabled = false; nmsg.className = "msg bad"; nmsg.textContent = e.message; return; }
+      phoneTopicChanged = true; loadPhone(true);
+    });
+  });
+  go.id = "phone-newtopic-go";
+  var cancel = phoneBtn("Cancel", function (b) {
+    b.disabled = false; nmsg.className = "msg hidden";
+    $("nt-pw").value = ""; pkShowCodeBox($("nt-code"), true);
+    sure.classList.add("hidden"); ask.classList.remove("hidden");
+  }, true);
+  nbtns.appendChild(go); nbtns.appendChild(cancel);
+  sure.appendChild(nbtns); sure.appendChild(nmsg);
+  nt.appendChild(sure);
+  box.appendChild(ntf);
 }
 function loadPhone(openSteps) {
   api("POST", "/admin/alerts/status", {}).then(function (a) {
@@ -649,7 +951,10 @@ function loadPhone(openSteps) {
     h.classList.toggle("hidden", a.state !== "undecided");
     renderPhone(s, a, false);
     if (openSteps && a.state === "on") {
-      show("alerts"); openFold("phone-set");
+      // Pressing Set up (or making a new topic) is the owner asking for the steps, so that row opens;
+      // every other time the three rows start closed.
+      phoneStepsWanted = true;
+      show("alerts"); var pm = $("phone-main"); if (pm) pm.open = true;
       try { s.scrollIntoView({ block: "start" }); } catch (e) {}
     }
   }).catch(function () {
@@ -699,9 +1004,11 @@ function cheerCheck() {
           ids[i.id] = true;
           if (CHEER.seen && !CHEER.seen[i.id] && i.paid_at && now - Date.parse(i.paid_at) < 180000) fresh.push(i);
         });
-        var first = !CHEER.seen;
+        var first = !CHEER.seen, wait = !first && fresh.length && now - CHEER.last < 60000;
+        // A payment held back by the once-a-minute limit stays new, so it cheers at the next chance.
+        if (wait) fresh.forEach(function (i) { delete ids[i.id]; });
         CHEER.seen = Object.assign(CHEER.seen || {}, ids);
-        if (first || !fresh.length || now - CHEER.last < 60000) return;
+        if (first || !fresh.length || wait) return;
         CHEER.last = now;
         cheer(fresh);
       } catch (e) { /* the cheer is optional */ }
@@ -721,21 +1028,132 @@ function cheer(fresh) {
   text.appendChild(el("div", lines[Math.floor(Math.random() * lines.length)], ""));
   if (sats > 0) text.appendChild(el("div", "+" + fmtSats(sats), "muted"));
   clear(box); box.appendChild(img); box.appendChild(text);
+  // A few coins float up out of the card (no animation for people who ask for reduced motion).
+  var coins = el("div", "", "coins");
+  for (var ci = 0; ci < 8; ci++) {
+    var coin = document.createElement("i");
+    coin.style.left = (10 + Math.random() * 80) + "%";
+    coin.style.animationDelay = (Math.random() * 0.5) + "s";
+    coins.appendChild(coin);
+  }
+  box.appendChild(coins);
   box.classList.remove("hidden");
+  if (cheerSoundOn()) kaChing();
+  // Fresh numbers on Home (balance, Received so far, milestones) without a reload.
+  try { loadHome(); } catch (e) { /* optional */ }
   clearTimeout(CHEER.hide);
   CHEER.hide = setTimeout(function () { box.classList.add("hidden"); }, 9000);
 }
-setInterval(cheerCheck, 30000);
+setInterval(cheerCheck, 15000);
+
+// The optional "ka-ching" for a new payment: off until the owner turns it on in this browser
+// (Home, under the balance). Made on the spot with the browser's own sound engine, so there is no
+// sound file to load. Any failure (no sound engine, the browser not yet allowing sound) is silent.
+var CHEER_SOUND_KEY = "ebp-cheer-sound";
+function cheerSoundOn() {
+  try { return localStorage.getItem(CHEER_SOUND_KEY) === "1"; } catch (e) { return false; }
+}
+function kaChing() {
+  try {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    var ctx = new AC(), t = ctx.currentTime;
+    [[1318.5, 0], [1760, 0.09], [2637, 0.16]].forEach(function (n) {
+      var o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = "triangle";
+      o.frequency.setValueAtTime(n[0], t + n[1]);
+      g.gain.setValueAtTime(0.0001, t + n[1]);
+      g.gain.exponentialRampToValueAtTime(0.25, t + n[1] + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + n[1] + 0.45);
+      o.connect(g); g.connect(ctx.destination);
+      o.start(t + n[1]); o.stop(t + n[1] + 0.5);
+    });
+    if (ctx.resume) ctx.resume();
+    setTimeout(function () { try { ctx.close(); } catch (e) {} }, 1200);
+  } catch (e) { /* optional */ }
+}
+function soundToggle() {
+  var b = el("button", "", "linkish"); b.type = "button"; b.id = "sound-toggle";
+  function label() { b.textContent = "Sound for new payments: " + (cheerSoundOn() ? "On" : "Off"); }
+  label();
+  b.addEventListener("click", function () {
+    var on = !cheerSoundOn();
+    try { localStorage.setItem(CHEER_SOUND_KEY, on ? "1" : "0"); } catch (e) {}
+    label();
+    if (on) kaChing();  // a preview, and the tap lets the browser play sound later
+  });
+  return b;
+}
+
+// Milestones of money received (first payment, 100,000 sats, 500,000, then every million). The
+// server says which one was reached; the page celebrates each one once in this browser. The first
+// look only remembers where things stand, so nothing from the past is celebrated. Pure fun: any
+// failure (storage blocked, odd answer) is swallowed and simply means no celebration.
+var MS_KEY = "ebp-milestone-seen";
+function milestoneLabel(m) {
+  return m === 1 ? "Your first payment!" : Number(m).toLocaleString("en-US") + " sats received!";
+}
+function confetti() {
+  try {
+    var box = el("div", "", "confetti"), colors = ["#f7931a", "#2ecc71", "#3498db", "#f1c40f", "#e74c3c", "#9b59b6"];
+    for (var i = 0; i < 60; i++) {
+      var c = document.createElement("i");
+      c.style.left = (Math.random() * 100) + "%";
+      c.style.background = colors[i % colors.length];
+      c.style.animationDuration = (2.2 + Math.random() * 1.8) + "s";
+      c.style.animationDelay = (Math.random() * 0.6) + "s";
+      box.appendChild(c);
+    }
+    document.body.appendChild(box);
+    setTimeout(function () { if (box.parentNode) box.parentNode.removeChild(box); }, 5000);
+  } catch (e) { /* optional */ }
+}
+function showMilestone(m) {
+  var box = $("milestone"); if (!box) return;
+  clear(box);
+  var img = document.createElement("img");
+  img.alt = ""; img.className = "cheer-pic";
+  img.onerror = function () { if (img.parentNode) img.parentNode.removeChild(img); };
+  img.src = "/assets/mascot/lifter.png";
+  var text = el("div", "", "cheer-text");
+  text.appendChild(el("div", "Milestone", "muted"));
+  text.appendChild(el("div", milestoneLabel(m), "ms-h"));
+  text.appendChild(el("div", m === 1 ? "Your shop just took its first Bitcoin payment. Welcome to Bitcoin business." : "A milestone for your shop, orders and invoices together. Keep going.", ""));
+  var x = el("button", "Nice!", "ms-close"); x.type = "button"; x.id = "milestone-close";
+  x.addEventListener("click", function () { box.classList.add("hidden"); });
+  x.style.marginTop = "10px"; text.appendChild(x);
+  box.appendChild(img); box.appendChild(text);
+  box.classList.remove("hidden");
+  confetti();
+}
+function milestoneCheck(m) {
+  try {
+    m = Number(m || 0);
+    if (!(m > 0)) return;
+    var seen = null;
+    try { seen = localStorage.getItem(MS_KEY); } catch (e) { return; }
+    try { localStorage.setItem(MS_KEY, String(m)); } catch (e) { return; }
+    if (seen === null || !(m > Number(seen))) return;
+    showMilestone(m);
+  } catch (e) { /* optional */ }
+}
 
 function loadHome() {
   api("GET", "/api/v1/admin/status").then(function (s) {
     var h = $("health"); clear(h);
     var mb = $("mode-banner");
     EBP_MODE = s.mode || "";
+    renderPrompt();
     if (s.mode === "live") { mb.textContent = "REAL MONEY. Experimental: keep amounts small."; mb.classList.remove("hidden"); }
     else if (s.mode === "test") { mb.textContent = "TEST MODE: play money (signet). Nothing here is real."; mb.classList.remove("hidden"); }
     loadVersion();
     USD = s.usd_per_btc > 0 ? Number(s.usd_per_btc) : null;
+    var dc = s.display_currency || null;
+    // Older servers send only the dollar price.
+    FIAT = dc ? (dc.per_btc > 0 ? { code: dc.code, rate: Number(dc.per_btc) } : null) : (USD ? { code: "USD", rate: USD } : null);
+    DISPLAY = dc;
+    // Home refreshes every few seconds: leave the menu alone while someone is using it.
+    if (document.activeElement !== $("cur-select")) renderCurrency();
     tpPreview();
     loadTestPrompt();
     var w = s.wallet || {};
@@ -746,7 +1164,7 @@ function loadHome() {
     // renew coins by itself, and its balance figure does not always show it).
     IN_ROUND = { sats: Number(w.in_round_sats || 0), coins: Number(w.in_round_coins || 0) };
     SWEEP_WAITS = !!(s.payout_set && (Number((s.counters || {}).renewals_waiting || 0) > 0 || IN_ROUND.sats > 0) && Number(w.offchain_sats || 0) + Number(w.in_transit_sats || 0) > 0);
-    var go = { late: "alerts", webhooks: "hooks", reserve: "set" };
+    var go = { late: "alerts", webhooks: "hooks", reserve: "set", backup: "backup" };
     var sym = { ok: "\u2713 ", warn: "! ", bad: "\u2715 " };
     // One summary line first: all good, or how many things need a look. Problems come first.
     var checks = (s.checks || []).slice(), bad = checks.filter(function (k) { return k.level !== "ok"; }).length;
@@ -770,7 +1188,12 @@ function loadHome() {
         });
         d.appendChild(ol);
       }
-      if (go[k.id] && k.level !== "ok") { d.style.cursor = "pointer"; d.addEventListener("click", function () { show(go[k.id]); }); }
+      if (go[k.id] && k.level !== "ok") {
+        d.style.cursor = "pointer";
+        d.addEventListener("click", function () {
+          if (go[k.id] === "backup") { show("set"); openFold("fold-backup"); } else show(go[k.id]);
+        });
+      }
       if (k.id === "transfer_unknown") {
         // The server could not tell whether a transfer went out. The owner checks their own
         // wallet and says which; nothing is sent until then, so nothing can be sent twice.
@@ -796,10 +1219,18 @@ function loadHome() {
       var transit = Number(w.in_transit_sats || 0), total = Number(w.offchain_sats) + transit;
       bal.appendChild(el("div", "Held on your server", "bal-label"));
       bal.appendChild(el("div", total.toLocaleString("en-US") + " sats", "bal-sats"));
-      if (USD > 0) bal.appendChild(el("div", fmtSats(total).replace(/^.*\(|\)$/g, ""), "bal-fiat"));
+      if (FIAT) bal.appendChild(el("div", fmtSats(total).replace(/^.*\(|\)$/g, ""), "bal-fiat"));
       if (transit > 0) bal.appendChild(el("div", fmtSats(transit) + " of this is still arriving or being renewed. It is yours; it just cannot be moved for a few minutes.", "muted"));
       if (IN_ROUND.sats > transit) bal.appendChild(el("div", fmtSats(IN_ROUND.sats) + " of this is being renewed by the Ark server. It is yours; it cannot be moved until the renewal is done.", "muted"));
       bal.appendChild(el("div", s.payout_set ? "Sent on to your own wallet automatically." : "Set where your money goes in Settings.", "bal-note"));
+      // The server's own total of counted payments (orders and invoices); shown, never worked out here.
+      var rc = s.counters || {}, rn = Number(rc.payments_counted || 0);
+      milestoneCheck(rc.milestone_sats);
+      if (rc.received_sats_total !== undefined && rn > 0) {
+        var rl = el("div", "Received so far: " + fmtSats(Number(rc.received_sats_total)) + " in " + rn.toLocaleString("en-US") + (rn === 1 ? " payment" : " payments") + ", orders and invoices together.", "muted");
+        rl.id = "bal-received"; bal.appendChild(rl);
+      }
+      bal.appendChild(soundToggle());
       bal.classList.remove("hidden");
     } else { bal.classList.add("hidden"); }
     var c = s.counters || {}, a = $("attention"); clear(a);
@@ -836,7 +1267,7 @@ var SETTLE_ST = {
 };
 var settleLine = function (x) {
   // A held-back transfer whose money went out with a later one: sent, not waiting forever.
-  var d = x.sent_later ? ["\u2713", "Sent later", "st-ok"] : SETTLE_ST[x.status], money = USD > 0 ? fmtSats(x.amount_sats).replace(/^.*\(|\)$/g, "") + " \u00b7 " : "";
+  var d = x.sent_later ? ["\u2713", "Sent later", "st-ok"] : SETTLE_ST[x.status], money = FIAT ? fmtSats(x.amount_sats).replace(/^.*\(|\)$/g, "") + " \u00b7 " : "";
   var r = el("div", "", "prow"), l = el("span", "", "pl");
   // An emergency-withdrawal line with no amount: the wallet did not say (claiming, or sending
   // everything); what arrived is in the payout wallet.
@@ -927,7 +1358,7 @@ $("tp-go").addEventListener("click", function () {
 // Under the test-payment amount: what it is worth in dollars (only when a price is known).
 function tpPreview() {
   var n = parseInt($("tp-sats").value, 10);
-  $("tp-usd").textContent = n > 0 && USD > 0 ? "That is " + fmtSats(n) + "." : "";
+  $("tp-usd").textContent = n > 0 && FIAT ? "That is " + fmtSats(n) + "." : "";
 }
 $("tp-sats").addEventListener("input", tpPreview);
 
@@ -959,7 +1390,7 @@ function loadOrders() {
     if (pageGone("orders", list.length, loadOrders)) return;
     var o = $("orders"); clear(o);
     list.slice(0, PAGE_SIZE.orders).forEach(function (i) {
-      var money = i.fiat_amount ? i.fiat_currency + " " + i.fiat_amount : (USD > 0 ? fmtSats(i.amount_sats).replace(/^.*\(|\)$/g, "") : "");
+      var money = i.fiat_amount ? i.fiat_currency + " " + i.fiat_amount : (FIAT ? fmtSats(i.amount_sats).replace(/^.*\(|\)$/g, "") : "");
       o.appendChild(prow(Number(i.amount_sats).toLocaleString("en-US") + " sats", (money ? money + " \u00b7 " : "") + when(i.created_at), i.status));
     });
     if (!list.length) o.appendChild(el("span", "No payments yet. Try one above to see your checkout.", "muted"));
@@ -990,20 +1421,32 @@ function downloadCsv(btnId, msgId, url, prefix) {
 }
 $("csv-go").addEventListener("click", function () { downloadCsv("csv-go", "csv-msg", "/api/v1/invoices.csv", "ebp-payments-"); });
 // Files for bookkeeping: the currency menu lists what payments were priced in.
-var ACCT = { loaded: false, withoutPrice: 0 };
+var ACCT = { loaded: false, by: {} };
+function acctNote() {
+  var c = $("acct-cur").value || "", info = ACCT.by[c] || {};
+  var est = Number(info.estimated) || 0, none = Number(info.not_valued) || 0;
+  var t = "Each payment's value is the price it was made at. In QuickBooks or Xero, import the file into a bank account you keep for bitcoin payments.";
+  if (est) t += " " + est + (est === 1 ? " payment was" : " payments were") + " not priced in " + c + " (made in sats, or priced in another currency), so " + (est === 1 ? "its value is" : "their values are") + " a good-faith estimate from the bitcoin price at about that time. " + (est === 1 ? "It is" : "They are") + " in the files, labelled \"estimated value: please check\". Please check " + (est === 1 ? "it" : "them") + " against your own records before you use the files for your books or taxes. Each one says in the file which price it used.";
+  if (none) t += " " + none + (none === 1 ? " payment has" : " payments have") + " no bitcoin price on record within 3 days to estimate from. " + (none === 1 ? "It is" : "They are") + " still in the files, with the amount left blank and a note to look the price up for that date: please fill in " + (none === 1 ? "its value" : "their values") + " by hand.";
+  $("acct-note").textContent = t;
+}
 function loadAcct() {
   if (ACCT.loaded) return;
   api("GET", "/api/v1/admin/exports/summary").then(function (s) {
-    ACCT.loaded = true; ACCT.withoutPrice = Number(s.without_price) || 0;
+    ACCT.loaded = true; ACCT.by = {};
     var sel = $("acct-cur"); clear(sel);
-    var codes = (s.currencies || []).map(function (c) { return String(c.code); });
-    if (!codes.length) codes = ["USD"];
-    codes.forEach(function (c) { var o = document.createElement("option"); o.value = c; o.textContent = c; sel.appendChild(o); });
+    var cur = s.currencies || [];
+    if (!cur.length) cur = [{ code: "USD" }];
+    cur.forEach(function (c) {
+      var code = String(c.code); ACCT.by[code] = c;
+      var o = document.createElement("option"); o.value = code; o.textContent = code; sel.appendChild(o);
+    });
     try { var lang = navigator.language || ""; $("acct-dates").value = /^en-US/.test(lang) ? "us" : "intl"; } catch (e) {}
-    if (ACCT.withoutPrice) $("acct-note").textContent = "Each payment's value is the price it was made at. " + ACCT.withoutPrice + (ACCT.withoutPrice === 1 ? " payment was" : " payments were") + " made in sats, with no price kept: they are left out of the QuickBooks and Xero files (add them by hand) and listed in the monthly statement in sats.";
+    acctNote();
   }).catch(function (e) { say("acct-msg", e.message, true); });
 }
 $("fold-acct").addEventListener("toggle", function () { if ($("fold-acct").open) loadAcct(); });
+$("acct-cur").addEventListener("change", acctNote);
 function acctDownload(btnId, kind, prefix) {
   var q = "?currency=" + encodeURIComponent($("acct-cur").value || "") + "&dates=" + encodeURIComponent($("acct-dates").value) +
     "&tz=" + encodeURIComponent(-new Date().getTimezoneOffset());
@@ -1015,8 +1458,8 @@ function acctDownload(btnId, kind, prefix) {
     .then(function (r) {
       if (r.status === 401) { signedOut(); throw new Error("Please sign in again."); }
       if (!r.ok) return r.json().catch(function () { return {}; }).then(function (j) { throw new Error((j.error && j.error.message) || ("The server could not make the file (error " + r.status + ").")); });
-      var inc = r.headers.get("x-ebp-included"), other = Number(r.headers.get("x-ebp-other-currency") || 0), none = Number(r.headers.get("x-ebp-without-price") || 0);
-      return r.blob().then(function (blob) { return { blob: blob, inc: inc, other: other, none: none }; });
+      var inc = r.headers.get("x-ebp-included"), est = Number(r.headers.get("x-ebp-estimated") || 0), none = Number(r.headers.get("x-ebp-without-price") || 0);
+      return r.blob().then(function (blob) { return { blob: blob, inc: inc, est: est, none: none }; });
     })
     .then(function (x) {
       var a = document.createElement("a"), url = URL.createObjectURL(x.blob), d = new Date();
@@ -1027,8 +1470,8 @@ function acctDownload(btnId, kind, prefix) {
       var msg = "Your file is downloading.";
       if (x.inc !== null) {
         msg += " " + x.inc + (x.inc === "1" ? " payment" : " payments") + " in it.";
-        if (x.other) msg += " " + x.other + " priced in another currency " + (x.other === 1 ? "is" : "are") + " left out (choose that currency for them).";
-        if (x.none) msg += " " + x.none + " made in sats with no price kept " + (x.none === 1 ? "is" : "are") + " left out: add " + (x.none === 1 ? "it" : "them") + " by hand.";
+        if (x.est) msg += " " + x.est + (x.est === 1 ? " of them has" : " of them have") + " an estimated value (a good-faith guess, labelled in the file): please check " + (x.est === 1 ? "it" : "them") + " against your own records.";
+        if (x.none) msg += " " + x.none + (x.none === 1 ? " payment has" : " payments have") + " no bitcoin price on record within 3 days, so " + (x.none === 1 ? "its" : "their") + " amount is blank and the row says to look the price up: please fill " + (x.none === 1 ? "it" : "them") + " in by hand.";
       }
       say("acct-msg", msg);
     })
@@ -1474,20 +1917,35 @@ function field(id, label, type, ph) {
 function button(text, fn, cls) { var b = el("button", text); b.type = "button"; if (cls) b.className = cls; b.addEventListener("click", function () { fn(b); }); return b; }
 var LESS_SECURE = "Password only is less secure: anyone who learns your password can sign in and change where your money goes. You can turn on two-step sign-in any time in Settings.";
 
+// Opens the two-step sign-in form in Settings (used by every "Turn on" button below).
+function goTurnOnTwofa() { show("set"); openFold("twofa-card"); startTwofaForm(); $("twofa-card").scrollIntoView(); }
+
 function renderPrompt() {
   var box = $("twofa-prompt"); clear(box);
-  if (twofaOn || twofaDeclined || !csrf) { box.classList.add("hidden"); return; }
+  if (twofaOn || !csrf) { box.classList.add("hidden"); return; }
+  if (twofaDeclined) {
+    // They chose "password only" once. On a real-money server the reminder stays on Home, calm and
+    // without a Skip button: it only goes away when two-step sign-in is on. Test servers are left alone.
+    if (EBP_MODE !== "live") { box.classList.add("hidden"); return; }
+    box.classList.remove("hidden");
+    box.appendChild(el("strong", "Only your password protects this server"));
+    box.appendChild(el("p", "This server holds real money. Anyone who learns your password can sign in here (a changed payout address still waits 24 hours before it takes effect). Two-step sign-in adds a 6-digit code from an app on your phone. It takes about two minutes.", "muted"));
+    var rb = el("div", "", "btns");
+    rb.appendChild(button("Turn on two-step sign-in", goTurnOnTwofa, "primary"));
+    box.appendChild(rb);
+    return;
+  }
   box.classList.remove("hidden");
   box.appendChild(el("strong", "Add a second lock to your account"));
   box.appendChild(el("p", "Right now only your password protects this page. With two-step sign-in you also type a 6-digit code from an app on your phone, so someone who finds out your password still can't get in or change where your money goes. It takes about two minutes.", "muted"));
   var btns = el("div", "", "btns");
-  btns.appendChild(button("Turn on (recommended)", function () { show("set"); openFold("twofa-card"); startTwofaForm(); $("twofa-card").scrollIntoView(); }, "primary"));
+  btns.appendChild(button("Turn on (recommended)", goTurnOnTwofa, "primary"));
   btns.appendChild(button("Skip, use password only", function () {
     clear(box);
     box.appendChild(el("strong", "Use password only?"));
     var w = el("p", LESS_SECURE, "muted warnbox"); box.appendChild(w);
     var b2 = el("div", "", "btns");
-    b2.appendChild(button("Turn on instead (recommended)", function () { show("set"); openFold("twofa-card"); startTwofaForm(); $("twofa-card").scrollIntoView(); }, "primary"));
+    b2.appendChild(button("Turn on instead (recommended)", goTurnOnTwofa, "primary"));
     b2.appendChild(button("Skip anyway", function (b) {
       b.disabled = true;
       api("POST", "/admin/2fa/skip", {}).then(function () { applyTwofa(false, true); renderPrompt(); renderTwofaCard(); }).catch(function (e) { b.disabled = false; w.textContent = e.message; });
@@ -2296,14 +2754,14 @@ function invAmountLabel(r) {
 }
 // The money a customer reads: the sats first, then the currency, the way the rest of EBP shows
 // an amount. An invoice made in a currency says exactly that amount ("EUR 1.00"). One made in
-// sats says roughly what it is in dollars ("about $0.66") at today's price: the invoice itself
-// stays fixed in sats. Empty when no price is known.
+// sats says roughly what it is in the owner's currency ("about $0.66", "about €0.61") at today's
+// price: the invoice itself stays fixed in sats. Empty when no price is known.
 function invFiat(r) {
   if (r.fiat_amount) return r.fiat_currency + " " + r.fiat_amount;
-  var n = Number(r.amount_sats), usdPer = (INV.s && INV.s.usd_per_btc > 0) ? Number(INV.s.usd_per_btc) : (USD > 0 ? USD : null);
-  if (!(usdPer > 0) || !isFinite(n) || n <= 0) return "";
-  var usd = n / 1e8 * usdPer;
-  return "about " + (usd < 0.01 ? "<$0.01" : "$" + usd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+  var n = Number(r.amount_sats), code = FIAT ? FIAT.code : "USD", prices = (INV.s && INV.s.prices) || {};
+  var rate = Number(prices[code]) > 0 ? Number(prices[code]) : (FIAT ? FIAT.rate : ((INV.s && INV.s.usd_per_btc > 0) ? Number(INV.s.usd_per_btc) : USD));
+  if (!(rate > 0) || !isFinite(n) || n <= 0) return "";
+  return "about " + fiatOf(n, code, rate);
 }
 function invCustomerAmount(r) {
   var f = invFiat(r), sats = Number(r.amount_sats).toLocaleString("en-US") + " sats";
@@ -2634,7 +3092,7 @@ function loadInvList() {
 
 function invHint() {
   var v = $("inv-amt").value.trim(), h = $("inv-amt-hint");
-  if ($("inv-unit").value === "sats" && /^\d+$/.test(v) && USD > 0) h.textContent = "About " + fmtSats(Number(v)).replace(/^.*\(|\)$/g, "") + ".";
+  if ($("inv-unit").value === "sats" && /^\d+$/.test(v) && FIAT) h.textContent = "About " + fmtSats(Number(v)).replace(/^.*\(|\)$/g, "") + ".";
   else if ($("inv-unit").value !== "sats") h.textContent = "Turned into sats at today's price when you make the invoice. The sats amount then stays fixed.";
   else h.textContent = "";
 }

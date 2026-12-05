@@ -48,7 +48,9 @@ def run_case(pw, name, handler_for, checks):
             return
         if path == "/assets/qr.js":
             return route.fulfill(status=200, content_type="application/javascript", body=QR)
-        calls.append((req.method, path, req.post_data))
+        try: body = req.post_data
+        except Exception: body = None  # a picture is not text
+        calls.append((req.method, path, body))
         out = handler_for(path, req, calls)
         if out is None:
             return route.fulfill(status=200, content_type="application/json", body="{}")
@@ -232,7 +234,7 @@ def main():
 
         def acct_handler(path, req, calls):
             if path == "/api/v1/admin/exports/summary":
-                return 200, {"payments": 5, "currencies": [{"code": "EUR", "payments": 3}, {"code": "USD", "payments": 1}], "without_price": 2}
+                return 200, {"payments": 5, "currencies": [{"code": "EUR", "payments": 3, "estimated": 2, "not_valued": 1}, {"code": "USD", "payments": 1, "estimated": 4, "not_valued": 0}], "without_price": 2}
             if path.startswith("/api/v1/admin/exports/"):
                 asked.append(req.url)
                 return 200, "Date,Description,Amount"
@@ -243,7 +245,14 @@ def main():
             p.click("#fold-acct summary"); p.wait_for_timeout(400)
             opts = p.eval_on_selector_all("#acct-cur option", "els => els.map(e => e.value)")
             if opts != ["EUR", "USD"]: pr.append(f"currencies, most used first: {opts}")
-            want(pr, "note about payments made in sats", p.inner_text("#acct-note"), "2 payments were made in sats")
+            note = p.inner_text("#acct-note")
+            want(pr, "note about estimated payments", note, "2 payments were not priced in EUR")
+            want(pr, "note asks the owner to check", note, "estimated value: please check")
+            want(pr, "note about a payment with no price near it", note, "1 payment has no bitcoin price on record")
+            p.select_option("#acct-cur", "USD")
+            want(pr, "note follows the chosen currency", p.inner_text("#acct-note"), "4 payments were not priced in USD")
+            if "no bitcoin price on record" in p.inner_text("#acct-note"): pr.append("USD has nothing left out, the note should not say so")
+            p.select_option("#acct-cur", "EUR")
             p.select_option("#acct-dates", "intl")
             p.fill("#acct-from", "2026-11-01")
             p.click("#acct-qb"); p.wait_for_timeout(400)
@@ -388,6 +397,165 @@ def main():
             bal = p.inner_text("#balance")
             want(pr, "balance note", bal, "being renewed by the Ark server. It is yours")
         ok &= run_case(pw, "transfers: a round the wallet started itself is shown too", wallet_round_handler, c_wallet_round)
+        def received_handler_for(counters):
+            def h(path, req, calls):
+                if path == "/api/v1/admin/status":
+                    w = {"offchain_sats": 39831, "in_transit_sats": 0}
+                    return 200, {"checks": [], "counters": counters, "wallet": w, "mode": "live", "usd_per_btc": 67000, "payout_set": True}
+                if path == "/api/v1/admin/settlements":
+                    return 200, []
+                return signed_in(path, req, calls)
+            return h
+        def c_received(p, pr, calls):
+            p.wait_for_timeout(400)
+            if not p.is_visible("#bal-received"): pr.append("the total received shows under the balance"); return
+            t = p.inner_text("#bal-received")
+            want(pr, "the server's total, with dollars", t, "Received so far: 1,234,567 sats ($")
+            want(pr, "how many payments", t, "in 64 payments, orders and invoices together")
+        def c_no_received(p, pr, calls):
+            p.wait_for_timeout(400)
+            if p.locator("#bal-received").count(): pr.append("no total line before the first payment, or from an older server")
+        ok &= run_case(pw, "Home: the balance card says how much the server has received", received_handler_for({"renewals_waiting": 0, "received_sats_total": 1234567, "payments_counted": 64}), c_received)
+        PNG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "assets", "mascot", "lifter.png")
+        def brand_handler():
+            st = {"accent": None, "logo": None, "bodies": []}
+            def view(): return {"accent": st["accent"], "logo": st["logo"]}
+            def h(path, req, calls):
+                if path == "/admin/brand/status": return 200, view()
+                if path == "/admin/brand/logo":
+                    body = req.post_data_buffer or b""
+                    st["bodies"].append((req.headers.get("content-type"), body[:8]))
+                    if not body.startswith(b"\x89PNG"): return 400, {"error": {"message": "Use a PNG, JPEG or WebP picture."}}
+                    st["logo"] = "/brand/logo?v=1a2b3c"; return 200, view()
+                if path == "/admin/brand/logo/remove": st["logo"] = None; return 200, view()
+                if path == "/admin/brand/accent":
+                    st["accent"] = json.loads(req.post_data or "{}").get("accent"); return 200, view()
+                return signed_in(path, req, calls)
+            h.st = st
+            return h
+        bh = brand_handler()
+        def c_brand_settings(p, pr, calls):
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(600)
+            p.evaluate("document.getElementById('fold-brand').open = true"); p.wait_for_timeout(200)
+            if not p.is_visible("#brand-logo-file"): pr.append("Settings has a row for the checkout's look"); return
+            bad = os.path.join(os.path.dirname(PNG_PATH), "..", "..", "README.md")
+            p.set_input_files("#brand-logo-file", os.path.abspath(bad)); p.click("#brand-logo-save"); p.wait_for_timeout(400)
+            if "PNG, JPEG or WebP" not in p.inner_text("#brand-card"): pr.append("a file that is not a picture is refused, in plain words")
+            p.set_input_files("#brand-logo-file", PNG_PATH); p.click("#brand-logo-save"); p.wait_for_timeout(500)
+            sent = bh.st["bodies"]
+            if not sent or sent[-1][0] != "application/octet-stream" or not sent[-1][1].startswith(b"\x89PNG"):
+                pr.append(f"the picture itself is sent, as plain bytes: {sent}")
+            if not p.is_visible("#brand-logo-preview"): pr.append("the saved logo is shown as a preview")
+            if "Saved. Your logo is on the payment page" not in p.inner_text("#brand-card"): pr.append("it says the logo was saved")
+            p.evaluate("var c=document.getElementById('brand-accent'); c.value='#1a3f8f'; c.dispatchEvent(new Event('input'))")
+            p.click("#brand-accent-save"); p.wait_for_timeout(400)
+            if bh.st["accent"] != "#1a3f8f": pr.append(f"the colour is saved: {bh.st['accent']!r}")
+            if not p.is_visible("#brand-accent-reset"): pr.append("a saved colour can go back to the standard orange")
+            p.click("#brand-logo-remove"); p.wait_for_timeout(400)
+            if p.locator("#brand-logo-preview").count(): pr.append("Remove takes the logo away")
+        ok &= run_case(pw, "settings: the checkout's look takes a logo picture and a colour, and refuses other files", bh, c_brand_settings)
+        # Home in the owner's own currency (display only), chosen in Settings.
+        CHOICES = ["USD", "EUR", "GBP", "CHF", "CAD", "AUD", "JPY"]
+        PRICES = {"USD": 67000, "EUR": 61000, "GBP": 52000, "JPY": 10000000}
+        def currency_handler(start_source="shop", start_code="EUR"):
+            st = {"code": start_code, "source": start_source, "sent": []}
+            def view():
+                return {"code": st["code"], "source": st["source"], "per_btc": PRICES.get(st["code"]), "choices": CHOICES}
+            def h(path, req, calls):
+                if path == "/api/v1/admin/status":
+                    w = {"offchain_sats": 100000, "in_transit_sats": 0}
+                    return 200, {"checks": [], "counters": {"renewals_waiting": 0, "received_sats_total": 250000, "payments_counted": 3},
+                                 "wallet": w, "mode": "live", "usd_per_btc": 67000, "payout_set": True, "display_currency": view()}
+                if path == "/api/v1/admin/settlements":
+                    return 200, []
+                if path == "/admin/display-currency":
+                    c = json.loads(req.post_data or "{}").get("currency"); st["sent"].append(c)
+                    if c: st["code"], st["source"] = c.upper(), "chosen"
+                    else: st["code"], st["source"] = start_code, start_source
+                    return 200, view()
+                return signed_in(path, req, calls)
+            h.st = st
+            return h
+        ch = currency_handler()
+        def c_currency(p, pr, calls):
+            p.wait_for_timeout(500)
+            bal = p.inner_text("#balance") if p.locator("#balance").count() else p.inner_text("body")
+            want(pr, "the balance in the shop's currency", bal, "\u20ac61.00")
+            if "$67.00" in bal: pr.append("no dollars once the shop's currency is known")
+            want(pr, "received so far in euros", p.inner_text("#bal-received"), "250,000 sats (\u20ac152.50)")
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(500)
+            want(pr, "the Settings row says what is shown", p.inner_text("#fold-currency summary"), "Showing Euro (EUR) next to sats")
+            p.evaluate("document.getElementById('fold-currency').open = true"); p.wait_for_timeout(200)
+            if not p.is_visible("#cur-select"): pr.append("a menu to choose the currency"); return
+            opts = p.eval_on_selector_all("#cur-select option", "os => os.map(o => o.value)")
+            if opts != [""] + CHOICES: pr.append(f"automatic plus the seven currencies: {opts}")
+            want(pr, "automatic says why", p.inner_text("#cur-select option[value='']"), "the currency your shop's orders are priced in")
+            want(pr, "honest that it is display only", p.inner_text("#cur-card"), "what customers pay, how your orders are priced and your bookkeeping files stay the same")
+            p.select_option("#cur-select", "JPY"); p.wait_for_timeout(600)
+            if ch.st["sent"][-1:] != ["JPY"]: pr.append(f"the choice is sent: {ch.st['sent']}")
+            want(pr, "it says it saved", p.inner_text("#cur-card"), "Saved. Amounts now show in Japanese yen (JPY).")
+            p.click('#tabs button[data-v="home"]'); p.wait_for_timeout(500)
+            want(pr, "yen without decimals", p.inner_text("#bal-received"), "250,000 sats (\u00a525,000)")
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(300)
+            p.evaluate("document.getElementById('fold-currency').open = true")
+            p.select_option("#cur-select", ""); p.wait_for_timeout(600)
+            if ch.st["sent"][-1:] != [None]: pr.append(f"automatic is sent as null: {ch.st['sent']}")
+        ok &= run_case(pw, "Home in your own currency: the shop's currency by default, changed in Settings", ch, c_currency)
+        def c_no_price(p, pr, calls):
+            p.wait_for_timeout(500)
+            t = p.inner_text("#bal-received")
+            want(pr, "sats", t, "250,000 sats")
+            if "$" in t or "CHF" in t: pr.append("no price for that currency: sats only, never dollars instead")
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(400)
+            p.evaluate("document.getElementById('fold-currency').open = true"); p.wait_for_timeout(200)
+            want(pr, "says why", p.inner_text("#cur-card"), "no recent bitcoin price for CHF")
+        ok &= run_case(pw, "Home in your own currency: no price for it means sats only, and Settings says why", currency_handler("chosen", "CHF"), c_no_price)
+        def old_server(path, req, calls):
+            if path == "/api/v1/admin/status":
+                w = {"offchain_sats": 100000, "in_transit_sats": 0}
+                return 200, {"checks": [], "counters": {"renewals_waiting": 0, "received_sats_total": 250000, "payments_counted": 3}, "wallet": w, "mode": "live", "usd_per_btc": 67000, "payout_set": True}
+            if path == "/api/v1/admin/settlements":
+                return 200, []
+            return signed_in(path, req, calls)
+        def c_old_server(p, pr, calls):
+            p.wait_for_timeout(500)
+            want(pr, "dollars, as before", p.inner_text("#bal-received"), "250,000 sats ($167.50)")
+        ok &= run_case(pw, "Home in your own currency: an older server's answer still shows dollars", old_server, c_old_server)
+        def c_milestone(p, pr, calls):
+            p.wait_for_timeout(500)
+            if p.is_visible("#milestone"): pr.append("the first look celebrates nothing from the past")
+            if p.evaluate("localStorage.getItem('ebp-milestone-seen')") != "1000000": pr.append("the first look remembers the milestone reached")
+            # As if this browser last saw the first-payment milestone, before the shop crossed a million.
+            p.evaluate("localStorage.setItem('ebp-milestone-seen', '1')")
+            p.reload(); p.wait_for_timeout(700)
+            if not p.is_visible("#milestone"): pr.append("a new milestone is celebrated on Home"); return
+            want(pr, "the milestone, in words", p.inner_text("#milestone"), "1,000,000 sats received!")
+            if p.locator(".confetti i").count() < 20: pr.append("confetti falls")
+            p.click("#milestone-close"); p.wait_for_timeout(200)
+            if p.is_visible("#milestone"): pr.append("Nice! puts it away")
+            p.reload(); p.wait_for_timeout(700)
+            if p.is_visible("#milestone"): pr.append("each milestone is celebrated once")
+        ok &= run_case(pw, "Home: a new milestone of money received is celebrated once, never the past", received_handler_for({"renewals_waiting": 0, "received_sats_total": 1234567, "payments_counted": 64, "milestone_sats": 1000000}), c_milestone)
+        def backup_handler(path, req, calls):
+            if path == "/api/v1/admin/status":
+                line = {"id": "backup", "level": "warn", "title": "Your last backup is 23 days old",
+                        "detail": "Payments, invoices and settings since then are not in it. Download a fresh one.",
+                        "steps": ["Tap this line, or open Settings, Download a backup.", "Type your admin password and tap Download encrypted backup.", "Keep the file somewhere that is not this server: your phone's files, your computer or cloud storage."]}
+                return 200, {"checks": [line], "counters": {}, "wallet": {}, "mode": "live", "usd_per_btc": 67000}
+            return signed_in(path, req, calls)
+        def c_backup(p, pr, calls):
+            p.wait_for_timeout(500)
+            line = p.locator(".check", has_text="Your last backup is 23 days old")
+            if not line.count(): pr.append("Home shows how old the last backup is"); return
+            t = line.first.inner_text()
+            want(pr, "what to do, in steps", t, "Download encrypted backup")
+            want(pr, "the summary counts it", p.inner_text(".hsum"), "1 thing needs a look")
+            line.first.click(); p.wait_for_timeout(400)
+            if not p.is_visible("#v-set"): pr.append("tapping the line goes to Settings")
+            if not p.evaluate("document.getElementById('fold-backup').open"): pr.append("with Download a backup open")
+        ok &= run_case(pw, "Home: an old backup is a yellow line that opens Download a backup", backup_handler, c_backup)
+        ok &= run_case(pw, "Home: no received line before the first payment", received_handler_for({"renewals_waiting": 0, "received_sats_total": 0, "payments_counted": 0}), c_no_received)
+        ok &= run_case(pw, "Home: no received line from an older server that does not send it", received_handler_for({"renewals_waiting": 0}), c_no_received)
         ok &= run_case(pw, "transfers: no waiting line without a renewal", wait_handler_for(True, 0, None), c_nowait)
         ok &= run_case(pw, "transfers: no waiting line without a payout address", wait_handler_for(False, 1, None), c_nowait)
 
@@ -446,6 +614,44 @@ def main():
             if card.locator("#tf-off-pw").count(): pr.append("Cancel should close the form")
 
         ok &= run_case(pw, "turning off two-step sign-in shows one Turn off button at a time", off_handler, c_one_off)
+
+        # Home reminder to turn on two-step sign-in: stays on a real-money server after "password only".
+        def nudge_handler(mode, twofa, declined):
+            def h(path, req, calls):
+                if path == "/admin/session":
+                    return 200, {"authenticated": True, "csrf": "tok", "password_set": True, "twofa": twofa, "twofa_declined": declined, "paused": False}
+                if path == "/api/v1/admin/status":
+                    return 200, {"checks": [], "counters": {}, "wallet": {}, "mode": mode, "usd_per_btc": 67000}
+                if path == "/admin/2fa/status":
+                    return 200, {"recovery_left": 10}
+                return None
+            return h
+
+        def c_nudge_live(p, pr, calls):
+            if not p.is_visible("#twofa-prompt"): pr.append("the reminder should show on Home"); return
+            t = p.inner_text("#twofa-prompt")
+            want(pr, "title", t, "Only your password protects this server")
+            want(pr, "says real money", t, "real money")
+            want(pr, "mentions the 24-hour wait", t, "24 hours")
+            if "skip" in t.lower(): pr.append("the reminder has no Skip button: they already chose once")
+            names = [b.inner_text() for b in p.locator("#twofa-prompt button").all()]
+            if names != ["Turn on two-step sign-in"]: pr.append(f"expected one button, saw {names}")
+            p.get_by_role("button", name="Turn on two-step sign-in").click(); p.wait_for_timeout(300)
+            if not p.is_visible("#twofa-card"): pr.append("the button should open the two-step form in Settings")
+            if count(calls, "POST", "/admin/2fa/skip"): pr.append("nothing may be skipped or changed by this button")
+
+        def c_nudge_hidden(p, pr, calls):
+            if p.is_visible("#twofa-prompt"): pr.append("no reminder here: " + p.inner_text("#twofa-prompt")[:80])
+
+        def c_nudge_first(p, pr, calls):
+            if not p.is_visible("#twofa-prompt"): pr.append("the first-time offer should show"); return
+            want(pr, "first-time offer", p.inner_text("#twofa-prompt"), "Add a second lock")
+            if not p.get_by_role("button", name="Skip, use password only").count(): pr.append("the first-time offer keeps its Skip button")
+
+        ok &= run_case(pw, "Home: real-money server that skipped two-step sign-in keeps a calm reminder with one button", nudge_handler("live", False, True), c_nudge_live)
+        ok &= run_case(pw, "Home: a test server that skipped two-step sign-in is left alone", nudge_handler("test", False, True), c_nudge_hidden)
+        ok &= run_case(pw, "Home: two-step sign-in on, no reminder even on real money", nudge_handler("live", True, False), c_nudge_hidden)
+        ok &= run_case(pw, "Home: real-money first visit still shows the first-time offer with Skip", nudge_handler("live", False, False), c_nudge_first)
 
         ok &= run_case(pw, "destructive buttons ask in the page first, and nothing happens until confirmed", hooks_handler, c_confirms)
 
@@ -1188,16 +1394,23 @@ def main():
 
 
         # --- phone alerts: "Set up" must visibly lead somewhere
-        def phone_handler(fail):
-            state = {"s": "undecided"}
+        def phone_handler(fail, start="undecided"):
+            state = {"s": start}
             def h(path, req, calls):
                 if path == "/admin/alerts/status":
-                    return 200, {"state": state["s"], "server": "https://ntfy.sh", "default_server": "https://ntfy.sh", "topic": "ebp-faketopic123", "activity": "daily"}
+                    return 200, {"state": state["s"], "server": "https://ntfy.sh", "default_server": "https://ntfy.sh", "topic": state.get("topic", "ebp-faketopic123"), "activity": "daily", "weekly": state.get("weekly", "on")}
+                if path == "/admin/alerts/weekly":
+                    state["weekly"] = "on" if json.loads(req.post_data or "{}").get("on") else "off"
+                    return 200, {"state": state["s"], "server": "https://ntfy.sh", "default_server": "https://ntfy.sh", "topic": state.get("topic", "ebp-faketopic123"), "activity": "daily", "weekly": state["weekly"]}
                 if path == "/admin/alerts/enable":
                     if fail: return 500, {"error": {"message": "Could not reach the alerts server."}}
                     state["s"] = "on"; return 200, {"ok": True}
                 if path == "/admin/alerts/disable":
                     state["s"] = "off"; return 200, {"ok": True}
+                if path == "/admin/alerts/new-topic":
+                    body = json.loads(req.post_data or "{}")
+                    if body.get("admin_password") != "my password": return 400, {"error": {"message": "that admin password isn't right"}}
+                    state["topic"] = "ebp-brandnewtopic456"; return 200, {"ok": True}
                 return signed_in(path, req, calls)
             return h
 
@@ -1208,10 +1421,77 @@ def main():
             if not p.is_visible("#v-alerts"): pr.append("Set up should take the owner to the Alerts tab, where the steps are")
             if p.locator("#v-set #phone-set").count(): pr.append("phone alerts must not also sit in Settings")
             if not p.is_visible("#phone-set"): pr.append("the phone alerts section should be opened for the owner")
-            if not p.is_visible("#phone-topic"): pr.append("the topic name should be visible after Set up")
+            # Pressing Set up asked for the steps, so that row is open; the other two stay closed.
+            if not p.evaluate("document.getElementById('phone-main').open"): pr.append("Set up should open the phone steps row")
+            if p.evaluate("document.getElementById('phone-ownserver').open") or p.evaluate("document.getElementById('phone-newtopic').open"): pr.append("Set up must not open the own-server or new-topic rows")
+            if not p.is_visible("#phone-topic"): pr.append("the topic box should be on the page after Set up")
+            # The topic name is a secret: dots until the owner presses Show, and the name is not on
+            # the page at all while hidden (a screenshot or a shared screen must not give it away).
+            def topic_text(): return p.eval_on_selector("#phone-topic", "e => e.textContent")
+            if "faketopic" in topic_text() or "faketopic" in p.inner_text("#phone-set"): pr.append("the topic name must be hidden until Show is pressed")
+            want(pr, "the Show button is offered", p.inner_text("#phone-topic-show"), "Show topic name")
+            want(pr, "the steps say how to see the name", p.inner_text("#phone-set"), "press \"Show topic name\"")
+            if "ebp-faketopic123" in p.content(): pr.append("while hidden, the topic name is nowhere in the page, not even in a link's address")
+            if p.get_attribute("#phone-open-ntfy", "href") is not None: pr.append("the open in ntfy link has no address until it is pressed")
+            if p.get_attribute("#phone-open-ntfy", "tabindex") != "0": pr.append("the open in ntfy link can still be reached with the keyboard")
+            p.click("#phone-topic-show"); p.wait_for_timeout(150)
+            want(pr, "Show reveals the topic name", p.inner_text("#phone-topic"), "ebp-faketopic123")
+            want(pr, "the button now offers to hide it", p.inner_text("#phone-topic-show"), "Hide topic name")
+            p.click("#phone-topic-show"); p.wait_for_timeout(150)
+            if "faketopic" in topic_text(): pr.append("Hide must take the topic name off the page again")
+            want(pr, "the button offers Show again", p.inner_text("#phone-topic-show"), "Show topic name")
+            # Copy gives the real name even while it is hidden, and shows nothing on the screen.
+            p.evaluate("window.__copied = null; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: function (t) { window.__copied = t; return Promise.resolve(); } } })")
+            p.click("#phone-topic-copy"); p.wait_for_timeout(200)
+            if p.evaluate("window.__copied") != "ebp-faketopic123": pr.append(f"Copy must copy the real topic name, copied {p.evaluate('window.__copied')!r}")
+            want(pr, "Copy says it copied", p.inner_text("#phone-topic-copy"), "Copied")
+            if "faketopic" in topic_text(): pr.append("Copy must not reveal the topic name on the screen")
             want(pr, "steps are shown", p.inner_text("#phone-set"), "install the free")
             if p.locator("#phone-set img").count(): pr.append("no QR code in the phone-alert steps (a scanner cannot open ntfy:// links)")
             want(pr, "tap link kept", p.inner_text("#phone-set"), "open in ntfy")
+            # A new topic name: a clear warning first, two deliberate steps, and nothing is sent
+            # until the second one.
+            p.click("#phone-newtopic > summary"); p.wait_for_timeout(200)
+            want(pr, "new-topic warning", p.inner_text("#phone-newtopic"), "your phone will stop getting alerts until you subscribe it to the new name")
+            want(pr, "new-topic warning says the old name goes silent", p.inner_text("#phone-newtopic"), "anyone who knew the old name hears nothing")
+            if p.is_visible("#phone-newtopic-go"): pr.append("the confirm button must stay hidden until the owner asks for a new topic")
+            p.click("#phone-newtopic button:text-is(\"Make a new topic name\")"); p.wait_for_timeout(200)
+            if not p.is_visible("#phone-newtopic-go"): pr.append("asking for a new topic should show the confirm button")
+            if any(c[1] == "/admin/alerts/new-topic" for c in calls): pr.append("nothing may be sent before the owner confirms")
+            p.click("#phone-newtopic button:text-is(\"Cancel\")"); p.wait_for_timeout(200)
+            if p.is_visible("#phone-newtopic-go"): pr.append("Cancel should hide the confirm button")
+            if any(c[1] == "/admin/alerts/new-topic" for c in calls): pr.append("Cancel must send nothing")
+            p.click("#phone-newtopic button:text-is(\"Make a new topic name\")"); p.wait_for_timeout(200)
+            # Same layout as the payout address: the admin password first, then (only with two-step
+            # sign-in) the code, then the buttons.
+            labels = p.eval_on_selector_all("#phone-newtopic-box label", "els => els.map(e => e.textContent)")
+            if not labels or labels[0] != "Admin password": pr.append(f"the admin password must come first, saw {labels}")
+            if p.is_visible("#nt-code"): pr.append("no code box while two-step sign-in is off")
+            if p.get_attribute("#nt-pw", "type") != "password": pr.append("the password box must hide what is typed")
+            p.click("#phone-newtopic-go"); p.wait_for_timeout(500)
+            want(pr, "a wrong or empty password is refused in place", p.inner_text("#phone-newtopic-msg"), "admin password isn't right")
+            if p.is_disabled("#phone-newtopic-go"): pr.append("the button must work again after a refusal")
+            if "faketopic" in topic_text(): pr.append("a refusal must not reveal the topic name")
+            p.click("#phone-topic-show"); p.wait_for_timeout(150)
+            want(pr, "the old topic is still the current one after a refusal", p.inner_text("#phone-topic"), "ebp-faketopic123")
+            p.fill("#nt-pw", "my password"); p.click("#phone-newtopic-go"); p.wait_for_timeout(700)
+            if not any(c[1] == "/admin/alerts/new-topic" for c in calls): pr.append("confirming should ask the server for a new topic")
+            if json.loads([c for c in calls if c[1] == "/admin/alerts/new-topic"][-1][2]).get("admin_password") != "my password": pr.append("the admin password must be sent")
+            # Drawing the section again hides the name again (it was shown a moment ago), the new
+            # one included.
+            if "faketopic" in topic_text() or "brandnewtopic" in topic_text(): pr.append("after a new topic the name must start hidden again")
+            p.click("#phone-topic-show"); p.wait_for_timeout(150)
+            want(pr, "new topic shown after Show", p.inner_text("#phone-topic"), "ebp-brandnewtopic456")
+            if not p.is_visible("#phone-moved"): pr.append("after the change the owner must be told to subscribe to the new name")
+            else: want(pr, "subscribe note", p.inner_text("#phone-moved"), "subscribe to it in the ntfy app now")
+            # Opening the tab again draws the section again; the note must survive that.
+            p.click('#tabs button[data-v="home"]'); p.wait_for_timeout(300)
+            p.click('#tabs button[data-v="alerts"]'); p.wait_for_timeout(500)
+            if not p.is_visible("#phone-moved"): pr.append("the subscribe note must stay in view until a test alert is sent, even with the rows closed")
+            if p.evaluate("document.getElementById('phone-main').open"): pr.append("opening the tab again must close the phone steps row again")
+            if p.is_visible("#phone-topic"): pr.append("nothing inside a closed row may show")
+            want(pr, "the note says how to see the new name", p.inner_text("#phone-moved"), "Show topic name")
+            if "brandnewtopic" in topic_text(): pr.append("opening the tab again must hide the topic name again")
 
         def c_phone_fail(p, pr, calls):
             p.wait_for_timeout(300)
@@ -1223,11 +1503,58 @@ def main():
         ok &= run_case(pw, "phone alerts: Set up leads to the steps on the Alerts tab", phone_handler(False), c_phone_ok)
         ok &= run_case(pw, "phone alerts: a failed Set up says so and can be retried", phone_handler(True), c_phone_fail)
 
+        # --- phone alerts, already on: three rows, all closed until opened
+        def c_phone_rows(p, pr, calls):
+            p.click('#tabs button[data-v="alerts"]'); p.wait_for_timeout(600)
+            rows = p.eval_on_selector_all("#phone-set > details.fold", "els => els.map(e => ({id: e.id, open: e.open, title: e.querySelector('summary .ft').textContent, sentence: e.querySelector('summary .fs').textContent}))")
+            if [r["id"] for r in rows] != ["phone-main", "phone-ownserver", "phone-newtopic"]: pr.append(f"the Alerts tab should show three rows, saw {[r['id'] for r in rows]}"); return
+            for r in rows:
+                if r["open"]: pr.append("every row must start closed: " + r["id"])
+                if not r["title"].strip(): pr.append("a row needs a title: " + r["id"])
+                if not r["sentence"].strip().endswith("."): pr.append("a row needs a one-sentence summary: " + r["id"])
+            if p.locator("#phone-set").evaluate("e => e.classList.contains('card')"): pr.append("the rows are the cards, the section itself must not be a card")
+            for sel in ("#phone-topic", "#phone-activity", "#phone-server", "#phone-newtopic-go", "#phone-topic-show"):
+                if p.is_visible(sel): pr.append("nothing inside a closed row may show: " + sel)
+            # Opening one row opens only that row.
+            p.click("#phone-main > summary"); p.wait_for_timeout(200)
+            if not p.is_visible("#phone-topic-show"): pr.append("opening the first row should show its buttons")
+            if p.is_visible("#phone-server") or p.is_visible("#phone-newtopic-go"): pr.append("opening one row must not open the others")
+            p.click("#phone-main > summary"); p.wait_for_timeout(200)
+            if p.is_visible("#phone-topic-show"): pr.append("pressing the row again should close it")
+            # The own-server row has its own box and its own message, so a refusal is never hidden
+            # inside another, closed row.
+            p.click("#phone-ownserver > summary"); p.wait_for_timeout(200)
+            if not p.is_visible("#phone-server"): pr.append("the own-server row should show its address box")
+            if p.is_visible("#phone-server-code"): pr.append("no code box while two-step sign-in is off")
+            if p.is_visible("#phone-main .card"): pr.append("the first row must stay closed")
+            p.fill("#phone-server", "https://ntfy.example.com")
+            p.click('#phone-ownserver button:text-is("Save server")'); p.wait_for_timeout(500)
+            sent = [c for c in calls if c[1] == "/admin/alerts/enable"]
+            b = json.loads(sent[-1][2] or "{}") if sent else {}
+            if b.get("server") != "https://ntfy.example.com": pr.append(f"the server address must be sent, sent {b}")
+            if not p.is_visible("#phone-server-msg"): pr.append("a refusal must show inside the own-server row")
+            else: want(pr, "refusal text", p.inner_text("#phone-server-msg"), "Could not reach the alerts server")
+            if p.is_disabled('#phone-ownserver button:text-is("Save server")'): pr.append("Save server must work again after a refusal")
+
+        def c_weekly(p, pr, calls):
+            p.click('#tabs button[data-v="alerts"]'); p.wait_for_timeout(600)
+            try: p.wait_for_load_state("networkidle", timeout=5000)
+            except Exception: pass
+            p.evaluate("document.querySelectorAll('#v-alerts details.fold').forEach(function(d){d.open=true})"); p.wait_for_timeout(200)
+            if not p.is_visible("#phone-weekly"): pr.append("the Monday summary switch is in the first row"); return
+            if not p.is_checked("#phone-weekly"): pr.append("the Monday summary is on by default")
+            p.click("#phone-weekly"); p.wait_for_timeout(400)
+            sent = [json.loads(d or "{}") for m, path, d in calls if path == "/admin/alerts/weekly"]
+            if sent != [{"on": False}]: pr.append(f"turning it off tells the server once: {sent}")
+            if "No Monday summary" not in p.inner_text("#phone-set"): pr.append("it says the choice was saved")
+        ok &= run_case(pw, "phone alerts: a Monday summary, on by default, can be turned off", phone_handler(False, start="on"), c_weekly)
+        ok &= run_case(pw, "phone alerts: three rows, all closed until opened, each with its own boxes", phone_handler(True, "on"), c_phone_rows)
+
         # --- Settings: every section is one folded row: a title and one sentence
         def c_settings_folded(p, pr, calls):
             p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(500)
             folds = p.query_selector_all("#v-set details.fold:not(#ex-box details.fold)")
-            if len(folds) != 12: pr.append(f"expected 12 folded sections, saw {len(folds)}")
+            if len(folds) != 14: pr.append(f"expected 14 folded sections, saw {len(folds)}")
             for d in folds:
                 name = d.get_attribute("id") or "?"
                 if d.evaluate("e => e.open"): pr.append("every section must start folded: " + name)
@@ -1247,10 +1574,9 @@ def main():
             p.click("#fold-pause > summary"); p.wait_for_timeout(200)
             if p.is_visible("#pause-card"): pr.append("clicking again should hide it")
             p.click('#tabs button[data-v="alerts"]'); p.wait_for_timeout(400)
-            if not p.is_visible("#phone-set"): pr.append("the Alerts tab should show Phone alerts open, with no folding")
-            if p.locator("#phone-set").evaluate("e => !!e.closest('details')"): pr.append("Phone alerts on the Alerts tab must not be inside a fold")
+            if not p.is_visible("#phone-set"): pr.append("the Alerts tab should show the phone alerts section")
 
-        ok &= run_case(pw, "settings: compact folded rows with one sentence each, phone alerts open on the Alerts tab", signed_in, c_settings_folded)
+        ok &= run_case(pw, "settings: compact folded rows with one sentence each, phone alerts on the Alerts tab", signed_in, c_settings_folded)
 
         # Leaving Settings folds every section again.
         def c_settings_refold(p, pr, calls):
@@ -1324,12 +1650,12 @@ def main():
         ok &= run_case(pw, "late payments: counted on Home, listed and explained in Alerts, can be marked handled", unmatched_handler, c_unmatched)
         # --- the second step: a code is only ever asked for while two-step
         # sign-in is on, so nobody without it meets a box they cannot fill in.
-        def second_step_handler(twofa, paused=False, alerts="on"):
+        def second_step_handler(twofa, paused=False, alerts="on", passkeys=False):
             def h(path, req, calls):
                 if path == "/admin/session":
-                    return 200, {"authenticated": True, "csrf": "tok", "password_set": True, "twofa": twofa, "paused": paused}
+                    return 200, {"authenticated": True, "csrf": "tok", "password_set": True, "twofa": twofa, "paused": paused, "passkeys": passkeys}
                 body = json.loads(req.post_data) if req.post_data else {}
-                needs_code = path in ("/admin/keylock/save", "/admin/alerts/disable") or (path == "/admin/pause" and not body.get("paused"))
+                needs_code = path in ("/admin/keylock/save", "/admin/alerts/disable", "/admin/alerts/new-topic") or (path == "/admin/pause" and not body.get("paused"))
                 if twofa and needs_code and not body.get("code"):
                     return 400, {"error": {"message": "Enter the 6-digit code from your authenticator app."}}
                 if path == "/admin/pause": return 200, {"paused": body.get("paused")}
@@ -1338,6 +1664,11 @@ def main():
                 if path == "/admin/alerts/status":
                     return 200, {"state": alerts, "server": "https://ntfy.sh", "default_server": "https://ntfy.sh", "topic": "ebp-faketopic123", "activity": "daily"}
                 if path == "/admin/alerts/disable": return 200, {"ok": True}
+                if path == "/admin/alerts/new-topic": return 200, {"ok": True}
+                # The Settings card reads the passkey list too, and the page keeps "passkeys are on"
+                # from the last answer, so this must agree with the session above.
+                if path == "/admin/passkeys/status":
+                    return 200, {"two_step_on": twofa, "passkeys": [KEY] if passkeys else [], "max": 10, "unavailable": None}
                 return signed_in(path, req, calls)
             return h
 
@@ -1345,7 +1676,22 @@ def main():
             return json.loads([c for c in calls if c[1] == path][-1][2] or "{}")
 
         def open_folds(p):
-            p.evaluate("document.querySelectorAll('#v-set details.fold, #v-alerts details.fold, #keylock-box').forEach(function(d){d.open=true})")
+            # The Alerts rows are drawn when the server's answer arrives. On a slow machine that is
+            # after the tab opens, and drawing them again would close anything opened too early.
+            if p.is_visible("#v-alerts") or p.locator("#phone-set").count():
+                try: p.wait_for_selector("#phone-main, #phone-set button", state="attached", timeout=10000)
+                except Exception: pass
+            try: p.wait_for_load_state("networkidle", timeout=5000)
+            except Exception: pass
+            # A late answer can draw the rows again, closed. Open them, then check a few times that
+            # they stayed open before the case clicks inside them.
+            js = "document.querySelectorAll('#v-set details.fold, #v-alerts details.fold, #keylock-box').forEach(function(d){d.open=true})"
+            closed = "[...document.querySelectorAll('#v-set details.fold, #v-alerts details.fold')].some(function(d){return d.offsetParent !== null && !d.open})"
+            p.evaluate(js)
+            for _ in range(6):
+                p.wait_for_timeout(300)
+                if not p.evaluate(closed): break
+                p.evaluate(js)
 
         def c_resume_off(p, pr, calls):
             p.wait_for_timeout(500)
@@ -1407,6 +1753,29 @@ def main():
 
         ok &= run_case(pw, "second step: turning alerts off needs no code without two-step sign-in", second_step_handler(False), phone_check(False))
         ok &= run_case(pw, "second step: turning working alerts off asks for the code with two-step sign-in", second_step_handler(True), phone_check(True))
+
+        def newtopic_check(twofa, passkeys):
+            def c(p, pr, calls):
+                p.click('#tabs button[data-v="alerts"]'); open_folds(p); p.wait_for_timeout(500)
+                p.click('#phone-newtopic button:text-is("Make a new topic name")'); p.wait_for_timeout(300)
+                # Order on screen, top to bottom: password, code box, passkey button, buttons.
+                ys = {}
+                for name, sel in (("password", "#nt-pw"), ("code", "#nt-code"), ("passkey", "#phone-newtopic-box .pkuse button"), ("confirm", "#phone-newtopic-go")):
+                    if p.locator(sel).count() and p.is_visible(sel): ys[name] = p.evaluate("s => document.querySelector(s).getBoundingClientRect().top", sel)
+                want_order = ["password"] + (["code"] if twofa else []) + (["passkey"] if twofa and passkeys else []) + ["confirm"]
+                if sorted(ys, key=ys.get) != want_order: pr.append(f"on screen it should read {want_order}, it reads {sorted(ys, key=ys.get)}")
+                if twofa:
+                    p.fill("#nt-pw", "my password"); p.click("#phone-newtopic-go"); p.wait_for_timeout(400)
+                    want(pr, "asked for the code", p.inner_text("#phone-newtopic-msg"), "6-digit code")
+                    if p.is_disabled("#phone-newtopic-go"): pr.append("the button must work again after a refusal")
+                    p.fill("#nt-code", "333444"); p.click("#phone-newtopic-go"); p.wait_for_timeout(500)
+                    b = last_body(calls, "/admin/alerts/new-topic")
+                    if b.get("code") != "333444" or b.get("admin_password") != "my password": pr.append(f"the password and the code must both be sent, sent {b}")
+                    if not passkeys and p.locator("#phone-newtopic-box .pkuse").count(): pr.append("no passkey button when there are no passkeys")
+            return c
+
+        ok &= run_case(pw, "second step: a new alert topic asks for the password, then the code, then offers a passkey", second_step_handler(True, passkeys=True), newtopic_check(True, True))
+        ok &= run_case(pw, "second step: a new alert topic asks for the password and no code or passkey without two-step sign-in", second_step_handler(False), newtopic_check(False, False))
 
         # Home: a transfer whose outcome is unclear, and a payment that could not be saved.
         def unclear_handler(path, req, calls):

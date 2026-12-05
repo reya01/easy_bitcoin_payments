@@ -190,7 +190,7 @@ All `/api/v1/*` routes except `/health` require `Authorization: Bearer <api key>
 | `POST` | `/api/v1/admin/invoices/{id}/lightning` | A fresh Lightning invoice, about 10 minutes after the old one ran out |
 | `POST` | `/api/v1/admin/invoices/{id}/cancel` | Cancel an invoice made on the Invoices tab |
 | `GET` | `/api/v1/admin/invoices.csv` | Invoices export: number and customer name first |
-| `GET` | `/api/v1/admin/settlements.csv` | Transfers and upkeep export (CSV, oldest first; **admin session or admin token**): transfers to your own wallet and routine upkeep, with status, destination and note |
+| `GET` | `/api/v1/admin/settlements.csv` | Transfers and upkeep export (CSV, oldest first; **admin session or admin token**): transfers to your own wallet and routine upkeep, with status, destination and note, and `sent_later` ("Sent later" for a held-back transfer that went out with a later one) |
 | `POST` | `/api/v1/invoices/{id}/cancel` | Cancel a pending invoice |
 | `GET` | `/api/v1/unmatched-payments?limit=&offset=` | Payments that could not complete an order: part payments after expiry, extra payments on a paid order, or anything more than 3 hours late (needs merchant action). Each row has `source` (`shop`, `manual`, or `none` for money at an address of no payment request: reason `unknown_address`, or `exit_fees` (written already handled) for an address shown by `/admin/exit/deposit-address`, remembered in `own_addresses`). Every Lightning invoice ever issued is kept in `ln_invoice_history` (migration 0017), so a payment to a replaced one still finds its request. Rows for an invoice from the Invoices tab carry `invoice_number` and `customer_name`; a new row for a manual invoice queues the phone notice `invoice_paid_late` once (**admin session only**) |
 | `POST` | `/api/v1/unmatched-payments/{id}/resolve` | Mark a late payment as handled (**admin session only**; the shop's API key is refused) |
@@ -222,7 +222,7 @@ All `POST`, all need a signed-in session and the CSRF header. Anything that move
 | Emergency withdrawal | `/admin/exit/status`, `/admin/exit/optin`, `/admin/exit/deposit-address`, `/admin/exit/prepare`, `/admin/exit/start`, `/admin/exit/cancel`, `/admin/exit/claim`, `/admin/exit/leftover` |
 | Sign-in | `/admin/2fa/status`, `/admin/2fa/skip`, `/admin/2fa/start`, `/admin/2fa/confirm`, `/admin/2fa/disable`; `/admin/passkeys/status`, `/begin`, `/finish`, `/remove`, `/disable`, `/stepup/begin`, `/stepup/finish` |
 | Shop | `/admin/pause`, `/admin/keylock/status`, `/admin/keylock/save` |
-| Alerts and reconcile | `/admin/alerts/status`, `/enable`, `/disable`, `/test`, `/activity`; `/admin/reconcile/status`, `/admin/reconcile/done` |
+| Alerts and reconcile | `/admin/alerts/status`, `/enable`, `/disable`, `/test`, `/activity`, `/new-topic`; `/admin/reconcile/status`, `/admin/reconcile/done` |
 | Backup and update | `/admin/backup`, `/admin/update/check`, `/admin/update/apply` |
 
 ### Invoice states

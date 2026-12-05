@@ -165,9 +165,14 @@ pub async fn settlements_csv(
         .db
         .call(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT created_at, kind, amount_sats, status, destination, detail,
-                        fiat_currency, fiat_amount, rate, rate_source
-                 FROM settlements ORDER BY created_at ASC, id LIMIT ?1",
+                "SELECT s.created_at, s.kind, s.amount_sats, s.status, s.destination, s.detail,
+                        s.fiat_currency, s.fiat_amount, s.rate, s.rate_source,
+                        (s.status = 'waiting' AND s.kind LIKE 'sweep%' AND EXISTS (
+                            SELECT 1 FROM settlements later
+                            WHERE later.kind LIKE 'sweep%'
+                              AND later.status IN ('broadcast', 'done', 'confirmed')
+                              AND later.created_at > s.created_at))
+                 FROM settlements s ORDER BY s.created_at ASC, s.id LIMIT ?1",
             )?;
             let rows = stmt
                 .query_map(params![TRANSFERS_CSV_MAX_ROWS], |r| {
@@ -182,6 +187,7 @@ pub async fn settlements_csv(
                         r.get::<_, Option<String>>(7)?,
                         r.get::<_, Option<String>>(8)?,
                         r.get::<_, Option<String>>(9)?,
+                        r.get::<_, i64>(10)? != 0,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -191,8 +197,8 @@ pub async fn settlements_csv(
     let cut = rows.len() as i64 >= TRANSFERS_CSV_MAX_ROWS;
     let cell = crate::routes::invoices::csv_cell;
     // A byte-order mark so Excel reads the file as UTF-8.
-    let mut out = String::from("\u{feff}date,type,group,amount_sats,status,destination,txid,fiat_currency,fiat_amount,rate,rate_source,note\r\n");
-    for (at, kind, sats, status, dest, detail, fcur, famt, rate, rsrc) in &rows {
+    let mut out = String::from("\u{feff}date,type,group,amount_sats,status,destination,txid,fiat_currency,fiat_amount,rate,rate_source,note,sent_later\r\n");
+    for (at, kind, sats, status, dest, detail, fcur, famt, rate, rsrc, later) in &rows {
         let group = if kind.as_str() == "renew" || kind.as_str() == "consolidate" {
             "routine upkeep"
         } else {
@@ -211,6 +217,9 @@ pub async fn settlements_csv(
             cell(rate.as_deref().unwrap_or("")),
             cell(rsrc.as_deref().unwrap_or("")),
             cell(detail.as_deref().unwrap_or("")),
+            // A transfer held back ("waiting", for example too small to send) whose
+            // money went out with a later transfer: the same "Sent later" Home shows.
+            cell(if *later { "Sent later" } else { "" }),
         ];
         out.push_str(&cells.join(","));
         out.push_str("\r\n");
@@ -269,10 +278,23 @@ pub async fn status(
                 // Renewals still waiting for an Ark round: Home then says when it starts.
                 "renewals_waiting":
                     count("SELECT COUNT(*) FROM settlements WHERE kind = 'renew' AND status IN ('requested', 'waiting')")?,
+                // Everything counted to an order or invoice since this server started (money that
+                // could not be counted is in unmatched_payments and not here). Home shows it.
+                "received_sats_total": count("SELECT COALESCE(SUM(amount_sats), 0) FROM payments")?,
+                "payments_counted": count("SELECT COUNT(*) FROM payments")?,
+                // The largest milestone reached (0, 1 for the first payment, 100,000, 500,000,
+                // then every million). Home celebrates each one once.
+                "milestone_sats": crate::milestones::reached(crate::milestones::received_total(conn)?),
             });
+            // `sent_later`: the same rule as the transfers list (see `settlements`).
             let mut stmt = conn.prepare(
-                "SELECT kind, amount_sats, destination, status, detail, created_at
-                 FROM settlements ORDER BY created_at DESC LIMIT 40",
+                "SELECT s.kind, s.amount_sats, s.destination, s.status, s.detail, s.created_at,
+                        (s.status = 'waiting' AND s.kind LIKE 'sweep%' AND EXISTS (
+                            SELECT 1 FROM settlements later
+                            WHERE later.kind LIKE 'sweep%'
+                              AND later.status IN ('broadcast', 'done', 'confirmed')
+                              AND later.created_at > s.created_at))
+                 FROM settlements s ORDER BY s.created_at DESC LIMIT 40",
             )?;
             let rows = stmt
                 .query_map(params![], |row| {
@@ -283,6 +305,7 @@ pub async fn status(
                         "status": row.get::<_, String>(3)?,
                         "detail": row.get::<_, Option<String>>(4)?,
                         "created_at": to_rfc3339(row.get::<_, i64>(5)?),
+                        "sent_later": row.get::<_, i64>(6)? != 0,
                     }))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -373,8 +396,19 @@ pub async fn status(
 
     // Plain-language checklist for the Home tab (pure rules in health_checks).
     let usd_per_btc = state.usd_per_btc();
+    // The money Home shows next to sats (display only; see display_currency).
+    let rates = state.rates.clone();
+    let display = state
+        .db
+        .call(move |c| crate::display_currency::view(c, &rates))
+        .await
+        .unwrap_or_else(|_| json!({"code": "USD", "source": "default", "per_btc": usd_per_btc, "choices": crate::rates::CURRENCIES}));
+    let display_fiat = display["code"]
+        .as_str()
+        .and_then(|c| crate::rates::CURRENCIES.iter().copied().find(|x| *x == c))
+        .zip(display["per_btc"].as_f64());
     let mut facts = crate::health_checks::Facts {
-        usd_per_btc,
+        fiat: display_fiat,
         price_age_secs: state.rates.newest_age_secs(),
         https: state.config.public_base_url.starts_with("https://"),
         local_only: {
@@ -418,6 +452,19 @@ pub async fn status(
     )
     .is_none();
     facts.live = state.config.mode == "live";
+    // How old the last downloaded backup is (Settings, Download a backup writes it to the log).
+    facts.backup_checked = true;
+    facts.backup_age_secs = state
+        .db
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT MAX(created_at) FROM audit_log WHERE action = 'admin.backup_downloaded'",
+                [],
+                |r| r.get::<_, Option<i64>>(0),
+            )?)
+        })
+        .await?
+        .map(|t| crate::util::now_unix() - t);
     facts.payout_delay_floored = state.config.payout_delay_is_floored();
     facts.transfer_unknown = state
         .db
@@ -532,6 +579,9 @@ pub async fn status(
         "wallet": wallet,
         // Dollars per bitcoin, for showing "(about $0.40)" next to sats; null when no price is known.
         "usd_per_btc": usd_per_btc,
+        // The money Home shows next to sats: {code, source ("chosen", "shop" or "default"),
+        // per_btc (null when no recent price: then only sats), choices}. Display only.
+        "display_currency": display,
         // Whether an automatic transfer has somewhere to go (Home explains a wait only then).
         "payout_set": payout_set,
         // Seconds since the price was last refreshed; null = never yet.

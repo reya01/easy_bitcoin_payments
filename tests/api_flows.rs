@@ -532,6 +532,9 @@ async fn accounting_exports_value_payments_by_their_kept_price_and_leave_the_old
     assert_eq!(summary["payments"], 4);
     assert_eq!(summary["without_price"], 1);
     assert_eq!(summary["currencies"][0]["code"], "USD");
+    // In dollars the euro payment and the one made in sats would be estimates.
+    assert_eq!(summary["currencies"][0]["estimated"], 2);
+    assert_eq!(summary["currencies"][0]["not_valued"], 0);
 
     let qb = get(
         "/api/v1/admin/exports/quickbooks.csv?dates=us&tz=0",
@@ -540,9 +543,11 @@ async fn accounting_exports_value_payments_by_their_kept_price_and_leave_the_old
     .await
     .unwrap();
     assert_eq!(qb.status(), 200);
-    assert_eq!(qb.headers()["x-ebp-included"], "2");
-    assert_eq!(qb.headers()["x-ebp-other-currency"], "1");
-    assert_eq!(qb.headers()["x-ebp-without-price"], "1");
+    // Every payment is in the file: two at the price they were made at, and two
+    // (the euro one and the one made in sats) as labelled estimates.
+    assert_eq!(qb.headers()["x-ebp-included"], "4");
+    assert_eq!(qb.headers()["x-ebp-estimated"], "2");
+    assert_eq!(qb.headers()["x-ebp-without-price"], "0");
     assert!(qb.headers()["content-disposition"]
         .to_str()
         .unwrap()
@@ -559,14 +564,67 @@ async fn accounting_exports_value_payments_by_their_kept_price_and_leave_the_old
         rows.iter().any(|r| r.ends_with(",6.70")),
         "part paid at the kept price: {text}"
     );
+    // 30,000 sats at the 67,000 on record, and 5,000 sats made in sats.
+    assert!(
+        rows.iter()
+            .any(|r| r.ends_with(",20.10") && r.contains("estimated value: please check")),
+        "{text}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.ends_with(",3.35") && r.contains("estimated value: please check")),
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("estimated value: please check").count(),
+        2,
+        "only the guesses are labelled: {text}"
+    );
+    assert!(
+        text.contains("67000.00 USD per bitcoin"),
+        "an estimate says which price it used: {text}"
+    );
 
     let xero = get("/api/v1/admin/exports/xero.csv?currency=eur", "adm1n")
         .await
         .unwrap();
-    assert_eq!(xero.headers()["x-ebp-included"], "1");
+    assert_eq!(xero.headers()["x-ebp-included"], "4");
+    assert_eq!(xero.headers()["x-ebp-estimated"], "3");
     let text = xero.text().await.unwrap();
     assert!(text.starts_with("Date,Amount,Payee,Description,Reference"));
     assert!(text.contains("2026-11-18,18.60,"), "{text}");
+    assert!(
+        text.contains("2026-11-18,15.50,"),
+        "25,000 sats at 62,000: {text}"
+    );
+
+    // No pound price is on record anywhere: every payment is still in the file,
+    // with the amount left blank and a note to look the price up.
+    let gbp = get("/api/v1/admin/exports/quickbooks.csv?currency=GBP", "adm1n")
+        .await
+        .unwrap();
+    assert_eq!(gbp.headers()["x-ebp-included"], "4");
+    assert_eq!(gbp.headers()["x-ebp-estimated"], "0");
+    assert_eq!(gbp.headers()["x-ebp-without-price"], "4");
+    let text = gbp.text().await.unwrap();
+    let rows: Vec<&str> = text.lines().collect();
+    assert_eq!(rows.len(), 5, "{text}");
+    assert!(
+        rows[1..]
+            .iter()
+            .all(|r| r.contains("value not found: please look up the price") && r.ends_with(',')),
+        "{text}"
+    );
+
+    // The older "estimates to check" file is gone: each estimate says which price
+    // it used in the file itself.
+    assert_eq!(
+        get("/api/v1/admin/exports/estimates.csv", "adm1n")
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
 
     let monthly = get("/api/v1/admin/exports/monthly.csv?currency=USD", "adm1n")
         .await
@@ -575,7 +633,7 @@ async fn accounting_exports_value_payments_by_their_kept_price_and_leave_the_old
         .await
         .unwrap();
     assert!(
-        monthly.contains("2026-11,4,70000,23.45,USD,1,1,5000,1,40000"),
+        monthly.contains("2026-11,4,70000,23.45,USD,1,1,5000,1,40000,2,23.45,46.90,0,0"),
         "{monthly}"
     );
 
@@ -677,6 +735,55 @@ async fn a_held_back_transfer_shows_as_sent_once_a_later_transfer_went_out() {
     );
     assert_eq!(later(16_339), ("broadcast".into(), false));
     assert_eq!(later(500), ("failed".into(), false));
+
+    // Home's status answer (which the doctor report is made from) says it too.
+    let status: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/status"))
+        .header("host", "localhost")
+        .bearer_auth("adm1n")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let held = |sats: i64| {
+        status["recent_settlements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["amount_sats"] == sats)
+            .map(|x| x["sent_later"].as_bool().unwrap())
+            .unwrap()
+    };
+    assert!(held(168), "{status}");
+    assert!(!held(900) && !held(16_339), "{status}");
+
+    // The transfers file says the same, in a new last column; `status` is as it was.
+    let csv = client
+        .get(format!("{base}/api/v1/admin/settlements.csv"))
+        .header("host", "localhost")
+        .bearer_auth("adm1n")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let row = |sats: &str| {
+        csv.lines()
+            .find(|l| l.contains(&format!(",{sats},")))
+            .unwrap_or_else(|| panic!("no row for {sats}: {csv}"))
+            .to_string()
+    };
+    assert!(csv.lines().next().unwrap().ends_with(",note,sent_later"));
+    assert!(
+        row("168").contains(",waiting,") && row("168").ends_with(",Sent later"),
+        "{csv}"
+    );
+    assert!(row("900").ends_with(','), "still waiting: {csv}");
+    assert!(row("16339").ends_with(','), "{csv}");
+    assert!(row("500").ends_with(','), "{csv}");
 }
 
 #[tokio::test]
@@ -734,7 +841,7 @@ async fn the_transfers_file_lists_transfers_and_upkeep_oldest_first_and_needs_th
     assert_eq!(res.headers()["cache-control"], "no-store");
     let csv = res.text().await.unwrap();
     let lines: Vec<&str> = csv.lines().collect();
-    assert!(lines[0].ends_with("date,type,group,amount_sats,status,destination,txid,fiat_currency,fiat_amount,rate,rate_source,note"));
+    assert!(lines[0].ends_with("date,type,group,amount_sats,status,destination,txid,fiat_currency,fiat_amount,rate,rate_source,note,sent_later"));
     assert_eq!(lines.len(), 4, "a header and three rows: {csv}");
     assert!(lines[1].contains("Routine wallet upkeep,routine upkeep,4000,broadcast"));
     assert!(
@@ -1049,6 +1156,38 @@ async fn every_response_carries_browser_hardening_headers() {
                 .contains("frame-ancestors 'none'"),
             "{path}"
         );
+    }
+}
+
+// The cross-origin headers: on every kind of answer (a page, a script, an image, an API
+// answer, a 404). The pages are tested in real browsers by tests/e2e/cross_origin_headers.py.
+#[tokio::test]
+async fn every_response_says_same_origin_for_opener_and_resource_policy() {
+    let (base, _s, _store, _key) = serve().await;
+    let client = reqwest::Client::new();
+    for path in [
+        "/setup",
+        "/admin",
+        "/i/whatever",
+        "/assets/checkout.js",
+        "/assets/dashboard.css",
+        "/assets/mascot/dj.png",
+        "/setup/status",
+        "/api/v1/health",
+        "/no/such/route",
+    ] {
+        let resp = client
+            .get(format!("{base}{path}"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap();
+        let h = resp.headers();
+        assert_eq!(h["cross-origin-opener-policy"], "same-origin", "{path}");
+        assert_eq!(h["cross-origin-resource-policy"], "same-origin", "{path}");
+        // And the older ones are still there next to them.
+        assert_eq!(h["x-frame-options"], "DENY", "{path}");
+        assert!(h.contains_key("content-security-policy"), "{path}");
     }
 }
 
@@ -3313,6 +3452,177 @@ async fn payment_summary_setting_defaults_to_daily_and_can_be_changed() {
     .await
     .unwrap();
     assert_eq!(bad.status().as_u16(), 400);
+
+    // The Monday summary: on by default, can be turned off and on again.
+    assert_eq!(v["weekly"], "on");
+    let v: serde_json::Value = post("/admin/alerts/weekly", serde_json::json!({"on": false}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["weekly"], "off");
+    let v: serde_json::Value = post("/admin/alerts/weekly", serde_json::json!({"on": true}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["weekly"], "on");
+}
+
+#[tokio::test]
+async fn a_new_alert_topic_replaces_the_name_only_while_alerts_are_on() {
+    let (base, state, _store_id, _key) = serve().await;
+    let client = reqwest::Client::new();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let post = |path: &str, body: serde_json::Value| {
+        client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&body)
+            .send()
+    };
+    let pw = || serde_json::json!({"admin_password": "a good long password"});
+    // The "alerts moved" notice goes to the alerts server; a nonsense address means it is skipped,
+    // so this test never reaches the internet.
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::settings::set(c, "alerts_server", "not-a-server"))
+        .await
+        .unwrap();
+    // Alerts never turned on: nothing to change.
+    let r = post("/admin/alerts/new-topic", pw()).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    // No session, no new topic.
+    let anon = client
+        .post(format!("{base}/admin/alerts/new-topic"))
+        .header("host", "localhost")
+        .json(&pw())
+        .send()
+        .await
+        .unwrap();
+    assert!(anon.status().as_u16() == 401 || anon.status().as_u16() == 403);
+
+    let on: serde_json::Value = post("/admin/alerts/enable", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t1 = on["topic"].as_str().unwrap().to_string();
+    // With a wrong admin password nothing changes. (Wrong tries count against the password brake,
+    // five a minute, so this test keeps them few.)
+    let wrong = post(
+        "/admin/alerts/new-topic",
+        serde_json::json!({"admin_password": "not the password"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrong.status().as_u16(), 400);
+    let still: serde_json::Value = post("/admin/alerts/status", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        still["topic"].as_str().unwrap(),
+        t1,
+        "a wrong password changes nothing"
+    );
+    let ok = post("/admin/alerts/new-topic", pw()).await.unwrap();
+    assert_eq!(ok.status().as_u16(), 200, "{:?}", ok.text().await);
+    let v: serde_json::Value = post("/admin/alerts/status", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t2 = v["topic"].as_str().unwrap().to_string();
+    assert_ne!(t1, t2, "the name changes");
+    assert!(t2.starts_with("ebp-") && t2.len() >= 30);
+    assert_eq!(v["state"], "on", "alerts stay on");
+    // The status view agrees, and the name is stable afterwards.
+    let s: serde_json::Value = post("/admin/alerts/status", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s["topic"].as_str().unwrap(), t2);
+    // Off and on again keeps the NEW name.
+    post("/admin/alerts/disable", serde_json::json!({}))
+        .await
+        .unwrap();
+    let again: serde_json::Value = post("/admin/alerts/enable", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(again["topic"].as_str().unwrap(), t2);
+    // Off: nothing to change.
+    post("/admin/alerts/disable", serde_json::json!({}))
+        .await
+        .unwrap();
+    let r = post("/admin/alerts/new-topic", pw()).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+}
+
+#[tokio::test]
+async fn right_tries_are_free_at_the_password_brake_and_wrong_ones_are_capped() {
+    // The brake lets a client make five wrong tries a minute (see ratelimit.rs). A try that
+    // succeeds is given back on the screens that prove the password, so the owner doing many
+    // things in a row is never held up, while wrong tries stay counted.
+    let (base, state, _store_id, _key) = serve().await;
+    let client = reqwest::Client::new();
+    // Signing in is one counted try (a sign-in is never given back).
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let post = |path: &str, body: serde_json::Value| {
+        client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&body)
+            .send()
+    };
+    // The "alerts moved" notice is skipped (nonsense server), so no network call is made.
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::settings::set(c, "alerts_server", "not-a-server"))
+        .await
+        .unwrap();
+    post("/admin/alerts/enable", serde_json::json!({}))
+        .await
+        .unwrap();
+    let right = || serde_json::json!({"admin_password": "a good long password"});
+    let wrong = || serde_json::json!({"admin_password": "not the password at all"});
+
+    // Twelve right tries in a row: all succeed, none held up.
+    for i in 0..12 {
+        let r = post("/admin/alerts/new-topic", right()).await.unwrap();
+        assert_eq!(
+            r.status().as_u16(),
+            200,
+            "right try {i} must not be held up"
+        );
+    }
+    // Wrong tries still count: with the sign-in that is five in the minute, so the fifth is
+    // answered normally (400) and the sixth is refused (429)...
+    for i in 0..4 {
+        let r = post("/admin/alerts/new-topic", wrong()).await.unwrap();
+        assert_eq!(r.status().as_u16(), 400, "wrong try {i}");
+    }
+    let r = post("/admin/alerts/new-topic", wrong()).await.unwrap();
+    assert_eq!(r.status().as_u16(), 429, "the wrong tries are capped");
+    // ...and once capped, even the right password waits: a guesser who stops at the limit and
+    // then gets lucky learns nothing.
+    let r = post("/admin/alerts/new-topic", right()).await.unwrap();
+    assert_eq!(r.status().as_u16(), 429, "held until the window rolls");
 }
 
 #[tokio::test]
@@ -3437,6 +3747,37 @@ async fn the_second_step_guards_resume_the_address_lock_and_alerts_but_never_pau
             .unwrap()
         ),
         400
+    );
+    // A new topic name would silence alerts on the owner's phone if an attacker chose it, so it
+    // asks for a code too. (The alerts server is set to nonsense so the "alerts moved" notice is
+    // skipped and the test makes no network call.)
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::settings::set(c, "alerts_server", "not-a-server"))
+        .await
+        .unwrap();
+    assert_eq!(
+        code_of(
+            post(
+                "/admin/alerts/new-topic",
+                serde_json::json!({"admin_password": "a good long password"})
+            )
+            .await
+            .unwrap()
+        ),
+        400,
+        "a new topic name asks for a code"
+    );
+    assert_eq!(
+        code_of(
+            post(
+                "/admin/alerts/new-topic",
+                serde_json::json!({"admin_password": "a good long password", "code": codes[3]})
+            )
+            .await
+            .unwrap()
+        ),
+        200
     );
     assert_eq!(
         code_of(
@@ -3689,6 +4030,7 @@ async fn malformed_requests_never_cause_server_errors() {
         "/admin/alerts/enable",
         "/admin/alerts/disable",
         "/admin/alerts/activity",
+        "/admin/alerts/new-topic",
         "/admin/reconcile/status",
         "/admin/reconcile/done",
         "/admin/2fa/status",
@@ -5468,10 +5810,12 @@ async fn the_invoices_tab_is_owner_only_off_by_default_and_numbers_invoices() {
     assert!(first["ark_address"].as_str().is_some_and(|a| !a.is_empty()));
     let created = chrono_secs(first["created_at"].as_str().unwrap());
     let expires = chrono_secs(first["expires_at"].as_str().unwrap());
-    assert_eq!(
-        expires - created,
-        24 * 3600,
-        "an invoice can be paid for 24 hours"
+    // `created_at` and `expires_at` come from two separate clock reads, so
+    // they can land either side of a second boundary: allow one second.
+    let paid_for = expires - created;
+    assert!(
+        (24 * 3600 - 1..=24 * 3600).contains(&paid_for),
+        "an invoice can be paid for 24 hours (got {paid_for} seconds)"
     );
 
     // A used number (any case) is refused; a typed label is fine; counting goes on.
@@ -5636,6 +5980,79 @@ async fn the_invoices_tab_is_owner_only_off_by_default_and_numbers_invoices() {
     );
 }
 
+/// An invoice made in sats keeps the day's USD price next to it, so the bookkeeping
+/// files can show a labelled estimate later; with no price on hand it keeps nothing
+/// and the invoice is made all the same. One priced in a currency needs no estimate.
+#[tokio::test]
+async fn a_sats_invoice_keeps_the_days_usd_price_for_the_bookkeeping_files() {
+    async fn made_with(rates: RateService, body: serde_json::Value) -> Option<serde_json::Value> {
+        let client = reqwest::Client::new();
+        let (base, state, _store, _key) = serve_with_rates(Config::default(), rates).await;
+        let (cookie, csrf) = owner_session(&base, &state).await;
+        let post = |path: &str, body: serde_json::Value| {
+            client
+                .post(format!("{base}{path}"))
+                .header("host", "localhost")
+                .header("cookie", &cookie)
+                .header("x-ebp-csrf", &csrf)
+                .json(&body)
+        };
+        let on = post(
+            "/api/v1/admin/invoices/enabled",
+            serde_json::json!({"enabled": true}),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(on.status(), 200);
+        let res = post("/api/v1/admin/invoices", body).send().await.unwrap();
+        assert_eq!(res.status(), 201);
+        let made: serde_json::Value = res.json().await.unwrap();
+        let id = made["id"].as_str().unwrap().to_string();
+        let meta: String = state
+            .db
+            .call(move |c| {
+                Ok(c.query_row(
+                    "SELECT metadata_json FROM invoices WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&meta)
+            .unwrap()
+            .get("est_price")
+            .cloned()
+    }
+
+    // In sats, with a price on hand: the USD price is kept.
+    let kept = made_with(
+        RateService::seeded_for_tests(&[("USD", 40_000.0)]),
+        serde_json::json!({"sats": 25_000}),
+    )
+    .await
+    .expect("the price should be kept");
+    assert_eq!(kept["currency"], "USD");
+    assert_eq!(kept["rate"], "40000.00");
+    assert!(kept["at"].as_i64().is_some_and(|t| t > 0), "{kept}");
+
+    // In sats, with no price: nothing is kept, and the invoice still works.
+    assert!(
+        made_with(RateService::new(), serde_json::json!({"sats": 25_000}))
+            .await
+            .is_none()
+    );
+
+    // Priced in euros: the invoice itself holds the price, so nothing extra is kept.
+    assert!(made_with(
+        RateService::seeded_for_tests(&[("USD", 40_000.0), ("EUR", 36_000.0)]),
+        serde_json::json!({"fiat": {"amount": "10.00", "currency": "EUR"}}),
+    )
+    .await
+    .is_none());
+}
+
 /// Seconds since 1970 from the server's RFC 3339 times (UTC, "Z").
 fn chrono_secs(s: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp()
@@ -5793,4 +6210,379 @@ async fn use_your_own_address_is_off_until_turned_on_and_checks_before_changing_
         .await
         .unwrap();
     assert_eq!(a["shop_host"], "pay.myshop.com");
+}
+
+/// Invoice drill 7.3: while new payments are paused, the Invoices tab makes no invoice
+/// and says why; an invoice made before still loads; after resuming it works again.
+#[tokio::test]
+async fn the_invoices_tab_makes_no_invoice_while_payments_are_paused() {
+    let (base, state, _store_id, _key) = serve().await;
+    let client = reqwest::Client::new();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let post = |path: &str, body: serde_json::Value| {
+        client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&body)
+            .send()
+    };
+    let on = post(
+        "/api/v1/admin/invoices/enabled",
+        serde_json::json!({"enabled": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(on.status(), 200);
+    let made = post("/api/v1/admin/invoices", serde_json::json!({"sats": 3_000}))
+        .await
+        .unwrap();
+    assert_eq!(made.status(), 201);
+    let made: serde_json::Value = made.json().await.unwrap();
+    let id = made["id"].as_str().unwrap().to_string();
+
+    let paused = post("/admin/pause", serde_json::json!({"paused": true}))
+        .await
+        .unwrap();
+    assert_eq!(paused.status(), 200);
+    let refused = post("/api/v1/admin/invoices", serde_json::json!({"sats": 3_000}))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 409);
+    let body: serde_json::Value = refused.json().await.unwrap();
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("New payments are paused"));
+    let still = client
+        .get(format!("{base}/api/v1/admin/invoices/{id}"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still.status(), 200, "an invoice made before still loads");
+
+    let resumed = post("/admin/pause", serde_json::json!({"paused": false}))
+        .await
+        .unwrap();
+    assert_eq!(resumed.status(), 200);
+    let again = post("/api/v1/admin/invoices", serde_json::json!({"sats": 3_000}))
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 201, "works again after resuming");
+}
+
+/// Home shows how much this server has received: every payment counted to an order or
+/// invoice, added up by the server. Money that could not be counted is not in it.
+#[tokio::test]
+async fn home_gets_the_total_received_from_counted_payments_only() {
+    let client = reqwest::Client::new();
+    let (base, state, store_id, _key) = serve_with(Config {
+        admin_token: Some("adm1n".to_string()),
+        ..Config::default()
+    })
+    .await;
+    let status = || async {
+        client
+            .get(format!("{base}/api/v1/admin/status"))
+            .header("host", "localhost")
+            .bearer_auth("adm1n")
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    let st = status().await;
+    assert_eq!(st["counters"]["received_sats_total"], 0);
+    assert_eq!(st["counters"]["payments_counted"], 0);
+    assert_eq!(
+        st["counters"]["milestone_sats"], 0,
+        "no milestone before the first payment"
+    );
+
+    state
+        .db
+        .call(move |conn| {
+            invoice::insert(
+                conn,
+                &invoice::NewInvoice {
+                    id: "inv_total".to_string(),
+                    store_id,
+                    order_id: Some("wc-total".to_string()),
+                    amount_sats: 30_000,
+                    fiat_currency: None,
+                    fiat_amount: None,
+                    rate: None,
+                    rate_source: None,
+                    rate_locked_at: None,
+                    ark_address: "ark1qtotal".to_string(),
+                    expires_at: now_unix() + 600,
+                    confs_required: 1,
+                    metadata_json: "{}".to_string(),
+                },
+            )?;
+            for (id, sats) in [("p1", 10_000_i64), ("p2", 20_000)] {
+                conn.execute(
+                    "INSERT INTO payments (id, invoice_id, rail, amount_sats, vtxo_id, detected_at)
+                     VALUES (?1, 'inv_total', 'ark', ?2, ?1, 1)",
+                    rusqlite::params![id, sats],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO unmatched_payments (id, address, rail, amount_sats, reason, detected_at, created_at)
+                 VALUES ('u1', 'ark1qnowhere', 'ark', 5000, 'unknown_address', 1, 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let st = status().await;
+    assert_eq!(
+        st["counters"]["received_sats_total"], 30_000,
+        "the uncounted 5,000 is not in it"
+    );
+    assert_eq!(st["counters"]["payments_counted"], 2);
+    assert_eq!(
+        st["counters"]["milestone_sats"], 1,
+        "the first payment is the first milestone"
+    );
+}
+
+/// The shop's own look on the checkout page: a logo picture (checked by its first bytes, at most
+/// 200 KB, served from this server) and an accent colour, both in the checkout data.
+#[tokio::test]
+async fn the_checkout_shows_the_shops_logo_and_colour_and_takes_only_real_pictures() {
+    use easy_bitcoin_payments::brand::MAX_LOGO_BYTES;
+    let (base, state, store_id, _key) = serve().await;
+    let client = reqwest::Client::new();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let upload = |bytes: Vec<u8>| {
+        client
+            .post(format!("{base}/admin/brand/logo"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .header("content-type", "application/octet-stream")
+            .body(bytes)
+            .send()
+    };
+    let post = |path: &str, body: serde_json::Value| {
+        client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&body)
+            .send()
+    };
+    let png: Vec<u8> = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13].to_vec();
+
+    // Nothing set: no logo to serve.
+    let none = client
+        .get(format!("{base}/brand/logo"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(none.status(), 404);
+
+    // Not signed in: refused.
+    let anon = client
+        .post(format!("{base}/admin/brand/logo"))
+        .header("host", "localhost")
+        .body(png.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), 401);
+
+    // Only real pictures, and not too big.
+    let svg =
+        upload(b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>".to_vec())
+            .await
+            .unwrap();
+    assert_eq!(svg.status(), 400);
+    let mut big = png.clone();
+    big.resize(MAX_LOGO_BYTES + 1, 0);
+    assert_eq!(upload(big).await.unwrap().status(), 400, "just over 200 KB");
+    let mut huge = png.clone();
+    huge.resize(MAX_LOGO_BYTES + 50_000, 0);
+    assert_eq!(
+        upload(huge).await.unwrap().status(),
+        413,
+        "refused before it is read"
+    );
+
+    let ok = upload(png.clone()).await.unwrap();
+    assert_eq!(ok.status(), 200);
+    let v: serde_json::Value = ok.json().await.unwrap();
+    let logo = v["logo"].as_str().unwrap().to_string();
+    assert!(logo.starts_with("/brand/logo?v="));
+    let served = client
+        .get(format!("{base}{logo}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.status(), 200);
+    assert_eq!(served.headers()["content-type"], "image/png");
+    assert_eq!(served.bytes().await.unwrap().to_vec(), png);
+
+    // A colour code only.
+    assert_eq!(
+        post("/admin/brand/accent", serde_json::json!({"accent": "blue"}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let v: serde_json::Value = post(
+        "/admin/brand/accent",
+        serde_json::json!({"accent": "#1A3F8F"}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(v["accent"], "#1a3f8f");
+
+    // The checkout page is told both.
+    state
+        .db
+        .call(move |conn| {
+            invoice::insert(
+                conn,
+                &invoice::NewInvoice {
+                    id: "inv_brand".to_string(),
+                    store_id,
+                    order_id: Some("wc-brand".to_string()),
+                    amount_sats: 1500,
+                    fiat_currency: None,
+                    fiat_amount: None,
+                    rate: None,
+                    rate_source: None,
+                    rate_locked_at: None,
+                    ark_address: "ark1qbrand".to_string(),
+                    expires_at: now_unix() + 600,
+                    confs_required: 1,
+                    metadata_json: "{}".to_string(),
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let d: serde_json::Value = client
+        .get(format!("{base}/i/inv_brand/json"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d["brand"]["accent"], "#1a3f8f");
+    assert_eq!(d["brand"]["logo"], logo);
+
+    // Removing goes back to the standard look.
+    let v: serde_json::Value = post("/admin/brand/logo/remove", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(v["logo"].is_null());
+    let v: serde_json::Value = post("/admin/brand/accent", serde_json::json!({"accent": null}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(v["accent"].is_null());
+}
+
+/// Home shows money next to sats in the owner's own currency: dollars until anything is
+/// known, then the shop's usual currency, then whatever the owner chooses (only currencies
+/// the server prices). Display only: nothing about orders changes.
+#[tokio::test]
+async fn home_shows_money_in_the_owners_own_currency() {
+    let (base, state, _store_id, _key) = serve().await;
+    let client = reqwest::Client::new();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let post = |body: serde_json::Value| {
+        client
+            .post(format!("{base}/admin/display-currency"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&body)
+            .send()
+    };
+    let status = || async {
+        client
+            .get(format!("{base}/api/v1/admin/status"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+
+    let st = status().await;
+    assert_eq!(st["display_currency"]["code"], "USD");
+    assert_eq!(st["display_currency"]["source"], "default");
+    assert_eq!(
+        st["display_currency"]["choices"].as_array().unwrap().len(),
+        7
+    );
+    assert!(
+        st.get("usd_per_btc").is_some(),
+        "the dollar price stays in the answer"
+    );
+
+    // Not signed in: refused.
+    let anon = client
+        .post(format!("{base}/admin/display-currency"))
+        .header("host", "localhost")
+        .json(&serde_json::json!({"currency": "EUR"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), 401);
+
+    // Only a currency the server prices.
+    assert_eq!(
+        post(serde_json::json!({"currency": "BTC"}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+
+    let ok = post(serde_json::json!({"currency": "eur"})).await.unwrap();
+    assert_eq!(ok.status(), 200);
+    let v: serde_json::Value = ok.json().await.unwrap();
+    assert_eq!(v["code"], "EUR");
+    assert_eq!(v["source"], "chosen");
+    let st = status().await;
+    assert_eq!(st["display_currency"]["code"], "EUR");
+
+    let back: serde_json::Value = post(serde_json::json!({"currency": null}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(back["code"], "USD", "back to the automatic choice");
+    assert_eq!(back["source"], "default");
 }

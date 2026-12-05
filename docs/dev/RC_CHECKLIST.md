@@ -8,7 +8,7 @@ what is not, read [MAINNET_RELEASE_STATUS.md](MAINNET_RELEASE_STATUS.md) and
 Goal of every tag so far: a **release candidate** that testers can install (play
 money by default, real money experimental) and that has a documented, short list
 of things it does not do. **Not** a "ready for real money" release. The first one
-was `v0.1.0-rc1`; the latest is `v0.3.4-rc1` (29 November 2026). Sections 3 and 4 below apply to each.
+was `v0.1.0-rc1`; the latest is `v0.3.4-rc5` (3 December 2026). Sections 3 and 4 below apply to each.
 
 Nothing here is published until the owner publishes a release (the tag is made by it). Tags on a public
 repository cannot be taken back cleanly, so check first.
@@ -74,6 +74,16 @@ that release's cut checklist on the test server. Still open:
    workflow runs `scripts/check_release_version.sh vX.Y.Z` first and stops
    before building if any of these disagree with the tag (you can run it
    yourself first).
+3a. **Release notes check** (before the owner tags). Read the notes against the diff since the last
+   tag (`git diff <last tag>..main`), not against the pull request titles:
+   - Every removed or renamed response header, file column, setting or button is named in the
+     notes, even if only the admin page reads it ("API answers only add": a removal is breaking,
+     so it needs the owner's yes first).
+   - Every blanket claim ("nothing changed", "only the wording changed", "one tool updated", "no
+     breaking changes") is true for the whole diff, or is scoped to the bullet it sits in.
+   - Every security or money-safety change in `CHANGELOG.md` is also in the notes, in plain words.
+   - After publishing, open the GitHub release page and check the WHOLE "Release notes" section was
+     pasted (including "Also changed"). The page adds its own pull request list under it.
 4. Tag the new version (for example `v0.3.2-rc2`) on `main` and push it.
    Right after the release, move the **last release** baseline of the CI
    `upgrade` job (`.github/workflows/ci.yml`, matrix entry `last release`) to the

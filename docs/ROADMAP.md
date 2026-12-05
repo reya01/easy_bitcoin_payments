@@ -21,7 +21,7 @@ Rules that shape every stage:
 | --- | --- |
 | **Live: WooCommerce** | Lightning and Ark checkout, automatic payout to your own wallet, backups, one-tap updates, emergency withdrawal, releases you can rebuild and check. Still experimental: start small. |
 | **In testing: invoices** | Get paid without a web shop: make an invoice, send it as text or a picture, paid by Lightning or Ark within 24 hours. Off until you turn it on in Settings. Plan: [docs/dev/INVOICES.md](dev/INVOICES.md). |
-| **In testing: 0.3.4** | Release candidates (latest 0.3.4-rc5, 3 December 2026): use your own address (for example `pay.myshop.com`) behind a Settings switch, a payout-address wait of at least 24 hours on real-money servers, bookkeeping files with every payment, phone alerts that arrive in seconds with the topic name hidden, and a reminder to turn on two-step sign-in. |
+| **In testing: 0.3.4 and 0.3.5** | Release candidates (latest 0.3.5-rc1, 5 December 2026, adds a check that your server runs the real release, Home in your own currency, money received and milestones, a weekly phone summary and your logo on the checkout; 0.3.4 had): use your own address (for example `pay.myshop.com`) behind a Settings switch, a payout-address wait of at least 24 hours on real-money servers, bookkeeping files with every payment, phone alerts that arrive in seconds with the topic name hidden, and a reminder to turn on two-step sign-in. |
 | **Next: v0.4** | Steady shops and invoices (below): 30 days of real use on the owner's shop with no lost funds, 1,000,000 sats received in total across payments and invoices, and the short real-money invoice list in [INVOICE_DRILL_COVERAGE.md](dev/INVOICE_DRILL_COVERAGE.md). |
 
 ## The way to 1.0

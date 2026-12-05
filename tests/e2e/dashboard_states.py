@@ -424,8 +424,14 @@ def main():
                 if path == "/admin/brand/status": return 200, view()
                 if path == "/admin/brand/logo":
                     body = req.post_data_buffer or b""
-                    st["bodies"].append((req.headers.get("content-type"), body[:8]))
-                    if not body.startswith(b"\x89PNG"): return 400, {"error": {"message": "Use a PNG, JPEG or WebP picture."}}
+                    st["bodies"].append((req.headers.get("content-type"), body[:12], len(body)))
+                    is_img = (
+                        body.startswith(b"\x89PNG")
+                        or body.startswith(b"\xff\xd8\xff")
+                        or (len(body) >= 12 and body[:4] == b"RIFF" and body[8:12] == b"WEBP")
+                    )
+                    if not is_img: return 400, {"error": {"message": "Use a PNG, JPEG or WebP picture."}}
+                    if len(body) > 500 * 1024: return 400, {"error": {"message": "That picture is too big. Use one under 500 KB."}}
                     st["logo"] = "/brand/logo?v=1a2b3c"; return 200, view()
                 if path == "/admin/brand/logo/remove": st["logo"] = None; return 200, view()
                 if path == "/admin/brand/accent":
@@ -447,13 +453,37 @@ def main():
                 pr.append(f"the picture itself is sent, as plain bytes: {sent}")
             if not p.is_visible("#brand-logo-preview"): pr.append("the saved logo is shown as a preview")
             if "Saved. Your logo is on the payment page" not in p.inner_text("#brand-card"): pr.append("it says the logo was saved")
+            # A picture larger than 500 KB is shrunk in the browser before upload.
+            big_png = p.evaluate("""() => {
+                var c = document.createElement('canvas'); c.width = 900; c.height = 900;
+                var ctx = c.getContext('2d');
+                var img = ctx.createImageData(900, 900);
+                var x = 1234567;
+                for (var i = 0; i < img.data.length; i += 4) {
+                    x = (x * 1664525 + 1013904223) >>> 0;
+                    img.data[i] = x & 255; img.data[i+1] = (x >> 8) & 255;
+                    img.data[i+2] = (x >> 16) & 255; img.data[i+3] = 255;
+                }
+                ctx.putImageData(img, 0, 0);
+                return c.toDataURL('image/png').split(',')[1];
+            }""")
+            import base64
+            big_bytes = base64.b64decode(big_png)
+            if len(big_bytes) <= 500 * 1024:
+                pr.append(f"test fixture should be over 500 KB, got {len(big_bytes)}")
+            p.set_input_files("#brand-logo-file", {"name": "huge-logo.png", "mimeType": "image/png", "buffer": big_bytes})
+            p.click("#brand-logo-save"); p.wait_for_timeout(1200)
+            if len(bh.st["bodies"]) < 2 or bh.st["bodies"][-1][2] > 500 * 1024:
+                pr.append(f"a >500 KB picture is shrunk to <= 500 KB before upload: {bh.st['bodies']}")
+            if "Saved. Your logo is on the payment page" not in p.inner_text("#brand-card"):
+                pr.append("a shrunk picture saves cleanly")
             p.evaluate("var c=document.getElementById('brand-accent'); c.value='#1a3f8f'; c.dispatchEvent(new Event('input'))")
             p.click("#brand-accent-save"); p.wait_for_timeout(400)
             if bh.st["accent"] != "#1a3f8f": pr.append(f"the colour is saved: {bh.st['accent']!r}")
             if not p.is_visible("#brand-accent-reset"): pr.append("a saved colour can go back to the standard orange")
             p.click("#brand-logo-remove"); p.wait_for_timeout(400)
             if p.locator("#brand-logo-preview").count(): pr.append("Remove takes the logo away")
-        ok &= run_case(pw, "settings: the checkout's look takes a logo picture and a colour, and refuses other files", bh, c_brand_settings)
+        ok &= run_case(pw, "settings: the checkout's look takes a logo picture and a colour, shrinks large ones, and refuses other files", bh, c_brand_settings)
         # Home in the owner's own currency (display only), chosen in Settings.
         CHOICES = ["USD", "EUR", "GBP", "CHF", "CAD", "AUD", "JPY"]
         PRICES = {"USD": 67000, "EUR": 61000, "GBP": 52000, "JPY": 10000000}

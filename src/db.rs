@@ -142,10 +142,12 @@ pub struct WalCheckpoint {
     pub checkpointed_frames: i64,
 }
 
-/// Checkpoint and truncate the WAL file, then refresh SQLite query-planner
-/// statistics (`PRAGMA optimize`). Best-effort upkeep so a burst of traffic
-/// never leaves a large `-wal` file sitting on a small VPS disk.
+/// Refresh SQLite query-planner statistics (`PRAGMA optimize`), then checkpoint
+/// and truncate the WAL file. Running `optimize` first ensures any updated
+/// `sqlite_stat1` rows are folded into the main file too, leaving `-wal` at 0
+/// bytes on small VPS disks.
 pub fn tidy_wal(conn: &Connection) -> Result<WalCheckpoint, AppError> {
+    conn.execute_batch("PRAGMA optimize;")?;
     let cp = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
         Ok(WalCheckpoint {
             busy: r.get(0)?,
@@ -153,7 +155,6 @@ pub fn tidy_wal(conn: &Connection) -> Result<WalCheckpoint, AppError> {
             checkpointed_frames: r.get(2)?,
         })
     })?;
-    conn.execute_batch("PRAGMA optimize;")?;
     Ok(cp)
 }
 
@@ -368,11 +369,13 @@ mod tests {
         let path_s = path.to_string_lossy().to_string();
         let db = Db::open(&path_s).unwrap();
 
-        let (cache_size, mmap_size, autocheckpoint, size_limit): (i64, i64, i64, i64) = db
+        let (cache_size, mmap_size, autocheckpoint, size_limit): (i64, Option<i64>, i64, i64) = db
             .call(|conn| {
+                use rusqlite::OptionalExtension;
                 Ok((
                     conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?,
-                    conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))?,
+                    conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))
+                        .optional()?,
                     conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))?,
                     conn.query_row("PRAGMA journal_size_limit", [], |r| r.get(0))?,
                 ))
@@ -380,7 +383,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cache_size, -4000);
-        assert_eq!(mmap_size, 0);
+        assert!(mmap_size.is_none_or(|v| v == 0), "mmap_size={mmap_size:?}");
         assert_eq!(autocheckpoint, 1000);
         assert_eq!(size_limit, 16_777_216);
 

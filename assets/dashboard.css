@@ -43,7 +43,7 @@ details.fold>summary::after{content:"\25B8"}
 details.fold[open]>summary::after{content:"\25BE"}
 details.fold[open]>summary{margin-bottom:10px}
 summary{cursor:pointer;min-height:44px;padding:10px 0}
-button{font:inherit;font-weight:600;min-height:44px;padding:0 16px;border-radius:12px;border:2px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}
+button,a.btn{font:inherit;font-weight:600;min-height:44px;padding:0 16px;border-radius:12px;border:2px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
 button.primary{background:var(--accent);color:var(--on-accent);font-weight:700;box-shadow:0 3px 0 var(--shadow)}
 button.primary:active{transform:translateY(2px);box-shadow:0 1px 0 var(--shadow)}
 button.plain{background:transparent}

@@ -3246,11 +3246,10 @@ function renderInvoice(r) {
     invFill({ sats: r.amount_sats, currency: r.fiat_currency, fiat: r.fiat_amount, customer: r.customer_name, note: r.note,
       msg: "Filled in from invoice " + (r.invoice_number || "") + ". Change anything you need, then press Make the invoice." });
   }));
-  var pbtn = el("button", "Print / Save PDF", ""); pbtn.type = "button"; pbtn.id = "inv-print";
-  pbtn.addEventListener("click", function () {
-    window.open("/api/v1/admin/invoices/" + encodeURIComponent(r.id) + "/print", "_blank", "noopener,noreferrer");
-  });
-  b4.appendChild(pbtn);
+  var plink = el("a", "Print / Save PDF", "btn"); plink.id = "inv-print";
+  plink.href = "/api/v1/admin/invoices/" + encodeURIComponent(r.id) + "/print";
+  plink.target = "_blank"; plink.rel = "noopener noreferrer";
+  b4.appendChild(plink);
   box.appendChild(b4);
   var m = el("p", "", "msg hidden"); m.id = msgId; box.appendChild(m);
 }

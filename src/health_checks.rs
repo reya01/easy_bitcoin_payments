@@ -1064,13 +1064,14 @@ mod tests {
 
         // If anything is wrong with sweeping or payout, still warn even if sweep_upcoming is true.
         f.sweep_upcoming = true;
-        for mutate in [
-            |x: &mut Facts| x.last_settlement_failed = true,
-            |x: &mut Facts| x.transfer_unknown = true,
-            |x: &mut Facts| x.wallet_update_needed = true,
-            |x: &mut Facts| x.payout = Payout::NotSet,
-            |x: &mut Facts| x.asp_connected = Some(false),
-        ] {
+        let cases: [fn(&mut Facts); 5] = [
+            |x| x.last_settlement_failed = true,
+            |x| x.transfer_unknown = true,
+            |x| x.wallet_update_needed = true,
+            |x| x.payout = Payout::NotSet,
+            |x| x.asp_connected = Some(false),
+        ];
+        for mutate in cases {
             let mut bad = f.clone();
             mutate(&mut bad);
             assert_eq!(find(&build(&bad), "balance").level, Level::Warn);

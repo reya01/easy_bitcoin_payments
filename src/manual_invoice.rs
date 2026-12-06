@@ -16,7 +16,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::AppError;
-use crate::models::Invoice;
+use crate::models::{Invoice, InvoiceStatus};
 
 /// Settings key: "1" when the Invoices tab is turned on.
 pub const ENABLED_KEY: &str = "invoices_enabled";

@@ -1050,6 +1050,7 @@ mod tests {
     #[test]
     fn a_large_balance_waiting_for_an_upcoming_sweep_does_not_warn() {
         let mut f = healthy();
+        f.payout = Payout::Set;
         f.hot_wallet_cap_sats = 1_500;
         f.offchain_sats = Some(100_963);
         f.sweep_upcoming = true;

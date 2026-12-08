@@ -405,6 +405,10 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/checkout.css", get(page_assets::checkout_css))
         .route("/assets/dashboard.js", get(page_assets::dashboard_js))
         .route("/assets/dashboard.css", get(page_assets::dashboard_css))
+        .route(
+            "/assets/invoice-print.css",
+            get(page_assets::invoice_print_css),
+        )
         .route("/assets/setup.js", get(page_assets::setup_js))
         .route("/assets/setup.css", get(page_assets::setup_css))
         .route("/assets/mascot/{name}", get(checkout::mascot))

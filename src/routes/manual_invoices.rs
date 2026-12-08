@@ -666,9 +666,14 @@ pub async fn print_view(
             Ok((m, b))
         })
         .await?;
-    let created = to_rfc3339(m.invoice.created_at);
-    let expires = to_rfc3339(m.invoice.expires_at);
-    let paid = m.invoice.paid_at.map(to_rfc3339);
+    let fmt_human = |ts: i64| {
+        chrono::DateTime::from_timestamp(ts, 0)
+            .map(|dt| dt.format("%b %-d, %Y · %H:%M UTC").to_string())
+            .unwrap_or_else(|| to_rfc3339(ts))
+    };
+    let created = fmt_human(m.invoice.created_at);
+    let expires = fmt_human(m.invoice.expires_at);
+    let paid = m.invoice.paid_at.map(fmt_human);
     let html = manual_invoice::render_printable_html(
         &m,
         &auth.store.name,

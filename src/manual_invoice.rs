@@ -496,10 +496,7 @@ pub fn render_printable_html(
     let safe_store = escape_html(store_name);
     let safe_num = escape_html(num);
     let safe_amt = escape_html(&amount_label(m));
-    let safe_accent = accent
-        .and_then(crate::brand::valid_accent)
-        .unwrap_or_else(|| "#ff8a00".to_string());
-    let on_accent = crate::brand::on_accent(&safe_accent);
+    let _ = accent.and_then(crate::brand::valid_accent);
     let logo_html = match logo_url.filter(|u| u.starts_with("/brand/logo")) {
         Some(u) => format!("<img class=\"logo\" src=\"{}\" alt=\"\">", escape_html(u)),
         None => "<span class=\"dot\" aria-hidden=\"true\"></span>".to_string(),
@@ -510,14 +507,16 @@ pub fn render_printable_html(
         ""
     };
     let status_text = match m.invoice.status {
-        InvoiceStatus::Paid => "Paid in full",
-        InvoiceStatus::Overpaid => "Paid (overpaid)",
+        InvoiceStatus::Paid => "✓ Paid in full",
+        InvoiceStatus::Overpaid => "✓ Paid (overpaid)",
         InvoiceStatus::Underpaid => "Part paid",
         InvoiceStatus::Pending => "Open",
         InvoiceStatus::Expired => "Expired",
         InvoiceStatus::Cancelled => "Cancelled",
     };
     let status_cls = if is_paid { "pill ok" } else { "pill" };
+    let amt_cls = if is_paid { "amt-card paid" } else { "amt-card" };
+    let amt_lbl = if is_paid { "Amount paid" } else { "Amount due" };
     let note_html = match m.note.as_deref().filter(|s| !s.is_empty()) {
         Some(n) => format!(
             "<div class=\"row\"><span>For</span><strong>{}</strong></div>",
@@ -581,45 +580,26 @@ pub fn render_printable_html(
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <meta name=\"robots\" content=\"noindex, nofollow\">\n\
 <title>{doc_kind} {safe_num} — {safe_store}</title>\n\
-<style>\n\
-:root{{--accent:{safe_accent};--on-accent:{on_accent};--fg:#1d1530;--muted:#5c5470;--line:#1d1530;--soft:#ece6da;--ok:#0b6556;--ok-bg:#d8f5ec}}\n\
-*{{box-sizing:border-box}}\n\
-body{{margin:0;padding:24px;font:15px/1.5 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif;color:var(--fg);background:#fff}}\n\
-main{{max-width:680px;margin:0 auto}}\n\
-.noprint{{background:#fff8ec;border:2px solid var(--line);border-radius:12px;padding:12px 16px;margin-bottom:20px;font-size:14px}}\n\
-.banner{{background:#fff1b8;border:2px solid var(--line);border-radius:10px;padding:10px 14px;font-weight:700;margin-bottom:16px}}\n\
-header{{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:2px solid var(--line);padding-bottom:14px;margin-bottom:18px}}\n\
-.brand{{display:flex;align-items:center;gap:12px}}\n\
-.logo{{height:52px;max-width:200px;object-fit:contain;border-radius:10px}}\n\
-.dot{{width:20px;height:20px;border-radius:50%;background:var(--accent);border:2px solid var(--line);display:inline-block}}\n\
-h1{{margin:0;font-size:22px}}h2{{margin:0 0 8px;font-size:16px}}\n\
-.pill{{display:inline-block;padding:4px 12px;border-radius:999px;border:2px solid var(--line);font-weight:700;font-size:13px;background:var(--accent);color:var(--on-accent)}}\n\
-.pill.ok{{background:var(--ok-bg);color:var(--ok)}}\n\
-.amt{{font-size:28px;font-weight:800;margin:8px 0 16px}}\n\
-.row{{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--soft)}}\n\
-.row span{{color:var(--muted)}}\n\
-.box{{margin-top:20px;padding:14px 16px;border:2px solid var(--line);border-radius:12px}}\n\
-.okbox{{background:var(--ok-bg);color:var(--ok)}}\n\
-.code-block{{margin-top:10px}}.lbl{{font-size:13px;font-weight:700;color:var(--muted);margin-bottom:4px}}\n\
-code{{display:block;font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;word-break:break-all;background:#f7f5f0;padding:8px;border-radius:8px}}\n\
-footer{{margin-top:24px;font-size:12px;color:var(--muted)}}\n\
-@media print{{.noprint{{display:none}}body{{padding:0}}}}\n\
-</style>\n\
+<link rel=\"stylesheet\" href=\"/assets/invoice-print.css\">\n\
 </head>\n\
 <body>\n\
 <main>\n\
 <div class=\"noprint\">Use your browser's <strong>Print</strong> menu (Ctrl+P / Cmd+P, or Share → Print on a phone) and choose <strong>Save as PDF</strong>.</div>\n\
 {test_html}\n\
-<header><div class=\"brand\">{logo_html}<div><h1>{safe_store}</h1><div style=\"color:var(--muted);font-size:14px\">{doc_kind} {safe_num}</div></div></div><span class=\"{status_cls}\">{status_text}</span></header>\n\
-<div class=\"amt\">{safe_amt}</div>\n\
+<article class=\"sheet\">\n\
+<header><div class=\"brand\">{logo_html}<div><h1>{safe_store}</h1><div class=\"sub\">{doc_kind} {safe_num}</div></div></div><span class=\"{status_cls}\">{status_text}</span></header>\n\
+<div class=\"{amt_cls}\"><div class=\"amt-lbl\">{amt_lbl}</div><div class=\"amt\">{safe_amt}</div></div>\n\
+<div class=\"details\">\n\
 <div class=\"row\"><span>Invoice number</span><strong>{safe_num}</strong></div>\n\
 {customer_html}\n\
 {note_html}\n\
 <div class=\"row\"><span>Created</span><strong>{}</strong></div>\n\
 {paid_row}\n\
 {paid_extra}\n\
+</div>\n\
 {pay_details}\n\
-<footer>Bitcoin payments cannot be reversed. Generated by Easy Bitcoin Payments.</footer>\n\
+<footer><span>Bitcoin payments cannot be reversed.</span><span>Generated by Easy Bitcoin Payments</span></footer>\n\
+</article>\n\
 </main>\n\
 </body>\n\
 </html>",
@@ -905,6 +885,9 @@ mod tests {
             assert!(open_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
             assert!(!open_html.contains("<script>"));
             assert!(open_html.contains("/brand/logo?v=abc"));
+            assert!(open_html.contains("/assets/invoice-print.css"));
+            assert!(!open_html.contains("<style>"));
+            assert!(!open_html.contains("style=\""));
             assert!(open_html.contains("How to pay"));
 
             conn.execute(

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Printable invoices & Save as PDF:** moved the printable invoice stylesheet to `/assets/invoice-print.css` so it passes the strict Content-Security-Policy (`style-src 'self'`, fixing the unstyled Times New Roman PDF), styled it with the warm EBP card aesthetic, and formatted dates cleanly (`Dec 8, 2026 · 05:03 UTC`). Display only; no database change.
 - **Settings organization:** moved **Your checkout's look** and **Use your own address (in testing)** out of **Your money** into their own **Look and web address** section on **your payment server → Settings**. Display only; no database change.
 - **Bottom navigation bar:** stacked each tab's icon tightly above its label (fixing the wide gap between icon and text on desktop), centered the tabs, and added clear outlines around every tab button so each one is easy to spot and tap. Display only; no database change.
 - **Home & phone alerts: stay quiet on tiny (< 330 sat) unrenewable remainders.** Removed the yellow Home warning ("X sats on the server are too small to renew") and stopped the coin-expiry phone alert from firing when the entire spendable balance on the server is under 330 sats (the Ark server's minimum to renew). Larger balances still trigger coin-expiry alerts as before. No database change.

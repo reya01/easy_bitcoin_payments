@@ -271,8 +271,6 @@ struct StatusSnapshot {
     wallet_update_needed: bool,
     exit_started_at: Option<i64>,
     exit_claimable: bool,
-    too_small_to_renew_sats: Option<i64>,
-    too_small_lapse_at: Option<i64>,
     payout: Option<crate::payout::Status>,
     plugin_seen: Option<String>,
     newest_payment_at: Option<i64>,
@@ -388,16 +386,6 @@ fn read_status_snapshot(
         ),
         _ => (None, false),
     };
-    let (too_small_to_renew_sats, too_small_lapse_at) = match (
-        crate::settings::get(conn, crate::wallet::settlement::TOO_SMALL_SATS_KEY),
-        crate::settings::get(conn, crate::wallet::settlement::TOO_SMALL_LAPSE_AT_KEY),
-    ) {
-        (Ok(small), Ok(lapse_at)) => (
-            small.and_then(|v| v.parse().ok()),
-            lapse_at.and_then(|v| v.parse::<i64>().ok()),
-        ),
-        _ => (None, None),
-    };
     let payout = crate::payout::status(conn, settlement_destination, mode).ok();
     let plugin_seen = crate::settings::get(conn, crate::shop_plugin::KEY)
         .ok()
@@ -416,8 +404,6 @@ fn read_status_snapshot(
         wallet_update_needed,
         exit_started_at,
         exit_claimable,
-        too_small_to_renew_sats,
-        too_small_lapse_at,
         payout,
         plugin_seen,
         newest_payment_at,
@@ -562,8 +548,6 @@ pub async fn status(
     facts.wallet_update_needed = snap.wallet_update_needed;
     facts.exit_running_for_secs = snap.exit_started_at.map(|t| now - t);
     facts.exit_claimable = snap.exit_claimable;
-    facts.too_small_to_renew_sats = snap.too_small_to_renew_sats;
-    facts.too_small_lapse_in_secs = snap.too_small_lapse_at.map(|at| at - now);
     facts.wallet_network = wallet
         .get("network")
         .and_then(Value::as_str)

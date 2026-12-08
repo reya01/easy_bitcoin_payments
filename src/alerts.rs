@@ -59,6 +59,25 @@ pub fn coin_expiry_warn_secs(renewal_trigger_secs: Option<i64>) -> i64 {
     }
 }
 
+/// How many spendable coins are close enough to expiry to warrant a phone alert.
+/// When the server's entire spendable balance is under [`crate::wallet::settlement::MIN_RENEW_SATS`]
+/// (330 sats), the Ark server cannot renew it at all, so we stay quiet instead of
+/// sending an alarming alert for a tiny unrenewable remainder.
+fn count_renewable_near_expiry(
+    vtxos: &[crate::wallet::WalletVtxo],
+    now: i64,
+    warn_secs: i64,
+) -> usize {
+    let total_sats: i64 = vtxos.iter().map(|x| x.amount_sats).sum();
+    if total_sats < crate::wallet::settlement::MIN_RENEW_SATS {
+        return 0;
+    }
+    vtxos
+        .iter()
+        .filter(|x| x.expires_at > 0 && x.expires_at - now < warn_secs)
+        .count()
+}
+
 /// One-off notices queued by other parts of the server and sent on the next
 /// check (comma-separated names, see [`notice_text`]).
 const NOTICES_KEY: &str = "alert_notices";
@@ -805,11 +824,7 @@ async fn tick(
         tokio::task::spawn_blocking(move || w.vtxos())
             .await
             .map_err(|_| AppError::Internal("wallet check failed".into()))?
-            .map(|v| {
-                v.iter()
-                    .filter(|x| x.expires_at > 0 && x.expires_at - now < warn_secs)
-                    .count()
-            })
+            .map(|v| count_renewable_near_expiry(&v, now, warn_secs))
             .ok()
     } else {
         None
@@ -1103,6 +1118,37 @@ mod tests {
         assert_eq!(coin_expiry_warn_secs(Some(600)), COIN_EXPIRY_FLOOR_SECS);
         assert_eq!(coin_expiry_warn_secs(None), 2 * 3600);
         assert_eq!(coin_expiry_warn_secs(Some(0)), 2 * 3600);
+    }
+
+    #[test]
+    fn sub_dust_coins_never_trigger_the_expiry_phone_alert() {
+        let vtxo = |amount_sats, expires_at| crate::wallet::WalletVtxo {
+            id: "v1".into(),
+            amount_sats,
+            expires_at,
+            likely_lightning: false,
+        };
+        let now = 10_000;
+        let warn = 3_600;
+        // 226 sats expiring soon: under MIN_RENEW_SATS (330), so stay quiet.
+        assert_eq!(
+            count_renewable_near_expiry(&[vtxo(226, now + 600)], now, warn),
+            0
+        );
+        // Exactly 329 sats across two coins: still under 330, stay quiet.
+        assert_eq!(
+            count_renewable_near_expiry(&[vtxo(200, now + 600), vtxo(129, now + 600)], now, warn),
+            0
+        );
+        // At 330 sats total, an expiring coin IS counted so real money still alerts.
+        assert_eq!(
+            count_renewable_near_expiry(
+                &[vtxo(200, now + 600), vtxo(130, now + 10_000)],
+                now,
+                warn
+            ),
+            1
+        );
     }
 
     #[test]

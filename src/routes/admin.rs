@@ -276,6 +276,7 @@ struct StatusSnapshot {
     payout: Option<crate::payout::Status>,
     plugin_seen: Option<String>,
     newest_payment_at: Option<i64>,
+    price_sources_config: Value,
 }
 
 fn read_status_snapshot(
@@ -401,6 +402,7 @@ fn read_status_snapshot(
     let plugin_seen = crate::settings::get(conn, crate::shop_plugin::KEY)
         .ok()
         .flatten();
+    let price_sources_config = crate::rates::sources_view(conn, rates);
     Ok(StatusSnapshot {
         counters,
         recent_settlements,
@@ -419,6 +421,7 @@ fn read_status_snapshot(
         payout,
         plugin_seen,
         newest_payment_at,
+        price_sources_config,
     })
 }
 
@@ -635,7 +638,60 @@ pub async fn status(
         // Which of the configured price sources answered last time.
         "price_sources": state.rates.usd_sources(),
         "price_sources_total": state.rates.sources_total(),
+        // Settings -> Your money -> Bitcoin price sources.
+        "price_sources_config": snap.price_sources_config,
     })))
+}
+
+#[derive(serde::Deserialize)]
+pub struct PriceSourcesRequest {
+    pub sources: Option<Vec<String>>,
+}
+
+/// `POST /admin/price-sources` — choose which public price sources to ask
+/// (minimum 2 for resiliency), or `{"sources": null}` to reset to the default.
+pub async fn set_price_sources(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PriceSourcesRequest>,
+) -> Result<Json<Value>, AppError> {
+    crate::routes::admin_session::require_session(&state, &headers).await?;
+    let next = match req.sources {
+        Some(list) => Some(crate::rates::parse_source_names(&list).map_err(AppError::BadRequest)?),
+        None => None,
+    };
+    let active = next
+        .clone()
+        .unwrap_or_else(|| state.config.rates_sources.clone());
+    let rates = state.rates.clone();
+    let view = state
+        .db
+        .call(move |c| {
+            crate::rates::save_sources(c, next.as_deref())?;
+            if let Ok(Some(store)) = crate::store::first(c) {
+                let names = active
+                    .iter()
+                    .map(|k| k.name())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let (action, detail) = if next.is_some() {
+                    (
+                        "rates.sources_changed",
+                        format!("price sources set to {names}"),
+                    )
+                } else {
+                    (
+                        "rates.sources_reset",
+                        format!("price sources reset to default ({names})"),
+                    )
+                };
+                let _ = crate::audit::record(c, &store.id, action, Some(&detail));
+            }
+            rates.set_sources(active);
+            Ok(crate::rates::sources_view(c, &rates))
+        })
+        .await?;
+    Ok(Json(view))
 }
 
 #[cfg(test)]

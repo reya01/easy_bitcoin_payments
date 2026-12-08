@@ -783,6 +783,86 @@ function renderCurrency(msg) {
     }).catch(function (e) { sel.disabled = false; var m = $("cur-msg"); if (m) { m.textContent = e.message; m.className = "msg bad"; } });
   });
 }
+var PRICE_SOURCES = null;
+var SRC_SAVED = null;
+function renderPriceSources(msg) {
+  var box = $("src-card"); if (!box) return;
+  if (msg) SRC_SAVED = { text: msg, until: Date.now() + 8000 };
+  else if (SRC_SAVED && Date.now() < SRC_SAVED.until) msg = SRC_SAVED.text;
+  clear(box);
+  var cfg = PRICE_SOURCES;
+  if (!cfg || !cfg.choices) { box.appendChild(el("p", "This server is too old to choose price sources here. Update it from Home first.", "muted")); return; }
+  var minN = Number(cfg.min_sources || 2);
+  var active = Array.isArray(cfg.active) ? cfg.active : [];
+  var total = cfg.choices.length;
+  if ($("src-sub")) {
+    $("src-sub").textContent = active.length === total
+      ? "Using all " + total + " public price sources."
+      : "Using " + active.length + " of " + total + " public price sources.";
+  }
+  box.appendChild(el("p", "Your payment server asks these public websites every 10 minutes and takes the middle price. Pick at least " + minN + " so one wrong website can never set the price."));
+  var list = el("div", "", "src-list");
+  var checks = [];
+  cfg.choices.forEach(function (c) {
+    var lab = document.createElement("label"); lab.className = "src-opt";
+    var cb = document.createElement("input"); cb.type = "checkbox"; cb.value = c.id;
+    cb.checked = active.indexOf(c.id) !== -1;
+    var tx = el("span", "", "sn");
+    tx.appendChild(el("span", c.label, "stitle"));
+    if (c.note) tx.appendChild(el("span", c.note, "snote"));
+    lab.appendChild(cb); lab.appendChild(tx);
+    list.appendChild(lab);
+    checks.push(cb);
+  });
+  box.appendChild(list);
+  var note = el("p", "", "msg" + (msg ? " ok" : " hidden")); note.id = "src-msg"; if (msg) note.textContent = msg;
+  box.appendChild(note);
+  var btns = el("div", "", "btns");
+  var save = el("button", "Save sources", "primary"); save.type = "button"; save.id = "src-save";
+  var reset = el("button", "Use all " + total); reset.type = "button"; reset.id = "src-reset";
+  btns.appendChild(save);
+  if (cfg.custom || active.length !== total) btns.appendChild(reset);
+  box.appendChild(btns);
+  function picked() { return checks.filter(function (c) { return c.checked; }).map(function (c) { return c.value; }); }
+  function sync() {
+    var p = picked();
+    var ok = p.length >= minN;
+    save.disabled = !ok;
+    if (!ok) {
+      note.className = "msg warn";
+      note.textContent = "Choose at least " + minN + " sources so one wrong website can never set the price.";
+    } else if (!msg) {
+      note.className = "msg hidden";
+      note.textContent = "";
+    }
+  }
+  checks.forEach(function (cb) { cb.addEventListener("change", function () { msg = ""; sync(); }); });
+  sync();
+  save.addEventListener("click", function () {
+    var p = picked();
+    if (p.length < minN) { sync(); return; }
+    save.disabled = true; reset.disabled = true;
+    api("POST", "/admin/price-sources", { sources: p }).then(function (j) {
+      PRICE_SOURCES = j;
+      renderPriceSources("Saved. Price sources updated.");
+      loadHome();
+    }).catch(function (e) {
+      save.disabled = false; reset.disabled = false;
+      note.className = "msg bad"; note.textContent = e.message;
+    });
+  });
+  reset.addEventListener("click", function () {
+    save.disabled = true; reset.disabled = true;
+    api("POST", "/admin/price-sources", { sources: null }).then(function (j) {
+      PRICE_SOURCES = j;
+      renderPriceSources("Back to the default price sources.");
+      loadHome();
+    }).catch(function (e) {
+      save.disabled = false; reset.disabled = false;
+      note.className = "msg bad"; note.textContent = e.message;
+    });
+  });
+}
 // "€0.38" for an amount in sats, in the owner's currency at the given (or Home's) price; "" when
 // no price is known. Below the smallest coin it says "<€0.01" ("<¥1" for yen).
 function fiatOf(n, code, rate) {
@@ -1275,9 +1355,11 @@ function loadHome() {
     // Older servers send only the dollar price.
     FIAT = dc ? (dc.per_btc > 0 ? { code: dc.code, rate: Number(dc.per_btc) } : null) : (USD ? { code: "USD", rate: USD } : null);
     DISPLAY = dc;
+    PRICE_SOURCES = s.price_sources_config || null;
     if (s.brand) applyDashBrand(s.brand);
     // Home refreshes every few seconds: leave the menu alone while someone is using it.
     if (document.activeElement !== $("cur-select")) renderCurrency();
+    if (!$("fold-sources") || !$("fold-sources").open || !$("src-card").contains(document.activeElement)) renderPriceSources();
     tpPreview();
     loadTestPrompt();
     var w = s.wallet || {};

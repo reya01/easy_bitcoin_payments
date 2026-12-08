@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Settings: choose Bitcoin price sources from your phone (`Settings → Your money → Bitcoin price sources`).** Pick any 2 or more of the 5 public price sources (`mempool.space`, `blockchain.info`, `Kraken`, `Coinbase`, `Bull Bitcoin`) directly on **your payment server → Settings** without editing config files or restarting. Changes save to SQLite, enforce the 2-source minimum in Rust (`POST /admin/price-sources`), and trigger an immediate background price refresh (with a **Use all 5** reset button). Additive; no database schema change.
 - **Home: 72-hour warning after a payout address change.** Under **Is everything OK?** on **your payment server → Home**, changing your payout address from an earlier address now shows a yellow warning for 72 hours ("Your payout address changed recently") with a reminder to verify it in **Settings → Where your money goes** (or pause payments and change your password if it wasn't you). Additive; no database schema change.
 - **Home layout:** moved the **Weekly wallet check** card below the **Is everything OK?** section on **your payment server → Home**. Display only; no database change.
 

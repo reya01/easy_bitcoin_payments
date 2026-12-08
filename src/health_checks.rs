@@ -115,7 +115,13 @@ pub struct Facts {
     /// a payment just arrived within the sweep window, or coins are finishing a
     /// renewal round before sweeping).
     pub sweep_upcoming: bool,
+    /// Seconds since the payout address last changed from an earlier address;
+    /// `None` if it has never been changed after initial setup.
+    pub payout_changed_age_secs: Option<i64>,
 }
+
+/// How long Home warns after the payout address changes (72 hours).
+pub const RECENT_PAYOUT_CHANGE_SECS: i64 = 72 * 3_600;
 
 /// The WooCommerce plugin against this server: a yellow line with the quick steps when the
 /// plugin is older (or too old to say), a green line when it is not.
@@ -319,6 +325,17 @@ pub fn build(f: &Facts) -> Vec<Check> {
             Level::Warn,
             "Payout address changes always wait 24 hours here",
             "This server's own settings ask for a shorter wait before a changed payout address takes effect. On a real-money server the wait is never shorter than 24 hours, so that setting is ignored and nothing is at risk. To clear this line, remove the setting (EBP_PAYOUT_CHANGE_DELAY_SECS) from your server's configuration.",
+        );
+    }
+
+    if f.payout_changed_age_secs
+        .is_some_and(|age| (0..RECENT_PAYOUT_CHANGE_SECS).contains(&age))
+    {
+        push(
+            "payout_changed_recently",
+            Level::Warn,
+            "Your payout address changed recently",
+            "Your payout address changed in the last 72 hours. Open Settings → Where your money goes to make sure it is your own wallet. If you did not change it, pause new payments in Settings and change your admin password right away.",
         );
     }
 
@@ -1083,5 +1100,31 @@ mod tests {
         big_min.hot_wallet_cap_sats = 500_000;
         big_min.offchain_sats = Some(900_000);
         assert_eq!(find(&build(&big_min), "balance").level, Level::Warn);
+    }
+
+    #[test]
+    fn a_recent_payout_address_change_warns_for_72_hours() {
+        let mut f = healthy();
+        f.payout = Payout::Set;
+        assert!(build(&f).iter().all(|x| x.id != "payout_changed_recently"));
+
+        for age in [0, 3_600, RECENT_PAYOUT_CHANGE_SECS - 1] {
+            f.payout_changed_age_secs = Some(age);
+            let lines = build(&f);
+            let line = find(&lines, "payout_changed_recently");
+            assert_eq!(line.level, Level::Warn);
+            assert!(line.title.contains("changed recently"));
+            assert!(line.detail.contains("72 hours"));
+        }
+
+        // At 72 hours (or future clock skew) the warning clears.
+        for age in [
+            RECENT_PAYOUT_CHANGE_SECS,
+            RECENT_PAYOUT_CHANGE_SECS + 1,
+            -60,
+        ] {
+            f.payout_changed_age_secs = Some(age);
+            assert!(build(&f).iter().all(|x| x.id != "payout_changed_recently"));
+        }
     }
 }

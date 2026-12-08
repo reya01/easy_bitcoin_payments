@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Home: 72-hour warning after a payout address change.** Under **Is everything OK?** on **your payment server → Home**, changing your payout address from an earlier address now shows a yellow warning for 72 hours ("Your payout address changed recently") with a reminder to verify it in **Settings → Where your money goes** (or pause payments and change your password if it wasn't you). Additive; no database schema change.
 - **Home layout:** moved the **Weekly wallet check** card below the **Is everything OK?** section on **your payment server → Home**. Display only; no database change.
 
 ## 0.3.6-rc1 — Bull Bitcoin price source & source selection, branded receipts & printable invoices, live checkout preview, faster pages & leaner VPS footprint (6 December 2026)

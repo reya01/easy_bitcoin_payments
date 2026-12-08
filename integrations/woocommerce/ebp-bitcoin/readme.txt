@@ -2,7 +2,7 @@
 Tags: bitcoin, payments, woocommerce, ark, lightning
 Requires at least: 6.8
 Requires PHP: 8.1
-Stable tag: 0.3.6-rc1
+Stable tag: 0.3.6-rc2
 License: MIT
 License URI: https://opensource.org/license/mit
 

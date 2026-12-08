@@ -591,6 +591,48 @@ def main():
             p.wait_for_timeout(500)
             want(pr, "dollars, as before", p.inner_text("#bal-received"), "250,000 sats ($167.50)")
         ok &= run_case(pw, "Home in your own currency: an older server's answer still shows dollars", old_server, c_old_server)
+
+        # --- Settings -> Your money -> Bitcoin price sources
+        src_state = {"active": ["mempool", "blockchain", "kraken", "coinbase", "bullbitcoin"], "custom": False}
+        SRC_CHOICES = [
+            {"id": "mempool", "label": "mempool.space", "note": "All 7 currencies"},
+            {"id": "blockchain", "label": "blockchain.info", "note": "All 7 currencies"},
+            {"id": "kraken", "label": "Kraken", "note": "All 7 currencies"},
+            {"id": "coinbase", "label": "Coinbase", "note": "All 7 currencies"},
+            {"id": "bullbitcoin", "label": "Bull Bitcoin", "note": "USD, EUR, CAD, AUD"},
+        ]
+        def src_view():
+            return {"active": list(src_state["active"]), "custom": src_state["custom"], "min_sources": 2, "choices": SRC_CHOICES}
+        def src_handler(path, req, calls):
+            if path == "/api/v1/admin/status":
+                return 200, {"checks": [], "counters": {}, "wallet": {}, "mode": "live", "usd_per_btc": 90000, "payout_set": True, "price_sources_config": src_view()}
+            if path == "/admin/price-sources":
+                body = json.loads(req.post_data or "{}")
+                if body.get("sources") is None:
+                    src_state["active"] = ["mempool", "blockchain", "kraken", "coinbase", "bullbitcoin"]
+                    src_state["custom"] = False
+                else:
+                    src_state["active"] = list(body["sources"])
+                    src_state["custom"] = True
+                return 200, src_view()
+            return signed_in(path, req, calls)
+        def c_src(p, pr, calls):
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(200)
+            want(pr, "summary lists all 5", p.inner_text("#fold-sources summary"), "Using all 5 public price sources")
+            p.evaluate("document.getElementById('fold-sources').open = true"); p.wait_for_timeout(200)
+            want(pr, "shows Bull Bitcoin note", p.inner_text("#src-card"), "USD, EUR, CAD, AUD")
+            for sid in ("blockchain", "kraken", "coinbase", "bullbitcoin"):
+                p.uncheck(f'#src-card input[value="{sid}"]')
+            p.wait_for_timeout(100)
+            if not p.is_disabled("#src-save"): pr.append("Save should be disabled with fewer than 2 sources")
+            want(pr, "explains min 2", p.inner_text("#src-msg"), "at least 2")
+            p.check('#src-card input[value="bullbitcoin"]')
+            p.click("#src-save"); p.wait_for_timeout(300)
+            want(pr, "saved note", p.inner_text("#src-msg"), "Saved")
+            want(pr, "summary updated to 2 of 5", p.inner_text("#fold-sources summary"), "Using 2 of 5 public price sources")
+            p.click("#src-reset"); p.wait_for_timeout(300)
+            want(pr, "reset back to 5", p.inner_text("#fold-sources summary"), "Using all 5 public price sources")
+        ok &= run_case(pw, "price sources: Settings picks sources with min 2 and resets to all 5", src_handler, c_src)
         def c_milestone(p, pr, calls):
             p.wait_for_timeout(500)
             if p.is_visible("#milestone"): pr.append("the first look celebrates nothing from the past")
@@ -1628,7 +1670,7 @@ def main():
         def c_settings_folded(p, pr, calls):
             p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(500)
             folds = p.query_selector_all("#v-set details.fold:not(#ex-box details.fold)")
-            if len(folds) != 14: pr.append(f"expected 14 folded sections, saw {len(folds)}")
+            if len(folds) != 15: pr.append(f"expected 15 folded sections, saw {len(folds)}")
             for d in folds:
                 name = d.get_attribute("id") or "?"
                 if d.evaluate("e => e.open"): pr.append("every section must start folded: " + name)

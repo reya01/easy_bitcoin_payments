@@ -63,6 +63,7 @@ const MAX_JUMP: f64 = 0.25;
 const SINGLE_SOURCE_MAX_MOVE: f64 = 0.05;
 
 const SETTINGS_KEY: &str = "btc_price";
+pub const SOURCES_SETTINGS_KEY: &str = "rates_sources";
 const MAX_BODY_BYTES: usize = 1_000_000;
 
 /// A locked BTC quote for one currency.
@@ -108,8 +109,14 @@ pub fn saved_quote(conn: &rusqlite::Connection, currency: &str, now: i64) -> Opt
 #[derive(Default)]
 pub struct RateService {
     prices: RwLock<BTreeMap<String, Entry>>,
-    /// How many sources [`RateService::spawn`] was given; 0 until then.
+    /// Active price sources (empty until `spawn` or `set_sources` runs,
+    /// which means [`DEFAULT_SOURCE_KINDS`]).
+    configured: RwLock<Vec<SourceKind>>,
+    /// How many sources [`RateService::spawn`] or [`RateService::set_sources`]
+    /// configured; 0 until then.
     source_total: AtomicUsize,
+    /// Wakes the background refresh loop immediately when sources change in Settings.
+    refresh_now: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug, Default)]
@@ -223,6 +230,39 @@ impl RateService {
             0 => DEFAULT_SOURCE_KINDS.len(),
             n => n,
         }
+    }
+
+    /// The currently active price sources (defaults to [`DEFAULT_SOURCE_KINDS`]
+    /// until `spawn` or `set_sources` runs).
+    pub fn configured_sources(&self) -> Vec<SourceKind> {
+        let guard = self
+            .configured
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_empty() {
+            DEFAULT_SOURCE_KINDS.to_vec()
+        } else {
+            guard.clone()
+        }
+    }
+
+    /// Replace the active price sources at runtime (for example after the owner
+    /// saves a new selection in Settings) and wake the background refresher.
+    pub fn set_sources(&self, kinds: Vec<SourceKind>) {
+        if kinds.len() < MIN_SOURCES {
+            return;
+        }
+        self.source_total.store(kinds.len(), Ordering::Relaxed);
+        let names = kinds.iter().map(|k| k.name()).collect::<Vec<_>>().join(",");
+        {
+            let mut guard = self
+                .configured
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = kinds;
+        }
+        tracing::info!(sources = %names, "Bitcoin price sources updated");
+        self.refresh_now.notify_one();
     }
 
     /// Seconds since the newest price was fetched; `None` = never.
@@ -350,11 +390,18 @@ impl RateService {
     }
 
     /// Keep the price fresh for as long as the server runs: restore the saved
-    /// one, then refresh now and every [`REFRESH_SECS`]. A failing or even
-    /// crashing round only loses that round.
+    /// one (and any saved price-source choice from Settings), then refresh now
+    /// and every [`REFRESH_SECS`]. A failing or even crashing round only loses
+    /// that round.
     pub fn spawn(self: Arc<Self>, db: Db, timeout_secs: u64, kinds: &[SourceKind]) {
-        let sources = sources_for(kinds);
-        self.source_total.store(sources.len(), Ordering::Relaxed);
+        self.source_total.store(kinds.len(), Ordering::Relaxed);
+        {
+            let mut guard = self
+                .configured
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = kinds.to_vec();
+        }
         tracing::info!(
             sources = %kinds.iter().map(|k| k.name()).collect::<Vec<_>>().join(","),
             "Bitcoin price sources"
@@ -363,6 +410,9 @@ impl RateService {
             if let Ok(Some(json)) = db.call(|c| crate::settings::get(c, SETTINGS_KEY)).await {
                 self.load_json(&json);
             }
+            if let Ok(Some(saved)) = db.call(load_saved_sources).await {
+                self.set_sources(saved);
+            }
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(timeout_secs.max(1)))
                 .user_agent(concat!("ebp/", env!("CARGO_PKG_VERSION")))
@@ -370,10 +420,20 @@ impl RateService {
                 .unwrap_or_else(|_| reqwest::Client::new());
             let mut tick = tokio::time::interval(Duration::from_secs(REFRESH_SECS));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut first = true;
             loop {
-                tick.tick().await;
+                if first {
+                    first = false;
+                    tick.tick().await;
+                } else {
+                    tokio::select! {
+                        _ = tick.tick() => {},
+                        _ = self.refresh_now.notified() => {},
+                    }
+                }
                 let this = self.clone();
-                let (client, sources, db) = (client.clone(), sources.clone(), db.clone());
+                let sources = sources_for(&self.configured_sources());
+                let (client, db) = (client.clone(), db.clone());
                 let round = tokio::spawn(async move {
                     this.run_round(&client, &sources, &db).await;
                 });
@@ -512,6 +572,73 @@ where
     Ok(kinds)
 }
 
+/// Read the price sources saved in Settings, if any and valid. A corrupted or
+/// outdated value in the database is ignored so startup never breaks.
+pub fn load_saved_sources(
+    conn: &rusqlite::Connection,
+) -> Result<Option<Vec<SourceKind>>, AppError> {
+    let Some(raw) = crate::settings::get(conn, SOURCES_SETTINGS_KEY)? else {
+        return Ok(None);
+    };
+    Ok(parse_source_list(&raw).ok())
+}
+
+/// Save the owner's price-source choice from Settings, or clear it (`None`) to
+/// go back to the server's default list.
+pub fn save_sources(
+    conn: &rusqlite::Connection,
+    kinds: Option<&[SourceKind]>,
+) -> Result<(), AppError> {
+    match kinds {
+        Some(list) => {
+            if list.len() < MIN_SOURCES {
+                return Err(AppError::BadRequest(format!(
+                    "choose at least {MIN_SOURCES} price sources for resiliency"
+                )));
+            }
+            let raw = list
+                .iter()
+                .map(|k| k.config_name())
+                .collect::<Vec<_>>()
+                .join(",");
+            crate::settings::set(conn, SOURCES_SETTINGS_KEY, &raw)
+        }
+        None => {
+            conn.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                rusqlite::params![SOURCES_SETTINGS_KEY],
+            )?;
+            Ok(())
+        }
+    }
+}
+
+/// JSON shape for **Settings → Your money → Bitcoin price sources**.
+pub fn sources_view(conn: &rusqlite::Connection, rates: &RateService) -> Value {
+    let active: Vec<&'static str> = rates
+        .configured_sources()
+        .into_iter()
+        .map(SourceKind::config_name)
+        .collect();
+    let custom = load_saved_sources(conn).ok().flatten().is_some();
+    let choices: Vec<Value> = SourceKind::ALL
+        .iter()
+        .map(|k| {
+            serde_json::json!({
+                "id": k.config_name(),
+                "label": k.display_label(),
+                "note": k.currency_note(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "active": active,
+        "custom": custom,
+        "min_sources": MIN_SOURCES,
+        "choices": choices,
+    })
+}
+
 impl SourceKind {
     /// Every source, in the order [`SourceKind::choices`] lists them.
     pub const ALL: [SourceKind; 5] = [
@@ -530,6 +657,25 @@ impl SourceKind {
             Self::Kraken => "kraken",
             Self::Coinbase => "coinbase",
             Self::BullBitcoin => "bullbitcoin",
+        }
+    }
+
+    /// Plain-words label shown in Settings.
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::MempoolSpace => "mempool.space",
+            Self::BlockchainInfo => "blockchain.info",
+            Self::Kraken => "Kraken",
+            Self::Coinbase => "Coinbase",
+            Self::BullBitcoin => "Bull Bitcoin",
+        }
+    }
+
+    /// Short note shown next to the label in Settings.
+    pub fn currency_note(self) -> &'static str {
+        match self {
+            Self::BullBitcoin => "USD, EUR, CAD, AUD",
+            _ => "All 7 currencies",
         }
     }
 
@@ -1801,5 +1947,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn saved_sources_and_view_round_trip() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        let service = RateService::new();
+
+        // Initially default 5, not custom.
+        let view = db.call(load_saved_sources).await.unwrap();
+        assert_eq!(view, None);
+        assert_eq!(service.configured_sources(), DEFAULT_SOURCE_KINDS.to_vec());
+
+        // Saving fewer than MIN_SOURCES is refused.
+        let err = db
+            .call(|c| save_sources(c, Some(&[SourceKind::MempoolSpace])))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(_)));
+
+        // Saving 2 sources persists and updates RateService + sources_view.
+        let picked = vec![SourceKind::BullBitcoin, SourceKind::MempoolSpace];
+        db.call({
+            let picked = picked.clone();
+            move |c| save_sources(c, Some(&picked))
+        })
+        .await
+        .unwrap();
+        let loaded = db.call(load_saved_sources).await.unwrap();
+        assert_eq!(loaded, Some(picked.clone()));
+
+        service.set_sources(picked);
+        assert_eq!(service.sources_total(), 2);
+        let snap = db
+            .call(|c| Ok(sources_view(c, &RateService::new())))
+            .await
+            .unwrap();
+        assert_eq!(snap["custom"], true);
+        assert_eq!(snap["min_sources"], MIN_SOURCES);
+        assert_eq!(snap["choices"].as_array().unwrap().len(), 5);
+
+        // Resetting clears the saved row.
+        db.call(|c| save_sources(c, None)).await.unwrap();
+        assert_eq!(db.call(load_saved_sources).await.unwrap(), None);
+
+        // set_sources ignores lists shorter than MIN_SOURCES.
+        service.set_sources(vec![SourceKind::Kraken]);
+        assert_eq!(service.sources_total(), 2);
     }
 }

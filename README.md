@@ -58,7 +58,13 @@ The longer lists are in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) and [docs/d
 
 ## Continuous security review
 
-Security of merchant funds is our primary design constraint, not an afterthought. This repository is under continuous, layered review: automated code-level scanning of every commit with independent multi-model verification of flagged findings, active triage of all public issues *and* privately submitted security reports, and weekly deep audits. Confirmed serious issues — especially anything that could put funds at risk — are escalated immediately with repeated alerts until resolved. We intentionally don't publish scan schedules, model choices, or coverage details; what you can rely on is that the review never stops.
+Security of merchant funds is our primary design constraint, not an afterthought. This repository is under continuous, layered automated review using multiple independent AI model families — so no single model's judgment is trusted on its own:
+
+- **Diff, aggregate, and full-repo audits:** Newly merged changes are reviewed at the diff level (with priority on payment and key-handling code), merged history is reviewed in aggregate to catch split-commit attacks, and the full codebase is periodically re-audited.
+- **Supply-chain and release checks:** Dependencies are checked against RustSec and the CISA KEV catalog, dependency-update PRs get dedicated scrutiny, and release notes are cross-checked against the actual code diff.
+- **Human-in-the-loop fixes:** Confirmed findings are verified independently before alerting the maintainer; automated patch proposals require a failing-then-passing reproduction test, green CI, and an adversarial review from another model family — and a human always merges or rejects every change.
+
+We intentionally do not publish exact scan schedules, model choices, or internal thresholds. For the full overview and honest limitations, see [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md).
 
 ## Get started (beginner path)
 
@@ -127,6 +133,7 @@ grows, more of it sits in colder storage. The full, blunt comparison:
 - [docs/RESTORE_DRILL.md](docs/RESTORE_DRILL.md): practice a restore on a new server, step by step
 - [docs/UPGRADING.md](docs/UPGRADING.md): updating
 - [docs/IF_SOMETHING_LOOKS_WRONG.md](docs/IF_SOMETHING_LOOKS_WRONG.md) and [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)
+- [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md): how this repository is continuously reviewed for security problems
 - [SECURITY.md](SECURITY.md): reporting a vulnerability
 - **Developers:** [docs/dev/TECHNICAL.md](docs/dev/TECHNICAL.md) (architecture, API, configuration), [CONTRIBUTING.md](CONTRIBUTING.md)
 

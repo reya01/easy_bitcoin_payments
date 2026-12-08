@@ -194,9 +194,6 @@
   <details class="fold" id="fold-sources"><summary><span class="fx"><span class="ft">Bitcoin price sources</span><span class="fs" id="src-sub">Choose which public websites set the Bitcoin price.</span></span></summary>
   <div class="card" id="src-card"></div>
   </details>
-  <details class="fold" id="fold-brand"><summary><span class="fx"><span class="ft">Your checkout's look</span><span class="fs">Put your logo and your colour on the payment page and your payment server pages.</span></span></summary>
-  <div class="card" id="brand-card"></div>
-  </details>
   <details class="fold" id="fold-payout"><summary><span class="fx"><span class="ft">Where your money goes</span><span class="fs">Sets the address your payments are sent to and how much stays on this server.</span></span></summary>
   <div class="card">
     <p class="muted">The small till wallet on this server is emptied to this address, which should belong to a wallet <strong>you</strong> control. Changing it takes effect after a safety delay and needs your admin password, so a stolen login cannot redirect your money quickly.</p>
@@ -243,9 +240,6 @@
   </details>
   <details class="fold" id="fold-inv"><summary><span class="fx"><span class="ft">Invoices (in testing)</span><span class="fs">Make invoices for customers outside your shop and send them yourself.</span></span></summary>
   <div class="card" id="inv-set"></div>
-  </details>
-  <details class="fold" id="fold-od"><summary><span class="fx"><span class="ft">Use your own address (in testing)</span><span class="fs">Move from the free sslip.io address to your own domain, like pay.myshop.com.</span></span></summary>
-  <div class="card" id="od-set"><p class="muted">Loading…</p></div>
   </details>
   <details class="fold" id="ex-box"><summary><span class="fx"><span class="ft bad">Emergency: withdraw without the Ark server</span><span class="fs">A last resort for taking your money out yourself if the Ark server is gone or refuses to help.</span></span></summary>
     <div class="card">
@@ -317,6 +311,13 @@
         <div class="btns"><button id="exo-off-go" type="button">Turn off the emergency withdrawal</button></div>
       </details>
     </div>
+  </details>
+  <h3 class="sgroup">Look and web address</h3>
+  <details class="fold" id="fold-brand"><summary><span class="fx"><span class="ft">Your checkout's look</span><span class="fs">Put your logo and your colour on the payment page and your payment server pages.</span></span></summary>
+  <div class="card" id="brand-card"></div>
+  </details>
+  <details class="fold" id="fold-od"><summary><span class="fx"><span class="ft">Use your own address (in testing)</span><span class="fs">Move from the free sslip.io address to your own domain, like pay.myshop.com.</span></span></summary>
+  <div class="card" id="od-set"><p class="muted">Loading…</p></div>
   </details>
   <h3 class="sgroup">Safety</h3>
   <details class="fold" id="fold-pause"><summary><span class="fx"><span class="ft">Pause new payments</span><span class="fs">Stops customers from starting new Bitcoin payments if you think something is wrong.</span></span></summary>

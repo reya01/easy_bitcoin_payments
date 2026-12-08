@@ -1423,6 +1423,10 @@ def main():
             want(pr, "offers a check now", t, "Tap to check now")
             if "Time for your weekly wallet check" in t: pr.append("a new server must not be told it is time yet")
             if "done" in t.lower(): pr.append("must not say 'done' when no check has happened")
+            hb = p.locator("#health").bounding_box()
+            rb = p.locator("#recon").bounding_box()
+            if not hb or not rb or rb["y"] < hb["y"] + hb["height"]:
+                pr.append(f"weekly wallet check should sit below 'Is everything OK?' (health={hb}, recon={rb})")
 
         ok &= run_case(pw, "weekly wallet check: not due in a server's first week", recon_handler(False, None, 1900000000), c_recon_wait)
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Home layout:** moved the **Weekly wallet check** card below the **Is everything OK?** section on **your payment server → Home**. Display only; no database change.
+
 ## 0.3.6-rc1 — Bull Bitcoin price source & source selection, branded receipts & printable invoices, live checkout preview, faster pages & leaner VPS footprint (6 December 2026)
 
 **No breaking changes for existing `barkd 0.9.0` servers, and no database schema change.** The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too: the zip is attached to the release (in the plugin, only the version number changed).

@@ -592,6 +592,7 @@ pub async fn status(
             (true, _) => Payout::Set,
             (false, _) => Payout::NotSet,
         };
+        facts.payout_changed_age_secs = s.changed_at.map(|t| now - t);
     }
     facts.server_version = crate::VERSION.to_string();
     facts.plugin_seen = snap.plugin_seen;

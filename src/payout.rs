@@ -18,6 +18,7 @@ use crate::util::now_unix;
 pub(crate) const KEY_ACTIVE: &str = "payout_destination";
 pub(crate) const KEY_PENDING: &str = "payout_destination_pending";
 const KEY_EFFECTIVE_AT: &str = "payout_destination_effective_at";
+const KEY_CHANGED_AT: &str = "payout_destination_changed_at";
 pub use crate::payout_rule::DEFAULT_DELAY_SECS;
 
 /// The waiting period the server really applies to a CHANGED payout address.
@@ -524,6 +525,9 @@ pub struct Status {
     /// (one for an Ark payout address, one for an on-chain one).
     pub ark_min_override: Option<i64>,
     pub onchain_min_override: Option<i64>,
+    /// Unix timestamp when the payout address last changed from an earlier
+    /// address (`None` if never changed after initial setup).
+    pub changed_at: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -562,7 +566,11 @@ fn promote_if_due(conn: &Connection, mode: &str) -> Result<(), AppError> {
         let _ = crate::alerts::queue_notice(conn, "payout_dropped");
         return Ok(());
     }
+    let had_active = crate::settings::get(conn, KEY_ACTIVE)?.is_some();
     crate::settings::set(conn, KEY_ACTIVE, &pending)?;
+    if had_active {
+        crate::settings::set(conn, KEY_CHANGED_AT, &now_unix().to_string())?;
+    }
     clear_pending(conn)?;
     audit(
         conn,
@@ -610,6 +618,7 @@ pub fn status(
             exit_opted_in: crate::emergency_exit::opted_in(conn)?,
             ark_min_override: min_override(conn, Rail::Ark)?,
             onchain_min_override: min_override(conn, Rail::Onchain)?,
+            changed_at: None,
         });
     }
     Ok(Status {
@@ -621,6 +630,7 @@ pub fn status(
         exit_opted_in: crate::emergency_exit::opted_in(conn)?,
         ark_min_override: min_override(conn, Rail::Ark)?,
         onchain_min_override: min_override(conn, Rail::Onchain)?,
+        changed_at: crate::settings::get(conn, KEY_CHANGED_AT)?.and_then(|v| v.parse::<i64>().ok()),
     })
 }
 
@@ -765,6 +775,7 @@ pub fn request_change(
         crate::settings::set(conn, KEY_ACTIVE, &a)?;
         clear_pending(conn)?;
         if current.is_some() {
+            crate::settings::set(conn, KEY_CHANGED_AT, &now_unix().to_string())?;
             let _ = crate::alerts::queue_notice(conn, "payout_changed");
         }
         audit(
@@ -1439,5 +1450,37 @@ pub(crate) mod tests {
         // BIP350's own example: a valid bech32m address, but Bitcoin, not Ark.
         let taproot = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0";
         assert_eq!(ark_server_tag(taproot), None);
+    }
+
+    #[test]
+    fn changing_an_existing_payout_address_records_changed_at() {
+        let c = conn();
+        let onchain = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+        // Initial setup does not count as a change.
+        set_initial(&c, TARK_A, "test").unwrap();
+        assert_eq!(status(&c, None, "test").unwrap().changed_at, None);
+
+        // Requesting the same address again does not record a change.
+        request_change(&c, TARK_A, 0, None, "test").unwrap();
+        assert_eq!(status(&c, None, "test").unwrap().changed_at, None);
+
+        // Zero-delay replacement records changed_at.
+        let before = now_unix();
+        request_change(&c, onchain, 0, None, "test").unwrap();
+        let ts = status(&c, None, "test")
+            .unwrap()
+            .changed_at
+            .expect("zero-delay change records changed_at");
+        assert!((before..=now_unix()).contains(&ts));
+
+        // Delayed replacement records changed_at only once promoted.
+        let c2 = conn();
+        set_initial(&c2, TARK_A, "test").unwrap();
+        request_change(&c2, onchain, 3600, None, "test").unwrap();
+        assert_eq!(status(&c2, None, "test").unwrap().changed_at, None);
+        crate::settings::set(&c2, KEY_EFFECTIVE_AT, &(now_unix() - 5).to_string()).unwrap();
+        let s = status(&c2, None, "test").unwrap();
+        assert_eq!(s.active.as_deref(), Some(onchain));
+        assert!(s.changed_at.is_some());
     }
 }

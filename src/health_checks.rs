@@ -1110,7 +1110,8 @@ mod tests {
 
         for age in [0, 3_600, RECENT_PAYOUT_CHANGE_SECS - 1] {
             f.payout_changed_age_secs = Some(age);
-            let line = find(&build(&f), "payout_changed_recently");
+            let lines = build(&f);
+            let line = find(&lines, "payout_changed_recently");
             assert_eq!(line.level, Level::Warn);
             assert!(line.title.contains("changed recently"));
             assert!(line.detail.contains("72 hours"));

@@ -410,7 +410,7 @@ impl RateService {
             if let Ok(Some(json)) = db.call(|c| crate::settings::get(c, SETTINGS_KEY)).await {
                 self.load_json(&json);
             }
-            if let Ok(Some(saved)) = db.call(load_saved_sources).await {
+            if let Ok(Some(saved)) = db.call(|c| load_saved_sources(c)).await {
                 self.set_sources(saved);
             }
             let client = reqwest::Client::builder()
@@ -1955,7 +1955,7 @@ mod tests {
         let service = RateService::new();
 
         // Initially default 5, not custom.
-        let view = db.call(load_saved_sources).await.unwrap();
+        let view = db.call(|c| load_saved_sources(c)).await.unwrap();
         assert_eq!(view, None);
         assert_eq!(service.configured_sources(), DEFAULT_SOURCE_KINDS.to_vec());
 
@@ -1974,7 +1974,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let loaded = db.call(load_saved_sources).await.unwrap();
+        let loaded = db.call(|c| load_saved_sources(c)).await.unwrap();
         assert_eq!(loaded, Some(picked.clone()));
 
         service.set_sources(picked);
@@ -1989,7 +1989,7 @@ mod tests {
 
         // Resetting clears the saved row.
         db.call(|c| save_sources(c, None)).await.unwrap();
-        assert_eq!(db.call(load_saved_sources).await.unwrap(), None);
+        assert_eq!(db.call(|c| load_saved_sources(c)).await.unwrap(), None);
 
         // set_sources ignores lists shorter than MIN_SOURCES.
         service.set_sources(vec![SourceKind::Kraken]);

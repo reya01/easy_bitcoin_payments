@@ -5,6 +5,7 @@
 - **Phone alerts: stop false "Some coins are close to expiring" alerts after updates and Lightning orders.** Capped the coin-expiry alert threshold at 12 hours (so brand-new ~24h–72h Lightning coins never start inside the warning window), added a 20-minute grace period (4 settlement cycles) before firing the phone alert, and stopped temporary startup restarts from overwriting the saved Ark renewal window with the 7-day fallback. No database change.
 - **Checkout page:** renamed the folded **Help** section to **Bitcoin Payments Common Questions** so it is clearly distinct from **New to paying with Bitcoin? (3 quick steps)** right above it. Display only; no database change.
 - **Settings (`Your money`):** moved **Send my money now** out of **When to send my money** into its own top-level row right below it so it is easy to find. Display only; no database change.
+- **Alerts tab: paid invoices now follow the same "Tell me about payments and invoices" schedule as shop orders.** Removed the separate immediate `"An invoice was paid"` phone ping so both shop payments and paid manual invoices follow your chosen frequency (**Once a day**, **Every payment or invoice**, or **Not at all**). Late payments after an invoice expires still alert immediately. No database change.
 
 ## 0.3.6-rc2 — Price source picker in Settings, styled PDF receipts, 72h payout-change warning, UI polish & serde_json security fix (8 December 2026)
 

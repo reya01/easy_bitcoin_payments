@@ -725,21 +725,15 @@ impl PollingWatcher {
         new_payment: bool,
     ) {
         // An invoice the owner made on the Invoices tab is not a shop order:
-        // no shop webhook. A payment that makes it paid queues one phone
-        // notice instead (no amount, number or name, like every alert).
-        let (inv_id, paid) = (
-            invoice.id.clone(),
-            new_payment && matches!(status, InvoiceStatus::Paid | InvoiceStatus::Overpaid),
-        );
+        // no shop webhook. Paid manual invoices are counted by
+        // `alerts::paid_since` alongside shop orders so both follow the
+        // owner's "Tell me about payments and invoices" schedule (daily,
+        // each, or off) without firing an extra immediate notice.
+        let _ = (status, new_payment);
+        let inv_id = invoice.id.clone();
         match self
             .db
-            .call(move |conn| {
-                let manual = crate::manual_invoice::is_manual(conn, &inv_id)?;
-                if manual && paid {
-                    crate::alerts::queue_notice(conn, "invoice_paid")?;
-                }
-                Ok(manual)
-            })
+            .call(move |conn| crate::manual_invoice::is_manual(conn, &inv_id))
             .await
         {
             Ok(true) => return,
@@ -2177,17 +2171,18 @@ mod tests {
         assert_eq!(watcher.tick().await.unwrap(), 1, "credited");
         assert_eq!(
             notices(db.clone()).await,
-            "invoice_paid",
-            "one notice queued"
+            "",
+            "paid manual invoices follow the payment-activity schedule, no separate immediate notice"
         );
-        // The alert check takes the notice; later checks must not queue it again.
-        db.call(|c| crate::settings::set(c, "alert_notices", ""))
-            .await
-            .unwrap();
+        let paid_count = db.call(|c| crate::alerts::paid_since(c, 0)).await.unwrap();
+        assert_eq!(
+            paid_count, 1,
+            "paid manual invoice is counted by the unified payment-activity alert"
+        );
         for _ in 0..3 {
             watcher.tick().await.unwrap();
         }
-        assert_eq!(notices(db.clone()).await, "", "never queued again");
+        assert_eq!(notices(db.clone()).await, "", "never queued later either");
         assert_eq!(
             count(&db, "SELECT COUNT(*) FROM webhook_deliveries").await,
             0,

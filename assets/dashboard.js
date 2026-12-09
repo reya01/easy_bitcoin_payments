@@ -1063,9 +1063,9 @@ function renderPhone(box, a, onHome) {
   }, true));
   m.appendChild(row2);
   m.appendChild(msg);
-  var al = document.createElement("label"); al.textContent = "Tell me about payments"; al.setAttribute("for", "phone-activity"); m.appendChild(al);
+  var al = document.createElement("label"); al.textContent = "Tell me about payments and invoices"; al.setAttribute("for", "phone-activity"); m.appendChild(al);
   var sel = document.createElement("select"); sel.id = "phone-activity";
-  [["daily", "Once a day (recommended)"], ["each", "Every payment"], ["off", "Not at all"]].forEach(function (o) {
+  [["daily", "Once a day (recommended)"], ["each", "Every payment or invoice"], ["off", "Not at all"]].forEach(function (o) {
     var op = document.createElement("option"); op.value = o[0]; op.textContent = o[1]; if (a.activity === o[0]) op.selected = true; sel.appendChild(op);
   });
   sel.addEventListener("change", function () {
@@ -1075,7 +1075,7 @@ function renderPhone(box, a, onHome) {
     });
   });
   m.appendChild(sel);
-  m.appendChild(el("p", "Once a day means one short message, and only on days with payments. It reminds you to compare with your own wallet. Messages never contain amounts or addresses.", "muted"));
+  m.appendChild(el("p", "Once a day means one short message, and only on days with payments or paid invoices. It reminds you to compare with your own wallet. Messages never contain amounts or addresses.", "muted"));
   var wk = document.createElement("label"); wk.style.display = "block"; wk.style.margin = "12px 0";
   var wb = document.createElement("input"); wb.type = "checkbox"; wb.id = "phone-weekly"; wb.checked = a.weekly !== "off";
   wk.appendChild(wb); wk.appendChild(document.createTextNode(" A short summary every Monday: how many payments and transfers, and whether anything needs you"));

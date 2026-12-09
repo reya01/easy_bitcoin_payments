@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Checkout page:** renamed the folded **Help** section to **Bitcoin Payments Common Questions** so it is clearly distinct from **New to paying with Bitcoin? (3 quick steps)** right above it. Display only; no database change.
 - **Settings (`Your money`):** moved **Send my money now** out of **When to send my money** into its own top-level row right below it so it is easy to find. Display only; no database change.
 
 ## 0.3.6-rc2 — Price source picker in Settings, styled PDF receipts, 72h payout-change warning, UI polish & serde_json security fix (8 December 2026)

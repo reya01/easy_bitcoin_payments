@@ -1941,6 +1941,7 @@ function loadPayout() {
     $("sweep-box").classList.toggle("hidden", !p.address);
     $("min-box").classList.toggle("hidden", !p.address);
     $("fold-when").classList.toggle("hidden", !p.address);
+    $("fold-send-now").classList.toggle("hidden", !p.address);
     if (p.address) {
       minKind = p.kind === "onchain" ? "onchain" : "ark";
       minFloor = p.sweep_min_floor_sats || 1500;

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Settings (`Your money`):** moved **Send my money now** out of **When to send my money** into its own top-level row right below it so it is easy to find. Display only; no database change.
+
 ## 0.3.6-rc2 — Price source picker in Settings, styled PDF receipts, 72h payout-change warning, UI polish & serde_json security fix (8 December 2026)
 
 **No breaking changes for existing `barkd 0.9.0` servers, and no database schema change.** The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too: the zip is attached to the release (in the plugin, only the version number changed: `0.3.6-rc1` → `0.3.6-rc2`).

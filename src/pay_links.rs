@@ -1,0 +1,1005 @@
+//! Opt-in public Payment Links (`/pay` and `/pay/{slug}`).
+//!
+//! Off by default until the merchant turns it on in Settings. Every visitor
+//! submission creates a fresh, single-use invoice in `invoices` with
+//! `source = 'pay_link'` (no address reuse, 15-minute expiry, strict per-IP,
+//! global, and open-invoice caps). All validation, money conversion, bounds
+//! enforcement, SQLite queries, and HTML rendering live here in Rust.
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+
+use crate::error::AppError;
+use crate::rates::{fiat_to_sats, Quote};
+use crate::settings;
+use crate::util::new_id;
+
+/// Settings key controlling whether public `/pay` endpoints are live.
+pub const ENABLED_KEY: &str = "pay_links_enabled";
+/// Maximum payment links one store may create.
+pub const MAX_LINKS_PER_STORE: i64 = 50;
+/// Maximum open (`pending`, unexpired) invoices created via public payment
+/// links across the entire server. Checked before calling `barkd` so a
+/// distributed flood cannot exhaust wallet resources or fill SQLite.
+pub const MAX_OPEN_INVOICES: i64 = 100;
+/// Public payment-link invoices stay open for 15 minutes (short expiry so
+/// unpaid spam clears out of `MAX_OPEN_INVOICES` quickly).
+pub const OPEN_SECS: i64 = 15 * 60;
+/// Minimum charge allowed on any public payment link (avoids dust spam).
+pub const MIN_AMOUNT_SATS: i64 = 1_000;
+/// Per-IP rate limit for `POST /pay/{slug}` (invoice creation).
+pub const CREATE_PER_IP_PER_MINUTE: u32 = 5;
+/// Per-IP hourly rate limit for `POST /pay/{slug}`.
+pub const CREATE_PER_IP_PER_HOUR: u32 = 20;
+/// Global rate limit across ALL visitors combined for `POST /pay/{slug}`.
+pub const CREATE_GLOBAL_PER_MINUTE: u32 = 30;
+
+const MAX_SLUG_LEN: usize = 48;
+const MAX_TITLE_LEN: usize = 80;
+const MAX_DESC_LEN: usize = 240;
+const MAX_NOTE_LEN: usize = 120;
+const MAX_PRESETS: usize = 6;
+
+const SUPPORTED_FIAT: &[&str] = &["USD", "EUR", "GBP", "CAD", "AUD", "CHF", "JPY"];
+const RESERVED_SLUGS: &[&str] = &[
+    "api",
+    "admin",
+    "assets",
+    "brand",
+    "checkout",
+    "edit",
+    "health",
+    "new",
+    "pay",
+    "setup",
+    "well-known",
+];
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PayLink {
+    pub id: String,
+    pub store_id: String,
+    pub slug: String,
+    pub title: String,
+    pub description: String,
+    /// `"SATS"` or one of [`SUPPORTED_FIAT`].
+    pub currency: String,
+    /// Fixed charge string in `currency` (e.g. `"25"` or `"10000"`). When set,
+    /// client-submitted amounts are ignored completely.
+    pub fixed_amount: Option<String>,
+    /// Quick-pick preset amount strings in `currency` (e.g. `["5", "10", "25"]`).
+    pub presets: Vec<String>,
+    /// Whether visitors may type their own amount (ignored when `fixed_amount` is set).
+    pub allow_custom: bool,
+    pub min_sats: i64,
+    pub max_sats: Option<i64>,
+    pub allow_note: bool,
+    pub active: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatePayLink {
+    pub slug: String,
+    pub title: String,
+    pub description: String,
+    pub currency: String,
+    pub fixed_amount: Option<String>,
+    pub presets: Vec<String>,
+    pub allow_custom: bool,
+    pub min_sats: Option<i64>,
+    pub max_sats: Option<i64>,
+    pub allow_note: bool,
+}
+
+/// Validated, Rust-computed charge for a single public payment-link submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCharge {
+    pub amount_sats: i64,
+    pub fiat_currency: Option<String>,
+    pub fiat_amount: Option<String>,
+    pub rate: Option<String>,
+    pub rate_source: Option<String>,
+    pub rate_locked_at: Option<i64>,
+}
+
+/// Strip ASCII control characters, trim whitespace, and cap length at `max_chars`.
+pub fn clean_text(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    trimmed.chars().take(max_chars).collect()
+}
+
+/// Validate a URL slug: 1..=48 lowercase ASCII `[a-z0-9-]`, no leading/trailing
+/// `-`, no `--`, and not a reserved path name.
+pub fn validate_slug(raw: &str) -> Result<String, AppError> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s.len() > MAX_SLUG_LEN {
+        return Err(AppError::BadRequest(format!(
+            "Link address must be 1 to {MAX_SLUG_LEN} characters (letters, numbers, and hyphens)."
+        )));
+    }
+    if s.starts_with('-') || s.ends_with('-') || s.contains("--") {
+        return Err(AppError::BadRequest(
+            "Link address cannot start or end with a hyphen or contain '--'.".into(),
+        ));
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(AppError::BadRequest(
+            "Link address may only use lowercase letters, numbers, and hyphens.".into(),
+        ));
+    }
+    if RESERVED_SLUGS.contains(&s.as_str()) {
+        return Err(AppError::BadRequest(
+            "That link address is reserved. Please pick another name.".into(),
+        ));
+    }
+    Ok(s)
+}
+
+/// Validate currency: `"SATS"` or one of the 7 supported fiat currencies.
+pub fn validate_currency(raw: &str) -> Result<String, AppError> {
+    let c = raw.trim().to_ascii_uppercase();
+    if c == "SATS" || SUPPORTED_FIAT.contains(&c.as_str()) {
+        Ok(c)
+    } else {
+        Err(AppError::BadRequest(format!(
+            "Unsupported currency '{c}'. Choose SATS or one of: {}.",
+            SUPPORTED_FIAT.join(", ")
+        )))
+    }
+}
+
+/// Validate a positive decimal (fiat) or integer (sats) amount string.
+/// Rejects `NaN`, `Inf`, scientific notation (`1e5`), negative, or zero.
+pub fn validate_amount_str(raw: &str, is_sats: bool) -> Result<(String, f64), AppError> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 24 {
+        return Err(AppError::BadRequest("Enter a valid amount.".into()));
+    }
+    if is_sats {
+        if !t.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(AppError::BadRequest(
+                "Enter a whole number of sats (for example 5000).".into(),
+            ));
+        }
+        let n: i64 = t
+            .parse()
+            .map_err(|_| AppError::BadRequest("That amount in sats is too large.".into()))?;
+        if n <= 0 {
+            return Err(AppError::BadRequest(
+                "Enter an amount greater than zero.".into(),
+            ));
+        }
+        return Ok((n.to_string(), n as f64));
+    }
+    // Fiat: digits with at most one decimal point and at most 2 decimal places.
+    let mut parts = t.split('.');
+    let whole = parts.next().unwrap_or("");
+    let frac = parts.next();
+    if parts.next().is_some()
+        || whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || frac
+            .is_some_and(|f| f.is_empty() || f.len() > 2 || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(AppError::BadRequest(
+            "Enter the amount as a number, like 10 or 10.50.".into(),
+        ));
+    }
+    let parsed: f64 = t
+        .parse()
+        .map_err(|_| AppError::BadRequest("Enter a valid amount.".into()))?;
+    if !(parsed.is_finite() && parsed > 0.0) {
+        return Err(AppError::BadRequest(
+            "Enter an amount greater than zero.".into(),
+        ));
+    }
+    Ok((t.to_string(), parsed))
+}
+
+/// Resolve the exact charge in sats for a public submission.
+///
+/// Security invariants:
+/// - Fixed-amount links **always** ignore client-submitted amounts (prevents tampering).
+/// - Non-custom links only accept one of the link's own configured presets.
+/// - All fiat-to-sats arithmetic happens in Rust via [`fiat_to_sats`].
+/// - Enforces both the link's `min_sats`/`max_sats` and the server's `server_max_sats`.
+pub fn resolve_charge(
+    link: &PayLink,
+    submitted_preset: Option<&str>,
+    submitted_custom: Option<&str>,
+    quote: Option<&Quote>,
+    server_max_sats: i64,
+) -> Result<ResolvedCharge, AppError> {
+    let is_sats = link.currency == "SATS";
+    let chosen_raw: String = if let Some(fixed) = &link.fixed_amount {
+        fixed.clone()
+    } else if let Some(p) = submitted_preset.map(str::trim).filter(|s| !s.is_empty()) {
+        if !link.presets.iter().any(|x| x == p) {
+            return Err(AppError::BadRequest(
+                "Please choose one of the listed amounts.".into(),
+            ));
+        }
+        p.to_string()
+    } else if link.allow_custom {
+        let c = submitted_custom
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::BadRequest("Please enter or pick an amount.".into()))?;
+        c.to_string()
+    } else {
+        return Err(AppError::BadRequest(
+            "Please pick one of the listed amounts.".into(),
+        ));
+    };
+
+    let (clean_str, parsed) = validate_amount_str(&chosen_raw, is_sats)?;
+    let (amount_sats, fiat_currency, fiat_amount, rate, rate_source, rate_locked_at) = if is_sats {
+        let sats: i64 = clean_str
+            .parse()
+            .map_err(|_| AppError::BadRequest("Invalid sats amount.".into()))?;
+        (sats, None, None, None, None, None)
+    } else {
+        let q = quote.ok_or_else(|| {
+            AppError::Unavailable(
+                "Bitcoin price is temporarily unavailable. Please try again in a minute.".into(),
+            )
+        })?;
+        let sats = fiat_to_sats(parsed, q.fiat_per_btc)?;
+        (
+            sats,
+            Some(q.currency.clone()),
+            Some(clean_str),
+            Some(format!("{:.2}", q.fiat_per_btc)),
+            Some(q.source.clone()),
+            Some(q.quoted_at),
+        )
+    };
+
+    let floor = link.min_sats.max(MIN_AMOUNT_SATS);
+    if amount_sats < floor {
+        return Err(AppError::BadRequest(format!(
+            "Minimum payment for this link is {} sats.",
+            format_sats(floor)
+        )));
+    }
+    let ceiling = link
+        .max_sats
+        .map(|m| m.min(server_max_sats))
+        .unwrap_or(server_max_sats)
+        .min(crate::invoice::MAX_INVOICE_SATS);
+    if amount_sats > ceiling {
+        return Err(AppError::BadRequest(format!(
+            "Maximum payment for this link is {} sats.",
+            format_sats(ceiling)
+        )));
+    }
+
+    Ok(ResolvedCharge {
+        amount_sats,
+        fiat_currency,
+        fiat_amount,
+        rate,
+        rate_source,
+        rate_locked_at,
+    })
+}
+
+/// Sanitize an optional customer note for a payment link.
+pub fn clean_note(link: &PayLink, raw: Option<&str>) -> Option<String> {
+    if !link.allow_note {
+        return None;
+    }
+    let s = clean_text(raw.unwrap_or(""), MAX_NOTE_LEN);
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+pub fn is_enabled(conn: &Connection) -> Result<bool, AppError> {
+    Ok(settings::get(conn, ENABLED_KEY)?.as_deref() == Some("true"))
+}
+
+pub fn set_enabled(conn: &Connection, on: bool) -> Result<(), AppError> {
+    settings::set(conn, ENABLED_KEY, if on { "true" } else { "false" })
+}
+
+/// Count currently open (`pending` and unexpired) invoices created by public
+/// payment links across the whole server.
+pub fn count_open_invoices(conn: &Connection, now: i64) -> Result<i64, AppError> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM invoices
+         WHERE source = 'pay_link' AND status = 'pending' AND expires_at > ?1",
+        params![now],
+        |r| r.get(0),
+    )?;
+    Ok(n)
+}
+
+/// Mark a newly inserted invoice as originating from a public payment link.
+pub fn finish_new_invoice(
+    conn: &Connection,
+    store_id: &str,
+    invoice_id: &str,
+    note: Option<&str>,
+) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE invoices SET source = 'pay_link', note = ?2 WHERE id = ?1 AND store_id = ?3",
+        params![invoice_id, note, store_id],
+    )?;
+    Ok(())
+}
+
+/// True when the invoice was NOT created by a WooCommerce/API shop (i.e. it is
+/// a manual invoice or a payment-link invoice, so no shop webhook should fire).
+pub fn is_non_shop_invoice(conn: &Connection, invoice_id: &str) -> Result<bool, AppError> {
+    let src: Option<String> = conn
+        .query_row(
+            "SELECT source FROM invoices WHERE id = ?1",
+            params![invoice_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(matches!(src.as_deref(), Some("manual") | Some("pay_link")))
+}
+
+fn row_to_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<PayLink> {
+    let presets_raw: String = r.get(7)?;
+    let presets: Vec<String> = serde_json::from_str(&presets_raw).unwrap_or_default();
+    Ok(PayLink {
+        id: r.get(0)?,
+        store_id: r.get(1)?,
+        slug: r.get(2)?,
+        title: r.get(3)?,
+        description: r.get(4)?,
+        currency: r.get(5)?,
+        fixed_amount: r.get(6)?,
+        presets,
+        allow_custom: r.get::<_, i64>(8)? != 0,
+        min_sats: r.get(9)?,
+        max_sats: r.get(10)?,
+        allow_note: r.get::<_, i64>(11)? != 0,
+        active: r.get::<_, i64>(12)? != 0,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
+    })
+}
+
+pub fn create(
+    conn: &Connection,
+    store_id: &str,
+    input: CreatePayLink,
+    now: i64,
+) -> Result<PayLink, AppError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pay_links WHERE store_id = ?1",
+        params![store_id],
+        |r| r.get(0),
+    )?;
+    if count >= MAX_LINKS_PER_STORE {
+        return Err(AppError::BadRequest(format!(
+            "You already have {MAX_LINKS_PER_STORE} payment links. Delete one before adding another."
+        )));
+    }
+
+    let slug = validate_slug(&input.slug)?;
+    let title = clean_text(&input.title, MAX_TITLE_LEN);
+    if title.is_empty() {
+        return Err(AppError::BadRequest("Enter a title for this link.".into()));
+    }
+    let description = clean_text(&input.description, MAX_DESC_LEN);
+    let currency = validate_currency(&input.currency)?;
+    let is_sats = currency == "SATS";
+
+    let fixed_amount = match input.fixed_amount.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => Some(validate_amount_str(s, is_sats)?.0),
+        _ => None,
+    };
+
+    let mut presets = Vec::new();
+    if fixed_amount.is_none() {
+        for raw in input.presets.iter().take(MAX_PRESETS) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (clean, _) = validate_amount_str(trimmed, is_sats)?;
+            if !presets.contains(&clean) {
+                presets.push(clean);
+            }
+        }
+        if presets.is_empty() && !input.allow_custom {
+            return Err(AppError::BadRequest(
+                "Set a fixed amount, add preset amounts, or allow visitors to enter an amount."
+                    .into(),
+            ));
+        }
+    }
+
+    let allow_custom = fixed_amount.is_none() && input.allow_custom;
+    let min_sats = input
+        .min_sats
+        .unwrap_or(MIN_AMOUNT_SATS)
+        .max(MIN_AMOUNT_SATS);
+    let max_sats = match input.max_sats {
+        Some(m) if m < min_sats => {
+            return Err(AppError::BadRequest(
+                "Maximum amount must be at least the minimum amount.".into(),
+            ));
+        }
+        Some(m) => Some(m.min(crate::invoice::MAX_INVOICE_SATS)),
+        None => None,
+    };
+
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT id FROM pay_links WHERE slug = ?1",
+            params![slug],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if existing.is_some() {
+        return Err(AppError::Conflict(
+            "A payment link with that address already exists. Choose a different one.".into(),
+        ));
+    }
+
+    let id = new_id("pl");
+    let presets_json = serde_json::to_string(&presets)
+        .map_err(|e| AppError::Internal(format!("encode presets: {e}")))?;
+    conn.execute(
+        "INSERT INTO pay_links (
+            id, store_id, slug, title, description, currency, fixed_amount,
+            presets_json, allow_custom, min_sats, max_sats, allow_note,
+            active, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?13)",
+        params![
+            id,
+            store_id,
+            slug,
+            title,
+            description,
+            currency,
+            fixed_amount,
+            presets_json,
+            i64::from(allow_custom),
+            min_sats,
+            max_sats,
+            i64::from(input.allow_note),
+            now,
+        ],
+    )?;
+
+    Ok(PayLink {
+        id,
+        store_id: store_id.to_string(),
+        slug,
+        title,
+        description,
+        currency,
+        fixed_amount,
+        presets,
+        allow_custom,
+        min_sats,
+        max_sats,
+        allow_note: input.allow_note,
+        active: true,
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+pub fn list(conn: &Connection, store_id: &str) -> Result<Vec<PayLink>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, store_id, slug, title, description, currency, fixed_amount,
+                presets_json, allow_custom, min_sats, max_sats, allow_note,
+                active, created_at, updated_at
+         FROM pay_links
+         WHERE store_id = ?1
+         ORDER BY created_at DESC",
+    )?;
+    let rows = stmt.query_map(params![store_id], row_to_link)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn list_active_public(conn: &Connection, store_id: &str) -> Result<Vec<PayLink>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, store_id, slug, title, description, currency, fixed_amount,
+                presets_json, allow_custom, min_sats, max_sats, allow_note,
+                active, created_at, updated_at
+         FROM pay_links
+         WHERE store_id = ?1 AND active = 1
+         ORDER BY created_at ASC",
+    )?;
+    let rows = stmt.query_map(params![store_id], row_to_link)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn get_by_slug(conn: &Connection, slug: &str) -> Result<Option<PayLink>, AppError> {
+    let Ok(clean) = validate_slug(slug) else {
+        return Ok(None);
+    };
+    let row = conn
+        .query_row(
+            "SELECT id, store_id, slug, title, description, currency, fixed_amount,
+                    presets_json, allow_custom, min_sats, max_sats, allow_note,
+                    active, created_at, updated_at
+             FROM pay_links
+             WHERE slug = ?1",
+            params![clean],
+            row_to_link,
+        )
+        .optional()?;
+    Ok(row)
+}
+
+pub fn set_active(
+    conn: &Connection,
+    store_id: &str,
+    id: &str,
+    active: bool,
+    now: i64,
+) -> Result<bool, AppError> {
+    let changed = conn.execute(
+        "UPDATE pay_links SET active = ?1, updated_at = ?2 WHERE id = ?3 AND store_id = ?4",
+        params![i64::from(active), now, id, store_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn delete(conn: &Connection, store_id: &str, id: &str) -> Result<bool, AppError> {
+    let changed = conn.execute(
+        "DELETE FROM pay_links WHERE id = ?1 AND store_id = ?2",
+        params![id, store_id],
+    )?;
+    Ok(changed > 0)
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_sats(n: i64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 && ch != '-' {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn format_display_amount(currency: &str, amt: &str) -> String {
+    if currency == "SATS" {
+        if let Ok(n) = amt.parse::<i64>() {
+            return format!("{} sats", format_sats(n));
+        }
+        format!("{amt} sats")
+    } else {
+        format!("{currency} {amt}")
+    }
+}
+
+fn logo_markup(logo_url: Option<&str>) -> String {
+    match logo_url.filter(|u| u.starts_with("/brand/logo")) {
+        Some(u) => format!("<img class=\"logo\" src=\"{}\" alt=\"\">", escape_html(u)),
+        None => "<span class=\"dot\" aria-hidden=\"true\"></span>".to_string(),
+    }
+}
+
+/// Server-side rendered HTML for `GET /pay` (directory of active payment links).
+/// Strict CSP-compliant: zero inline `<style>`, `<script>`, or `style=""`.
+pub fn render_directory_html(
+    store_name: &str,
+    logo_url: Option<&str>,
+    links: &[PayLink],
+    is_test_mode: bool,
+) -> String {
+    let safe_store = escape_html(store_name);
+    let logo = logo_markup(logo_url);
+    let test_banner = if is_test_mode {
+        "<div class=\"banner\">TEST MODE: play money (signet)</div>\n"
+    } else {
+        ""
+    };
+    let items_html = if links.is_empty() {
+        "<p class=\"muted\">No payment links are active right now.</p>".to_string()
+    } else {
+        let mut buf = String::from("<div class=\"link-list\">\n");
+        for l in links {
+            let safe_slug = escape_html(&l.slug);
+            let safe_title = escape_html(&l.title);
+            let safe_desc = if l.description.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<span class=\"item-desc\">{}</span>",
+                    escape_html(&l.description)
+                )
+            };
+            let badge = match &l.fixed_amount {
+                Some(a) => escape_html(&format_display_amount(&l.currency, a)),
+                None => "Choose amount".to_string(),
+            };
+            buf.push_str(&format!(
+                "<a class=\"item\" href=\"/pay/{safe_slug}\"><span class=\"item-text\"><strong>{safe_title}</strong>{safe_desc}</span><span class=\"pill\">{badge}</span></a>\n"
+            ));
+        }
+        buf.push_str("</div>");
+        buf
+    };
+
+    format!(
+        "<!doctype html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+<meta charset=\"utf-8\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+<meta name=\"robots\" content=\"noindex, nofollow\">\n\
+<title>Pay {safe_store}</title>\n\
+<link rel=\"stylesheet\" href=\"/assets/pay.css\">\n\
+</head>\n\
+<body>\n\
+<main>\n\
+{test_banner}\
+<article class=\"sheet\">\n\
+<header><div class=\"brand\">{logo}<div><h1>{safe_store}</h1><div class=\"sub\">Pay with Bitcoin (Lightning or Ark)</div></div></div></header>\n\
+{items_html}\n\
+<footer><span>Bitcoin payments cannot be reversed.</span><span>Powered by Easy Bitcoin Payments</span></footer>\n\
+</article>\n\
+</main>\n\
+</body>\n\
+</html>"
+    )
+}
+
+/// Server-side rendered HTML for `GET /pay/{slug}` (and validation errors on `POST`).
+/// Zero JavaScript, zero inline styles, 100% CSP-compliant.
+pub fn render_link_html(
+    store_name: &str,
+    logo_url: Option<&str>,
+    link: &PayLink,
+    is_test_mode: bool,
+    paused: bool,
+    error_msg: Option<&str>,
+) -> String {
+    let safe_store = escape_html(store_name);
+    let safe_slug = escape_html(&link.slug);
+    let safe_title = escape_html(&link.title);
+    let logo = logo_markup(logo_url);
+    let test_banner = if is_test_mode {
+        "<div class=\"banner\">TEST MODE: play money (signet)</div>\n"
+    } else {
+        ""
+    };
+    let desc_html = if link.description.is_empty() {
+        String::new()
+    } else {
+        format!("<p class=\"desc\">{}</p>\n", escape_html(&link.description))
+    };
+    let err_html = match error_msg {
+        Some(e) => format!(
+            "<div class=\"err\" role=\"alert\">{}</div>\n",
+            escape_html(e)
+        ),
+        None => String::new(),
+    };
+
+    let form_html = if paused {
+        "<div class=\"err\">Payments are paused right now. Please try again later.</div>"
+            .to_string()
+    } else {
+        let mut body = format!("<form method=\"post\" action=\"/pay/{safe_slug}\">\n");
+        if link.allow_note {
+            body.push_str(&format!(
+                "<label class=\"lbl\" for=\"note\">Note (optional)</label>\n\
+<input id=\"note\" name=\"note\" type=\"text\" maxlength=\"{MAX_NOTE_LEN}\" autocomplete=\"off\" placeholder=\"For example, your order or message\">\n"
+            ));
+        }
+        if let Some(fixed) = &link.fixed_amount {
+            let amt_label = escape_html(&format_display_amount(&link.currency, fixed));
+            body.push_str(&format!(
+                "<div class=\"amt-box\"><div class=\"amt-lbl\">Amount</div><div class=\"amt\">{amt_label}</div></div>\n\
+<button class=\"btn primary\" type=\"submit\">Pay {amt_label} with Bitcoin</button>\n"
+            ));
+        } else {
+            if !link.presets.is_empty() {
+                body.push_str("<div class=\"lbl\">Pick an amount</div>\n<div class=\"presets\">\n");
+                for p in &link.presets {
+                    let safe_p = escape_html(p);
+                    let label = escape_html(&format_display_amount(&link.currency, p));
+                    body.push_str(&format!(
+                        "<button class=\"btn preset\" type=\"submit\" name=\"preset\" value=\"{safe_p}\">{label}</button>\n"
+                    ));
+                }
+                body.push_str("</div>\n");
+            }
+            if link.allow_custom {
+                let unit = if link.currency == "SATS" {
+                    "sats".to_string()
+                } else {
+                    escape_html(&link.currency)
+                };
+                let ph = if link.currency == "SATS" {
+                    "5000"
+                } else {
+                    "10.00"
+                };
+                let input_mode = if link.currency == "SATS" {
+                    "numeric"
+                } else {
+                    "decimal"
+                };
+                body.push_str(&format!(
+                    "<div class=\"custom\">\n\
+<label class=\"lbl\" for=\"amount\">Or enter an amount ({unit})</label>\n\
+<input id=\"amount\" name=\"amount\" type=\"text\" inputmode=\"{input_mode}\" autocomplete=\"off\" placeholder=\"{ph}\">\n\
+<button class=\"btn primary\" type=\"submit\">Continue to Bitcoin checkout</button>\n\
+</div>\n"
+                ));
+            }
+        }
+        body.push_str("</form>");
+        body
+    };
+
+    format!(
+        "<!doctype html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+<meta charset=\"utf-8\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+<meta name=\"robots\" content=\"noindex, nofollow\">\n\
+<title>{safe_title} — {safe_store}</title>\n\
+<link rel=\"stylesheet\" href=\"/assets/pay.css\">\n\
+</head>\n\
+<body>\n\
+<main>\n\
+{test_banner}\
+<article class=\"sheet\">\n\
+<header><div class=\"brand\">{logo}<div><h1>{safe_store}</h1><div class=\"sub\">Bitcoin payment (Lightning or Ark)</div></div></div></header>\n\
+<h2 class=\"title\">{safe_title}</h2>\n\
+{desc_html}\
+{err_html}\
+{form_html}\n\
+<footer><span>Bitcoin payments cannot be reversed. No account or tracking.</span><span>Easy Bitcoin Payments</span></footer>\n\
+</article>\n\
+</main>\n\
+</body>\n\
+</html>"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+    use crate::store;
+
+    fn usd_quote() -> Quote {
+        Quote {
+            currency: "USD".into(),
+            fiat_per_btc: 100_000.0,
+            source: "median(test)".into(),
+            quoted_at: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn slug_validation_rejects_reserved_and_unsafe_characters() {
+        assert_eq!(validate_slug("Coffee-Tip").unwrap(), "coffee-tip");
+        assert!(validate_slug("").is_err());
+        assert!(validate_slug("-bad").is_err());
+        assert!(validate_slug("bad-").is_err());
+        assert!(validate_slug("a--b").is_err());
+        assert!(validate_slug("a/b").is_err());
+        assert!(validate_slug("a; DROP TABLE pay_links").is_err());
+        assert!(validate_slug("admin").is_err());
+        assert!(validate_slug("api").is_err());
+        assert!(validate_slug(&"a".repeat(MAX_SLUG_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn fixed_link_ignores_tampered_client_amounts() {
+        let link = PayLink {
+            id: "pl_1".into(),
+            store_id: "st_1".into(),
+            slug: "consulting".into(),
+            title: "Consulting".into(),
+            description: String::new(),
+            currency: "USD".into(),
+            fixed_amount: Some("50".into()),
+            presets: vec![],
+            allow_custom: false,
+            min_sats: MIN_AMOUNT_SATS,
+            max_sats: None,
+            allow_note: false,
+            active: true,
+            created_at: 1,
+            updated_at: 1,
+        };
+        // Even if an attacker submits amount=0.01 or preset=1, fixed_amount (50 USD = 50,000 sats) wins.
+        let r = resolve_charge(
+            &link,
+            Some("1"),
+            Some("0.01"),
+            Some(&usd_quote()),
+            10_000_000,
+        )
+        .unwrap();
+        assert_eq!(r.amount_sats, 50_000);
+        assert_eq!(r.fiat_amount.as_deref(), Some("50"));
+    }
+
+    #[test]
+    fn presets_and_bounds_are_strictly_enforced() {
+        let link = PayLink {
+            id: "pl_2".into(),
+            store_id: "st_1".into(),
+            slug: "tips".into(),
+            title: "Tips".into(),
+            description: String::new(),
+            currency: "SATS".into(),
+            fixed_amount: None,
+            presets: vec!["5000".into(), "10000".into()],
+            allow_custom: false,
+            min_sats: 1_000,
+            max_sats: Some(50_000),
+            allow_note: true,
+            active: true,
+            created_at: 1,
+            updated_at: 1,
+        };
+        // Unlisted preset rejected when allow_custom is false.
+        assert!(resolve_charge(&link, Some("1000"), None, None, 10_000_000).is_err());
+        assert!(resolve_charge(&link, None, Some("5000"), None, 10_000_000).is_err());
+        // Valid preset accepted.
+        let ok = resolve_charge(&link, Some("5000"), None, None, 10_000_000).unwrap();
+        assert_eq!(ok.amount_sats, 5_000);
+
+        // With custom allowed: enforce min_sats and max_sats.
+        let mut custom = link.clone();
+        custom.allow_custom = true;
+        assert!(resolve_charge(&custom, None, Some("999"), None, 10_000_000).is_err());
+        assert!(resolve_charge(&custom, None, Some("50001"), None, 10_000_000).is_err());
+        assert!(resolve_charge(&custom, None, Some("NaN"), None, 10_000_000).is_err());
+        assert_eq!(
+            resolve_charge(&custom, None, Some("25000"), None, 10_000_000)
+                .unwrap()
+                .amount_sats,
+            25_000
+        );
+    }
+
+    #[test]
+    fn rendered_html_escapes_xss_and_obeys_strict_csp() {
+        let link = PayLink {
+            id: "pl_xss".into(),
+            store_id: "st_1".into(),
+            slug: "tip-jar".into(),
+            title: "<script>alert(1)</script>".into(),
+            description: "Give \"a\" tip & smile".into(),
+            currency: "USD".into(),
+            fixed_amount: None,
+            presets: vec!["5".into()],
+            allow_custom: true,
+            min_sats: 1_000,
+            max_sats: None,
+            allow_note: true,
+            active: true,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let html = render_link_html(
+            "Bob's <Shop>",
+            Some("https://evil.example/logo.png"),
+            &link,
+            true,
+            false,
+            Some("<b>bad</b>"),
+        );
+        assert!(html.contains("/assets/pay.css"));
+        assert!(!html.contains("<style>"));
+        assert!(!html.contains("style=\""));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("evil.example"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("Bob&#39;s &lt;Shop&gt;"));
+        assert!(html.contains("&lt;b&gt;bad&lt;/b&gt;"));
+    }
+
+    #[tokio::test]
+    async fn crud_and_open_invoice_cap_round_trip() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Test Shop", None)?;
+            assert!(!is_enabled(conn)?);
+            set_enabled(conn, true)?;
+            assert!(is_enabled(conn)?);
+
+            let created = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "coffee".into(),
+                    title: "Buy a coffee".into(),
+                    description: "Thanks!".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("5".into()),
+                    presets: vec![],
+                    allow_custom: false,
+                    min_sats: None,
+                    max_sats: None,
+                    allow_note: true,
+                },
+                1_700_000_000,
+            )?;
+            assert_eq!(created.slug, "coffee");
+            assert_eq!(list(conn, &s.id)?.len(), 1);
+            assert_eq!(get_by_slug(conn, "coffee")?.unwrap().id, created.id);
+
+            // Duplicate slug refused.
+            let dup = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "coffee".into(),
+                    title: "Dup".into(),
+                    description: String::new(),
+                    currency: "SATS".into(),
+                    fixed_amount: Some("2000".into()),
+                    presets: vec![],
+                    allow_custom: false,
+                    min_sats: None,
+                    max_sats: None,
+                    allow_note: false,
+                },
+                1_700_000_001,
+            );
+            assert!(matches!(dup, Err(AppError::Conflict(_))));
+
+            // Toggle active off hides from public list.
+            assert!(set_active(conn, &s.id, &created.id, false, 1_700_000_002)?);
+            assert!(list_active_public(conn, &s.id)?.is_empty());
+
+            // Delete removes link.
+            assert!(delete(conn, &s.id, &created.id)?);
+            assert!(list(conn, &s.id)?.is_empty());
+            assert_eq!(count_open_invoices(conn, 1_700_000_000)?, 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+}

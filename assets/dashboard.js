@@ -373,7 +373,7 @@ function show(name) {
   if (name === "alerts") loadAlerts();
   if (name === "hooks") { PAGE.deliveries = 0; loadDeliveries(); loadKeylock(); }
   // The emergency answer is fetched ahead, so the section is usually ready when it is opened.
-  if (name === "set") { PAGE.audit = 0; loadAudit(); loadPayout(); loadExit(); loadInvSettings(); loadAddress(); loadBrand(); } else odStopPoll();
+  if (name === "set") { PAGE.audit = 0; loadAudit(); loadPayout(); loadExit(); loadInvSettings(); loadPayLinks(); loadAddress(); loadBrand(); } else odStopPoll();
   if (name === "home" || name === "set" || name === "alerts") loadPhone();
   if (name === "home" || name === "set") loadTwofa();
   if (name === "home") loadRecon();
@@ -2790,6 +2790,116 @@ function renderInvSettings() {
   }, INV.enabled ? "" : "primary"));
   box.appendChild(b);
   var m = el("p", "", "msg hidden"); m.id = "inv-set-msg"; box.appendChild(m);
+}
+
+var PL = { enabled: false, base: "", links: [] };
+function loadPayLinks() {
+  return api("GET", "/api/v1/admin/pay-links").then(function (r) {
+    PL.enabled = !!r.enabled;
+    PL.base = (r.public_base || location.origin).replace(/\/$/, "");
+    PL.links = r.links || [];
+    renderPayLinks();
+  }).catch(function () {});
+}
+function renderPayLinks() {
+  var box = $("pay-links-card");
+  if (!box) return;
+  clear(box);
+  box.appendChild(el("p", PL.enabled
+    ? "Payment links are on. Every visitor click creates a fresh single-use Lightning/Ark checkout (15-minute expiry, rate-limited per visitor and overall)."
+    : "Create simple /pay links (fixed price or choose-your-amount) that you can paste into any website, button, or social bio — no WooCommerce or backend needed. Off until you turn it on.", "muted"));
+  var tb = el("div", "", "btns");
+  tb.appendChild(button(PL.enabled ? "Turn payment links off" : "Turn payment links on", function (btn) {
+    btn.disabled = true;
+    api("POST", "/api/v1/admin/pay-links/enabled", { enabled: !PL.enabled })
+      .then(function () { return loadPayLinks(); })
+      .catch(function (e) { say("pl-msg", e.message, true); })
+      .then(function () { btn.disabled = false; });
+  }, PL.enabled ? "" : "primary"));
+  box.appendChild(tb);
+  var msg = el("p", "", "msg hidden"); msg.id = "pl-msg"; box.appendChild(msg);
+  if (!PL.enabled) return;
+
+  var dirUrl = PL.base + "/pay";
+  var dirRow = el("div", "", "btns");
+  dirRow.appendChild(el("span", "Directory: " + dirUrl, "muted"));
+  dirRow.appendChild(button("Copy /pay link", function () { if (navigator.clipboard) navigator.clipboard.writeText(dirUrl).then(function () { say("pl-msg", "Link copied."); }); }, "small"));
+  box.appendChild(dirRow);
+
+  // Create form
+  var f = el("div", "", "card");
+  f.appendChild(el("h3", "New payment link"));
+  var fTitle = el("input"); fTitle.id = "pl-title"; fTitle.placeholder = "For example: Buy me a coffee";
+  var fSlug = el("input"); fSlug.id = "pl-slug"; fSlug.placeholder = "coffee (letters, numbers, hyphens)";
+  var fDesc = el("input"); fDesc.id = "pl-desc"; fDesc.placeholder = "Optional short description";
+  var fCur = el("select"); fCur.id = "pl-cur";
+  ["USD", "EUR", "GBP", "CAD", "AUD", "CHF", "JPY", "SATS"].forEach(function (c) {
+    var o = el("option", c); o.value = c; fCur.appendChild(o);
+  });
+  var fFixed = el("input"); fFixed.id = "pl-fixed"; fFixed.placeholder = "Fixed amount (leave blank for presets/custom)";
+  var fPresets = el("input"); fPresets.id = "pl-presets"; fPresets.placeholder = "Presets, comma-separated (e.g. 5, 10, 25)";
+  var fCustomWrap = el("label"); var fCustom = el("input"); fCustom.type = "checkbox"; fCustom.id = "pl-custom"; fCustom.checked = true;
+  fCustomWrap.appendChild(fCustom); fCustomWrap.appendChild(document.createTextNode(" Allow visitors to enter a custom amount"));
+  var fNoteWrap = el("label"); var fNote = el("input"); fNote.type = "checkbox"; fNote.id = "pl-note";
+  fNoteWrap.appendChild(fNote); fNoteWrap.appendChild(document.createTextNode(" Allow visitors to include an optional short note"));
+
+  [["Title", fTitle], ["Link address (/pay/...)", fSlug], ["Description (optional)", fDesc], ["Currency", fCur], ["Fixed price (optional)", fFixed], ["Preset buttons (optional)", fPresets]].forEach(function (pair) {
+    var l = el("label", pair[0]); l.setAttribute("for", pair[1].id); f.appendChild(l); f.appendChild(pair[1]);
+  });
+  f.appendChild(fCustomWrap);
+  f.appendChild(fNoteWrap);
+  var cb = el("div", "", "btns");
+  cb.appendChild(button("Create payment link", function (btn) {
+    btn.disabled = true;
+    var presets = fPresets.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+    var body = {
+      title: fTitle.value,
+      slug: fSlug.value,
+      description: fDesc.value,
+      currency: fCur.value,
+      fixed_amount: fFixed.value.trim() || null,
+      presets: presets,
+      allow_custom: fCustom.checked,
+      allow_note: fNote.checked
+    };
+    api("POST", "/api/v1/admin/pay-links", body)
+      .then(function () { say("pl-msg", "Payment link created."); return loadPayLinks(); })
+      .catch(function (e) { say("pl-msg", e.message, true); })
+      .then(function () { btn.disabled = false; });
+  }, "primary"));
+  f.appendChild(cb);
+  box.appendChild(f);
+
+  if (PL.links.length) {
+    box.appendChild(el("h3", "Your payment links"));
+    PL.links.forEach(function (l) {
+      var url = PL.base + "/pay/" + l.slug;
+      var row = el("div", "", "row");
+      var info = el("div");
+      info.appendChild(el("strong", l.title + (l.active ? "" : " (paused)")));
+      var priceDesc = l.fixed_amount ? (l.currency + " " + l.fixed_amount) : (l.currency + " (flexible)");
+      info.appendChild(el("div", "/pay/" + l.slug + " · " + priceDesc, "muted"));
+      row.appendChild(info);
+      var acts = el("div", "", "btns");
+      acts.appendChild(button("Copy link", function () { if (navigator.clipboard) navigator.clipboard.writeText(url).then(function () { say("pl-msg", "Link copied."); }); }, "small"));
+      acts.appendChild(button(l.active ? "Pause" : "Resume", function (btn) {
+        btn.disabled = true;
+        api("POST", "/api/v1/admin/pay-links/" + encodeURIComponent(l.id) + "/toggle", { active: !l.active })
+          .then(function () { return loadPayLinks(); })
+          .catch(function (e) { say("pl-msg", e.message, true); })
+          .then(function () { btn.disabled = false; });
+      }, "small"));
+      acts.appendChild(button("Delete", function (btn) {
+        btn.disabled = true;
+        api("DELETE", "/api/v1/admin/pay-links/" + encodeURIComponent(l.id))
+          .then(function () { say("pl-msg", "Payment link deleted."); return loadPayLinks(); })
+          .catch(function (e) { say("pl-msg", e.message, true); })
+          .then(function () { btn.disabled = false; });
+      }, "small"));
+      row.appendChild(acts);
+      box.appendChild(row);
+    });
+  }
 }
 
 // Settings, Use your own address (in testing; docs/OWN_DOMAIN.md). Every check and

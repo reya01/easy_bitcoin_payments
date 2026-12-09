@@ -733,7 +733,7 @@ impl PollingWatcher {
         let inv_id = invoice.id.clone();
         match self
             .db
-            .call(move |conn| crate::manual_invoice::is_manual(conn, &inv_id))
+            .call(move |conn| crate::pay_links::is_non_shop_invoice(conn, &inv_id))
             .await
         {
             Ok(true) => return,

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Payment Links (`/pay` and `/pay/{slug}`, in testing):** opt-in public payment links you can turn on under **Settings → Your money → Payment links (in testing)** and paste onto any website, button, or social bio without needing WooCommerce or a backend. Supports fixed prices, quick-pick presets, custom amounts, and optional short notes; every visitor click creates a fresh single-use Lightning/Ark checkout (15-minute expiry, zero JavaScript on `/pay`, strict CSP via `/assets/pay.css`, all validation and money logic in Rust, protected by per-IP minute/hour limits, a global minute cap, and a 100-open-invoice cap). Database migration `0018_pay_links.sql` (additive).
 - **Phone alerts: stop false "Some coins are close to expiring" alerts after updates and Lightning orders.** Capped the coin-expiry alert threshold at 12 hours (so brand-new ~24h–72h Lightning coins never start inside the warning window), added a 20-minute grace period (4 settlement cycles) before firing the phone alert, and stopped temporary startup restarts from overwriting the saved Ark renewal window with the 7-day fallback. No database change.
 - **Checkout page:** renamed the folded **Help** section to **Bitcoin Payments Common Questions** so it is clearly distinct from **New to paying with Bitcoin? (3 quick steps)** right above it. Display only; no database change.
 - **Settings (`Your money`):** moved **Send my money now** out of **When to send my money** into its own top-level row right below it so it is easy to find. Display only; no database change.

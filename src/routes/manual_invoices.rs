@@ -276,7 +276,7 @@ pub struct CreateRequest {
 /// Ask the wallet for a Lightning invoice for this invoice and store it.
 /// Best effort, like checkout: without a known Ark server fee, or if the
 /// wallet says no, the invoice is Ark only (and can try again later).
-async fn issue_lightning(
+pub(crate) async fn issue_lightning(
     state: &AppState,
     invoice_id: &str,
     amount_sats: i64,

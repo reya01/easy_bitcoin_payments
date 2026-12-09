@@ -35,6 +35,7 @@ pub mod models;
 mod money_properties;
 pub mod own_domain;
 pub mod passkey;
+pub mod pay_links;
 pub mod payout;
 pub mod payout_rule;
 pub mod ratelimit;

@@ -144,6 +144,12 @@ static_asset!(
     NO_CACHE,
     include_bytes!("../../assets/invoice-print.css")
 );
+static_asset!(
+    PAY_CSS,
+    CSS,
+    NO_CACHE,
+    include_bytes!("../../assets/pay.css")
+);
 
 pub async fn checkout_js(headers: HeaderMap) -> Response {
     CHECKOUT_JS.respond(&headers)
@@ -171,6 +177,10 @@ pub async fn setup_css(headers: HeaderMap) -> Response {
 
 pub async fn invoice_print_css(headers: HeaderMap) -> Response {
     INVOICE_PRINT_CSS.respond(&headers)
+}
+
+pub async fn pay_css(headers: HeaderMap) -> Response {
+    PAY_CSS.respond(&headers)
 }
 
 #[cfg(test)]

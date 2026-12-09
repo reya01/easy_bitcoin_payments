@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::error::AppError;
-use crate::rates::{fiat_to_sats, Quote};
+use crate::rates::{fiat_to_sats, RateQuote};
 use crate::settings;
 use crate::util::new_id;
 
@@ -216,7 +216,7 @@ pub fn resolve_charge(
     link: &PayLink,
     submitted_preset: Option<&str>,
     submitted_custom: Option<&str>,
-    quote: Option<&Quote>,
+    quote: Option<&RateQuote>,
     server_max_sats: i64,
 ) -> Result<ResolvedCharge, AppError> {
     let is_sats = link.currency == "SATS";
@@ -807,8 +807,8 @@ mod tests {
     use crate::db::Db;
     use crate::store;
 
-    fn usd_quote() -> Quote {
-        Quote {
+    fn usd_quote() -> RateQuote {
+        RateQuote {
             currency: "USD".into(),
             fiat_per_btc: 100_000.0,
             source: "median(test)".into(),

@@ -43,19 +43,45 @@ pub const RENEWAL_TRIGGER_KEY: &str = "renewal_trigger_secs";
 /// The smallest warning window: a coin with less than this left is always
 /// worth a warning (renewal rounds take minutes, not hours).
 pub const COIN_EXPIRY_FLOOR_SECS: i64 = 3600;
+/// The largest warning window: cap at 12 hours so a brand-new Lightning VTXO
+/// (which starts with a ~24h–72h lifetime) never begins inside the warning
+/// zone, while still giving half a day's notice if renewal is genuinely stuck.
+pub const COIN_EXPIRY_CEILING_SECS: i64 = 12 * 3600;
 /// Before the settlement engine has run once: warn under two hours.
 const COIN_EXPIRY_DEFAULT_SECS: i64 = 2 * 3600;
+/// Coins must stay inside the warning window for this long (4 five-minute
+/// settlement cycles) before the phone is alerted, so a freshly received
+/// Lightning coin or a coin waiting for the next sweep/renewal round never
+/// triggers a false alarm.
+pub const COINS_EXPIRING_GRACE_SECS: i64 = 20 * 60;
 
 /// How close to expiry a coin must be before the alert says renewal is
-/// stuck: half the renewal window. A coin is renewed when it reaches the
-/// renewal point, so one still around halfway past it means renewals have
-/// been failing for a while. (A fixed "3 days" fired constantly: signet
-/// coins only live a day, and mainnet coins are renewed in their last two
-/// days on purpose, because that is when it is free.)
+/// stuck: half the renewal window, clamped between 1 hour and 12 hours.
 pub fn coin_expiry_warn_secs(renewal_trigger_secs: Option<i64>) -> i64 {
     match renewal_trigger_secs {
-        Some(t) if t > 0 => (t / 2).max(COIN_EXPIRY_FLOOR_SECS),
+        Some(t) if t > 0 => (t / 2).clamp(COIN_EXPIRY_FLOOR_SECS, COIN_EXPIRY_CEILING_SECS),
         _ => COIN_EXPIRY_DEFAULT_SECS,
+    }
+}
+
+/// Apply [`COINS_EXPIRING_GRACE_SECS`] to a raw near-expiry count.
+/// Returns `None` during the grace window so a newly seen coin neither fires
+/// prematurely nor falsely clears an already-announced alert after a restart.
+fn apply_expiring_grace(raw: Option<usize>, since: &mut Option<i64>, now: i64) -> Option<usize> {
+    match raw {
+        None => None,
+        Some(0) => {
+            *since = None;
+            Some(0)
+        }
+        Some(n) => {
+            let start = *since.get_or_insert(now);
+            if now - start >= COINS_EXPIRING_GRACE_SECS {
+                Some(n)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -743,13 +769,14 @@ fn observe_db(conn: &Connection, now: i64) -> Result<(bool, i64), AppError> {
 /// within a second or two.
 pub async fn run(db: Db, wallet: Arc<dyn WalletAdapter>) {
     let mut down_since: Option<i64> = None;
+    let mut expiring_since: Option<i64> = None;
     let every = Duration::from_secs(CHECK_INTERVAL_SECS);
     // A fixed schedule, so a run of notices cannot push the full check back for ever.
     let mut next_check = tokio::time::Instant::now() + every;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(next_check) => {
-                if let Err(e) = tick(&db, &wallet, &mut down_since).await {
+                if let Err(e) = tick(&db, &wallet, &mut down_since, &mut expiring_since).await {
                     tracing::warn!(error = %e, "phone alerts check failed");
                 }
                 next_check = tokio::time::Instant::now() + every;
@@ -795,6 +822,7 @@ async fn tick(
     db: &Db,
     wallet: &Arc<dyn WalletAdapter>,
     down_since: &mut Option<i64>,
+    expiring_since: &mut Option<i64>,
 ) -> Result<(), AppError> {
     let now = now_unix();
     let w = wallet.clone();
@@ -819,7 +847,7 @@ async fn tick(
             .await?
             .and_then(|v| v.parse::<i64>().ok()),
     );
-    let near = if health.reachable {
+    let raw_near = if health.reachable {
         let w = wallet.clone();
         tokio::task::spawn_blocking(move || w.vtxos())
             .await
@@ -829,6 +857,7 @@ async fn tick(
     } else {
         None
     };
+    let near = apply_expiring_grace(raw_near, expiring_since, now);
 
     let ds = *down_since;
     let (decisions, server, topic) = db
@@ -1111,13 +1140,45 @@ mod tests {
     fn the_coin_expiry_warning_follows_the_renewal_point() {
         // Signet: coins renewed 48 blocks (8 h) before expiry -> warn under 4 h.
         assert_eq!(coin_expiry_warn_secs(Some(48 * 600)), 4 * 3600);
-        // Mainnet-like: renewed in the last ~2 days -> warn under ~1 day,
-        // so the normal 2-to-3-day stretch is quiet.
-        assert_eq!(coin_expiry_warn_secs(Some(287 * 600)), 287 * 300);
+        // Mainnet (~2 days) and 7-day fallback are capped at 12 hours so
+        // brand-new Lightning VTXOs (~24h–72h) never start inside the warning zone.
+        assert_eq!(
+            coin_expiry_warn_secs(Some(287 * 600)),
+            COIN_EXPIRY_CEILING_SECS
+        );
+        assert_eq!(
+            coin_expiry_warn_secs(Some(7 * 86_400)),
+            COIN_EXPIRY_CEILING_SECS
+        );
         // Never below an hour; a sensible default before the first renewal round.
         assert_eq!(coin_expiry_warn_secs(Some(600)), COIN_EXPIRY_FLOOR_SECS);
         assert_eq!(coin_expiry_warn_secs(None), 2 * 3600);
         assert_eq!(coin_expiry_warn_secs(Some(0)), 2 * 3600);
+    }
+
+    #[test]
+    fn coins_expiring_grace_waits_before_alerting_and_never_false_recovers() {
+        let mut since = None;
+        // First sight starts the timer and stays quiet (None).
+        assert_eq!(apply_expiring_grace(Some(1), &mut since, 1_000), None);
+        assert_eq!(since, Some(1_000));
+        // Still inside the 20-minute grace window: stays quiet.
+        assert_eq!(
+            apply_expiring_grace(Some(1), &mut since, 1_000 + COINS_EXPIRING_GRACE_SECS - 1),
+            None
+        );
+        // At 20 minutes: fires.
+        assert_eq!(
+            apply_expiring_grace(Some(2), &mut since, 1_000 + COINS_EXPIRING_GRACE_SECS),
+            Some(2)
+        );
+        // Once coins are swept/renewed, timer resets and recovery can be announced.
+        assert_eq!(apply_expiring_grace(Some(0), &mut since, 5_000), Some(0));
+        assert_eq!(since, None);
+        // Unreachable wallet (None) does not reset an active timer.
+        assert_eq!(apply_expiring_grace(Some(1), &mut since, 6_000), None);
+        assert_eq!(apply_expiring_grace(None, &mut since, 6_100), None);
+        assert_eq!(since, Some(6_000));
     }
 
     #[test]

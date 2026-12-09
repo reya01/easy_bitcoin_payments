@@ -1065,12 +1065,21 @@ impl SettlementEngine {
         let lead =
             refresh_trigger_blocks(self.config.renewal_lead_time_secs, terms) * SECS_PER_BLOCK;
         // The phone alert for coins near expiry is measured against this.
+        // When Ark server terms are temporarily unavailable (e.g. right after
+        // an update/restart), keep any previously saved server-based value
+        // rather than overwriting it with the 7-day config fallback.
         // Best effort: nothing here may stop a renewal.
+        let have_terms = terms.is_some();
         let lead_text = lead.to_string();
         if let Err(err) = self
             .db
             .call(move |conn| {
-                crate::settings::set(conn, crate::alerts::RENEWAL_TRIGGER_KEY, &lead_text)
+                if have_terms
+                    || crate::settings::get(conn, crate::alerts::RENEWAL_TRIGGER_KEY)?.is_none()
+                {
+                    crate::settings::set(conn, crate::alerts::RENEWAL_TRIGGER_KEY, &lead_text)?;
+                }
+                Ok(())
             })
             .await
         {

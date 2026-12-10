@@ -2,12 +2,16 @@
 
 ## Unreleased
 
+## 0.3.6-rc3 — Payment Links (/pay), collapsible Invoices tab, 5-per-page pagination & calmer phone alerts (9 December 2026)
+
+**No breaking changes for existing `barkd 0.9.0` servers. Additive database migration `0018_pay_links.sql` (schema `17` → `18`) runs automatically on startup.** The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too: the zip is attached to the release (in the plugin, only the version number changed: `0.3.6-rc2` → `0.3.6-rc3`).
+
 - **Payment Links (`/pay` and `/pay/{slug}`, in testing) & Invoices tab layout:** opt-in public payment links turned on under **Settings → Your money → Payment links (in testing)** now appear gracefully on the **Invoices** tab alongside **Manual Invoices** as two collapsible sections (**Manual Invoices** and **Invoice Links**, both starting closed; each only appears if enabled). Supports fixed prices, quick-pick presets, custom amounts, and optional short notes; every visitor click creates a fresh single-use Lightning/Ark checkout (15-minute expiry, zero JavaScript on `/pay`, strict CSP via `/assets/pay.css`, cross-site POST blocking, all validation and money logic in Rust, protected by per-IP minute/hour limits, a global minute cap, and a 100-open-invoice cap). Database migration `0018_pay_links.sql` (additive).
 - **Payments & Manual Invoices pagination:** both the **Payments** tab and **Invoices → Manual Invoices** now show 5 items per page with **Newer / Older** page controls. Display only; no database change.
 - **Phone alerts: stop false "Some coins are close to expiring" alerts after updates and Lightning orders.** Capped the coin-expiry alert threshold at 12 hours (so brand-new ~24h–72h Lightning coins never start inside the warning window), added a 20-minute grace period (4 settlement cycles) before firing the phone alert, and stopped temporary startup restarts from overwriting the saved Ark renewal window with the 7-day fallback. No database change.
-- **Checkout page:** renamed the folded **Help** section to **Bitcoin Payments Common Questions** so it is clearly distinct from **New to paying with Bitcoin? (3 quick steps)** right above it. Display only; no database change.
-- **Settings (`Your money`):** moved **Send my money now** out of **When to send my money** into its own top-level row right below it so it is easy to find. Display only; no database change.
 - **Alerts tab: paid invoices now follow the same "Tell me about payments and invoices" schedule as shop orders.** Removed the separate immediate `"An invoice was paid"` phone ping so both shop payments and paid manual invoices follow your chosen frequency (**Once a day**, **Every payment or invoice**, or **Not at all**). Late payments after an invoice expires still alert immediately. No database change.
+- **Settings (`Your money`):** moved **Send my money now** out of **When to send my money** into its own top-level row right below it so it is easy to find. Display only; no database change.
+- **Checkout page:** renamed the folded **Help** section to **Bitcoin Payments Common Questions** so it is clearly distinct from **New to paying with Bitcoin? (3 quick steps)** right above it. Display only; no database change.
 
 ## 0.3.6-rc2 — Price source picker in Settings, styled PDF receipts, 72h payout-change warning, UI polish & serde_json security fix (8 December 2026)
 

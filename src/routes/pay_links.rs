@@ -146,13 +146,56 @@ pub async fn public_link(
     Ok(Html(html).into_response())
 }
 
+/// Block drive-by cross-site POSTs (e.g. a hidden form on an attacker's page
+/// trying to burn our rate limit or open invoices). Normal visitors clicking a
+/// link land on `GET /pay/{slug}` first and submit from our own origin.
+fn is_cross_site_post(headers: &axum::http::HeaderMap, public_base_url: &str) -> bool {
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if sfs.eq_ignore_ascii_case("cross-site") {
+            return true;
+        }
+    }
+    if let Some(origin) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        let origin_host = origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"))
+            .map(|rest| rest.split('/').next().unwrap_or(rest));
+        if let Some(oh) = origin_host {
+            let req_host = headers
+                .get(axum::http::header::HOST)
+                .and_then(|v| v.to_str().ok());
+            let base_host = public_base_url
+                .strip_prefix("https://")
+                .or_else(|| public_base_url.strip_prefix("http://"))
+                .map(|rest| rest.split('/').next().unwrap_or(rest));
+            let matches_req = req_host.is_some_and(|h| h.eq_ignore_ascii_case(oh));
+            let matches_base = base_host.is_some_and(|h| h.eq_ignore_ascii_case(oh));
+            if !matches_req && !matches_base {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// `POST /pay/{slug}` — validate submission in Rust, create a fresh single-use
-/// invoice, and redirect (`303 See Other`) to `/checkout/{invoice_id}`.
+/// invoice, and redirect (`303 See Other`) to `/i/{invoice_id}`.
 pub async fn public_submit(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(slug): Path<String>,
     Form(form): Form<PaySubmit>,
 ) -> Result<Response, AppError> {
+    if is_cross_site_post(&headers, &state.config.public_base_url) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            "Cross-site payment submissions are not allowed. Please open this payment link directly.",
+        )
+            .into_response());
+    }
     let now = now_unix();
     let (enabled, store_opt, link_opt, brand, paused, open_count) = state
         .db

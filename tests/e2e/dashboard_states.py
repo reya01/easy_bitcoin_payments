@@ -1958,6 +1958,55 @@ def main():
 
         ok &= run_case(pw, "Home: an older WooCommerce plugin is a yellow line with numbered steps and a link to the releases",
                        plugin_handler, c_plugin)
+
+        # Settings: Payment links (in testing) — off by default, opt-in enable, create, pause, delete.
+        pl_state = {"enabled": False, "links": []}
+        def pl_handler(path, req, calls):
+            if path == "/api/v1/admin/pay-links":
+                if req.method == "POST":
+                    b = json.loads(req.post_data or "{}")
+                    item = {
+                        "id": "pl_test1", "store_id": "st_1",
+                        "slug": b["slug"], "title": b["title"], "description": b.get("description", ""),
+                        "currency": b.get("currency", "USD"), "fixed_amount": b.get("fixed_amount"),
+                        "presets": b.get("presets", []), "allow_custom": b.get("allow_custom", True),
+                        "min_sats": 1000, "max_sats": None, "allow_note": b.get("allow_note", False),
+                        "active": True, "created_at": 1700000000, "updated_at": 1700000000,
+                    }
+                    pl_state["links"].append(item)
+                    return 201, item
+                return 200, {"enabled": pl_state["enabled"], "public_base": "https://pay.example.com", "links": pl_state["links"]}
+            if path == "/api/v1/admin/pay-links/enabled" and req.method == "POST":
+                pl_state["enabled"] = bool(json.loads(req.post_data or "{}").get("enabled"))
+                return 200, {"enabled": pl_state["enabled"]}
+            if path == "/api/v1/admin/pay-links/pl_test1/toggle" and req.method == "POST":
+                act = bool(json.loads(req.post_data or "{}").get("active"))
+                for l in pl_state["links"]:
+                    if l["id"] == "pl_test1": l["active"] = act
+                return 200, {"active": act}
+            if path == "/api/v1/admin/pay-links/pl_test1" and req.method == "DELETE":
+                pl_state["links"] = [l for l in pl_state["links"] if l["id"] != "pl_test1"]
+                return 204, None
+            return signed_in(path, req, calls)
+
+        def c_pay_links(p, pr, calls):
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(400)
+            p.evaluate("document.getElementById('fold-pay-links').open = true"); p.wait_for_timeout(200)
+            want(pr, "off by default", p.inner_text("#pay-links-card"), "Turn payment links on")
+            if p.locator("#pl-title").count(): pr.append("create form must stay hidden while off")
+            p.click('#pay-links-card button:text-is("Turn payment links on")'); p.wait_for_timeout(400)
+            want(pr, "directory shown", p.inner_text("#pay-links-card"), "https://pay.example.com/pay")
+            p.fill("#pl-title", "Buy a coffee"); p.fill("#pl-slug", "coffee"); p.fill("#pl-fixed", "5")
+            p.click('#pay-links-card button:text-is("Create payment link")'); p.wait_for_timeout(400)
+            want(pr, "link listed", p.inner_text("#pay-links-card"), "Buy a coffee")
+            want(pr, "slug listed", p.inner_text("#pay-links-card"), "/pay/coffee")
+            p.click('#pay-links-card button:text-is("Pause")'); p.wait_for_timeout(400)
+            want(pr, "paused shown", p.inner_text("#pay-links-card"), "(paused)")
+            p.click('#pay-links-card button:text-is("Delete")'); p.wait_for_timeout(400)
+            if "Buy a coffee" in p.inner_text("#pay-links-card"): pr.append("deleted link should disappear")
+
+        ok &= run_case(pw, "Settings: Payment links (in testing) stays off by default, then creates, pauses, and deletes cleanly",
+                       pl_handler, c_pay_links)
     sys.exit(0 if ok else 1)
 
 

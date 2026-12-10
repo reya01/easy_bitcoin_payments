@@ -100,31 +100,38 @@
 
 <section id="v-inv" class="hidden">
   <h2>Invoices <span class="testtag">In testing</span></h2>
-  <p class="muted">Make an invoice for a customer who is not using your shop, then send it yourself by email or chat. This is new: try it with small amounts first.</p>
-  <div class="card" id="inv-new">
-    <label for="inv-amt">Amount</label>
-    <div class="amtrow"><input type="text" id="inv-amt" inputmode="decimal" autocomplete="off"><select id="inv-unit" aria-label="Amount in"><option value="sats">sats</option></select></div>
-    <div class="muted" id="inv-amt-hint"></div>
-    <label for="inv-note">What it is for (optional, your customer sees it)</label><input type="text" id="inv-note" maxlength="200" autocomplete="off">
-    <details class="more" id="inv-more"><summary>Invoice number and customer</summary>
-    <label for="inv-num">Invoice number</label><input type="text" id="inv-num" maxlength="40" autocomplete="off">
-    <div class="muted">Filled in with the next number. You can type your own instead (for example INV-0015). Each number can only be used once.</div>
-    <label for="inv-cust">Customer name (optional, only you see it)</label><input type="text" id="inv-cust" maxlength="100" list="inv-names" autocomplete="off"><datalist id="inv-names"></datalist>
-    </details>
-    <div class="limits" id="inv-limits"><strong>How long your customer has to pay</strong>
-      <span><b>24 hours</b>, with Lightning or Ark. The exact end time is written on the invoice.</span>
-      <span>Some Ark servers make Lightning invoices that run out sooner. If that happens, you can make a fresh one here.</span>
-      <span>Paid too late? The money still reaches your wallet and shows under Alerts, so nothing is lost.</span></div>
-    <div class="btns"><button class="primary" id="inv-go" type="button">Make the invoice</button></div>
-    <p class="msg hidden" id="inv-msg"></p>
+  <p class="muted">Create one-off invoices or shareable payment links outside your shop. Both start closed; tap one to open it.</p>
+  <details class="fold hidden" id="fold-manual-inv"><summary><span class="fx"><span class="ft">Manual Invoices</span><span class="fs">Make a one-off invoice for a customer and send it by email or chat.</span></span></summary>
+  <div id="inv-manual-body">
+    <div class="card" id="inv-new">
+      <label for="inv-amt">Amount</label>
+      <div class="amtrow"><input type="text" id="inv-amt" inputmode="decimal" autocomplete="off"><select id="inv-unit" aria-label="Amount in"><option value="sats">sats</option></select></div>
+      <div class="muted" id="inv-amt-hint"></div>
+      <label for="inv-note">What it is for (optional, your customer sees it)</label><input type="text" id="inv-note" maxlength="200" autocomplete="off">
+      <details class="more" id="inv-more"><summary>Invoice number and customer</summary>
+      <label for="inv-num">Invoice number</label><input type="text" id="inv-num" maxlength="40" autocomplete="off">
+      <div class="muted">Filled in with the next number. You can type your own instead (for example INV-0015). Each number can only be used once.</div>
+      <label for="inv-cust">Customer name (optional, only you see it)</label><input type="text" id="inv-cust" maxlength="100" list="inv-names" autocomplete="off"><datalist id="inv-names"></datalist>
+      </details>
+      <div class="limits" id="inv-limits"><strong>How long your customer has to pay</strong>
+        <span><b>24 hours</b>, with Lightning or Ark. The exact end time is written on the invoice.</span>
+        <span>Some Ark servers make Lightning invoices that run out sooner. If that happens, you can make a fresh one here.</span>
+        <span>Paid too late? The money still reaches your wallet and shows under Alerts, so nothing is lost.</span></div>
+      <div class="btns"><button class="primary" id="inv-go" type="button">Make the invoice</button></div>
+      <p class="msg hidden" id="inv-msg"></p>
+    </div>
+    <div class="card hidden" id="inv-out" aria-live="polite"></div>
+    <h3>Your invoices</h3>
+    <label for="inv-q">Search by number or customer name</label><input type="text" id="inv-q" autocomplete="off">
+    <div class="card" id="inv-list"></div>
+    <div class="btns btns-gap"><button id="icsv-go" type="button">Download all invoices (CSV)</button></div>
+    <p class="muted">Every invoice made here, oldest first, for your spreadsheet.</p>
+    <p class="msg hidden" id="icsv-msg"></p>
   </div>
-  <div class="card hidden" id="inv-out" aria-live="polite"></div>
-  <h2>Your invoices</h2>
-  <label for="inv-q">Search by number or customer name</label><input type="text" id="inv-q" autocomplete="off">
-  <div class="card" id="inv-list"></div>
-  <div class="btns btns-gap"><button id="icsv-go" type="button">Download all invoices (CSV)</button></div>
-  <p class="muted">Every invoice made here, oldest first, for your spreadsheet.</p>
-  <p class="msg hidden" id="icsv-msg"></p>
+  </details>
+  <details class="fold hidden" id="fold-inv-links"><summary><span class="fx"><span class="ft">Invoice Links</span><span class="fs">Public /pay links you can drop onto any website or share anywhere.</span></span></summary>
+  <div class="card" id="inv-links-body"></div>
+  </details>
 </section>
 
 <section id="v-alerts" class="hidden">
@@ -244,6 +251,9 @@
   </details>
   <details class="fold" id="fold-inv"><summary><span class="fx"><span class="ft">Invoices (in testing)</span><span class="fs">Make invoices for customers outside your shop and send them yourself.</span></span></summary>
   <div class="card" id="inv-set"></div>
+  </details>
+  <details class="fold" id="fold-pay-links"><summary><span class="fx"><span class="ft">Payment links (in testing)</span><span class="fs">Public /pay links you can drop onto any website or share anywhere.</span></span></summary>
+  <div class="card" id="pay-links-card"></div>
   </details>
   <details class="fold" id="ex-box"><summary><span class="fx"><span class="ft bad">Emergency: withdraw without the Ark server</span><span class="fs">A last resort for taking your money out yourself if the Ark server is gone or refuses to help.</span></span></summary>
     <div class="card">

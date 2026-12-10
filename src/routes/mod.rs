@@ -17,6 +17,7 @@ pub mod manual_invoices;
 pub mod own_domain;
 pub mod page_assets;
 pub mod passkeys;
+pub mod pay_links;
 pub mod payout;
 pub mod reconcile;
 pub mod setup;
@@ -171,14 +172,45 @@ pub fn router(state: AppState) -> Router {
         .route("/i/{id}/rails", get(checkout_rails::rails))
         // The shop's logo on the checkout page, served from here (no outside site).
         .route("/brand/logo", get(brand::logo))
+        // Opt-in public Payment Links (read-only pages).
+        .route("/pay", get(pay_links::public_directory))
+        .route("/pay/{slug}", get(pay_links::public_link))
         .layer(middleware::from_fn_with_state(
             limiter,
+            crate::ratelimit::limit,
+        ));
+
+    // Public Payment Link invoice creation (POST /pay/{slug}): strictly
+    // rate-limited per IP (minute + hour) and globally across all visitors so
+    // an unauthenticated flood cannot exhaust barkd or SQLite.
+    let public_pay_submit = Router::new()
+        .route("/pay/{slug}", post(pay_links::public_submit))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::RateLimiter::new_global(
+                crate::pay_links::CREATE_GLOBAL_PER_MINUTE,
+            )),
+            crate::ratelimit::limit,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::RateLimiter::with_window(
+                crate::pay_links::CREATE_PER_IP_PER_HOUR,
+                3_600,
+                state.config.trust_proxy_headers,
+            )),
+            crate::ratelimit::limit,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::RateLimiter::new(
+                crate::pay_links::CREATE_PER_IP_PER_MINUTE,
+                state.config.trust_proxy_headers,
+            )),
             crate::ratelimit::limit,
         ));
 
     // Invoice API + the rate-limited checkout routes sit behind the setup gate.
     let gated = Router::new()
         .merge(public_checkout)
+        .merge(public_pay_submit)
         .route(
             "/api/v1/invoices",
             post(invoices::create).get(invoices::list),
@@ -232,6 +264,22 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/admin/invoices/{id}/cancel",
             post(manual_invoices::cancel),
+        )
+        .route(
+            "/api/v1/admin/pay-links",
+            get(pay_links::admin_list).post(pay_links::admin_create),
+        )
+        .route(
+            "/api/v1/admin/pay-links/enabled",
+            post(pay_links::admin_set_enabled),
+        )
+        .route(
+            "/api/v1/admin/pay-links/{id}/toggle",
+            post(pay_links::admin_toggle),
+        )
+        .route(
+            "/api/v1/admin/pay-links/{id}",
+            axum::routing::delete(pay_links::admin_delete),
         )
         .route("/api/v1/admin/status", get(admin::status))
         .route("/api/v1/admin/settlements", get(admin::settlements))
@@ -409,6 +457,7 @@ pub fn router(state: AppState) -> Router {
             "/assets/invoice-print.css",
             get(page_assets::invoice_print_css),
         )
+        .route("/assets/pay.css", get(page_assets::pay_css))
         .route("/assets/setup.js", get(page_assets::setup_js))
         .route("/assets/setup.css", get(page_assets::setup_css))
         .route("/assets/mascot/{name}", get(checkout::mascot))

@@ -1670,7 +1670,7 @@ def main():
         def c_settings_folded(p, pr, calls):
             p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(500)
             folds = p.query_selector_all("#v-set details.fold:not(#ex-box details.fold)")
-            if len(folds) != 16: pr.append(f"expected 16 folded sections, saw {len(folds)}")
+            if len(folds) != 17: pr.append(f"expected 17 folded sections, saw {len(folds)}")
             for d in folds:
                 name = d.get_attribute("id") or "?"
                 if d.evaluate("e => e.open"): pr.append("every section must start folded: " + name)
@@ -1958,6 +1958,60 @@ def main():
 
         ok &= run_case(pw, "Home: an older WooCommerce plugin is a yellow line with numbered steps and a link to the releases",
                        plugin_handler, c_plugin)
+
+        # Settings: Payment links (in testing) — off by default, opt-in enable, create, pause, delete.
+        pl_state = {"enabled": False, "links": []}
+        def pl_handler(path, req, calls):
+            if path == "/api/v1/admin/pay-links":
+                if req.method == "POST":
+                    b = json.loads(req.post_data or "{}")
+                    item = {
+                        "id": "pl_test1", "store_id": "st_1",
+                        "slug": b["slug"], "title": b["title"], "description": b.get("description", ""),
+                        "currency": b.get("currency", "USD"), "fixed_amount": b.get("fixed_amount"),
+                        "presets": b.get("presets", []), "allow_custom": b.get("allow_custom", True),
+                        "min_sats": 1000, "max_sats": None, "allow_note": b.get("allow_note", False),
+                        "active": True, "created_at": 1700000000, "updated_at": 1700000000,
+                    }
+                    pl_state["links"].append(item)
+                    return 201, item
+                return 200, {"enabled": pl_state["enabled"], "public_base": "https://pay.example.com", "links": pl_state["links"]}
+            if path == "/api/v1/admin/pay-links/enabled" and req.method == "POST":
+                pl_state["enabled"] = bool(json.loads(req.post_data or "{}").get("enabled"))
+                return 200, {"enabled": pl_state["enabled"]}
+            if path == "/api/v1/admin/pay-links/pl_test1/toggle" and req.method == "POST":
+                act = bool(json.loads(req.post_data or "{}").get("active"))
+                for l in pl_state["links"]:
+                    if l["id"] == "pl_test1": l["active"] = act
+                return 200, {"active": act}
+            if path == "/api/v1/admin/pay-links/pl_test1" and req.method == "DELETE":
+                pl_state["links"] = [l for l in pl_state["links"] if l["id"] != "pl_test1"]
+                return 204, None
+            return signed_in(path, req, calls)
+
+        def c_pay_links(p, pr, calls):
+            if p.is_visible("#tab-inv"): pr.append("Invoices tab must stay hidden while both Manual Invoices and Payment links are off")
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(400)
+            p.evaluate("document.getElementById('fold-pay-links').open = true"); p.wait_for_timeout(200)
+            want(pr, "off by default", p.inner_text("#pay-links-card"), "Turn payment links on")
+            p.click('#pay-links-card button:text-is("Turn payment links on")'); p.wait_for_timeout(400)
+            if not p.is_visible("#tab-inv"): pr.append("Invoices tab must appear once Payment links is turned on")
+            p.click("#tab-inv"); p.wait_for_timeout(400)
+            if p.evaluate("document.getElementById('fold-inv-links').open"): pr.append("Invoice Links must start folded")
+            if p.is_visible("#fold-manual-inv"): pr.append("Manual Invoices must stay hidden while Invoices is off")
+            p.click("#fold-inv-links summary"); p.wait_for_timeout(200)
+            want(pr, "directory shown", p.inner_text("#inv-links-body"), "https://pay.example.com/pay")
+            p.fill("#pl-title", "Buy a coffee"); p.fill("#pl-slug", "coffee"); p.fill("#pl-fixed", "5")
+            p.click('#inv-links-body button:text-is("Create invoice link")'); p.wait_for_timeout(400)
+            want(pr, "link listed", p.inner_text("#inv-links-body"), "Buy a coffee")
+            want(pr, "slug listed", p.inner_text("#inv-links-body"), "/pay/coffee")
+            p.click('#inv-links-body button:text-is("Pause")'); p.wait_for_timeout(400)
+            want(pr, "paused shown", p.inner_text("#inv-links-body"), "(paused)")
+            p.click('#inv-links-body button:text-is("Delete")'); p.wait_for_timeout(400)
+            if "Buy a coffee" in p.inner_text("#inv-links-body"): pr.append("deleted link should disappear")
+
+        ok &= run_case(pw, "Invoices & Settings: Payment links stays hidden until turned on, then appears under Invoices -> Invoice Links",
+                       pl_handler, c_pay_links)
     sys.exit(0 if ok else 1)
 
 

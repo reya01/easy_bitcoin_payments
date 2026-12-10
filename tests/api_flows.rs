@@ -6593,3 +6593,214 @@ async fn home_shows_money_in_the_owners_own_currency() {
     assert_eq!(back["code"], "USD", "back to the automatic choice");
     assert_eq!(back["source"], "default");
 }
+
+#[tokio::test]
+async fn payment_links_end_to_end_security_and_flows() {
+    let (base, state, _store_id, _key) = serve().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+
+    // 1. Admin routes require OwnerAuth.
+    let unauth = client
+        .get(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // 2. Disabled by default: public /pay endpoints return 404.
+    assert_eq!(
+        client
+            .get(format!("{base}/pay"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/pay/coffee"))
+            .header("host", "localhost")
+            .form(&[("amount", "5000")])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    // 3. Owner enables Payment Links and creates a fixed-price 5,000-sat link.
+    let en = client
+        .post(format!("{base}/api/v1/admin/pay-links/enabled"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(en.status(), 200);
+
+    let created = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "slug": "coffee",
+            "title": "Buy a coffee",
+            "description": "Fresh roast",
+            "currency": "SATS",
+            "fixed_amount": "5000",
+            "allow_custom": false,
+            "allow_note": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let link_json: serde_json::Value = created.json().await.unwrap();
+    let link_id = link_json["id"].as_str().unwrap().to_string();
+
+    // 4. Directory and link pages render CSP-safe HTML without JS or inline styles.
+    let dir_html = client
+        .get(format!("{base}/pay"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(dir_html.contains("Buy a coffee"));
+    assert!(dir_html.contains("/assets/pay.css"));
+    assert!(!dir_html.contains("<script>"));
+    assert!(!dir_html.contains("<style>"));
+
+    // 5. Cross-site POSTs are refused with 403 before touching the wallet.
+    let xsite_sfs = client
+        .post(format!("{base}/pay/coffee"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "cross-site")
+        .form(&[("amount", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(xsite_sfs.status(), 403);
+
+    let xsite_origin = client
+        .post(format!("{base}/pay/coffee"))
+        .header("host", "localhost")
+        .header("origin", "https://evil.example")
+        .form(&[("amount", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(xsite_origin.status(), 403);
+
+    // 6. Same-origin POST with tampered amount=1 still creates a fixed 5,000-sat invoice
+    //    and redirects 303 to /i/{invoice_id}.
+    let sub = client
+        .post(format!("{base}/pay/coffee"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("amount", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub.status(), 303);
+    let loc = sub
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(loc.starts_with("/i/inv_"), "unexpected redirect: {loc}");
+
+    let inv_json: serde_json::Value = client
+        .get(format!("{base}{loc}/json"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inv_json["amount_sats"], 5000);
+
+    // 7. Pause new payments -> 503 Service Unavailable.
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::shopkey::set_paused(c, true))
+        .await
+        .unwrap();
+    let paused = client
+        .post(format!("{base}/pay/coffee"))
+        .header("host", "localhost")
+        .form(&[("amount", "5000")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(paused.status(), 503);
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::shopkey::set_paused(c, false))
+        .await
+        .unwrap();
+
+    // 8. Per-IP minute rate limit (5/min) triggers 429 once exceeded.
+    let mut got_429 = false;
+    for _ in 0..6 {
+        let r = client
+            .post(format!("{base}/pay/coffee"))
+            .header("host", "localhost")
+            .form(&[("amount", "5000")])
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 429 {
+            got_429 = true;
+            break;
+        }
+    }
+    assert!(got_429, "expected 429 from per-IP rate limiter");
+
+    // 9. Pausing a single link hides it (404), and deleting removes it (204).
+    let tog = client
+        .post(format!("{base}/api/v1/admin/pay-links/{link_id}/toggle"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "active": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tog.status(), 200);
+    assert_eq!(
+        client
+            .get(format!("{base}/pay/coffee"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    let del = client
+        .delete(format!("{base}/api/v1/admin/pay-links/{link_id}"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 204);
+}

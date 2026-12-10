@@ -124,6 +124,8 @@ def run(pw, name, steps, clock=False):
 def open_tab(p):
     p.click("#tab-inv")
     p.wait_for_timeout(400)
+    p.evaluate("var f = document.getElementById('fold-manual-inv'); if (f) f.open = true;")
+    p.wait_for_timeout(150)
 
 
 def decode_picture(p):

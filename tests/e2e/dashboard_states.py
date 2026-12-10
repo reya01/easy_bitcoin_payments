@@ -1990,22 +1990,27 @@ def main():
             return signed_in(path, req, calls)
 
         def c_pay_links(p, pr, calls):
+            if p.is_visible("#tab-inv"): pr.append("Invoices tab must stay hidden while both Manual Invoices and Payment links are off")
             p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(400)
             p.evaluate("document.getElementById('fold-pay-links').open = true"); p.wait_for_timeout(200)
             want(pr, "off by default", p.inner_text("#pay-links-card"), "Turn payment links on")
-            if p.locator("#pl-title").count(): pr.append("create form must stay hidden while off")
             p.click('#pay-links-card button:text-is("Turn payment links on")'); p.wait_for_timeout(400)
-            want(pr, "directory shown", p.inner_text("#pay-links-card"), "https://pay.example.com/pay")
+            if not p.is_visible("#tab-inv"): pr.append("Invoices tab must appear once Payment links is turned on")
+            p.click("#tab-inv"); p.wait_for_timeout(400)
+            if p.evaluate("document.getElementById('fold-inv-links').open"): pr.append("Invoice Links must start folded")
+            if p.is_visible("#fold-manual-inv"): pr.append("Manual Invoices must stay hidden while Invoices is off")
+            p.click("#fold-inv-links summary"); p.wait_for_timeout(200)
+            want(pr, "directory shown", p.inner_text("#inv-links-body"), "https://pay.example.com/pay")
             p.fill("#pl-title", "Buy a coffee"); p.fill("#pl-slug", "coffee"); p.fill("#pl-fixed", "5")
-            p.click('#pay-links-card button:text-is("Create payment link")'); p.wait_for_timeout(400)
-            want(pr, "link listed", p.inner_text("#pay-links-card"), "Buy a coffee")
-            want(pr, "slug listed", p.inner_text("#pay-links-card"), "/pay/coffee")
-            p.click('#pay-links-card button:text-is("Pause")'); p.wait_for_timeout(400)
-            want(pr, "paused shown", p.inner_text("#pay-links-card"), "(paused)")
-            p.click('#pay-links-card button:text-is("Delete")'); p.wait_for_timeout(400)
-            if "Buy a coffee" in p.inner_text("#pay-links-card"): pr.append("deleted link should disappear")
+            p.click('#inv-links-body button:text-is("Create invoice link")'); p.wait_for_timeout(400)
+            want(pr, "link listed", p.inner_text("#inv-links-body"), "Buy a coffee")
+            want(pr, "slug listed", p.inner_text("#inv-links-body"), "/pay/coffee")
+            p.click('#inv-links-body button:text-is("Pause")'); p.wait_for_timeout(400)
+            want(pr, "paused shown", p.inner_text("#inv-links-body"), "(paused)")
+            p.click('#inv-links-body button:text-is("Delete")'); p.wait_for_timeout(400)
+            if "Buy a coffee" in p.inner_text("#inv-links-body"): pr.append("deleted link should disappear")
 
-        ok &= run_case(pw, "Settings: Payment links (in testing) stays off by default, then creates, pauses, and deletes cleanly",
+        ok &= run_case(pw, "Invoices & Settings: Payment links stays hidden until turned on, then appears under Invoices -> Invoice Links",
                        pl_handler, c_pay_links)
     sys.exit(0 if ok else 1)
 

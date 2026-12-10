@@ -114,8 +114,8 @@ function when(s) { if (!s) return ""; var d = new Date(s); return isNaN(d) ? s :
 // Long lists show one short page at a time, newest first, with Newer / Older
 // buttons. Each list asks for one row more than a page so it knows whether an
 // older page exists.
-var PAGE = { orders: 0, deliveries: 0, audit: 0, sweeps: 0, upkeep: 0 };
-var PAGE_SIZE = { orders: 15, deliveries: 15, audit: 15, sweeps: 5, upkeep: 5 };
+var PAGE = { orders: 0, inv: 0, deliveries: 0, audit: 0, sweeps: 0, upkeep: 0 };
+var PAGE_SIZE = { orders: 5, inv: 5, deliveries: 15, audit: 15, sweeps: 5, upkeep: 5 };
 function pageQuery(key) { return "limit=" + (PAGE_SIZE[key] + 1) + "&offset=" + (PAGE[key] * PAGE_SIZE[key]); }
 // True (after asking again for page 1) when the page we were on no longer exists.
 function pageGone(key, count, reload) {
@@ -369,7 +369,7 @@ function show(name) {
   for (var i = 0; i < tabs.length; i++) tabs[i].classList.toggle("on", tabs[i].getAttribute("data-v") === name);
   if (name === "home") { PAGE.sweeps = 0; PAGE.upkeep = 0; loadHome(); cheerCheck(); }
   if (name === "orders") { PAGE.orders = 0; loadOrders(); }
-  if (name === "inv") { loadInvSettings(); loadInvList(); } else invStopWatch();
+  if (name === "inv") { PAGE.inv = 0; loadInvSettings(); loadPayLinks(); loadInvList(); } else { invStopWatch(); if ($("fold-manual-inv")) $("fold-manual-inv").open = false; if ($("fold-inv-links")) $("fold-inv-links").open = false; }
   if (name === "alerts") loadAlerts();
   if (name === "hooks") { PAGE.deliveries = 0; loadDeliveries(); loadKeylock(); }
   // The emergency answer is fetched ahead, so the section is usually ready when it is opened.
@@ -379,7 +379,7 @@ function show(name) {
   if (name === "home") loadRecon();
 }
 function signedOut() { var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; loginPasskey = null; $("login-pk").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); show("login"); }
-function signedIn(token) { csrf = token; loadInvSettings(); $("tabs").classList.remove("hidden"); $("logout").classList.remove("hidden"); $("base").textContent = location.origin; show(location.hash === "#test" ? "orders" : "home"); if (location.hash === "#test") { try { $("tp-sats").focus(); } catch (e) {} } }
+function signedIn(token) { csrf = token; loadInvSettings(); loadPayLinks(); $("tabs").classList.remove("hidden"); $("logout").classList.remove("hidden"); $("base").textContent = location.origin; show(location.hash === "#test" ? "orders" : "home"); if (location.hash === "#test") { try { $("tp-sats").focus(); } catch (e) {} } }
 
 function boot() {
   fetch("/admin/session", { credentials: "same-origin" }).then(function (r) { return r.json(); }).then(function (s) {
@@ -2757,11 +2757,16 @@ var INV_WARN_T = "Send this privately.";
 var INV_WARN = "EBP cannot stop an email or chat message from being read or changed on the way. Someone who gets into your account or your customer's could swap in their own payment details. We recommend an encrypted email provider such as Proton Mail or an encrypted messenger such as Signal. For a large amount, confirm the amount and the last few characters of the address with your customer another way, for example by phone.";
 var INV_STATUS = { pending: "Open", paid: "Paid", overpaid: "Paid (a little extra)", underpaid: "Part paid", expired: "Expired", cancelled: "Cancelled" };
 
+function updateInvTab() {
+  $("tab-inv").classList.toggle("hidden", !(INV.enabled || PL.enabled));
+  if ($("fold-manual-inv")) $("fold-manual-inv").classList.toggle("hidden", !INV.enabled);
+  if ($("fold-inv-links")) $("fold-inv-links").classList.toggle("hidden", !PL.enabled);
+}
 function loadInvSettings() {
   return api("GET", "/api/v1/admin/invoices/settings").then(function (s) {
     INV.s = s; INV.enabled = !!s.enabled;
     if (!INV.enabled) invStopWatch();
-    $("tab-inv").classList.toggle("hidden", !INV.enabled);
+    updateInvTab();
     renderInvSettings();
     // sats first, then each currency the server has a recent price for.
     var unit = $("inv-unit"), keepUnit = unit.value;
@@ -2778,7 +2783,7 @@ function loadInvSettings() {
 function renderInvSettings() {
   var box = $("inv-set"); clear(box);
   box.appendChild(el("p", INV.enabled
-    ? "Invoices are on. The Invoices tab is at the bottom of the screen. Invoices already sent still get paid if you turn this off."
+    ? "Manual Invoices are on. Manage them on the Invoices tab at the bottom of the screen. Invoices already sent still get paid if you turn this off."
     : "Make an invoice for a customer who is not using your shop (a job, a market stall, a friend), then send it yourself by email or chat. In testing: not ready for everyday use yet.", "muted"));
   var b = el("div", "", "btns");
   b.appendChild(button(INV.enabled ? "Turn invoices off" : "Turn invoices on", function (btn) {
@@ -2798,37 +2803,46 @@ function loadPayLinks() {
     PL.enabled = !!r.enabled;
     PL.base = (r.public_base || location.origin).replace(/\/$/, "");
     PL.links = r.links || [];
+    updateInvTab();
     renderPayLinks();
   }).catch(function () {});
 }
 function renderPayLinks() {
-  var box = $("pay-links-card");
+  // 1. Settings row: clean opt-in switch (mirrors Invoices (in testing)).
+  var sbox = $("pay-links-card");
+  if (sbox) {
+    clear(sbox);
+    sbox.appendChild(el("p", PL.enabled
+      ? "Invoice Links are on. Manage them on the Invoices tab at the bottom of the screen under Invoice Links. Turning this off makes /pay links return 404 right away."
+      : "Create shareable /pay links (fixed price or choose-your-amount) that you can paste into any website, button, or social bio — no WooCommerce or backend needed. Off until you turn it on.", "muted"));
+    var tb = el("div", "", "btns");
+    tb.appendChild(button(PL.enabled ? "Turn payment links off" : "Turn payment links on", function (btn) {
+      btn.disabled = true;
+      api("POST", "/api/v1/admin/pay-links/enabled", { enabled: !PL.enabled })
+        .then(function () { return loadPayLinks(); })
+        .catch(function (e) { say("pl-set-msg", e.message, true); })
+        .then(function () { btn.disabled = false; });
+    }, PL.enabled ? "" : "primary"));
+    sbox.appendChild(tb);
+    var sm = el("p", "", "msg hidden"); sm.id = "pl-set-msg"; sbox.appendChild(sm);
+  }
+
+  // 2. Invoices tab -> Invoice Links collapsible body.
+  var box = $("inv-links-body");
   if (!box) return;
   clear(box);
-  box.appendChild(el("p", PL.enabled
-    ? "Payment links are on. Every visitor click creates a fresh single-use Lightning/Ark checkout (15-minute expiry, rate-limited per visitor and overall)."
-    : "Create simple /pay links (fixed price or choose-your-amount) that you can paste into any website, button, or social bio — no WooCommerce or backend needed. Off until you turn it on.", "muted"));
-  var tb = el("div", "", "btns");
-  tb.appendChild(button(PL.enabled ? "Turn payment links off" : "Turn payment links on", function (btn) {
-    btn.disabled = true;
-    api("POST", "/api/v1/admin/pay-links/enabled", { enabled: !PL.enabled })
-      .then(function () { return loadPayLinks(); })
-      .catch(function (e) { say("pl-msg", e.message, true); })
-      .then(function () { btn.disabled = false; });
-  }, PL.enabled ? "" : "primary"));
-  box.appendChild(tb);
-  var msg = el("p", "", "msg hidden"); msg.id = "pl-msg"; box.appendChild(msg);
   if (!PL.enabled) return;
 
+  box.appendChild(el("p", "Every visitor click creates a fresh single-use Lightning/Ark checkout (15-minute expiry, rate-limited per visitor and overall).", "muted"));
   var dirUrl = PL.base + "/pay";
   var dirRow = el("div", "", "btns");
-  dirRow.appendChild(el("span", "Directory: " + dirUrl, "muted"));
+  dirRow.appendChild(el("span", "Public page: " + dirUrl, "muted"));
   dirRow.appendChild(button("Copy /pay link", function () { if (navigator.clipboard) navigator.clipboard.writeText(dirUrl).then(function () { say("pl-msg", "Link copied."); }); }, "small"));
   box.appendChild(dirRow);
+  var msg = el("p", "", "msg hidden"); msg.id = "pl-msg"; box.appendChild(msg);
 
-  // Create form
   var f = el("div", "", "card");
-  f.appendChild(el("h3", "New payment link"));
+  f.appendChild(el("h3", "New invoice link"));
   var fTitle = el("input"); fTitle.id = "pl-title"; fTitle.placeholder = "For example: Buy me a coffee";
   var fSlug = el("input"); fSlug.id = "pl-slug"; fSlug.placeholder = "coffee (letters, numbers, hyphens)";
   var fDesc = el("input"); fDesc.id = "pl-desc"; fDesc.placeholder = "Optional short description";
@@ -2849,7 +2863,7 @@ function renderPayLinks() {
   f.appendChild(fCustomWrap);
   f.appendChild(fNoteWrap);
   var cb = el("div", "", "btns");
-  cb.appendChild(button("Create payment link", function (btn) {
+  cb.appendChild(button("Create invoice link", function (btn) {
     btn.disabled = true;
     var presets = fPresets.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
     var body = {
@@ -2863,7 +2877,7 @@ function renderPayLinks() {
       allow_note: fNote.checked
     };
     api("POST", "/api/v1/admin/pay-links", body)
-      .then(function () { say("pl-msg", "Payment link created."); return loadPayLinks(); })
+      .then(function () { say("pl-msg", "Invoice link created."); return loadPayLinks(); })
       .catch(function (e) { say("pl-msg", e.message, true); })
       .then(function () { btn.disabled = false; });
   }, "primary"));
@@ -2871,7 +2885,7 @@ function renderPayLinks() {
   box.appendChild(f);
 
   if (PL.links.length) {
-    box.appendChild(el("h3", "Your payment links"));
+    box.appendChild(el("h3", "Your invoice links"));
     PL.links.forEach(function (l) {
       var url = PL.base + "/pay/" + l.slug;
       var row = el("div", "", "row");
@@ -2892,7 +2906,7 @@ function renderPayLinks() {
       acts.appendChild(button("Delete", function (btn) {
         btn.disabled = true;
         api("DELETE", "/api/v1/admin/pay-links/" + encodeURIComponent(l.id))
-          .then(function () { say("pl-msg", "Payment link deleted."); return loadPayLinks(); })
+          .then(function () { say("pl-msg", "Invoice link deleted."); return loadPayLinks(); })
           .catch(function (e) { say("pl-msg", e.message, true); })
           .then(function () { btn.disabled = false; });
       }, "small"));
@@ -3450,8 +3464,11 @@ function renderInvoice(r) {
 function loadInvList() {
   var q = $("inv-q").value.trim();
   api("GET", "/api/v1/admin/invoices?limit=100" + (q ? "&q=" + encodeURIComponent(q) : "")).then(function (list) {
+    var start = PAGE.inv * PAGE_SIZE.inv;
+    if (start >= list.length && PAGE.inv > 0) { PAGE.inv = 0; start = 0; }
+    var slice = list.slice(start, start + PAGE_SIZE.inv);
     var box = $("inv-list"); clear(box);
-    list.forEach(function (r) {
+    slice.forEach(function (r) {
       var wrap = el("div", "", "inv-item");
       var b = el("button", "", "inv-row"); b.type = "button";
       var l = el("span", "", "pl");
@@ -3471,6 +3488,7 @@ function loadInvList() {
       box.appendChild(wrap);
     });
     if (!list.length) box.appendChild(el("span", q ? "No invoice matches that search." : "No invoices yet. Make your first one above.", "muted"));
+    else pagerFor(box, "inv", list.length - start, loadInvList);
   }).catch(function (e) { $("inv-list").textContent = e.message; });
 }
 
@@ -3483,7 +3501,7 @@ function invHint() {
 $("inv-amt").addEventListener("input", invHint);
 $("inv-unit").addEventListener("change", invHint);
 $("inv-num").addEventListener("input", function () { $("inv-num").setAttribute("data-auto", "0"); });
-$("inv-q").addEventListener("input", function () { clearTimeout(INV.qTimer); INV.qTimer = setTimeout(loadInvList, 300); });
+$("inv-q").addEventListener("input", function () { PAGE.inv = 0; clearTimeout(INV.qTimer); INV.qTimer = setTimeout(loadInvList, 300); });
 $("icsv-go").addEventListener("click", function () { downloadCsv("icsv-go", "icsv-msg", "/api/v1/admin/invoices.csv", "ebp-invoices-"); });
 $("inv-go").addEventListener("click", function () {
   var v = $("inv-amt").value.trim().replace(/,/g, ""), body = {

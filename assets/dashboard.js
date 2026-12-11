@@ -2854,6 +2854,7 @@ function renderPayLinks() {
   });
   var fFixed = el("input"); fFixed.type = "text"; fFixed.id = "pl-fixed"; fFixed.inputMode = "decimal"; fFixed.autocomplete = "off";
   var fPresets = el("input"); fPresets.type = "text"; fPresets.id = "pl-presets"; fPresets.autocomplete = "off"; fPresets.placeholder = "5, 10, 25";
+  var fReturn = el("input"); fReturn.type = "url"; fReturn.id = "pl-return"; fReturn.maxLength = 2048; fReturn.autocomplete = "off"; fReturn.spellcheck = false; fReturn.placeholder = "https://yoursite.com/thanks";
   var fCustomWrap = el("label", "", "ack"); var fCustom = el("input"); fCustom.type = "checkbox"; fCustom.id = "pl-custom"; fCustom.checked = true;
   fCustomWrap.appendChild(fCustom); fCustomWrap.appendChild(el("span", "Allow visitors to enter a custom amount"));
   var fNoteWrap = el("label", "", "ack"); var fNote = el("input"); fNote.type = "checkbox"; fNote.id = "pl-note";
@@ -2865,7 +2866,8 @@ function renderPayLinks() {
     ["Description (optional)", fDesc, "A short line shown to visitors on the payment page."],
     ["Currency", fCur, ""],
     ["Fixed price (optional)", fFixed, "Leave blank to let visitors pick a preset button or enter their own amount."],
-    ["Preset buttons (optional)", fPresets, "Comma-separated quick-pick amounts shown to visitors (ignored when a fixed price is set)."]
+    ["Preset buttons (optional)", fPresets, "Comma-separated quick-pick amounts shown to visitors (ignored when a fixed price is set)."],
+    ["Return page after paying (optional)", fReturn, "Where visitors go after paying (after a 6-second pause). Leave blank to return them to this invoice link page."]
   ].forEach(function (item) {
     var l = el("label", item[0]); l.setAttribute("for", item[1].id); f.appendChild(l);
     f.appendChild(item[1]);
@@ -2885,7 +2887,8 @@ function renderPayLinks() {
       fixed_amount: fFixed.value.trim() || null,
       presets: presets,
       allow_custom: fCustom.checked,
-      allow_note: fNote.checked
+      allow_note: fNote.checked,
+      return_url: fReturn.value.trim() || null
     };
     api("POST", "/api/v1/admin/pay-links", body)
       .then(function () { say("pl-msg", "Invoice link created."); return loadPayLinks(); })
@@ -2905,6 +2908,7 @@ function renderPayLinks() {
       info.appendChild(el("strong", l.title + (l.active ? "" : " (paused)")));
       var priceDesc = l.fixed_amount ? (l.currency + " " + l.fixed_amount) : (l.currency + " (flexible)");
       info.appendChild(el("div", "/pay/" + l.slug + " · " + priceDesc, "muted"));
+      if (l.return_url) info.appendChild(el("div", "Returns to " + l.return_url, "muted"));
       row.appendChild(info);
       var acts = el("div", "", "btns");
       acts.appendChild(button("Copy link", function () { if (navigator.clipboard) navigator.clipboard.writeText(url).then(function () { say("pl-msg", "Link copied."); }); }, "small"));

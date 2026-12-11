@@ -2974,7 +2974,16 @@ function renderAddress(st) {
     var cur = el("p", "", "muted");
     cur.textContent = "Main address: " + (st.main || "—") + (st.backups && st.backups.length ? ". Backup: " + st.backups.join(", ") + "." : ".");
     box.appendChild(cur);
-    if (!st.helper_installed) box.appendChild(el("p", "This server cannot change its address from here yet: run sudo ./scripts/install-update-helper.sh once in the Console. You can still check a name.", "msg warn"));
+    if (!st.helper_installed) {
+      if (st.update_helper_installed) {
+        box.appendChild(el("p", "Update your server from Home → Update once to turn on one-tap domain changes from your browser. You can still check your domain name below.", "msg warn"));
+        var goUpd = el("div", "", "btns");
+        goUpd.appendChild(button("Go to Home → Update", function () { show("home"); }, "primary"));
+        box.appendChild(goUpd);
+      } else {
+        box.appendChild(el("p", "Automatic address switching is not active on this server. You can still check your domain name below; see docs/OWN_DOMAIN.md for manual servers.", "msg warn"));
+      }
+    }
     var step = st.step;
     if (step === "idle" || step === "checked") odStart(box, st, msgId);
     else if (OD_BUSY.indexOf(step) >= 0) box.appendChild(el("p", step === "serve_requested" ? "Setting up " + st.name + " next to your current address. Getting the padlock certificate usually takes under a minute…" : "Switching… this page updates by itself.", "msg"));
@@ -3017,8 +3026,8 @@ function odStart(box, st, msgId) {
     odPost("/api/v1/admin/address/check", { name: inp.value }, msgId, btn, function (r) {
       return loadAddress().then(function () { if (r && r.words) say(msgId, r.words, r.finding.result !== "ready"); });
     });
-  }, st.step === "checked" ? "" : "primary"));
-  if (st.step === "checked") b.appendChild(button("Serve " + st.name + " next to my current address", function (btn) {
+  }, (st.step === "checked" && st.helper_installed) ? "" : "primary"));
+  if (st.step === "checked" && st.helper_installed) b.appendChild(button("Serve " + st.name + " next to my current address", function (btn) {
     odPost("/api/v1/admin/address/serve", {}, msgId, btn);
   }, "primary"));
   box.appendChild(b);
@@ -3028,7 +3037,7 @@ function odServing(box, st, msgId) {
   box.appendChild(el("h3", "4. Make it your main address"));
   box.appendChild(el("p", "New payment links and QR codes will use https://" + st.name + ". Links you already sent keep working. Passkeys you made on the old address only work there: add a passkey on the new address afterwards, or sign in with your app code.", "muted"));
   var lab = el("label", "Code from your authenticator app (if two-step sign-in is on)"); lab.setAttribute("for", "od-code");
-  var code = el("input"); code.id = "od-code"; code.inputMode = "numeric"; code.autocomplete = "off"; code.placeholder = "6 digits";
+  var code = el("input"); code.type = "text"; code.id = "od-code"; code.inputMode = "numeric"; code.autocomplete = "off"; code.placeholder = "6 digits";
   box.appendChild(lab); box.appendChild(code);
   var b = el("div", "", "btns");
   b.appendChild(button("Make " + st.name + " my main address", function (btn) {

@@ -105,13 +105,21 @@ pub async fn settlements(
             let mut stmt = conn.prepare(sql)?;
             let rows = stmt
                 .query_map(params![limit, offset], |row| {
+                    let kind = row.get::<_, String>(0)?;
+                    let destination = row.get::<_, Option<String>>(2)?;
                     let detail = row.get::<_, Option<String>>(4)?;
+                    let txid = offboard_txid(detail.as_deref());
+                    let mempool_url = txid
+                        .as_deref()
+                        .and_then(|t| crate::display::mempool_tx_url(destination.as_deref(), t));
                     Ok(json!({
-                        "kind": row.get::<_, String>(0)?,
+                        "kind": kind,
+                        "kind_label": kind_label(&kind),
                         "amount_sats": row.get::<_, i64>(1)?,
-                        "destination": row.get::<_, Option<String>>(2)?,
+                        "destination": destination,
                         "status": row.get::<_, String>(3)?,
-                        "txid": offboard_txid(detail.as_deref()),
+                        "txid": txid,
+                        "mempool_url": mempool_url,
                         "detail": detail,
                         "created_at": to_rfc3339(row.get::<_, i64>(5)?),
                         "sent_later": row.get::<_, i64>(6)? != 0,

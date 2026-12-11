@@ -6809,16 +6809,8 @@ async fn payment_links_end_to_end_security_and_flows() {
 async fn checkout_server_renders_html_and_rust_qr_svg() {
     let (base, _state, _store_id, key) = serve().await;
     let client = reqwest::Client::new();
-    let created: serde_json::Value = client
-        .post(format!("{base}/api/v1/invoices"))
-        .header("authorization", format!("Bearer {key}"))
-        .json(&serde_json::json!({ "amount_sats": 4200 }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let (status, created) = create(&client, &base, &key, "ssr-1", 4_200).await;
+    assert_eq!(status, 201);
     let id = created["id"].as_str().unwrap();
 
     // GET /i/{id} server-renders amount, store name, and Rust QR <img> on first paint.

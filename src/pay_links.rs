@@ -102,9 +102,18 @@ pub struct CreatePayLink {
 /// must be plain `https://` or `http://` URLs with a host, no whitespace or
 /// control characters, and no embedded `@` userinfo in the authority.
 pub fn validate_return_url(raw: Option<&str>) -> Result<Option<String>, AppError> {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw_str) = raw else {
         return Ok(None);
     };
+    if raw_str.chars().any(char::is_control) {
+        return Err(AppError::BadRequest(
+            "Return page must not contain control characters or line breaks.".into(),
+        ));
+    }
+    let s = raw_str.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
     if !crate::routes::invoices::valid_return_url(s) {
         return Err(AppError::BadRequest(
             "Return page must start with https:// or http:// and be a valid web address.".into(),

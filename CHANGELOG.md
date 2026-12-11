@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Checkout: pure-Rust QR SVG encoder (`src/qr.rs`) & server-rendered first paint (`/i/{id}`):** added a zero-dependency ISO/IEC 18004 QR SVG encoder in Rust, a dedicated `GET /i/{id}/qr/{ln|ark}.svg` endpoint, and server-side HTML hydration for `/i/{id}` (store name, amount, sats, test/real banner, address, and initial QR `<img>` rendered in Rust on the first response, with `/i/{id}/json` also carrying Rust-generated `qr_svg` / `ark_qr_svg`). Faster mobile load and works even when JavaScript is slow or disabled. No database schema change.
 - **Invoices → Invoice Links form readability & layout:** fixed the missing `type="text"` attribute on the **New invoice link** inputs so every box spans full width with the normal EBP styling, moved the field descriptions (link address, description, fixed price, and preset buttons) out of truncated input placeholders into clearly readable helper text below each box, and removed the nested double card border. Display only; no database change.
 
 ## 0.3.6-rc3 — Payment Links (/pay), collapsible Invoices tab, 5-per-page pagination & calmer phone alerts (9 December 2026)

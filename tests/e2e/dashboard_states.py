@@ -2001,6 +2001,19 @@ def main():
             if p.is_visible("#fold-manual-inv"): pr.append("Manual Invoices must stay hidden while Invoices is off")
             p.click("#fold-inv-links summary"); p.wait_for_timeout(200)
             want(pr, "directory shown", p.inner_text("#inv-links-body"), "https://pay.example.com/pay")
+            want(pr, "fixed helper visible", p.inner_text("#inv-links-body"), "Leave blank to let visitors pick a preset button")
+            want(pr, "presets helper visible", p.inner_text("#inv-links-body"), "Comma-separated quick-pick amounts")
+            bad_inputs = p.evaluate("""() => {
+                const curW = document.getElementById('pl-cur').getBoundingClientRect().width;
+                const bad = [];
+                for (const id of ['pl-title', 'pl-slug', 'pl-desc', 'pl-fixed', 'pl-presets']) {
+                    const el = document.getElementById(id);
+                    if (el.getAttribute('type') !== 'text') bad.push(id + ':type=' + el.getAttribute('type'));
+                    if (Math.abs(el.getBoundingClientRect().width - curW) > 4) bad.push(id + ':width=' + Math.round(el.getBoundingClientRect().width) + '!==' + Math.round(curW));
+                }
+                return bad;
+            }""")
+            if bad_inputs: pr.append("Invoice Links inputs must be full-width type=text: " + ", ".join(bad_inputs))
             p.fill("#pl-title", "Buy a coffee"); p.fill("#pl-slug", "coffee"); p.fill("#pl-fixed", "5")
             p.click('#inv-links-body button:text-is("Create invoice link")'); p.wait_for_timeout(400)
             want(pr, "link listed", p.inner_text("#inv-links-body"), "Buy a coffee")

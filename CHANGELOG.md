@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Invoices → Invoice Links form readability & layout:** fixed the missing `type="text"` attribute on the **New invoice link** inputs so every box spans full width with the normal EBP styling, moved the field descriptions (link address, description, fixed price, and preset buttons) out of truncated input placeholders into clearly readable helper text below each box, and removed the nested double card border. Display only; no database change.
+
 ## 0.3.6-rc3 — Payment Links (/pay), collapsible Invoices tab, 5-per-page pagination & calmer phone alerts (9 December 2026)
 
 **No breaking changes for existing `barkd 0.9.0` servers. Additive database migration `0018_pay_links.sql` (schema `17` → `18`) runs automatically on startup.** The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too: the zip is attached to the release (in the plugin, only the version number changed: `0.3.6-rc2` → `0.3.6-rc3`).

@@ -2833,32 +2833,43 @@ function renderPayLinks() {
   clear(box);
   if (!PL.enabled) return;
 
-  box.appendChild(el("p", "Every visitor click creates a fresh single-use Lightning/Ark checkout (15-minute expiry, rate-limited per visitor and overall).", "muted"));
+  var intro = el("div", "", "card");
+  intro.appendChild(el("p", "Every visitor click creates a fresh single-use Lightning/Ark checkout (15-minute expiry, rate-limited per visitor and overall).", "muted"));
   var dirUrl = PL.base + "/pay";
   var dirRow = el("div", "", "btns");
   dirRow.appendChild(el("span", "Public page: " + dirUrl, "muted"));
   dirRow.appendChild(button("Copy /pay link", function () { if (navigator.clipboard) navigator.clipboard.writeText(dirUrl).then(function () { say("pl-msg", "Link copied."); }); }, "small"));
-  box.appendChild(dirRow);
-  var msg = el("p", "", "msg hidden"); msg.id = "pl-msg"; box.appendChild(msg);
+  intro.appendChild(dirRow);
+  var msg = el("p", "", "msg hidden"); msg.id = "pl-msg"; intro.appendChild(msg);
+  box.appendChild(intro);
 
   var f = el("div", "", "card");
   f.appendChild(el("h3", "New invoice link"));
-  var fTitle = el("input"); fTitle.id = "pl-title"; fTitle.placeholder = "For example: Buy me a coffee";
-  var fSlug = el("input"); fSlug.id = "pl-slug"; fSlug.placeholder = "coffee (letters, numbers, hyphens)";
-  var fDesc = el("input"); fDesc.id = "pl-desc"; fDesc.placeholder = "Optional short description";
+  var fTitle = el("input"); fTitle.type = "text"; fTitle.id = "pl-title"; fTitle.maxLength = 80; fTitle.autocomplete = "off"; fTitle.placeholder = "Buy me a coffee";
+  var fSlug = el("input"); fSlug.type = "text"; fSlug.id = "pl-slug"; fSlug.maxLength = 48; fSlug.autocomplete = "off"; fSlug.spellcheck = false; fSlug.placeholder = "coffee";
+  var fDesc = el("input"); fDesc.type = "text"; fDesc.id = "pl-desc"; fDesc.maxLength = 240; fDesc.autocomplete = "off";
   var fCur = el("select"); fCur.id = "pl-cur";
   ["USD", "EUR", "GBP", "CAD", "AUD", "CHF", "JPY", "SATS"].forEach(function (c) {
     var o = el("option", c); o.value = c; fCur.appendChild(o);
   });
-  var fFixed = el("input"); fFixed.id = "pl-fixed"; fFixed.placeholder = "Fixed amount (leave blank for presets/custom)";
-  var fPresets = el("input"); fPresets.id = "pl-presets"; fPresets.placeholder = "Presets, comma-separated (e.g. 5, 10, 25)";
-  var fCustomWrap = el("label"); var fCustom = el("input"); fCustom.type = "checkbox"; fCustom.id = "pl-custom"; fCustom.checked = true;
-  fCustomWrap.appendChild(fCustom); fCustomWrap.appendChild(document.createTextNode(" Allow visitors to enter a custom amount"));
-  var fNoteWrap = el("label"); var fNote = el("input"); fNote.type = "checkbox"; fNote.id = "pl-note";
-  fNoteWrap.appendChild(fNote); fNoteWrap.appendChild(document.createTextNode(" Allow visitors to include an optional short note"));
+  var fFixed = el("input"); fFixed.type = "text"; fFixed.id = "pl-fixed"; fFixed.inputMode = "decimal"; fFixed.autocomplete = "off";
+  var fPresets = el("input"); fPresets.type = "text"; fPresets.id = "pl-presets"; fPresets.autocomplete = "off"; fPresets.placeholder = "5, 10, 25";
+  var fCustomWrap = el("label", "", "ack"); var fCustom = el("input"); fCustom.type = "checkbox"; fCustom.id = "pl-custom"; fCustom.checked = true;
+  fCustomWrap.appendChild(fCustom); fCustomWrap.appendChild(el("span", "Allow visitors to enter a custom amount"));
+  var fNoteWrap = el("label", "", "ack"); var fNote = el("input"); fNote.type = "checkbox"; fNote.id = "pl-note";
+  fNoteWrap.appendChild(fNote); fNoteWrap.appendChild(el("span", "Allow visitors to include an optional short note"));
 
-  [["Title", fTitle], ["Link address (/pay/...)", fSlug], ["Description (optional)", fDesc], ["Currency", fCur], ["Fixed price (optional)", fFixed], ["Preset buttons (optional)", fPresets]].forEach(function (pair) {
-    var l = el("label", pair[0]); l.setAttribute("for", pair[1].id); f.appendChild(l); f.appendChild(pair[1]);
+  [
+    ["Title", fTitle, "Shown at the top of the payment page."],
+    ["Link address (/pay/...)", fSlug, "Letters, numbers, and hyphens only. Visitors open " + PL.base + "/pay/your-name."],
+    ["Description (optional)", fDesc, "A short line shown to visitors on the payment page."],
+    ["Currency", fCur, ""],
+    ["Fixed price (optional)", fFixed, "Leave blank to let visitors pick a preset button or enter their own amount."],
+    ["Preset buttons (optional)", fPresets, "Comma-separated quick-pick amounts shown to visitors (ignored when a fixed price is set)."]
+  ].forEach(function (item) {
+    var l = el("label", item[0]); l.setAttribute("for", item[1].id); f.appendChild(l);
+    f.appendChild(item[1]);
+    if (item[2]) f.appendChild(el("div", item[2], "muted"));
   });
   f.appendChild(fCustomWrap);
   f.appendChild(fNoteWrap);
@@ -2886,6 +2897,7 @@ function renderPayLinks() {
 
   if (PL.links.length) {
     box.appendChild(el("h3", "Your invoice links"));
+    var listCard = el("div", "", "card");
     PL.links.forEach(function (l) {
       var url = PL.base + "/pay/" + l.slug;
       var row = el("div", "", "row");
@@ -2911,8 +2923,9 @@ function renderPayLinks() {
           .then(function () { btn.disabled = false; });
       }, "small"));
       row.appendChild(acts);
-      box.appendChild(row);
+      listCard.appendChild(row);
     });
+    box.appendChild(listCard);
   }
 }
 

@@ -102,6 +102,10 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
   Mention alternatives briefly, after.
 - Do not ask beginners questions they cannot answer. Apply the default most likely to work, let them
   change it, put the details behind a hover.
+- **Avoid CLI / terminal / Console at all costs, and NEVER make it the default.** Our users are
+  beginners — requiring a terminal command is a failure mode. New features, system helpers, and
+  upgrades must install and refresh automatically through the browser (for example via `start.sh` /
+  `update-helper.sh` on update), keeping any manual CLI fallback strictly out of the default UI.
 - Show amounts in **sats**, never the ₿ symbol, with the fiat amount next to it where it fits:
   `25,000 sats (about $16.75)`.
 - Test mode uses one banner wording everywhere: "TEST MODE: play money (signet). Nothing here is

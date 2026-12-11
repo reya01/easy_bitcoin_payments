@@ -118,21 +118,21 @@ fn data_cap(version: usize) -> usize {
 }
 
 fn encode_data(bytes: &[u8], version: usize) -> Vec<u8> {
-    let cap_bytes = data_cap(version);
-    let cap_bits = cap_bytes * 8;
-    let mut bits = Vec::with_capacity(cap_bits);
-    let mut put = |val: usize, len: usize| {
+    fn put(bits: &mut Vec<u8>, val: usize, len: usize) {
         for i in (0..len).rev() {
             bits.push(((val >> i) & 1) as u8);
         }
-    };
-    put(4, 4); // byte mode
-    put(bytes.len(), if version < 10 { 8 } else { 16 });
+    }
+    let cap_bytes = data_cap(version);
+    let cap_bits = cap_bytes * 8;
+    let mut bits = Vec::with_capacity(cap_bits);
+    put(&mut bits, 4, 4); // byte mode
+    put(&mut bits, bytes.len(), if version < 10 { 8 } else { 16 });
     for &b in bytes {
-        put(b as usize, 8);
+        put(&mut bits, b as usize, 8);
     }
     let term = 4.min(cap_bits.saturating_sub(bits.len()));
-    put(0, term);
+    put(&mut bits, 0, term);
     while bits.len() % 8 != 0 {
         bits.push(0);
     }

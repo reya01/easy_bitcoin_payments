@@ -30,6 +30,12 @@ main() {
   exec 9>"$outdir/.address-lock"
   flock -n 9 || exit 0
 
+  # Prefer the compiled Rust host-helper when available (zero Python / sed).
+  local rust_bin="${EBP_HOST_BIN:-$PWD/ebp}"
+  if [ -x "$rust_bin" ]; then
+    exec "$rust_bin" host-helper address "$PWD"
+  fi
+
   write_json "$outdir/address-helper.json" "{\"helper_version\":$HELPER_VERSION,\"at\":$(date +%s)}"
 
   [ -e "$req" ] || [ -L "$req" ] || exit 0

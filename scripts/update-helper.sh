@@ -103,6 +103,11 @@ main() {
 
 # Prints four lines (action, version, digest, id) when the request is valid; nothing otherwise.
 parse_request() {
+  local rust_bin="${EBP_HOST_BIN:-$PWD/ebp}"
+  if [ -x "$rust_bin" ]; then
+    "$rust_bin" host-helper parse-update "$1" 2>/dev/null
+    return $?
+  fi
   python3 -I - "$1" <<'PY'
 import json, os, re, stat, sys
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$")

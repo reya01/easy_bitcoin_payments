@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Host helpers: pure-Rust `ebp host-helper` subcommand (`src/host_helper.rs`):** moves root-privileged request validation (`parse-update`, `parse-address`), symlink-safe file reads (`O_NOFOLLOW`), atomic `.env` updates (`set-env`), atomic JSON status writes, and the own-domain address helper cycle (`address`) into compiled, unit-tested Rust. `scripts/address-helper.sh` and `scripts/update-helper.sh` delegate to the compiled binary when present while keeping backwards-compatible fallback for older setups. No database schema change.
 - **Invoices → Invoice Links form readability & layout:** fixed the missing `type="text"` attribute on the **New invoice link** inputs so every box spans full width with the normal EBP styling, moved the field descriptions (link address, description, fixed price, and preset buttons) out of truncated input placeholders into clearly readable helper text below each box, and removed the nested double card border. Display only; no database change.
 
 ## 0.3.6-rc3 — Payment Links (/pay), collapsible Invoices tab, 5-per-page pagination & calmer phone alerts (9 December 2026)

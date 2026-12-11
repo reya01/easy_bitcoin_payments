@@ -28,6 +28,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "store" => store_command(&args[1..]).await,
         "admin" => admin_command(&args[1..]).await,
         "backup" => backup_command(&args[1..]),
+        "host-helper" => easy_bitcoin_payments::host_helper::cli(&args[1..]).map_err(|e| e.into()),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())

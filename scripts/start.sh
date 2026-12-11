@@ -138,6 +138,15 @@ fi
 
 docker compose up -d ${passthru[@]+"${passthru[@]}"}
 
+# Keep browser-driven helpers (update + own-domain address switching) up to date
+# automatically on systemd servers that use them, so updating from Home unlocks
+# new browser helpers with zero Console/CLI steps.
+if [ "$(id -u)" = 0 ] && command -v systemctl >/dev/null 2>&1 \
+  && [ -f "${EBP_SYSTEMD_DIR:-/etc/systemd/system}/ebp-update-helper.path" ] \
+  && [ -x ./scripts/install-update-helper.sh ]; then
+  ./scripts/install-update-helper.sh --refresh >/dev/null 2>&1 || true
+fi
+
 echo "==> waiting for the server to start (up to 2 minutes)"
 code=""
 for _ in $(seq 1 60); do

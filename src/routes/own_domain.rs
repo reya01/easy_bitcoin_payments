@@ -17,7 +17,7 @@ use crate::routes::AppState;
 use crate::util::now_unix;
 
 const OFF: &str = "Turn on \"Use your own address\" in Settings first.";
-const NO_HELPER: &str = "This server cannot change its address from the admin page yet. Run `sudo ./scripts/install-update-helper.sh` once in the Console (it installs the address helper too), or follow docs/OWN_DOMAIN.md.";
+const NO_HELPER: &str = "Update your server from Home -> Update once to turn on one-tap domain changes from your browser, or see docs/OWN_DOMAIN.md for manual servers.";
 
 fn current(state: &AppState) -> Current {
     Current::from_config(&state.config)
@@ -71,6 +71,7 @@ fn view(
     json!({
         "enabled": enabled,
         "helper_installed": od::helper_installed(),
+        "update_helper_installed": crate::updates::helper_installed().is_some(),
         "main": cur.main,
         "backups": cur.backups,
         "server_ip": server_ip(&cur).map(|ip| ip.to_string()),

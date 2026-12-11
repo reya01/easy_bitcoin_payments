@@ -74,6 +74,7 @@ pub struct PayLink {
     pub min_sats: i64,
     pub max_sats: Option<i64>,
     pub allow_note: bool,
+    pub return_url: Option<String>,
     pub active: bool,
     pub created_at: i64,
     pub updated_at: i64,
@@ -91,6 +92,38 @@ pub struct CreatePayLink {
     pub min_sats: Option<i64>,
     pub max_sats: Option<i64>,
     pub allow_note: bool,
+    pub return_url: Option<String>,
+}
+
+/// Validate an optional owner-configured return page URL.
+///
+/// Blank / whitespace-only values mean "no custom return page" (paid checkouts
+/// automatically return to this link's own `/pay/{slug}` page). Non-empty values
+/// must be plain `https://` or `http://` URLs with a host, no whitespace or
+/// control characters, and no embedded `@` userinfo in the authority.
+pub fn validate_return_url(raw: Option<&str>) -> Result<Option<String>, AppError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !crate::routes::invoices::valid_return_url(s) {
+        return Err(AppError::BadRequest(
+            "Return page must start with https:// or http:// and be a valid web address.".into(),
+        ));
+    }
+    let after_scheme = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or("");
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    if authority.contains('@') || authority.is_empty() {
+        return Err(AppError::BadRequest(
+            "Return page must be a plain https:// or http:// web address.".into(),
+        ));
+    }
+    Ok(Some(s.to_string()))
 }
 
 /// Validated, Rust-computed charge for a single public payment-link submission.
@@ -372,6 +405,7 @@ fn row_to_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<PayLink> {
         active: r.get::<_, i64>(12)? != 0,
         created_at: r.get(13)?,
         updated_at: r.get(14)?,
+        return_url: r.get(15)?,
     })
 }
 
@@ -399,6 +433,7 @@ pub fn create(
     }
     let description = clean_text(&input.description, MAX_DESC_LEN);
     let currency = validate_currency(&input.currency)?;
+    let return_url = validate_return_url(input.return_url.as_deref())?;
     let is_sats = currency == "SATS";
 
     let fixed_amount = match input.fixed_amount.as_deref().map(str::trim) {
@@ -461,8 +496,8 @@ pub fn create(
         "INSERT INTO pay_links (
             id, store_id, slug, title, description, currency, fixed_amount,
             presets_json, allow_custom, min_sats, max_sats, allow_note,
-            active, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?13)",
+            active, created_at, updated_at, return_url
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?13, ?14)",
         params![
             id,
             store_id,
@@ -477,6 +512,7 @@ pub fn create(
             max_sats,
             i64::from(input.allow_note),
             now,
+            return_url,
         ],
     )?;
 
@@ -493,6 +529,7 @@ pub fn create(
         min_sats,
         max_sats,
         allow_note: input.allow_note,
+        return_url,
         active: true,
         created_at: now,
         updated_at: now,
@@ -503,7 +540,7 @@ pub fn list(conn: &Connection, store_id: &str) -> Result<Vec<PayLink>, AppError>
     let mut stmt = conn.prepare(
         "SELECT id, store_id, slug, title, description, currency, fixed_amount,
                 presets_json, allow_custom, min_sats, max_sats, allow_note,
-                active, created_at, updated_at
+                active, created_at, updated_at, return_url
          FROM pay_links
          WHERE store_id = ?1
          ORDER BY created_at DESC",
@@ -520,7 +557,7 @@ pub fn list_active_public(conn: &Connection, store_id: &str) -> Result<Vec<PayLi
     let mut stmt = conn.prepare(
         "SELECT id, store_id, slug, title, description, currency, fixed_amount,
                 presets_json, allow_custom, min_sats, max_sats, allow_note,
-                active, created_at, updated_at
+                active, created_at, updated_at, return_url
          FROM pay_links
          WHERE store_id = ?1 AND active = 1
          ORDER BY created_at ASC",
@@ -541,7 +578,7 @@ pub fn get_by_slug(conn: &Connection, slug: &str) -> Result<Option<PayLink>, App
         .query_row(
             "SELECT id, store_id, slug, title, description, currency, fixed_amount,
                     presets_json, allow_custom, min_sats, max_sats, allow_note,
-                    active, created_at, updated_at
+                    active, created_at, updated_at, return_url
              FROM pay_links
              WHERE slug = ?1",
             params![clean],
@@ -831,6 +868,34 @@ mod tests {
     }
 
     #[test]
+    fn return_url_validation_rejects_unsafe_urls() {
+        assert_eq!(validate_return_url(None).unwrap(), None);
+        assert_eq!(validate_return_url(Some("   ")).unwrap(), None);
+        assert_eq!(
+            validate_return_url(Some(" https://example.org/donate ")).unwrap(),
+            Some("https://example.org/donate".into())
+        );
+        assert_eq!(
+            validate_return_url(Some("http://localhost:8080/thanks")).unwrap(),
+            Some("http://localhost:8080/thanks".into())
+        );
+        for bad in [
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "/pay/coffee",
+            "https://example.org@evil.example/donate",
+            "https://example.com/a b",
+            "https://example.com/\n",
+            "ftp://example.com",
+        ] {
+            assert!(
+                validate_return_url(Some(bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
     fn fixed_link_ignores_tampered_client_amounts() {
         let link = PayLink {
             id: "pl_1".into(),
@@ -845,6 +910,7 @@ mod tests {
             min_sats: MIN_AMOUNT_SATS,
             max_sats: None,
             allow_note: false,
+            return_url: None,
             active: true,
             created_at: 1,
             updated_at: 1,
@@ -877,6 +943,7 @@ mod tests {
             min_sats: 1_000,
             max_sats: Some(50_000),
             allow_note: true,
+            return_url: None,
             active: true,
             created_at: 1,
             updated_at: 1,
@@ -917,6 +984,7 @@ mod tests {
             min_sats: 1_000,
             max_sats: None,
             allow_note: true,
+            return_url: None,
             active: true,
             created_at: 1,
             updated_at: 1,
@@ -962,12 +1030,22 @@ mod tests {
                     min_sats: None,
                     max_sats: None,
                     allow_note: true,
+                    return_url: Some("https://example.org/thanks".into()),
                 },
                 1_700_000_000,
             )?;
             assert_eq!(created.slug, "coffee");
+            assert_eq!(
+                created.return_url.as_deref(),
+                Some("https://example.org/thanks")
+            );
             assert_eq!(list(conn, &s.id)?.len(), 1);
-            assert_eq!(get_by_slug(conn, "coffee")?.unwrap().id, created.id);
+            let fetched = get_by_slug(conn, "coffee")?.unwrap();
+            assert_eq!(fetched.id, created.id);
+            assert_eq!(
+                fetched.return_url.as_deref(),
+                Some("https://example.org/thanks")
+            );
 
             // Duplicate slug refused.
             let dup = create(
@@ -984,6 +1062,7 @@ mod tests {
                     min_sats: None,
                     max_sats: None,
                     allow_note: false,
+                    return_url: None,
                 },
                 1_700_000_001,
             );

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Payment Links (`/pay/{slug}`): automatic return after paying (plus optional custom return page):** after a visitor pays an Invoice Link in full, the checkout page now shows the 6-second return countdown (with a **Stay on this page** button, and never auto-redirecting on overpaid payments) and sends them back automatically to `/pay/{slug}`, or to an optional **Return page after paying** web address configured by the owner on the link (validated in Rust to plain `https://`/`http://` URLs with no embedded credentials, preventing open redirects). Additive database migration `0019_pay_links_return_url.sql` (schema `18` → `19`).
 - **Invoices → Invoice Links form readability & layout:** fixed the missing `type="text"` attribute on the **New invoice link** inputs so every box spans full width with the normal EBP styling, moved the field descriptions (link address, description, fixed price, and preset buttons) out of truncated input placeholders into clearly readable helper text below each box, and removed the nested double card border. Display only; no database change.
 
 ## 0.3.6-rc3 — Payment Links (/pay), collapsible Invoices tab, 5-per-page pagination & calmer phone alerts (9 December 2026)

@@ -26,6 +26,7 @@ pub mod error;
 #[cfg(test)]
 pub(crate) mod fuzz;
 pub mod health_checks;
+pub mod host_helper;
 pub mod invoice;
 pub mod invoice_ident;
 pub mod managed_barkd;
@@ -39,6 +40,7 @@ pub mod passkey;
 pub mod pay_links;
 pub mod payout;
 pub mod payout_rule;
+pub mod qr;
 pub mod ratelimit;
 pub mod rates;
 pub mod reconcile;

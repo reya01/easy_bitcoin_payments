@@ -31,15 +31,18 @@ function setStatusRich(head, body, note, k) {
   if (note) { var n = document.createElement("em"); n.textContent = note; els.st.appendChild(n); }
   els.st.className = "status" + (k ? " " + k : "");
 }
-// QR from the vendored generator (assets/qr.js, same-origin so the CSP holds).
+// Prefer the server-rendered pure-Rust QR SVG; fall back to qr.js only when absent.
 // Rendered as an <img> data URI: no innerHTML. On failure fall back to text.
-function drawQr(text) {
+function drawQr(text, serverSvg) {
   var box = $("qr");
   try {
-    if (!text || !window.ebpQrSvg) throw 0;
+    var svg = (typeof serverSvg === "string" && serverSvg.indexOf("<svg ") === 0)
+      ? serverSvg
+      : (text && window.ebpQrSvg ? window.ebpQrSvg(text) : "");
+    if (!svg) throw 0;
     var img = document.createElement("img");
     img.alt = "QR code for this payment";
-    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(window.ebpQrSvg(text));
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
     box.replaceChildren(img); box.classList.add("on");
   } catch (e) {
     box.textContent = "Use the button below to pay."; box.classList.remove("on");
@@ -62,12 +65,13 @@ function walletLink(shown) {
 }
 function render() {
   var m = { ln: s.ln && s.ln.bolt11, ark: s.data && s.data.ark_address };
+  var svgs = { ln: s.ln && s.ln.qr_svg, ark: s.data && s.data.ark_qr_svg };
   var shown = (s.data ? m[s.tab] : "") || "";
   els.addr.textContent = shown || "—";
   var link = walletLink(shown);
   // What is scanned, copied and shown is the same thing.
   s.copyValue = shown;
-  drawQr(s.copyValue);
+  drawQr(s.copyValue, s.data ? svgs[s.tab] : null);
   if (els.copy.textContent !== "Copied!") els.copy.textContent = copyLabel();
   // The two choices (Lightning on top, Ark below) are offered only while there is a
   // Lightning invoice, and not during a top-up (a top-up can only be paid over Ark).

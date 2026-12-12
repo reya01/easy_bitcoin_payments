@@ -155,8 +155,233 @@ pub async fn mascot(Path(name): Path<String>, headers: HeaderMap) -> Result<Resp
     Ok(asset.respond(&headers))
 }
 
-pub async fn page(headers: HeaderMap) -> Response {
-    CHECKOUT_HTML.respond(&headers)
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_sats_plain(n: i64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 && ch != '-' {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    format!("{} sats", out.chars().rev().collect::<String>())
+}
+
+fn respond_dynamic(
+    headers: &HeaderMap,
+    content_type: &'static str,
+    cache_control: &'static str,
+    body: Vec<u8>,
+) -> Response {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let etag = etag_header(&body);
+    let etag_str = etag.to_str().unwrap_or("");
+    let matched = headers
+        .get(IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(',')
+                .any(|t| t.trim().strip_prefix("W/").unwrap_or(t.trim()) == etag_str)
+        });
+    if matched {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
+                (ETAG, etag),
+            ],
+            (),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
+            (ETAG, etag),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// Server-rendered checkout page (`/i/{id}`): hydrates the initial store name,
+/// amount, sats, test/real banner, address, and pure-Rust QR `<img src="/i/{id}/qr/...">`
+/// directly in Rust on first paint (still works with JS off), while keeping ETag/304
+/// and graceful fallback for unknown IDs.
+pub async fn page(
+    Path(id): Path<String>,
+    State(app): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let lookup_id = id.clone();
+    let found = app
+        .db
+        .call(move |c| invoice::get_public(c, &lookup_id))
+        .await
+        .ok()
+        .flatten();
+    let Some((inv, store_name)) = found else {
+        return CHECKOUT_HTML.respond(&headers);
+    };
+    let inv_id = inv.id.clone();
+    let bolt11 = app
+        .db
+        .call(move |c| ln_bolt11(c, &inv_id))
+        .await
+        .ok()
+        .flatten();
+
+    let mut html = include_str!("../../assets/checkout.html").to_string();
+    let banner_html = if app.config.mode == "test" {
+        "<div class=\"test-banner\" id=\"test-banner\" role=\"note\" title=\"Signet is a practice version of Bitcoin whose coins have no value.\">TEST MODE: play money (signet). Nothing here is real.</div>"
+    } else {
+        "<div class=\"test-banner\" id=\"test-banner\" role=\"note\">REAL MONEY. Experimental: keep amounts small.</div>"
+    };
+    html = html.replacen(
+        "<div class=\"test-banner hidden\" id=\"test-banner\" role=\"note\" title=\"Signet is a practice version of Bitcoin whose coins have no value.\">TEST MODE: play money (signet). Nothing here is real.</div>",
+        banner_html,
+        1,
+    );
+    html = html.replacen(
+        "<span class=\"store\" id=\"store-name\">Loading…</span>",
+        &format!(
+            "<span class=\"store\" id=\"store-name\">{}</span>",
+            escape_html(&store_name)
+        ),
+        1,
+    );
+    let sats_label = format_sats_plain(inv.amount_sats);
+    let (big_amount, sub_sats) = match (inv.fiat_currency.as_deref(), inv.fiat_amount.as_deref()) {
+        (Some(cur), Some(amt)) => (
+            format!("{} {}", escape_html(cur), escape_html(amt)),
+            format!("about {sats_label}"),
+        ),
+        _ => (sats_label, String::new()),
+    };
+    html = html.replacen(
+        "<div class=\"amount\" id=\"amount\">—</div>",
+        &format!("<div class=\"amount\" id=\"amount\">{big_amount}</div>"),
+        1,
+    );
+    html = html.replacen(
+        "<div class=\"sats\" id=\"sats\"></div>",
+        &format!("<div class=\"sats\" id=\"sats\">{sub_sats}</div>"),
+        1,
+    );
+    let payable = matches!(
+        inv.status,
+        crate::models::InvoiceStatus::Pending | crate::models::InvoiceStatus::Underpaid
+    );
+    if payable {
+        let (rail_file, shown_code) = match bolt11.as_deref() {
+            Some(b) if !b.is_empty() => ("ln.svg", b),
+            _ => ("ark.svg", inv.ark_address.as_str()),
+        };
+        if !shown_code.is_empty() {
+            let qr_src = format!("/i/{}/qr/{rail_file}", escape_html(&inv.id));
+            html = html.replacen(
+                "<div class=\"qr\" id=\"qr\">Use the button below to pay.</div>",
+                &format!(
+                    "<div class=\"qr on\" id=\"qr\"><img alt=\"QR code for this payment\" src=\"{qr_src}\"></div>"
+                ),
+                1,
+            );
+            html = html.replacen(
+                "<button class=\"address\" id=\"address\" type=\"button\" title=\"Tap to copy\">—</button>",
+                &format!(
+                    "<button class=\"address\" id=\"address\" type=\"button\" title=\"Tap to copy\">{}</button>",
+                    escape_html(shown_code)
+                ),
+                1,
+            );
+        }
+    } else {
+        let (status_cls, status_msg) = match inv.status {
+            crate::models::InvoiceStatus::Paid | crate::models::InvoiceStatus::Overpaid => {
+                (" ok", "Payment received. Thank you!")
+            }
+            crate::models::InvoiceStatus::Expired => (
+                " err",
+                "This payment request expired. Please start a new payment from the shop.",
+            ),
+            crate::models::InvoiceStatus::Cancelled => (" err", "This payment was cancelled."),
+            crate::models::InvoiceStatus::Pending | crate::models::InvoiceStatus::Underpaid => {
+                unreachable!()
+            }
+        };
+        html = html.replacen(
+            "<div class=\"qr\" id=\"qr\">Use the button below to pay.</div>",
+            "<div class=\"qr\" id=\"qr\"></div>",
+            1,
+        );
+        html = html.replacen(
+            "<div class=\"status\" id=\"status\" role=\"status\" aria-live=\"polite\">Waiting for your payment. This page updates by itself.</div>",
+            &format!(
+                "<div class=\"status{status_cls}\" id=\"status\" role=\"status\" aria-live=\"polite\">{status_msg}</div>"
+            ),
+            1,
+        );
+    }
+
+    respond_dynamic(
+        &headers,
+        "text/html; charset=utf-8",
+        "no-cache",
+        html.into_bytes(),
+    )
+}
+
+/// Pure-Rust SVG QR endpoint (`GET /i/{id}/qr/ln.svg` or `/i/{id}/qr/ark.svg`).
+pub async fn qr_svg(
+    Path((id, rail)): Path<(String, String)>,
+    State(app): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let lookup_id = id.clone();
+    let (inv, _store_name) = app
+        .db
+        .call(move |c| invoice::get_public(c, &lookup_id))
+        .await?
+        .ok_or(AppError::NotFound)?;
+
+    let payload = match rail.as_str() {
+        "ln.svg" => {
+            let inv_id = inv.id.clone();
+            app.db
+                .call(move |c| ln_bolt11(c, &inv_id))
+                .await?
+                .ok_or(AppError::NotFound)?
+        }
+        "ark.svg" => inv.ark_address,
+        _ => return Err(AppError::NotFound),
+    };
+    let svg = crate::qr::svg(&payload).map_err(|e| AppError::Internal(e.into()))?;
+    Ok(respond_dynamic(
+        &headers,
+        "image/svg+xml; charset=utf-8",
+        "public, max-age=3600",
+        svg.into_bytes(),
+    ))
 }
 
 /// One payload for everything the page renders once.
@@ -183,12 +408,18 @@ pub async fn invoice_json(
         .filter(|u| crate::routes::invoices::valid_return_url(u));
     let usd_per_btc = app.usd_per_btc();
     let brand = app.db.call(|c| crate::brand::view(c)).await?;
+    let ark_qr_svg = crate::qr::svg(&inv.ark_address).ok();
     Ok(Json(serde_json::json!({
         "return_url": return_url,
         "store_name": store_name, "status": inv.status.as_str(), "amount_sats": inv.amount_sats,
         "fiat_currency": inv.fiat_currency, "fiat_amount": inv.fiat_amount,
-        "ark_address": inv.ark_address, "expires_at_unix": inv.expires_at,
-        "lightning": bolt11.map(|b| serde_json::json!({ "bolt11": b, "fee_estimate_sat": fee })),
+        "ark_address": inv.ark_address,
+        "ark_qr_svg": ark_qr_svg,
+        "expires_at_unix": inv.expires_at,
+        "lightning": bolt11.map(|b| {
+            let qr_svg = crate::qr::svg(&b).ok();
+            serde_json::json!({ "bolt11": b, "fee_estimate_sat": fee, "qr_svg": qr_svg })
+        }),
         "test_mode": app.config.mode == "test",
         // For showing "(about $0.40)" next to sats; null when no price is known.
         "usd_per_btc": usd_per_btc,

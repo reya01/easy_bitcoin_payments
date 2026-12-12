@@ -105,13 +105,21 @@ pub async fn settlements(
             let mut stmt = conn.prepare(sql)?;
             let rows = stmt
                 .query_map(params![limit, offset], |row| {
+                    let kind = row.get::<_, String>(0)?;
+                    let destination = row.get::<_, Option<String>>(2)?;
                     let detail = row.get::<_, Option<String>>(4)?;
+                    let txid = offboard_txid(detail.as_deref());
+                    let mempool_url = txid
+                        .as_deref()
+                        .and_then(|t| crate::display::mempool_tx_url(destination.as_deref(), t));
                     Ok(json!({
-                        "kind": row.get::<_, String>(0)?,
+                        "kind": kind,
+                        "kind_label": kind_label(&kind),
                         "amount_sats": row.get::<_, i64>(1)?,
-                        "destination": row.get::<_, Option<String>>(2)?,
+                        "destination": destination,
                         "status": row.get::<_, String>(3)?,
-                        "txid": offboard_txid(detail.as_deref()),
+                        "txid": txid,
+                        "mempool_url": mempool_url,
                         "detail": detail,
                         "created_at": to_rfc3339(row.get::<_, i64>(5)?),
                         "sent_later": row.get::<_, i64>(6)? != 0,
@@ -296,6 +304,9 @@ fn read_status_snapshot(
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+    let milestone_sats = crate::milestones::reached(received_sats_total);
+    let milestone_label =
+        (milestone_sats > 0).then(|| crate::display::milestone_label(milestone_sats));
     let counters = json!({
         "invoices_pending": count("SELECT COUNT(*) FROM invoices WHERE status = 'pending'")?,
         "unmatched_payments_open":
@@ -311,7 +322,8 @@ fn read_status_snapshot(
         "payments_counted": payments_counted,
         // The largest milestone reached (0, 1 for the first payment, 100,000, 500,000,
         // then every million). Home celebrates each one once.
-        "milestone_sats": crate::milestones::reached(received_sats_total),
+        "milestone_sats": milestone_sats,
+        "milestone_label": milestone_label,
     });
     // `sent_later`: the same rule as the transfers list (see `settlements`).
     let mut stmt = conn.prepare(

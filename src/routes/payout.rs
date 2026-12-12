@@ -49,6 +49,10 @@ fn view(s: &crate::payout::Status, config: &crate::config::Config) -> Value {
         "set_by_server_config": s.from_server_config,
         "change_delay_hours": delay_secs / 3600,
         "live": config.mode == "live",
+        "display": {
+            "kind_label": kind.map(crate::display::payout_kind_label),
+            "min_why": crate::display::payout_min_why(matches!(rail, Some(Rail::Onchain)), floor),
+        },
     })
 }
 
@@ -223,9 +227,16 @@ pub async fn sweep_now(
         state.config.clone(),
     );
     let report = engine.sweep_now().await?;
+    let held_pairs: Vec<(&str, i64)> = report.held_back.iter().map(|h| (h.kind, h.sats)).collect();
+    let message = crate::display::sweep_message(
+        report.swept_sats.unwrap_or(0),
+        &held_pairs,
+        report.sweep_refused.as_deref(),
+    );
     Ok(Json(json!({
         "swept_sats": report.swept_sats,
         "note": report.sweep_refused,
+        "message": message,
         // What could not be part of this send, and why (see HeldBack).
         "held_back": report
             .held_back

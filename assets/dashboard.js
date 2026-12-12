@@ -1311,7 +1311,7 @@ function confetti() {
     setTimeout(function () { if (box.parentNode) box.parentNode.removeChild(box); }, 5000);
   } catch (e) { /* optional */ }
 }
-function showMilestone(m) {
+function showMilestone(m, serverLabel) {
   var box = $("milestone"); if (!box) return;
   clear(box);
   var img = document.createElement("img");
@@ -1320,7 +1320,7 @@ function showMilestone(m) {
   img.src = "/assets/mascot/lifter.png";
   var text = el("div", "", "cheer-text");
   text.appendChild(el("div", "Milestone", "muted"));
-  text.appendChild(el("div", milestoneLabel(m), "ms-h"));
+  text.appendChild(el("div", (typeof serverLabel === "string" && serverLabel) ? serverLabel : milestoneLabel(m), "ms-h"));
   text.appendChild(el("div", m === 1 ? "Your shop just took its first Bitcoin payment. Welcome to Bitcoin business." : "A milestone for your shop, orders and invoices together. Keep going.", ""));
   var x = el("button", "Nice!", "ms-close"); x.type = "button"; x.id = "milestone-close";
   x.addEventListener("click", function () { box.classList.add("hidden"); });
@@ -1329,7 +1329,7 @@ function showMilestone(m) {
   box.classList.remove("hidden");
   confetti();
 }
-function milestoneCheck(m) {
+function milestoneCheck(m, serverLabel) {
   try {
     m = Number(m || 0);
     if (!(m > 0)) return;
@@ -1337,7 +1337,7 @@ function milestoneCheck(m) {
     try { seen = localStorage.getItem(MS_KEY); } catch (e) { return; }
     try { localStorage.setItem(MS_KEY, String(m)); } catch (e) { return; }
     if (seen === null || !(m > Number(seen))) return;
-    showMilestone(m);
+    showMilestone(m, serverLabel);
   } catch (e) { /* optional */ }
 }
 
@@ -1431,7 +1431,7 @@ function loadHome() {
       bal.appendChild(el("div", s.payout_set ? "Sent on to your own wallet automatically." : "Set where your money goes in Settings.", "bal-note"));
       // The server's own total of counted payments (orders and invoices); shown, never worked out here.
       var rc = s.counters || {}, rn = Number(rc.payments_counted || 0);
-      milestoneCheck(rc.milestone_sats);
+      milestoneCheck(rc.milestone_sats, rc.milestone_label);
       if (rc.received_sats_total !== undefined && rn > 0) {
         var rl = el("div", "Received so far: " + fmtSats(Number(rc.received_sats_total)) + " in " + rn.toLocaleString("en-US") + (rn === 1 ? " payment" : " payments") + ", orders and invoices together.", "muted");
         rl.id = "bal-received"; bal.appendChild(rl);
@@ -1498,7 +1498,8 @@ var settleLine = function (x) {
     var recent = (Date.now() - Date.parse(x.created_at)) < 86400000;
     ow.appendChild(el("div", recent ? "Sent to the Bitcoin network. Confirming can take a while, from minutes to hours when fees are low. The link shows how many confirmations it has." : "On-chain transaction:", "muted"));
     var a = document.createElement("a");
-    a.href = mempoolTxUrl(x.destination, x.txid); a.target = "_blank"; a.rel = "noopener noreferrer";
+    a.href = (typeof x.mempool_url === "string" && x.mempool_url.indexOf("https://mempool.space/") === 0) ? x.mempool_url : mempoolTxUrl(x.destination, x.txid);
+    a.target = "_blank"; a.rel = "noopener noreferrer";
     a.textContent = "View this transaction on mempool.space";
     var lw = document.createElement("div"); lw.appendChild(a); ow.appendChild(lw);
     return ow;
@@ -1906,6 +1907,7 @@ $("ck-go").addEventListener("click", function () {
 // What "Move my money now" tells the owner. Money that could not be part of the send is named
 // with its amount and the reason, so it never looks like part of the till went missing.
 function sweepMessage(r) {
+  if (r && typeof r.message === "string" && r.message) return r.message;
   var why = { renewing: " are being renewed by the Ark server and are locked for now.", collecting: " from a Lightning payment is still being collected.", confirming: " is waiting for network confirmations." };
   var rest = (r.held_back || []).filter(function (h) { return why[h.kind] && Number(h.sats) > 0; }).map(function (h) { return fmtSats(h.sats) + why[h.kind]; });
   var tail = rest.length ? " " + rest.join(" ") + " Try again in a few minutes to move the rest." : "";
@@ -1931,7 +1933,7 @@ function loadPayout() {
     clear(now);
     if (p.address) {
       String(p.address).match(/.{1,4}/g).forEach(function (g) { now.appendChild(el("span", g, "chunk")); });
-      kp.textContent = pillTxt[p.kind] || p.kind; kp.classList.remove("hidden");
+      kp.textContent = (p.display && p.display.kind_label) || pillTxt[p.kind] || p.kind; kp.classList.remove("hidden");
     } else {
       now.textContent = "No payout address yet. Money stays on this server until you add one.";
       kp.classList.add("hidden");
@@ -1950,9 +1952,9 @@ function loadPayout() {
       var sm = p.sweep_min_sats || minFloor;
       $("min-sub").textContent = "The server sends your money on once the till holds " + fmtSats(sm) + (p.sweep_min_is_custom ? " (your setting)." : ".");
       $("min-now").textContent = "The server sends all of the money in the till to your payout address once it holds at least " + fmtSats(sm) + (p.sweep_min_is_custom ? " (your setting)" : " (the default, which is also the lowest we allow)") + ". Changing it needs your admin password and takes effect right away; it cannot send money anywhere new.";
-      $("min-why").textContent = minKind === "onchain"
+      $("min-why").textContent = (p.display && p.display.min_why) || (minKind === "onchain"
         ? "We recommend much more than the lowest amount: every on-chain withdrawal pays a network fee that can be high and changes a lot from day to day, so fewer, bigger withdrawals cost far less. It is your decision. If you expect small amounts, an Ark payout address is almost free to send to."
-        : plainSats(minFloor) + " is the lowest to ensure reliability.";
+        : plainSats(minFloor) + " is the lowest to ensure reliability.");
       $("min-new").min = String(minFloor);
       $("min-reset").classList.toggle("hidden", !p.sweep_min_is_custom);
       $("sweep-small").textContent = smallCoin.toLocaleString("en-US");

@@ -28,7 +28,8 @@ main() {
   if [ "${1:-}" = "--uninstall" ]; then
     systemctl disable --now ebp-update-helper.path ebp-address-helper.path 2>/dev/null || true
     rm -f "$units/ebp-update-helper.path" "$units/ebp-update-helper.service" \
-      "$units/ebp-address-helper.path" "$units/ebp-address-helper.service"
+      "$units/ebp-address-helper.path" "$units/ebp-address-helper.service" \
+      "$dir/updates/status/helper.json" "$dir/updates/status/address-helper.json"
     rm -rf "$dir/updates/bin"
     systemctl daemon-reload 2>/dev/null || true
     echo "The update helper was removed. Update from the Console with ./scripts/update.sh instead."

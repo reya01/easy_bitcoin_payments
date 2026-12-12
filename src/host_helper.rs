@@ -17,7 +17,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -71,7 +71,7 @@ pub fn read_regular_no_symlink(path: &Path, max_bytes: usize) -> Result<Vec<u8>,
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err("request must be a regular file (not a symlink)".into());
     }
-    if meta.len() as usize > max_bytes {
+    if meta.len() > max_bytes as u64 {
         return Err("request file is too large".into());
     }
 
@@ -94,11 +94,14 @@ pub fn read_regular_no_symlink(path: &Path, max_bytes: usize) -> Result<Vec<u8>,
     }
     let mut file = opts.open(path).map_err(|e| format!("open failed: {e}"))?;
     let fmeta = file.metadata().map_err(|e| format!("fstat failed: {e}"))?;
-    if !fmeta.is_file() || fmeta.len() as usize > max_bytes {
+    if !fmeta.is_file() || fmeta.len() > max_bytes as u64 {
         return Err("request must be a small regular file".into());
     }
-    let mut buf = Vec::with_capacity((fmeta.len() as usize).min(max_bytes) + 1);
-    file.by_ref()
+    let cap = usize::try_from(fmeta.len())
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut buf = Vec::with_capacity(cap + 1);
+    Read::by_ref(&mut file)
         .take((max_bytes + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|e| format!("read failed: {e}"))?;
@@ -141,7 +144,10 @@ fn is_valid_version(s: &str) -> bool {
         return false;
     }
     if let Some(p) = pre {
-        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') {
+        if p.is_empty()
+            || p.split('.')
+                .any(|seg| seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
             return false;
         }
     }
@@ -262,22 +268,36 @@ pub fn parse_address_request_file(path: &Path) -> Result<AddressRequest, String>
     parse_address_request_bytes(&data)
 }
 
-/// Write a JSON status file atomically (temp file + mode 0644 + rename so any
-/// symlink at `target` is replaced rather than followed).
-pub fn write_json_atomic(target: &Path, json_line: &str) -> Result<(), String> {
+/// Write arbitrary bytes to `target` via an exclusive temporary file and
+/// atomic rename (so a symlink at `target` is replaced rather than followed).
+fn write_file_atomic(target: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     let parent = target
         .parent()
-        .ok_or_else(|| "target path has no parent directory".to_string())?;
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!(".tmp.{}", random_hex(8)));
-    let mut content = json_line.to_string();
-    if !content.ends_with('\n') {
-        content.push('\n');
-    }
-    fs::write(&tmp, content.as_bytes()).map_err(|e| format!("write temp failed: {e}"))?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))
-            .map_err(|e| format!("chmod temp failed: {e}"))?;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("create temp failed: {e}"))?;
+    if let Err(e) = file.write_all(bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write temp failed: {e}"));
+    }
+    drop(file);
+    #[cfg(unix)]
+    {
+        if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("chmod temp failed: {e}"));
+        }
     }
     fs::rename(&tmp, target).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -285,52 +305,113 @@ pub fn write_json_atomic(target: &Path, json_line: &str) -> Result<(), String> {
     })
 }
 
-/// Atomically set or replace `KEY=VALUE` in a `.env` file.
-pub fn set_env_key(env_path: &Path, key: &str, value: &str) -> Result<(), String> {
-    if key.is_empty()
-        || !key
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-    {
-        return Err("invalid env key".into());
+/// Write a JSON status file atomically (temp file + mode 0644 + rename so any
+/// symlink at `target` is replaced rather than followed).
+pub fn write_json_atomic(target: &Path, json_line: &str) -> Result<(), String> {
+    if target.parent().is_none() {
+        return Err("target path has no parent directory".to_string());
     }
-    if value.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
-        return Err("env value must not contain newlines or NUL".into());
+    let mut content = json_line.to_string();
+    if !content.ends_with('\n') {
+        content.push('\n');
     }
+    write_file_atomic(target, content.as_bytes(), 0o644)
+}
 
-    let existing = fs::read_to_string(env_path).unwrap_or_default();
-    let existing_mode = fs::metadata(env_path).ok().map(|m| m.permissions());
-
-    let prefix = format!("{key}=");
-    let mut out = String::with_capacity(existing.len() + key.len() + value.len() + 2);
-    for line in existing.lines() {
-        if !line.starts_with(&prefix) {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out.push_str(&prefix);
-    out.push_str(value);
-    out.push('\n');
-
+/// Write raw `.env` bytes atomically with an initial `0600` mode at file
+/// creation (zero world-readable window for secrets), optionally restoring
+/// pre-existing permissions before rename.
+fn write_env_bytes_atomic(
+    env_path: &Path,
+    bytes: &[u8],
+    preserve_mode: Option<fs::Permissions>,
+) -> Result<(), String> {
     let parent = env_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!(".env.{}", random_hex(8)));
-    fs::write(&tmp, out.as_bytes()).map_err(|e| format!("write temp env failed: {e}"))?;
-    if let Some(perms) = existing_mode {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("create temp env failed: {e}"))?;
+    if let Err(e) = file.write_all(bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write temp env failed: {e}"));
+    }
+    drop(file);
+    if let Some(perms) = preserve_mode {
         let _ = fs::set_permissions(&tmp, perms);
-    } else {
-        #[cfg(unix)]
-        {
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
     }
     fs::rename(&tmp, env_path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("rename temp env failed: {e}")
     })
+}
+
+/// Atomically set or replace multiple `KEY=VALUE` lines in a `.env` file in one
+/// write/rename cycle. Preserves non-UTF-8 lines verbatim, never silently wipes
+/// `.env` on read errors other than `NotFound`, and creates temp files `0600`.
+pub fn set_env_keys(env_path: &Path, pairs: &[(&str, &str)]) -> Result<(), String> {
+    for &(key, value) in pairs {
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err("invalid env key".into());
+        }
+        if value.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
+            return Err("env value must not contain newlines or NUL".into());
+        }
+    }
+
+    let existing = match fs::read(env_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("read env failed: {e}")),
+    };
+    let existing_mode = fs::metadata(env_path).ok().map(|m| m.permissions());
+
+    let prefixes: Vec<Vec<u8>> = pairs
+        .iter()
+        .map(|&(k, _)| {
+            let mut p = Vec::with_capacity(k.len() + 1);
+            p.extend_from_slice(k.as_bytes());
+            p.push(b'=');
+            p
+        })
+        .collect();
+
+    let extra: usize = pairs.iter().map(|&(k, v)| k.len() + v.len() + 2).sum();
+    let mut out = Vec::with_capacity(existing.len() + extra);
+    if !existing.is_empty() {
+        let trimmed = existing.strip_suffix(b"\n").unwrap_or(&existing);
+        for line in trimmed.split(|&b| b == b'\n') {
+            if !prefixes.iter().any(|p| line.starts_with(p)) {
+                out.extend_from_slice(line);
+                out.push(b'\n');
+            }
+        }
+    }
+    for &(key, value) in pairs {
+        out.extend_from_slice(key.as_bytes());
+        out.push(b'=');
+        out.extend_from_slice(value.as_bytes());
+        out.push(b'\n');
+    }
+
+    write_env_bytes_atomic(env_path, &out, existing_mode)
+}
+
+/// Atomically set or replace one `KEY=VALUE` in a `.env` file.
+pub fn set_env_key(env_path: &Path, key: &str, value: &str) -> Result<(), String> {
+    set_env_keys(env_path, &[(key, value)])
 }
 
 #[derive(Serialize)]
@@ -361,6 +442,14 @@ fn serialize_status(state: &'static str, code: &'static str, id: &str, at: i64) 
 
 /// Run the full own-domain address helper cycle in pure Rust.
 pub fn run_address_helper(root_dir: &Path, updates_dir: Option<&Path>) -> Result<(), String> {
+    run_address_helper_with_docker(root_dir, updates_dir, "docker")
+}
+
+fn run_address_helper_with_docker(
+    root_dir: &Path,
+    updates_dir: Option<&Path>,
+    docker_bin: &str,
+) -> Result<(), String> {
     let dir = updates_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| root_dir.join("updates"));
@@ -382,12 +471,19 @@ pub fn run_address_helper(root_dir: &Path, updates_dir: Option<&Path>) -> Result
     write_json_atomic(&outdir.join("address-helper.json"), &helper_json)?;
 
     let req_path = inbox.join("address-request.json");
-    if fs::symlink_metadata(&req_path).is_err() {
+    let Ok(req_meta) = fs::symlink_metadata(&req_path) else {
         return Ok(());
-    }
+    };
 
     let parsed = parse_address_request_file(&req_path);
-    let _ = fs::remove_file(&req_path);
+    // `symlink_metadata().file_type().is_dir()` is false for symlinks to directories,
+    // so symlinks are always unlinked safely while real directories are cleared so
+    // systemd `PathExists=` cannot spin forever on a planted directory.
+    if req_meta.file_type().is_dir() {
+        let _ = fs::remove_dir_all(&req_path);
+    } else {
+        let _ = fs::remove_file(&req_path);
+    }
 
     let status_file = outdir.join("address-status.json");
     let req = match parsed {
@@ -403,17 +499,41 @@ pub fn run_address_helper(root_dir: &Path, updates_dir: Option<&Path>) -> Result
     write_json_atomic(&status_file, &working)?;
 
     let env_path = root_dir.join(".env");
-    set_env_key(&env_path, "EBP_DOMAIN", &req.main)?;
-    set_env_key(&env_path, "EBP_SITE_NAMES", &req.site_names)?;
-    set_env_key(
-        &env_path,
-        "EBP_PUBLIC_BASE_URL",
-        &format!("https://{}", req.main),
-    )?;
-    set_env_key(&env_path, "EBP_PUBLIC_ALIASES", &req.aliases)?;
-
     let log_path = outdir.join("address-last-run.log");
-    let output = Command::new("docker")
+
+    // Snapshot `.env` before editing so a failed compose restart restores the
+    // previous working config instead of leaving `.env` diverged from Caddy/EBP.
+    let prev_env = match fs::read(&env_path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => {
+            let msg = format!("failed to read .env before update: {e}\n");
+            let _ = write_file_atomic(&log_path, msg.as_bytes(), 0o644);
+            let fail = serialize_status("failed", "restart_failed", &req.id, now_unix());
+            let _ = write_json_atomic(&status_file, &fail);
+            return Err(format!("read env failed: {e}"));
+        }
+    };
+    let prev_mode = fs::metadata(&env_path).ok().map(|m| m.permissions());
+
+    let public_base = format!("https://{}", req.main);
+    if let Err(e) = set_env_keys(
+        &env_path,
+        &[
+            ("EBP_DOMAIN", req.main.as_str()),
+            ("EBP_SITE_NAMES", req.site_names.as_str()),
+            ("EBP_PUBLIC_BASE_URL", public_base.as_str()),
+            ("EBP_PUBLIC_ALIASES", req.aliases.as_str()),
+        ],
+    ) {
+        let msg = format!("failed to update .env: {e}\n");
+        let _ = write_file_atomic(&log_path, msg.as_bytes(), 0o644);
+        let fail = serialize_status("failed", "restart_failed", &req.id, now_unix());
+        let _ = write_json_atomic(&status_file, &fail);
+        return Err(e);
+    }
+
+    let output = Command::new(docker_bin)
         .args(["compose", "up", "-d", "--no-deps", "caddy", "ebp"])
         .current_dir(root_dir)
         .output();
@@ -422,18 +542,26 @@ pub fn run_address_helper(root_dir: &Path, updates_dir: Option<&Path>) -> Result
         Ok(out) => {
             let mut combined = out.stdout;
             combined.extend_from_slice(&out.stderr);
-            let _ = fs::write(&log_path, &combined);
-            #[cfg(unix)]
-            {
-                let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644));
-            }
+            let _ = write_file_atomic(&log_path, &combined, 0o644);
             out.status.success()
         }
         Err(e) => {
-            let _ = fs::write(&log_path, format!("failed to run docker compose: {e}\n"));
+            let msg = format!("failed to run docker compose: {e}\n");
+            let _ = write_file_atomic(&log_path, msg.as_bytes(), 0o644);
             false
         }
     };
+
+    if !ok {
+        match prev_env {
+            Some(bytes) => {
+                let _ = write_env_bytes_atomic(&env_path, &bytes, prev_mode);
+            }
+            None => {
+                let _ = fs::remove_file(&env_path);
+            }
+        }
+    }
 
     let final_body = serialize_status(
         if ok { "done" } else { "failed" },
@@ -675,12 +803,18 @@ mod tests {
         assert!(!is_valid_digest(&format!("sha256:{}", "a".repeat(65))));
         assert!(!is_valid_digest(&format!("sha512:{}", "a".repeat(64))));
 
-        // Version boundaries: empty, 2 parts, 4 parts, empty pre, 64 vs 65 chars
+        // Version boundaries: empty, 2 parts, 4 parts, empty pre, empty dot segments, 64 vs 65 chars
         assert!(!is_valid_version(""));
         assert!(!is_valid_version("0.3"));
         assert!(!is_valid_version("0.3.6.1"));
         assert!(!is_valid_version("0.3.6-"));
+        assert!(!is_valid_version("0.3.6-.."));
+        assert!(!is_valid_version("0.3.6-."));
+        assert!(!is_valid_version("0.3.6-.rc1"));
+        assert!(!is_valid_version("0.3.6-rc1."));
+        assert!(!is_valid_version("0.3.6-rc1..2"));
         assert!(is_valid_version("0.3.6-rc4"));
+        assert!(is_valid_version("0.3.6-rc.4"));
         let v64 = format!("1.2.3-{}", "a".repeat(58));
         assert_eq!(v64.len(), 64);
         assert!(is_valid_version(&v64));
@@ -698,6 +832,81 @@ mod tests {
         assert_eq!(long253.len(), 253);
         assert!(is_valid_hostname(&long253));
         assert!(!is_valid_hostname(&format!("a.{long253}")));
+    }
+
+    #[test]
+    fn set_env_keys_preserves_non_utf8_sets_0600_and_never_wipes_on_error() {
+        let dir = temp_dir("env-hard");
+        let env_p = dir.join(".env");
+
+        // New .env is created 0600 with batched keys.
+        set_env_keys(&env_p, &[("A", "1"), ("B", "2")]).unwrap();
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&env_p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Non-UTF-8 bytes in unrelated lines are preserved verbatim.
+        let raw = b"KEEP=\xff\xfe\nEBP_DOMAIN=old.example\n";
+        fs::write(&env_p, raw).unwrap();
+        set_env_keys(&env_p, &[("EBP_DOMAIN", "new.example")]).unwrap();
+        let after = fs::read(&env_p).unwrap();
+        assert!(after.starts_with(b"KEEP=\xff\xfe\n"));
+        assert!(after.ends_with(b"EBP_DOMAIN=new.example\n"));
+
+        // Non-NotFound read errors (e.g. a directory at .env) fail cleanly instead of wiping.
+        let bad_env = dir.join("env_dir");
+        fs::create_dir(&bad_env).unwrap();
+        assert!(set_env_keys(&bad_env, &[("A", "1")]).is_err());
+        assert!(bad_env.is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn address_helper_removes_directory_request_and_rolls_back_env_on_compose_failure() {
+        let dir = temp_dir("addr-roll");
+        let inbox = dir.join("updates/inbox");
+        let status = dir.join("updates/status");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(&status).unwrap();
+
+        let env_p = dir.join(".env");
+        let orig_env = "EBP_DOMAIN=old.example.com\nEBP_PUBLIC_BASE_URL=https://old.example.com\n";
+        fs::write(&env_p, orig_env).unwrap();
+
+        // 1. A directory planted at address-request.json is removed cleanly and reported bad_request.
+        let req_p = inbox.join("address-request.json");
+        fs::create_dir(&req_p).unwrap();
+        run_address_helper_with_docker(&dir, None, "/nonexistent-docker-bin").unwrap();
+        assert!(!req_p.exists());
+        let st1 = fs::read_to_string(status.join("address-status.json")).unwrap();
+        assert!(st1.contains("\"code\":\"bad_request\""), "{st1}");
+
+        // 2. When docker compose fails, .env is rolled back to orig_env and a symlink at
+        //    address-last-run.log is replaced atomically without touching its target.
+        let victim = dir.join("victim");
+        fs::write(&victim, "untouched").unwrap();
+        let log_p = status.join("address-last-run.log");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, &log_p).unwrap();
+
+        fs::write(
+            &req_p,
+            r#"{"action":"address","id":"0123456789abcdef0123","main":"pay.myshop.com","others":[]}"#,
+        )
+        .unwrap();
+        run_address_helper_with_docker(&dir, None, "/nonexistent-docker-bin").unwrap();
+        assert_eq!(fs::read_to_string(&env_p).unwrap(), orig_env);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        let st2 = fs::read_to_string(status.join("address-status.json")).unwrap();
+        assert!(
+            st2.contains("\"state\":\"failed\",\"code\":\"restart_failed\""),
+            "{st2}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

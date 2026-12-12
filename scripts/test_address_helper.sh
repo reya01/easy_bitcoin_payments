@@ -80,8 +80,31 @@ run
 status | grep -q 'bad_request' || fail "symlink request not refused"
 [ ! -e updates/inbox/address-request.json ] || fail "symlink request left behind"
 
-# A failed restart is reported.
-req "{\"action\":\"address\",\"main\":\"pay.myshop.com\",\"others\":[],\"id\":\"$ID\"}"
+# A directory planted at address-request.json is removed cleanly.
+mkdir updates/inbox/address-request.json
+run
+status | grep -q 'bad_request' || fail "directory request not refused"
+[ ! -e updates/inbox/address-request.json ] || fail "directory request left behind"
+
+# A failed restart is reported, rolls back .env, and replaces a symlink at the log path.
+cp .env "$work/env.before-fail"
+echo "untouched" > "$work/log-victim"
+ln -sf "$work/log-victim" updates/status/address-last-run.log
+req "{\"action\":\"address\",\"main\":\"other.myshop.com\",\"others\":[],\"id\":\"$ID\"}"
 FAKE_DOCKER_FAILS=1 run
 status | grep -q '"state":"failed","code":"restart_failed"' || fail "failed restart not reported"
+cmp -s .env "$work/env.before-fail" || fail ".env was not rolled back on failed compose restart"
+[ "$(cat "$work/log-victim")" = "untouched" ] || fail "log symlink target was modified"
+[ ! -L updates/status/address-last-run.log ] || fail "log symlink was not replaced"
+
+# A broken EBP_HOST_BIN fails self-test and falls back cleanly to Python.
+cat > "$work/broken-ebp" <<'SH'
+#!/usr/bin/env bash
+exit 127
+SH
+chmod +x "$work/broken-ebp"
+req "{\"action\":\"address\",\"main\":\"pay.myshop.com\",\"others\":[],\"id\":\"$ID\"}"
+EBP_HOST_BIN="$work/broken-ebp" run
+status | grep -q "\"state\":\"done\".*\"id\":\"$ID\"" || fail "broken Rust binary did not fall back: $(status)"
+
 echo "address helper tests passed"

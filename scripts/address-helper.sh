@@ -28,7 +28,7 @@ main() {
   [ -d "$inbox" ] && [ -d "$outdir" ] || { echo "address helper: $inbox or $outdir is missing (run scripts/install-update-helper.sh)" >&2; exit 1; }
 
   exec 9>"$outdir/.address-lock"
-  flock -n 9 || exit 0
+  flock -w 240 9 || exit 0
 
   # Prefer the compiled Rust host-helper when available (zero Python / sed).
   local rust_bin=""
@@ -41,7 +41,11 @@ main() {
   [ -e "$req" ] || [ -L "$req" ] || exit 0
   local parsed=""
   parsed="$(parse_request "$req" || true)"
-  rm -f -- "$req"
+  if [ -d "$req" ] && [ ! -L "$req" ]; then
+    rm -rf -- "$req"
+  else
+    rm -f -- "$req"
+  fi
   if [ -z "$parsed" ]; then
     write_json "$status_file" "{\"state\":\"failed\",\"code\":\"bad_request\",\"id\":\"\",\"at\":$(date +%s)}"
     exit 0
@@ -54,28 +58,63 @@ main() {
   aliases="$(printf '%s\n' "$parsed" | sed -n 4p)"
 
   write_json "$status_file" "{\"state\":\"working\",\"code\":\"ok\",\"id\":\"$id\",\"at\":$(date +%s)}"
-  set_env EBP_DOMAIN "$main"
-  set_env EBP_SITE_NAMES "$names"
-  set_env EBP_PUBLIC_BASE_URL "https://$main"
-  set_env EBP_PUBLIC_ALIASES "$aliases"
+
+  # Snapshot .env before editing so a failed restart restores the previous config.
+  local env_bak="" had_env=0
+  if [ -f .env ]; then
+    had_env=1
+    env_bak="$(umask 077 && mktemp .env.bak.XXXXXX)"
+    cp -p .env "$env_bak"
+  fi
+
+  if ! set_env EBP_DOMAIN "$main" \
+    || ! set_env EBP_SITE_NAMES "$names" \
+    || ! set_env EBP_PUBLIC_BASE_URL "https://$main" \
+    || ! set_env EBP_PUBLIC_ALIASES "$aliases"; then
+    if [ "$had_env" = 1 ] && [ -n "$env_bak" ]; then
+      mv -f -T "$env_bak" .env || rm -f "$env_bak"
+    else
+      rm -f .env
+    fi
+    write_json "$status_file" "{\"state\":\"failed\",\"code\":\"restart_failed\",\"id\":\"$id\",\"at\":$(date +%s)}"
+    exit 0
+  fi
 
   # Recreate only what reads these settings: the web server and EBP.
-  if docker compose up -d --no-deps caddy ebp > "$outdir/address-last-run.log" 2>&1; then
+  local log_tmp
+  log_tmp="$(mktemp "$outdir/.log.XXXXXX")"
+  if docker compose up -d --no-deps caddy ebp > "$log_tmp" 2>&1; then
+    [ -n "$env_bak" ] && rm -f "$env_bak"
+    chmod 0644 "$log_tmp"
+    mv -f -T "$log_tmp" "$outdir/address-last-run.log"
     write_json "$status_file" "{\"state\":\"done\",\"code\":\"ok\",\"id\":\"$id\",\"at\":$(date +%s)}"
   else
+    if [ "$had_env" = 1 ] && [ -n "$env_bak" ]; then
+      mv -f -T "$env_bak" .env || rm -f "$env_bak"
+    else
+      rm -f .env
+    fi
+    chmod 0644 "$log_tmp"
+    mv -f -T "$log_tmp" "$outdir/address-last-run.log"
     write_json "$status_file" "{\"state\":\"failed\",\"code\":\"restart_failed\",\"id\":\"$id\",\"at\":$(date +%s)}"
   fi
-  chmod 0644 "$outdir/address-last-run.log" 2>/dev/null || true
 }
 
-# Write or replace KEY=VALUE in .env (temp file, then rename).
+# Write or replace KEY=VALUE in .env (0600 temp file, then atomic rename).
 set_env() {
-  touch .env
-  local tmp
-  tmp="$(mktemp .env.XXXXXX)"
-  grep -v "^$1=" .env > "$tmp" || true
+  local tmp rc=0
+  tmp="$(umask 077 && mktemp .env.XXXXXX)"
+  if [ -f .env ]; then
+    grep -v "^$1=" .env > "$tmp" || rc=$?
+    if [ "$rc" -gt 1 ]; then
+      rm -f "$tmp"
+      return 1
+    fi
+    chmod --reference=.env "$tmp" 2>/dev/null || chmod 0600 "$tmp"
+  else
+    chmod 0600 "$tmp"
+  fi
   printf '%s=%s\n' "$1" "$2" >> "$tmp"
-  chmod --reference=.env "$tmp" 2>/dev/null || chmod 0600 "$tmp"
   mv -f -T "$tmp" .env
 }
 
@@ -96,6 +135,8 @@ try:
         data = os.read(fd, 2049)
     finally:
         os.close(fd)
+    if len(data) > 2048:
+        sys.exit(1)
     d = json.loads(data.decode("utf-8"))
     if not isinstance(d, dict) or d.get("action") != "address":
         sys.exit(1)
@@ -131,14 +172,22 @@ write_json() {
 }
 
 pick_rust_bin() {
-  local cand
-  for cand in "${EBP_HOST_BIN:-}" "$PWD/updates/bin/ebp" "$PWD/ebp"; do
+  local cand pdir mode pmode
+  for cand in "${EBP_HOST_BIN:-}" "$PWD/updates/bin/ebp"; do
     [ -n "$cand" ] || continue
     [ -f "$cand" ] && [ ! -L "$cand" ] && [ -x "$cand" ] || continue
-    # When running as root, never execute a binary owned by a non-root user.
-    if [ "$(id -u)" = 0 ] && [ "$(stat -c %u "$cand" 2>/dev/null || echo 1)" != 0 ]; then
-      continue
+    # When running as root, require root ownership and no group/world write bits
+    # on both the binary and its parent directory.
+    if [ "$(id -u)" = 0 ]; then
+      pdir="$(dirname "$cand")"
+      [ "$(stat -c %u "$cand" 2>/dev/null || echo 1)" = 0 ] || continue
+      [ "$(stat -c %u "$pdir" 2>/dev/null || echo 1)" = 0 ] || continue
+      mode="$(stat -c %a "$cand" 2>/dev/null || echo 777)"
+      pmode="$(stat -c %a "$pdir" 2>/dev/null || echo 777)"
+      (( (8#$mode & 8#022) == 0 )) || continue
+      (( (8#$pmode & 8#022) == 0 )) || continue
     fi
+    [ "$("$cand" host-helper self-test 2>/dev/null || true)" = "ok" ] || continue
     printf '%s\n' "$cand"
     return 0
   done

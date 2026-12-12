@@ -76,10 +76,12 @@ expect refused bad_request symlink; [ "$(cat "$work/target")" = secret ] || fail
 request "{\"action\":\"check\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\",\"pad\":\"$(rep x 2000)\"}"; helper; expect refused bad_request oversized
 request "{\"action\":\"rm -rf\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper; expect refused bad_request "unknown action"
 request "{\"action\":\"check\",\"version\":\"0.2.1-rc1; reboot\",\"id\":\"$ID\"}"; helper; expect refused bad_request "bad version"
+request "{\"action\":\"check\",\"version\":\"0.2.1-..\",\"id\":\"$ID\"}"; helper; expect refused bad_request "dot-dot prerelease"
 request "{\"action\":\"apply\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper; expect refused bad_request "apply without digest"
+mkdir updates/inbox/request.json; helper; expect refused bad_request "directory request"
 no_change garbage
 [ -f updates/status/helper.json ] || fail "helper.json not written"
-echo "ok  bad requests refused and removed (garbage, symlink, oversized, unknown action, bad version, no digest)"
+echo "ok  bad requests refused and removed (garbage, symlink, directory, oversized, unknown action, bad version, no digest)"
 done_sandbox
 
 # 2. Check: a good release is shown with everything the owner needs, nothing changes.

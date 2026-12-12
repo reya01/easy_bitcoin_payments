@@ -999,6 +999,12 @@ async fn a_waiting_checkout_page_hears_about_a_payment_at_once() {
     assert_eq!(v["status"], "pending");
     assert!(took < Duration::from_secs(2), "{took:?}");
 
+    // Pending invoice with no change: held until the short wait runs out.
+    let (v, took) = ask("wait=1&seen=pending&got=0").await;
+    assert_eq!(v["status"], "pending");
+    assert!(took >= Duration::from_millis(900), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+
     // Nothing changed: held, then answered the moment the invoice is paid.
     let waiting = tokio::spawn(ask("wait=20&seen=pending&got=0"));
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -1024,11 +1030,10 @@ async fn a_waiting_checkout_page_hears_about_a_payment_at_once() {
     assert_eq!(v["received_sats"], 3000);
     assert!(took < Duration::from_secs(5), "{took:?}");
 
-    // Nothing changes: answered when the (short) wait runs out.
-    let (v, took) = ask("wait=1&seen=paid&got=3000").await;
+    // Terminal invoice can never change again: answered immediately (never holds a waiter slot).
+    let (v, took) = ask("wait=20&seen=paid&got=3000").await;
     assert_eq!(v["status"], "paid");
-    assert!(took >= Duration::from_millis(900), "{took:?}");
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
 }
 
 #[tokio::test]

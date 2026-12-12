@@ -1,6 +1,8 @@
 (function () {
 "use strict";
-var id = decodeURIComponent(location.pathname.split("/").filter(Boolean).pop() || "");
+var rawId = location.pathname.split("/").filter(Boolean).pop() || "";
+var id = rawId;
+try { id = decodeURIComponent(rawId); } catch (e) {}
 function $(x) { return document.getElementById(x); }
 var els = { method: $("method"), store: $("store-name"), amount: $("amount"), sats: $("sats"), cd: $("countdown"), addr: $("address"), st: $("status"), fee: $("ln-fee"), banner: $("test-banner"), back: $("back"), backLink: $("back-link"), open: $("open-wallet"), copy: $("copy-btn"), help: $("tab-help"), choice: $("ark-choice"), pickLn: $("pick-ln"), pickArk: $("pick-ark"), lead: $("lead") };
 // Two ways to pay. Lightning is the default whenever there is a Lightning invoice;
@@ -205,10 +207,15 @@ fetch("/i/" + encodeURIComponent(id) + "/json", { headers: { "accept": "applicat
   .then(function (r) { return r.ok ? r.json() : null; })
   .then(function (d) {
     if (!d) { setStatus("We could not find this payment. Please go back to the shop and try again.", "err"); return; }
-    s.data = d; s.deadline = d.expires_at_unix || 0;
+    s.data = d;
+    var open = d.status === "pending" || d.status === "underpaid";
+    if (!s.done && open) {
+      s.deadline = d.expires_at_unix || 0;
+    }
     if (d.lightning && d.lightning.bolt11) s.ln = d.lightning;
     // Lightning first when there is an invoice for it; otherwise Ark is the only way to pay.
-    s.tab = s.ln ? "ln" : "ark";
+    // Never switch away from Ark if a part-paid top-up already landed first.
+    s.tab = (!s.part && s.ln) ? "ln" : "ark";
     if (d.test_mode) {
       els.banner.classList.remove("hidden");
     } else if (d.test_mode === false) {
@@ -222,14 +229,24 @@ fetch("/i/" + encodeURIComponent(id) + "/json", { headers: { "accept": "applicat
     if (d.return_url && /^https?:\/\//i.test(d.return_url)) {
       s.back = d.return_url;
       els.backLink.href = d.return_url;
-      // If a status answer already chose the wording (it can beat this one), keep it.
-      goBackLabel(s.backText || "Back to " + (d.store_name || "the shop"));
+      var shop = d.store_name || "the shop";
+      if (s.done && s.last && s.last.status === "paid") {
+        goBackLabel("Done: return to " + shop);
+        startAutoReturn(shop);
+      } else {
+        // If a status answer already chose the wording (it can beat this one), keep it.
+        goBackLabel(s.backText || "Back to " + shop);
+      }
     }
     var satTip = "sats are tiny pieces of a bitcoin: 100 million sats make one bitcoin.";
     setTotals();
     els.sats.title = satTip;
     s.lastOk = Date.now();
-    render();
+    if (!s.done && open) {
+      render();
+    } else if (!open) {
+      closeCard();
+    }
   })
   .catch(function () { setStatus("We could not load this payment. Please check your connection, or go back to the shop and try again.", "err"); });
 var EXPIRED_TEXT = "This payment request expired. Don't send money to it: anything sent now won't pay this order. The store can make a new one if you still want your items.";
@@ -239,7 +256,7 @@ function expiredOffline() {
   setStatusRich("This payment request expired.", " Don't send money to it: anything sent now won't pay this order. The store can make a new one if you still want your items.", "", "err");
 }
 setInterval(function () {
-  if (!s.deadline) return;
+  if (s.done || !s.deadline) return;
   var nowMs = Date.now();
   // Past the deadline and the server has not answered for a while: never leave a
   // dead QR payable. If a later answer says the request is still open, it wins.

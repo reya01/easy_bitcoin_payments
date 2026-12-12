@@ -107,17 +107,35 @@ const MAX_ORDER_ID_LEN: usize = 128;
 const MAX_METADATA_BYTES: usize = 4096;
 const MAX_RETURN_URL_LEN: usize = 2048;
 
-/// A return link must be a plain http(s) URL with a host and no spaces or
-/// control characters. Checked when the invoice is created AND again when the
-/// checkout page is served, so nothing else (javascript:, data:) can ride along.
+/// A return link must be a plain http(s) URL with a real host, no spaces,
+/// control characters, backslashes, or embedded userinfo (`user@host`).
+/// Checked when an invoice or payment link is created AND again when the
+/// checkout page is served, so nothing else (`javascript:`, `data:`,
+/// `https://legit.com\@evil.com`) can ride along.
 pub fn valid_return_url(u: &str) -> bool {
-    if u.len() > MAX_RETURN_URL_LEN || u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if u.len() > MAX_RETURN_URL_LEN
+        || u.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
         return false;
     }
-    let rest = u
+    let Some(after) = u
         .strip_prefix("https://")
-        .or_else(|| u.strip_prefix("http://"));
-    rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/') && !r.starts_with('?'))
+        .or_else(|| u.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = after.split(['/', '?', '#']).next().unwrap_or(after);
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(u) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed.host().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
 }
 
 /// Ask barkd for the ASP gateway's Lightning receive fee for `amount_sats`.
@@ -923,6 +941,14 @@ mod return_url_tests {
             "https:///path",
             "https://shop.example.com/a b",
             "https://shop.example.com/\n",
+            "https://\\evil.example.com",
+            "https://legit.example.com\\@evil.example.com",
+            "https://legit.example.com@evil.example.com",
+            "https://@evil.example.com",
+            "https://:pass@evil.example.com",
+            "https://#evil",
+            "https://:443/",
+            "https://[bad",
             "shop.example.com",
             "",
         ] {

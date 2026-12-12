@@ -322,10 +322,15 @@ pub struct QrMatrix {
 /// Encode UTF-8 text into an ISO/IEC 18004 QR code matrix (EC level L).
 pub fn encode(text: &str) -> Result<QrMatrix, &'static str> {
     let bytes = text.as_bytes();
+    let Some(data_bits) = bytes.len().checked_mul(8) else {
+        return Err("text too long for a QR code");
+    };
     let version = (1..=40)
         .find(|&v| {
-            let need = 4 + if v < 10 { 8 } else { 16 } + bytes.len() * 8;
-            need <= data_cap(v) * 8
+            let header = 4 + if v < 10 { 8 } else { 16 };
+            data_bits
+                .checked_add(header)
+                .is_some_and(|need| need <= data_cap(v) * 8)
         })
         .ok_or("text too long for a QR code")?;
 

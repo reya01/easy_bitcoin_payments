@@ -14,7 +14,7 @@ use crate::{
     error::AppError,
     invoice,
     routes::{
-        page_assets::{etag_header, StaticAsset},
+        page_assets::{etag_header, if_none_match, StaticAsset},
         AppState,
     },
 };
@@ -188,20 +188,13 @@ fn respond_dynamic(
     cache_control: &'static str,
     body: Vec<u8>,
 ) -> Response {
-    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG};
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
 
     let etag = etag_header(&body);
     let etag_str = etag.to_str().unwrap_or("");
-    let matched = headers
-        .get(IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|raw| {
-            raw.split(',')
-                .any(|t| t.trim().strip_prefix("W/").unwrap_or(t.trim()) == etag_str)
-        });
-    if matched {
+    if if_none_match(headers, etag_str) {
         return (
             StatusCode::NOT_MODIFIED,
             [
@@ -234,22 +227,28 @@ pub async fn page(
     headers: HeaderMap,
 ) -> Response {
     let lookup_id = id.clone();
+    let now = crate::util::now_unix();
     let found = app
         .db
-        .call(move |c| invoice::get_public(c, &lookup_id))
+        .call(move |c| {
+            let _ = invoice::expire_if_due(c, &lookup_id)?;
+            let Some((inv, store_name)) = invoice::get_public(c, &lookup_id)? else {
+                return Ok(None);
+            };
+            let bolt11 = ln_bolt11(c, &inv.id)?;
+            let topup_open = if inv.status == crate::models::InvoiceStatus::Underpaid {
+                invoice::topup_closes_at(c, &inv)?.is_some_and(|t| now <= t)
+            } else {
+                false
+            };
+            Ok(Some((inv, store_name, bolt11, topup_open)))
+        })
         .await
         .ok()
         .flatten();
-    let Some((inv, store_name)) = found else {
+    let Some((inv, store_name, bolt11, topup_open)) = found else {
         return CHECKOUT_HTML.respond(&headers);
     };
-    let inv_id = inv.id.clone();
-    let bolt11 = app
-        .db
-        .call(move |c| ln_bolt11(c, &inv_id))
-        .await
-        .ok()
-        .flatten();
 
     let mut html = include_str!("../../assets/checkout.html").to_string();
     let banner_html = if app.config.mode == "test" {
@@ -288,15 +287,47 @@ pub async fn page(
         &format!("<div class=\"sats\" id=\"sats\">{sub_sats}</div>"),
         1,
     );
-    let payable = matches!(
-        inv.status,
-        crate::models::InvoiceStatus::Pending | crate::models::InvoiceStatus::Underpaid
-    );
+    let is_underpaid = inv.status == crate::models::InvoiceStatus::Underpaid;
+    let remaining_sats = (inv.amount_sats - inv.paid_sats).max(0);
+    let payable = inv.status == crate::models::InvoiceStatus::Pending
+        || (is_underpaid && topup_open && remaining_sats > 0);
     if payable {
-        let (rail_file, shown_code) = match bolt11.as_deref() {
-            Some(b) if !b.is_empty() => ("ln.svg", b),
-            _ => ("ark.svg", inv.ark_address.as_str()),
+        let (rail_file, shown_code) = if is_underpaid {
+            // A part-paid top-up can only be paid over Ark (Lightning carries the full amount).
+            ("ark.svg", inv.ark_address.as_str())
+        } else {
+            match bolt11.as_deref() {
+                Some(b) if !b.is_empty() => ("ln.svg", b),
+                _ => ("ark.svg", inv.ark_address.as_str()),
+            }
         };
+        if is_underpaid {
+            let rem_label = format_sats_plain(remaining_sats);
+            html = html.replacen(
+                "<div class=\"status\" id=\"status\" role=\"status\" aria-live=\"polite\">Waiting for your payment. This page updates by itself.</div>",
+                &format!(
+                    "<div class=\"status warn\" id=\"status\" role=\"status\" aria-live=\"polite\">Part paid: {rem_label} to go. Send the rest with Ark before the timer runs out.</div>"
+                ),
+                1,
+            );
+        }
+        if rail_file == "ark.svg" && !shown_code.is_empty() {
+            let due_label = format_sats_plain(if is_underpaid {
+                remaining_sats
+            } else {
+                inv.amount_sats
+            });
+            html = html.replacen(
+                "<div class=\"ark-amount hidden\" id=\"ark-amount\" role=\"note\">",
+                "<div class=\"ark-amount\" id=\"ark-amount\" role=\"note\">",
+                1,
+            );
+            html = html.replacen(
+                "<p class=\"aa-num\" id=\"ark-sats\"></p>",
+                &format!("<p class=\"aa-num\" id=\"ark-sats\">{due_label}</p>"),
+                1,
+            );
+        }
         if !shown_code.is_empty() {
             let qr_src = format!("/i/{}/qr/{rail_file}", escape_html(&inv.id));
             html = html.replacen(
@@ -325,10 +356,17 @@ pub async fn page(
                 "This payment request expired. Please start a new payment from the shop.",
             ),
             crate::models::InvoiceStatus::Cancelled => (" err", "This payment was cancelled."),
-            crate::models::InvoiceStatus::Pending | crate::models::InvoiceStatus::Underpaid => {
-                unreachable!()
-            }
+            crate::models::InvoiceStatus::Underpaid => (
+                " warn",
+                "Part of your payment arrived, but the rest did not arrive in time. Contact the store.",
+            ),
+            crate::models::InvoiceStatus::Pending => unreachable!(),
         };
+        html = html.replacen(
+            "<section class=\"card\" id=\"pay-card\">",
+            "<section class=\"card hidden\" id=\"pay-card\">",
+            1,
+        );
         html = html.replacen(
             "<div class=\"qr\" id=\"qr\">Use the button below to pay.</div>",
             "<div class=\"qr\" id=\"qr\"></div>",
@@ -352,34 +390,64 @@ pub async fn page(
 }
 
 /// Pure-Rust SVG QR endpoint (`GET /i/{id}/qr/ln.svg` or `/i/{id}/qr/ark.svg`).
+/// Only serves QR codes while the invoice is actively payable, and refuses
+/// Lightning QRs during a part-paid top-up (where paying BOLT11 would overpay).
 pub async fn qr_svg(
     Path((id, rail)): Path<(String, String)>,
     State(app): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let lookup_id = id.clone();
-    let (inv, _store_name) = app
+    let rail_for_db = rail.clone();
+    let now = crate::util::now_unix();
+    let found = app
         .db
-        .call(move |c| invoice::get_public(c, &lookup_id))
+        .call(move |c| {
+            let _ = invoice::expire_if_due(c, &lookup_id)?;
+            let Some((inv, _store_name)) = invoice::get_public(c, &lookup_id)? else {
+                return Ok(None);
+            };
+            let topup_open = if inv.status == crate::models::InvoiceStatus::Underpaid {
+                invoice::topup_closes_at(c, &inv)?.is_some_and(|t| now <= t)
+            } else {
+                false
+            };
+            let bolt11 = if rail_for_db == "ln.svg" {
+                ln_bolt11(c, &inv.id)?
+            } else {
+                None
+            };
+            Ok(Some((inv, topup_open, bolt11)))
+        })
         .await?
         .ok_or(AppError::NotFound)?;
 
+    let (inv, topup_open, bolt11) = found;
+    let is_underpaid = inv.status == crate::models::InvoiceStatus::Underpaid;
+    let payable = inv.status == crate::models::InvoiceStatus::Pending
+        || (is_underpaid && topup_open && inv.amount_sats > inv.paid_sats);
+    if !payable {
+        return Err(AppError::NotFound);
+    }
+
     let payload = match rail.as_str() {
         "ln.svg" => {
-            let inv_id = inv.id.clone();
-            app.db
-                .call(move |c| ln_bolt11(c, &inv_id))
-                .await?
-                .ok_or(AppError::NotFound)?
+            if is_underpaid {
+                return Err(AppError::NotFound);
+            }
+            bolt11.ok_or(AppError::NotFound)?
         }
         "ark.svg" => inv.ark_address,
         _ => return Err(AppError::NotFound),
     };
+    if payload.is_empty() {
+        return Err(AppError::NotFound);
+    }
     let svg = crate::qr::svg(&payload).map_err(|e| AppError::Internal(e.into()))?;
     Ok(respond_dynamic(
         &headers,
         "image/svg+xml; charset=utf-8",
-        "public, max-age=3600",
+        "private, no-store",
         svg.into_bytes(),
     ))
 }
@@ -389,13 +457,26 @@ pub async fn invoice_json(
     Path(id): Path<String>,
     State(app): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let (inv, store_name) = app
+    let now = crate::util::now_unix();
+    let (inv, store_name, bolt11, topup_open, brand) = app
         .db
-        .call(move |c| invoice::get_public(c, &id))
+        .call(move |c| {
+            let _ = invoice::expire_if_due(c, &id)?;
+            let Some((inv, store_name)) = invoice::get_public(c, &id)? else {
+                return Ok(None);
+            };
+            let bolt11 = ln_bolt11(c, &inv.id)?;
+            let topup_open = if inv.status == crate::models::InvoiceStatus::Underpaid {
+                invoice::topup_closes_at(c, &inv)?.is_some_and(|t| now <= t)
+            } else {
+                false
+            };
+            let brand = crate::brand::view(c)?;
+            Ok(Some((inv, store_name, bolt11, topup_open, brand)))
+        })
         .await?
         .ok_or(AppError::NotFound)?;
-    let inv_id = inv.id.clone();
-    let bolt11 = app.db.call(move |c| ln_bolt11(c, &inv_id)).await?;
+
     let fee = serde_json::from_str::<serde_json::Value>(&inv.metadata_json)
         .ok()
         .and_then(|m| m.get("lightning_fee_estimate_sat").and_then(|v| v.as_i64()));
@@ -407,19 +488,35 @@ pub async fn invoice_json(
         })
         .filter(|u| crate::routes::invoices::valid_return_url(u));
     let usd_per_btc = app.usd_per_btc();
-    let brand = app.db.call(|c| crate::brand::view(c)).await?;
-    let ark_qr_svg = crate::qr::svg(&inv.ark_address).ok();
+
+    let is_underpaid = inv.status == crate::models::InvoiceStatus::Underpaid;
+    let payable = inv.status == crate::models::InvoiceStatus::Pending
+        || (is_underpaid && topup_open && inv.amount_sats > inv.paid_sats);
+    let ark_address = if payable {
+        inv.ark_address.as_str()
+    } else {
+        ""
+    };
+    let ark_qr_svg = (payable && !inv.ark_address.is_empty())
+        .then(|| crate::qr::svg(&inv.ark_address).ok())
+        .flatten();
+    let lightning = if payable && !is_underpaid {
+        bolt11.map(|b| {
+            let qr_svg = crate::qr::svg(&b).ok();
+            serde_json::json!({ "bolt11": b, "fee_estimate_sat": fee, "qr_svg": qr_svg })
+        })
+    } else {
+        None
+    };
+
     Ok(Json(serde_json::json!({
         "return_url": return_url,
         "store_name": store_name, "status": inv.status.as_str(), "amount_sats": inv.amount_sats,
         "fiat_currency": inv.fiat_currency, "fiat_amount": inv.fiat_amount,
-        "ark_address": inv.ark_address,
+        "ark_address": ark_address,
         "ark_qr_svg": ark_qr_svg,
         "expires_at_unix": inv.expires_at,
-        "lightning": bolt11.map(|b| {
-            let qr_svg = crate::qr::svg(&b).ok();
-            serde_json::json!({ "bolt11": b, "fee_estimate_sat": fee, "qr_svg": qr_svg })
-        }),
+        "lightning": lightning,
         "test_mode": app.config.mode == "test",
         // For showing "(about $0.40)" next to sats; null when no price is known.
         "usd_per_btc": usd_per_btc,
@@ -471,6 +568,9 @@ pub async fn status(
     let mut changes = crate::wake::invoices();
     let mut stopping = crate::wake::shutdown();
     let mut body = status_body(&app, id.clone()).await?;
+    // Terminal invoices can never change again: answer immediately without
+    // occupying a long-poll waiter slot.
+    let terminal = !matches!(body["status"].as_str(), Some("pending" | "underpaid"));
     let mut wait = q.wait.unwrap_or(0).min(MAX_WAIT_SECS);
     // Answer just after the invoice (or its top-up window) runs out, so the page
     // shows "expired" on time rather than at the end of the wait.
@@ -480,7 +580,7 @@ pub async fn status(
             wait = wait.min(u64::try_from(t - now + 1).unwrap_or(1));
         }
     }
-    if wait == 0 || !unchanged(&body, &q) || *stopping.borrow() {
+    if terminal || wait == 0 || !unchanged(&body, &q) || *stopping.borrow() {
         return Ok(Json(body));
     }
     let Ok(_slot) = WAITERS.clone().try_acquire_owned() else {

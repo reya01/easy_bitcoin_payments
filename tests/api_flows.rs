@@ -999,6 +999,12 @@ async fn a_waiting_checkout_page_hears_about_a_payment_at_once() {
     assert_eq!(v["status"], "pending");
     assert!(took < Duration::from_secs(2), "{took:?}");
 
+    // Pending invoice with no change: held until the short wait runs out.
+    let (v, took) = ask("wait=1&seen=pending&got=0").await;
+    assert_eq!(v["status"], "pending");
+    assert!(took >= Duration::from_millis(900), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+
     // Nothing changed: held, then answered the moment the invoice is paid.
     let waiting = tokio::spawn(ask("wait=20&seen=pending&got=0"));
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -1024,11 +1030,10 @@ async fn a_waiting_checkout_page_hears_about_a_payment_at_once() {
     assert_eq!(v["received_sats"], 3000);
     assert!(took < Duration::from_secs(5), "{took:?}");
 
-    // Nothing changes: answered when the (short) wait runs out.
-    let (v, took) = ask("wait=1&seen=paid&got=3000").await;
+    // Terminal invoice can never change again: answered immediately (never holds a waiter slot).
+    let (v, took) = ask("wait=20&seen=paid&got=3000").await;
     assert_eq!(v["status"], "paid");
-    assert!(took >= Duration::from_millis(900), "{took:?}");
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
 }
 
 #[tokio::test]
@@ -6688,16 +6693,19 @@ async fn payment_links_end_to_end_security_and_flows() {
     assert!(!dir_html.contains("<script>"));
     assert!(!dir_html.contains("<style>"));
 
-    // 5. Cross-site POSTs are refused with 403 before touching the wallet.
-    let xsite_sfs = client
-        .post(format!("{base}/pay/coffee"))
-        .header("host", "localhost")
-        .header("sec-fetch-site", "cross-site")
-        .form(&[("amount", "1")])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(xsite_sfs.status(), 403);
+    // 5. Cross-site POSTs are refused with 403 BEFORE rate limiters run
+    //    (sending 6 cross-site POSTs must not exhaust the 5/min per-IP cap).
+    for _ in 0..6 {
+        let xsite_sfs = client
+            .post(format!("{base}/pay/coffee"))
+            .header("host", "localhost")
+            .header("sec-fetch-site", "cross-site")
+            .form(&[("amount", "1")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(xsite_sfs.status(), 403);
+    }
 
     let xsite_origin = client
         .post(format!("{base}/pay/coffee"))
@@ -6708,6 +6716,16 @@ async fn payment_links_end_to_end_security_and_flows() {
         .await
         .unwrap();
     assert_eq!(xsite_origin.status(), 403);
+
+    let xsite_null = client
+        .post(format!("{base}/pay/coffee"))
+        .header("host", "localhost")
+        .header("origin", "null")
+        .form(&[("amount", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(xsite_null.status(), 403);
 
     // 6. Same-origin POST with tampered amount=1 still creates a fixed 5,000-sat invoice
     //    and redirects 303 to /i/{invoice_id}.
@@ -6927,7 +6945,7 @@ async fn checkout_server_renders_html_and_rust_qr_svg() {
         "expected server-rendered QR image URL in HTML"
     );
 
-    // Pure-Rust SVG QR endpoint serves valid image/svg+xml and 404s unknown rails.
+    // Pure-Rust SVG QR endpoint serves valid image/svg+xml with private, no-store and 404s unknown rails.
     let qr = client
         .get(format!("{base}/i/{id}/qr/ark.svg"))
         .header("host", "localhost")
@@ -6936,6 +6954,7 @@ async fn checkout_server_renders_html_and_rust_qr_svg() {
         .unwrap();
     assert_eq!(qr.status(), 200);
     assert_eq!(qr.headers()["content-type"], "image/svg+xml; charset=utf-8");
+    assert_eq!(qr.headers()["cache-control"], "private, no-store");
     let svg = qr.text().await.unwrap();
     assert!(svg.starts_with("<svg "));
     assert!(svg.ends_with("</svg>"));
@@ -6960,7 +6979,8 @@ async fn checkout_server_renders_html_and_rust_qr_svg() {
         .unwrap();
     assert!(j["ark_qr_svg"].as_str().unwrap().starts_with("<svg "));
 
-    // Terminal invoices must NOT server-render a scannable QR code on first paint.
+    // Terminal invoices must NOT server-render a scannable QR code, must hide
+    // #pay-card, must 404 on /qr/, and must redact payable fields from /json.
     let cancel = client
         .post(format!("{base}/api/v1/invoices/{id}/cancel"))
         .header("host", "localhost")
@@ -6982,5 +7002,52 @@ async fn checkout_server_renders_html_and_rust_qr_svg() {
         !closed_html.contains(&format!("/i/{id}/qr/")),
         "cancelled invoice must not server-render a QR image"
     );
+    assert!(
+        closed_html.contains("<section class=\"card hidden\" id=\"pay-card\">"),
+        "cancelled invoice must hide pay-card on first paint"
+    );
     assert!(closed_html.contains("This payment was cancelled."));
+
+    let closed_qr = client
+        .get(format!("{base}/i/{id}/qr/ark.svg"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        closed_qr.status(),
+        404,
+        "cancelled invoice must not serve a QR SVG"
+    );
+
+    let closed_json: serde_json::Value = client
+        .get(format!("{base}/i/{id}/json"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(closed_json["status"], "cancelled");
+    assert_eq!(closed_json["ark_address"], "");
+    assert!(closed_json["ark_qr_svg"].is_null());
+    assert!(closed_json["lightning"].is_null());
+
+    // Long-poll /status on a terminal invoice must answer immediately (not wait 25s).
+    let t0 = std::time::Instant::now();
+    let st: serde_json::Value = client
+        .get(format!("{base}/i/{id}/status?wait=25&seen=cancelled&got=0"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["status"], "cancelled");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(3),
+        "terminal status long-poll must not hold a waiter slot"
+    );
 }

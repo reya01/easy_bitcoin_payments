@@ -181,9 +181,10 @@ pub fn router(state: AppState) -> Router {
             crate::ratelimit::limit,
         ));
 
-    // Public Payment Link invoice creation (POST /pay/{slug}): strictly
-    // rate-limited per IP (minute + hour) and globally across all visitors so
-    // an unauthenticated flood cannot exhaust barkd or SQLite.
+    // Public Payment Link invoice creation (POST /pay/{slug}): reject
+    // cross-site POSTs FIRST (outermost layer, before rate limiters so a
+    // third-party site cannot burn our global or per-IP quota), then enforce
+    // strict per-IP (minute + hour) and global caps.
     let public_pay_submit = Router::new()
         .route("/pay/{slug}", post(pay_links::public_submit))
         .layer(middleware::from_fn_with_state(
@@ -206,6 +207,10 @@ pub fn router(state: AppState) -> Router {
                 state.config.trust_proxy_headers,
             )),
             crate::ratelimit::limit,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            pay_links::reject_cross_site_post,
         ));
 
     // Invoice API + the rate-limited checkout routes sit behind the setup gate.

@@ -45,9 +45,10 @@ pub fn check_logo(bytes: &[u8]) -> Result<&'static str, AppError> {
     logo_type(bytes).ok_or_else(|| AppError::BadRequest("Use a PNG, JPEG or WebP picture.".into()))
 }
 
-/// Strip metadata (EXIF/GPS, XMP, comments, text chunks) and trailing polyglot
-/// bytes from PNG, JPEG, and WebP logos in pure Rust before storing them.
-/// Refuses malformed/truncated uploads rather than storing unstripped raw bytes.
+/// Strip metadata (EXIF/GPS, XMP, ICC profiles, comments, text chunks,
+/// thumbnails) and trailing polyglot bytes from PNG, JPEG, and WebP logos in
+/// pure Rust before storing them. Refuses malformed/truncated uploads rather
+/// than storing unstripped raw bytes.
 pub fn sanitize_logo(bytes: &[u8]) -> Result<Vec<u8>, AppError> {
     let kind = check_logo(bytes)?;
     let cleaned = match kind {
@@ -55,7 +56,8 @@ pub fn sanitize_logo(bytes: &[u8]) -> Result<Vec<u8>, AppError> {
         "image/jpeg" => strip_jpeg_metadata(bytes),
         "image/webp" => strip_webp_metadata(bytes),
         _ => None,
-    };
+    }
+    .filter(|out| out.len() <= MAX_LOGO_BYTES);
     cleaned.ok_or_else(|| {
         AppError::BadRequest(
             "That picture looks damaged — please export it again as PNG, JPEG or WebP.".into(),
@@ -63,9 +65,26 @@ pub fn sanitize_logo(bytes: &[u8]) -> Result<Vec<u8>, AppError> {
     })
 }
 
-/// Keep only safe rendering PNG chunks (`IHDR`, `PLTE`, `tRNS`, `gAMA`, `cHRM`,
-/// `sRGB`, `iCCP`, `IDAT`, `IEND`), dropping metadata (`eXIf`, `tEXt`, `zTXt`,
-/// `iTXt`, `tIME`, etc.) and any trailing bytes after `IEND`.
+/// Standard IEEE 802.3 CRC-32 used by PNG chunks (ISO/IEC 15948).
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Strictly validate and sanitize a PNG upload:
+/// - Requires `IHDR` as the very first chunk (13 bytes, non-zero width & height)
+///   with no duplicates, at least one non-empty `IDAT`, and a 0-byte `IEND`.
+/// - Keeps only safe rendering chunks (`IHDR`, `PLTE`, `tRNS`, `gAMA`, `cHRM`,
+///   `sRGB`, `IDAT`, `IEND`), dropping metadata (`eXIf`, `tEXt`, `zTXt`, `iTXt`,
+///   `tIME`, `iCCP`, etc.) and any trailing bytes past `IEND`.
+/// - Enforces spec chunk lengths and verifies IEEE CRC-32 on every kept chunk.
 fn strip_png_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
     const SIG: &[u8; 8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     if !bytes.starts_with(SIG) || bytes.len() < 8 + 12 {
@@ -75,26 +94,97 @@ fn strip_png_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(SIG);
     let mut pos = 8usize;
     let mut saw_ihdr = false;
+    let mut saw_idat = false;
     let mut saw_iend = false;
 
     while pos < bytes.len() {
         let len_bytes: [u8; 4] = bytes.get(pos..pos.checked_add(4)?)?.try_into().ok()?;
-        let data_len = u32::from_be_bytes(len_bytes) as usize;
+        let data_len_u32 = u32::from_be_bytes(len_bytes);
+        if data_len_u32 > 0x7FFF_FFFF {
+            return None;
+        }
+        let data_len = data_len_u32 as usize;
         let kind: [u8; 4] = bytes
             .get(pos.checked_add(4)?..pos.checked_add(8)?)?
             .try_into()
             .ok()?;
-        let chunk_end = pos.checked_add(12)?.checked_add(data_len)?;
+        let data_start = pos.checked_add(8)?;
+        let data_end = data_start.checked_add(data_len)?;
+        let chunk_end = data_end.checked_add(4)?;
         let chunk = bytes.get(pos..chunk_end)?;
+        let data = &bytes[data_start..data_end];
+        let stored_crc = u32::from_be_bytes(bytes[data_end..chunk_end].try_into().ok()?);
 
-        if &kind == b"IHDR" {
+        // PNG spec §5.6: IHDR must be the very first chunk and appear once.
+        if pos == 8 {
+            if &kind != b"IHDR" {
+                return None;
+            }
+            if data_len != 13 {
+                return None;
+            }
+            let width = u32::from_be_bytes(data[0..4].try_into().ok()?);
+            let height = u32::from_be_bytes(data[4..8].try_into().ok()?);
+            if width == 0 || height == 0 {
+                return None;
+            }
             saw_ihdr = true;
+        } else if &kind == b"IHDR" {
+            return None;
         }
-        let keep = matches!(
-            &kind,
-            b"IHDR" | b"PLTE" | b"tRNS" | b"gAMA" | b"cHRM" | b"sRGB" | b"iCCP" | b"IDAT" | b"IEND"
-        );
+
+        let keep = match &kind {
+            b"IHDR" => true,
+            b"PLTE" => {
+                if data_len == 0 || data_len > 768 || data_len % 3 != 0 {
+                    return None;
+                }
+                true
+            }
+            b"tRNS" => {
+                if data_len == 0 || data_len > 256 {
+                    return None;
+                }
+                true
+            }
+            b"gAMA" => {
+                if data_len != 4 {
+                    return None;
+                }
+                true
+            }
+            b"sRGB" => {
+                if data_len != 1 {
+                    return None;
+                }
+                true
+            }
+            b"cHRM" => {
+                if data_len != 32 {
+                    return None;
+                }
+                true
+            }
+            b"IDAT" => {
+                if data_len > 0 {
+                    saw_idat = true;
+                }
+                true
+            }
+            b"IEND" => {
+                if data_len != 0 {
+                    return None;
+                }
+                true
+            }
+            _ => false,
+        };
+
         if keep {
+            let computed = crc32(&bytes[pos + 4..data_end]);
+            if stored_crc != computed {
+                return None;
+            }
             out.extend_from_slice(chunk);
         }
         pos = chunk_end;
@@ -104,12 +194,18 @@ fn strip_png_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    (saw_ihdr && saw_iend).then_some(out)
+    (saw_ihdr && saw_idat && saw_iend).then_some(out)
 }
 
-/// Strip JPEG `APP1`–`APP15` (EXIF/GPS/XMP/IPTC), `COM` comments, and any
-/// trailing bytes past `EOI` (`FF D9`), preserving `SOI`, `APP0` (JFIF),
-/// quantization/Huffman tables, frame headers, and entropy-coded scan data.
+/// Strictly validate and sanitize a JPEG upload using a marker allowlist:
+/// - Keeps `SOI`, thumbnail-free 14-byte `APP0` (`JFIF\0`), 12-byte `APP14`
+///   (`Adobe\0` color transform), `SOF0..=SOF3`, `DHT`, `DQT`, `DNL`, `DRI`,
+///   `SOS` + entropy-coded scan data (with `0xFF 0x00` stuffing and `RSTn`),
+///   and `EOI`.
+/// - Drops `APP1..=APP13`, `APP15`, `COM`, non-JFIF `APP0` (`JFXX`), embedded
+///   JFIF thumbnails, non-Adobe `APP14`, and any trailing bytes past `EOI`.
+/// - Rejects unknown/reserved markers and requires at least one frame (`SOF`)
+///   and one scan (`SOS`) before `EOI`.
 fn strip_jpeg_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return None;
@@ -117,6 +213,8 @@ fn strip_jpeg_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len());
     out.extend_from_slice(&[0xFF, 0xD8]);
     let mut pos = 2usize;
+    let mut saw_sof = false;
+    let mut saw_sos = false;
 
     while pos < bytes.len() {
         if bytes[pos] != 0xFF {
@@ -130,14 +228,17 @@ fn strip_jpeg_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
 
         // EOI: stop immediately so trailing polyglot bytes are discarded.
         if marker == 0xD9 {
+            if !saw_sof || !saw_sos {
+                return None;
+            }
             out.extend_from_slice(&[0xFF, 0xD9]);
             return Some(out);
         }
-        // Standalone markers with no length prefix (RST0..RST7, TEM, SOI).
+        // Refuse stray standalone markers (SOI, RSTn, TEM) outside scan data.
         if matches!(marker, 0xD0..=0xD8 | 0x01) {
-            out.extend_from_slice(&[0xFF, marker]);
-            continue;
+            return None;
         }
+
         let seg_len_bytes: [u8; 2] = bytes.get(pos..pos.checked_add(2)?)?.try_into().ok()?;
         let seg_len = u16::from_be_bytes(seg_len_bytes) as usize;
         if seg_len < 2 {
@@ -145,43 +246,93 @@ fn strip_jpeg_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         let seg_end = pos.checked_add(seg_len)?;
         let seg_body = bytes.get(pos..seg_end)?;
+        let payload = &seg_body[2..];
 
-        // Drop APP1..APP15 (0xE1..=0xEF) and COM (0xFE).
-        let drop_seg = matches!(marker, 0xE1..=0xEF | 0xFE);
-        if !drop_seg {
-            out.extend_from_slice(&[0xFF, marker]);
-            out.extend_from_slice(seg_body);
+        match marker {
+            // Strip APP1..APP13 (EXIF/GPS/XMP/IPTC/ICC), APP15, and COM.
+            0xE1..=0xED | 0xEF | 0xFE => {}
+            // APP0: keep only a clean 14-byte JFIF header with thumbnail zeroed/stripped.
+            0xE0 => {
+                if payload.len() >= 14 && payload.starts_with(b"JFIF\0") {
+                    let mut jfif = [0u8; 14];
+                    jfif.copy_from_slice(&payload[..14]);
+                    jfif[12] = 0; // Xthumbnail = 0
+                    jfif[13] = 0; // Ythumbnail = 0
+                    out.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+                    out.extend_from_slice(&jfif);
+                }
+            }
+            // APP14: preserve Adobe color-transform header (CMYK/YCCK/RGB logos).
+            0xEE => {
+                if payload.len() == 12 && payload.starts_with(b"Adobe\0") {
+                    out.extend_from_slice(&[0xFF, 0xEE]);
+                    out.extend_from_slice(seg_body);
+                }
+            }
+            // Frame headers (SOF0..=SOF3): require non-zero width & height.
+            0xC0..=0xC3 => {
+                if payload.len() < 6 {
+                    return None;
+                }
+                let height = u16::from_be_bytes([payload[1], payload[2]]);
+                let width = u16::from_be_bytes([payload[3], payload[4]]);
+                if height == 0 || width == 0 {
+                    return None;
+                }
+                saw_sof = true;
+                out.extend_from_slice(&[0xFF, marker]);
+                out.extend_from_slice(seg_body);
+            }
+            // Quantization / Huffman tables, line count, restart interval.
+            0xC4 | 0xDB | 0xDC | 0xDD => {
+                out.extend_from_slice(&[0xFF, marker]);
+                out.extend_from_slice(seg_body);
+            }
+            // SOS (Start of Scan): requires a prior SOF and scans entropy data.
+            0xDA => {
+                if !saw_sof || payload.len() < 4 {
+                    return None;
+                }
+                saw_sos = true;
+                out.extend_from_slice(&[0xFF, marker]);
+                out.extend_from_slice(seg_body);
+                pos = seg_end;
+
+                let scan_start = pos;
+                while pos < bytes.len() {
+                    if bytes[pos] == 0xFF {
+                        // ITU-T T.81 §B.1.1.2 allows consecutive 0xFF fill bytes before a marker.
+                        let mut mpos = pos + 1;
+                        while mpos < bytes.len() && bytes[mpos] == 0xFF {
+                            mpos += 1;
+                        }
+                        let next = *bytes.get(mpos)?;
+                        if next == 0x00 || matches!(next, 0xD0..=0xD7) {
+                            pos = mpos + 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    pos += 1;
+                }
+                out.extend_from_slice(bytes.get(scan_start..pos)?);
+                continue;
+            }
+            // Fail closed on unknown or reserved JPEG markers.
+            _ => return None,
         }
         pos = seg_end;
-
-        // SOS (0xDA): entropy-coded scan follows until the next unescaped marker.
-        if marker == 0xDA {
-            let scan_start = pos;
-            while pos < bytes.len() {
-                if bytes[pos] == 0xFF {
-                    // ITU-T T.81 §B.1.1.2 allows consecutive 0xFF fill bytes before a marker.
-                    let mut mpos = pos + 1;
-                    while mpos < bytes.len() && bytes[mpos] == 0xFF {
-                        mpos += 1;
-                    }
-                    let next = *bytes.get(mpos)?;
-                    if next == 0x00 || matches!(next, 0xD0..=0xD7) {
-                        pos = mpos + 1;
-                        continue;
-                    }
-                    // Found next marker (typically EOI 0xD9 or another scan/table).
-                    break;
-                }
-                pos += 1;
-            }
-            out.extend_from_slice(bytes.get(scan_start..pos)?);
-        }
     }
     None
 }
 
-/// Strip WebP `EXIF` and `XMP ` chunks, clear EXIF/XMP bits in `VP8X` if present,
-/// rewrite the RIFF length header, and discard trailing bytes past the RIFF container.
+/// Strictly validate and sanitize a WebP upload using a chunk allowlist:
+/// - Keeps only `VP8X` (only as the first chunk at offset 12, exact 10-byte
+///   payload, clearing EXIF/XMP/ICCP flag bits), `ANIM`, `ANMF`, `ALPH`,
+///   `VP8 `, and `VP8L` (validating the `0x2F` signature byte).
+/// - Drops `EXIF`, `XMP `, `ICCP`, and all unknown chunks (`JUNK`, `INFO`, etc.).
+/// - Accepts a valid odd-sized final chunk (emitting an even-aligned pad byte)
+///   and discards any trailing bytes past the RIFF container.
 fn strip_webp_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() < 20 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return None;
@@ -199,27 +350,77 @@ fn strip_webp_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
     while pos < container_end {
         let fourcc: [u8; 4] = bytes.get(pos..pos.checked_add(4)?)?.try_into().ok()?;
         let chunk_len = u32::from_le_bytes(bytes.get(pos + 4..pos + 8)?.try_into().ok()?) as usize;
-        let padded_len = chunk_len.checked_add(chunk_len & 1)?;
-        let chunk_end = pos.checked_add(8)?.checked_add(padded_len)?;
-        if chunk_end > container_end {
+        let raw_end = pos.checked_add(8)?.checked_add(chunk_len)?;
+        if raw_end > container_end {
             return None;
         }
-        if matches!(&fourcc, b"VP8 " | b"VP8L" | b"ANMF") {
-            saw_image = true;
-        }
-        if &fourcc == b"EXIF" || &fourcc == b"XMP " {
-            pos = chunk_end;
-            continue;
-        }
-        if &fourcc == b"VP8X" && chunk_len >= 1 {
-            let mut chunk = bytes.get(pos..chunk_end)?.to_vec();
-            // Clear EXIF (bit 3 = 0x08) and XMP (bit 2 = 0x04) feature flags.
-            chunk[8] &= !(0x08 | 0x04);
-            payload.extend_from_slice(&chunk);
+        let is_odd = (chunk_len & 1) == 1;
+        let next_pos = if is_odd && raw_end < container_end {
+            raw_end + 1
         } else {
-            payload.extend_from_slice(bytes.get(pos..chunk_end)?);
+            raw_end
+        };
+
+        let chunk_data = &bytes[pos + 8..raw_end];
+        match &fourcc {
+            b"VP8X" => {
+                if pos != 12 || chunk_len != 10 {
+                    return None;
+                }
+                let mut chunk = bytes[pos..raw_end].to_vec();
+                // Clear ICCP (0x20), EXIF (0x08), and XMP (0x04) feature flags.
+                chunk[8] &= !(0x20 | 0x08 | 0x04);
+                payload.extend_from_slice(&chunk);
+            }
+            b"ANIM" => {
+                if chunk_len != 6 {
+                    return None;
+                }
+                payload.extend_from_slice(&bytes[pos..raw_end]);
+            }
+            b"ANMF" => {
+                if chunk_len < 16 {
+                    return None;
+                }
+                saw_image = true;
+                payload.extend_from_slice(&bytes[pos..raw_end]);
+                if is_odd {
+                    payload.push(0);
+                }
+            }
+            b"ALPH" => {
+                if chunk_len == 0 {
+                    return None;
+                }
+                payload.extend_from_slice(&bytes[pos..raw_end]);
+                if is_odd {
+                    payload.push(0);
+                }
+            }
+            b"VP8 " => {
+                if chunk_len < 10 {
+                    return None;
+                }
+                saw_image = true;
+                payload.extend_from_slice(&bytes[pos..raw_end]);
+                if is_odd {
+                    payload.push(0);
+                }
+            }
+            b"VP8L" => {
+                if chunk_len < 5 || chunk_data.first() != Some(&0x2F) {
+                    return None;
+                }
+                saw_image = true;
+                payload.extend_from_slice(&bytes[pos..raw_end]);
+                if is_odd {
+                    payload.push(0);
+                }
+            }
+            // Drop EXIF, XMP, ICCP, JUNK, INFO, C2PA, and any unknown chunk.
+            _ => {}
         }
-        pos = chunk_end;
+        pos = next_pos;
     }
 
     if !saw_image {
@@ -441,16 +642,41 @@ mod tests {
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
         out.extend_from_slice(kind);
         out.extend_from_slice(data);
-        out.extend_from_slice(&[0u8; 4]); // placeholder CRC
+        let crc = crc32(&out[4..]);
+        out.extend_from_slice(&crc.to_be_bytes());
         out
+    }
+
+    fn ihdr_1x1() -> [u8; 13] {
+        [0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]
+    }
+
+    fn jfif_app0(x_thumb: u8, y_thumb: u8, thumb_bytes: &[u8]) -> Vec<u8> {
+        let mut payload = vec![
+            b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1, 0, 1, x_thumb, y_thumb,
+        ];
+        payload.extend_from_slice(thumb_bytes);
+        let mut seg = vec![0xFF, 0xE0];
+        seg.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        seg.extend_from_slice(&payload);
+        seg
+    }
+
+    fn sof0_1x1() -> &'static [u8] {
+        &[0xFF, 0xC0, 0x00, 0x0B, 8, 0, 1, 0, 1, 1, 1, 0x11, 0]
+    }
+
+    fn sos_1comp() -> &'static [u8] {
+        &[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 63, 0]
     }
 
     #[test]
     fn png_metadata_and_trailing_polyglot_are_stripped() {
         let mut raw = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-        raw.extend(png_chunk(b"IHDR", &[0u8; 13]));
+        raw.extend(png_chunk(b"IHDR", &ihdr_1x1()));
         raw.extend(png_chunk(b"tEXt", b"Author\0GPS-SECRET-LOCATION"));
         raw.extend(png_chunk(b"eXIf", b"Exif\0\0CAMERA-SERIAL-123"));
+        raw.extend(png_chunk(b"iCCP", b"secret-profile\0\0\x78\x9c"));
         raw.extend(png_chunk(b"IDAT", &[1, 2, 3, 4]));
         raw.extend(png_chunk(b"IEND", &[]));
         raw.extend_from_slice(b"<script>alert(1)</script>");
@@ -462,52 +688,107 @@ mod tests {
         assert!(cleaned.windows(4).any(|w| w == b"IEND"));
         assert!(!cleaned.windows(4).any(|w| w == b"tEXt"));
         assert!(!cleaned.windows(4).any(|w| w == b"eXIf"));
+        assert!(!cleaned.windows(4).any(|w| w == b"iCCP"));
         assert!(!cleaned.windows(10).any(|w| w == b"GPS-SECRET"));
         assert!(!cleaned.windows(8).any(|w| w == b"<script>"));
+        // Real 1x1 PNG with valid IEEE CRCs passes byte-identical.
+        assert_eq!(sanitize_logo(PNG).unwrap(), PNG);
     }
 
     #[test]
-    fn jpeg_exif_comments_and_trailing_bytes_are_stripped() {
+    fn png_rejects_bad_crc_nonzero_iend_duplicate_ihdr_and_missing_idat() {
+        // Corrupt CRC on IDAT -> rejected.
+        let mut bad_crc = PNG.to_vec();
+        let last = bad_crc.len();
+        bad_crc[last - 1] ^= 0x01; // flip bit in IEND CRC
+        assert!(sanitize_logo(&bad_crc).is_err());
+
+        // Non-zero payload inside IEND -> rejected.
+        let mut bad_iend = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bad_iend.extend(png_chunk(b"IHDR", &ihdr_1x1()));
+        bad_iend.extend(png_chunk(b"IDAT", &[1, 2, 3, 4]));
+        bad_iend.extend(png_chunk(b"IEND", b"smuggled"));
+        assert!(sanitize_logo(&bad_iend).is_err());
+
+        // Duplicate IHDR -> rejected.
+        let mut dup_ihdr = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        dup_ihdr.extend(png_chunk(b"IHDR", &ihdr_1x1()));
+        dup_ihdr.extend(png_chunk(b"IHDR", &ihdr_1x1()));
+        dup_ihdr.extend(png_chunk(b"IDAT", &[1, 2, 3, 4]));
+        dup_ihdr.extend(png_chunk(b"IEND", &[]));
+        assert!(sanitize_logo(&dup_ihdr).is_err());
+
+        // Missing IDAT -> rejected.
+        let mut no_idat = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        no_idat.extend(png_chunk(b"IHDR", &ihdr_1x1()));
+        no_idat.extend(png_chunk(b"IEND", &[]));
+        assert!(sanitize_logo(&no_idat).is_err());
+    }
+
+    #[test]
+    fn jpeg_exif_comments_thumbnails_and_trailing_bytes_are_stripped() {
         let mut raw = vec![0xFF, 0xD8];
-        // APP0 (JFIF) — kept
-        raw.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x07, b'J', b'F', b'I', b'F', 0]);
+        // APP0 (JFIF with an embedded thumbnail) — header kept, thumbnail stripped
+        raw.extend(jfif_app0(2, 2, b"THUMBNAIL-SECRET"));
         // APP1 (EXIF/GPS) — stripped
         let exif = b"Exif\0\0GPS-LAT-LON";
         raw.extend_from_slice(&[0xFF, 0xE1]);
         raw.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
         raw.extend_from_slice(exif);
+        // APP14 (Adobe color transform) — preserved for CMYK/RGB logos
+        let adobe = [b'A', b'd', b'o', b'b', b'e', 0, 0, 100, 0, 0, 0, 1];
+        raw.extend_from_slice(&[0xFF, 0xEE, 0x00, 0x0E]);
+        raw.extend_from_slice(&adobe);
         // COM (comment) — stripped
         let com = b"SECRET-COMMENT";
         raw.extend_from_slice(&[0xFF, 0xFE]);
         raw.extend_from_slice(&((com.len() + 2) as u16).to_be_bytes());
         raw.extend_from_slice(com);
-        // SOS + entropy scan (including 0xFF 0xFF fill-byte before RST0) + EOI — kept
-        raw.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02]);
+        // SOF0 + SOS + entropy scan (including 0xFF 0xFF fill-byte before RST0) + EOI — kept
+        raw.extend_from_slice(sof0_1x1());
+        raw.extend_from_slice(sos_1comp());
         raw.extend_from_slice(&[0xAA, 0xFF, 0x00, 0xBB, 0xFF, 0xFF, 0xD0, 0xCC]);
         raw.extend_from_slice(&[0xFF, 0xFF, 0xD9]);
         // Trailing polyglot bytes — stripped
         raw.extend_from_slice(b"<html>polyglot</html>");
 
         let cleaned = sanitize_logo(&raw).unwrap();
-        assert!(cleaned.starts_with(&[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(cleaned.starts_with(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]));
         assert!(cleaned.ends_with(&[0xFF, 0xD9]));
+        assert!(cleaned.windows(6).any(|w| w == b"Adobe\0"));
         assert!(cleaned.windows(4).any(|w| w == [0xFF, 0xFF, 0xD0, 0xCC]));
+        assert!(!cleaned.windows(9).any(|w| w == b"THUMBNAIL"));
         assert!(!cleaned.windows(7).any(|w| w == b"GPS-LAT"));
         assert!(!cleaned.windows(14).any(|w| w == b"SECRET-COMMENT"));
         assert!(!cleaned.windows(8).any(|w| w == b"polyglot"));
+
+        // Empty SOI+EOI and unknown markers must be rejected.
+        assert!(sanitize_logo(&[0xFF, 0xD8, 0xFF, 0xD9]).is_err());
+        let mut unknown = vec![0xFF, 0xD8, 0xFF, 0xF5, 0x00, 0x04, 1, 2];
+        unknown.extend_from_slice(sof0_1x1());
+        unknown.extend_from_slice(sos_1comp());
+        unknown.extend_from_slice(&[0xAA, 0xFF, 0xD9]);
+        assert!(sanitize_logo(&unknown).is_err());
     }
 
     #[test]
-    fn webp_exif_xmp_and_trailing_bytes_are_stripped() {
+    fn webp_exif_xmp_unknown_chunks_are_stripped_and_odd_final_chunk_accepted() {
         let mut chunks = Vec::new();
-        // VP8X chunk (10 bytes payload, EXIF=0x08 | XMP=0x04 | ALPHA=0x10 = 0x1C)
+        // VP8X chunk (10 bytes payload, ICCP=0x20 | ALPHA=0x10 | EXIF=0x08 | XMP=0x04 = 0x3C)
         chunks.extend_from_slice(b"VP8X");
         chunks.extend_from_slice(&10u32.to_le_bytes());
-        chunks.extend_from_slice(&[0x1C, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        // VP8L image chunk (4 bytes)
+        chunks.extend_from_slice(&[0x3C, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // VP8L image chunk (5 bytes, odd length + 1 pad byte)
         chunks.extend_from_slice(b"VP8L");
+        chunks.extend_from_slice(&5u32.to_le_bytes());
+        chunks.extend_from_slice(&[0x2F, 1, 2, 3, 4, 0]);
+        // Unknown JUNK / INFO / ICCP chunks — all stripped by allowlist
+        chunks.extend_from_slice(b"JUNK");
+        chunks.extend_from_slice(&6u32.to_le_bytes());
+        chunks.extend_from_slice(b"SECRET");
+        chunks.extend_from_slice(b"ICCP");
         chunks.extend_from_slice(&4u32.to_le_bytes());
-        chunks.extend_from_slice(&[0x2F, 1, 2, 3]);
+        chunks.extend_from_slice(b"ICC!");
         // EXIF chunk (odd length 5 + 1 pad byte)
         chunks.extend_from_slice(b"EXIF");
         chunks.extend_from_slice(&5u32.to_le_bytes());
@@ -529,12 +810,28 @@ mod tests {
         assert_eq!(&cleaned[8..12], b"WEBP");
         let riff_len = u32::from_le_bytes(cleaned[4..8].try_into().unwrap()) as usize;
         assert_eq!(riff_len + 8, cleaned.len());
-        // VP8X flag byte had 0x08|0x04 cleared, leaving 0x10 (ALPHA).
+        // VP8X flag byte had ICCP|EXIF|XMP cleared, leaving 0x10 (ALPHA).
         assert_eq!(&cleaned[12..16], b"VP8X");
         assert_eq!(cleaned[20], 0x10);
         assert!(!cleaned.windows(4).any(|w| w == b"EXIF"));
         assert!(!cleaned.windows(4).any(|w| w == b"XMP "));
+        assert!(!cleaned.windows(4).any(|w| w == b"JUNK"));
+        assert!(!cleaned.windows(4).any(|w| w == b"ICCP"));
+        assert!(!cleaned.windows(6).any(|w| w == b"SECRET"));
         assert!(!cleaned.windows(8).any(|w| w == b"TRAILING"));
+
+        // Valid odd-sized final VP8L chunk without trailing RIFF pad byte is accepted
+        // and emitted even-aligned so it stays idempotent.
+        let mut odd_final = Vec::new();
+        odd_final.extend_from_slice(b"RIFF");
+        odd_final.extend_from_slice(&(4u32 + 8 + 5).to_le_bytes());
+        odd_final.extend_from_slice(b"WEBP");
+        odd_final.extend_from_slice(b"VP8L");
+        odd_final.extend_from_slice(&5u32.to_le_bytes());
+        odd_final.extend_from_slice(&[0x2F, 9, 8, 7, 6]);
+        let odd_clean = sanitize_logo(&odd_final).unwrap();
+        assert_eq!(odd_clean.len() % 2, 0);
+        assert_eq!(sanitize_logo(&odd_clean).unwrap(), odd_clean);
     }
 
     #[test]
@@ -578,23 +875,22 @@ mod tests {
     fn fuzz_logo_sanitizer() {
         use crate::fuzz::{cases, Rng};
 
-        let mut valid_jpg = vec![
-            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x07, b'J', b'F', b'I', b'F', 0,
-        ];
+        let mut valid_jpg = vec![0xFF, 0xD8];
+        valid_jpg.extend(jfif_app0(0, 0, &[]));
         valid_jpg.extend_from_slice(&[
             0xFF, 0xE1, 0x00, 0x0A, b'E', b'x', b'i', b'f', 0, 0, b'G', b'P',
         ]);
-        valid_jpg.extend_from_slice(&[
-            0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02, 0xAA, 0xFF, 0x00, 0xBB, 0xFF, 0xD9,
-        ]);
+        valid_jpg.extend_from_slice(sof0_1x1());
+        valid_jpg.extend_from_slice(sos_1comp());
+        valid_jpg.extend_from_slice(&[0xAA, 0xFF, 0x00, 0xBB, 0xFF, 0xD9]);
 
         let mut valid_webp = Vec::new();
         valid_webp.extend_from_slice(b"RIFF");
-        valid_webp.extend_from_slice(&28u32.to_le_bytes());
+        valid_webp.extend_from_slice(&30u32.to_le_bytes());
         valid_webp.extend_from_slice(b"WEBP");
         valid_webp.extend_from_slice(b"VP8L");
-        valid_webp.extend_from_slice(&4u32.to_le_bytes());
-        valid_webp.extend_from_slice(&[0x2F, 1, 2, 3]);
+        valid_webp.extend_from_slice(&5u32.to_le_bytes());
+        valid_webp.extend_from_slice(&[0x2F, 1, 2, 3, 4, 0]);
         valid_webp.extend_from_slice(b"EXIF");
         valid_webp.extend_from_slice(&4u32.to_le_bytes());
         valid_webp.extend_from_slice(b"GPS!");
@@ -616,7 +912,7 @@ mod tests {
                 2 => {
                     // Valid PNG with random metadata chunks and trailing bytes.
                     let mut raw = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-                    raw.extend(png_chunk(b"IHDR", &[0u8; 13]));
+                    raw.extend(png_chunk(b"IHDR", &ihdr_1x1()));
                     let payload = rng.bytes(64);
                     let meta_kind = match rng.below(4) {
                         0 => b"tEXt",
@@ -632,9 +928,8 @@ mod tests {
                 }
                 _ => {
                     // Valid JPEG with random APP1..APP15 / COM segments and fill bytes.
-                    let mut raw = vec![
-                        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x07, b'J', b'F', b'I', b'F', 0,
-                    ];
+                    let mut raw = vec![0xFF, 0xD8];
+                    raw.extend(jfif_app0(0, 0, &[]));
                     let marker = if rng.below(2) == 0 {
                         0xFEu8
                     } else {
@@ -644,7 +939,8 @@ mod tests {
                     raw.extend_from_slice(&[0xFF, marker]);
                     raw.extend_from_slice(&((seg.len() + 2) as u16).to_be_bytes());
                     raw.extend_from_slice(&seg);
-                    raw.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02]);
+                    raw.extend_from_slice(sof0_1x1());
+                    raw.extend_from_slice(sos_1comp());
                     raw.extend_from_slice(&[0x11, 0xFF, 0x00, 0xFF, 0xFF, 0xD0, 0x22]);
                     raw.extend_from_slice(&[0xFF, 0xD9]);
                     raw.extend(rng.bytes(48));

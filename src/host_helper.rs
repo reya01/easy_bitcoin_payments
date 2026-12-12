@@ -82,13 +82,15 @@ pub fn read_regular_no_symlink(path: &Path, max_bytes: usize) -> Result<Vec<u8>,
         any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
     ))]
     {
-        // O_NOFOLLOW (0o400000 = 0x20000) | O_NONBLOCK (0o4000 = 0x800).
-        opts.custom_flags(0x20000 | 0x800);
+        // Linux asm-generic/fcntl.h: O_NOFOLLOW = 0o400000 (0x20000), O_NONBLOCK = 0o4000 (0x800).
+        opts.custom_flags(0o400000 | 0o4000);
     }
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
     {
-        // On Linux aarch64/arm, O_NOFOLLOW is 0o100000 (0x10000); 0x20000 is O_DIRECT!
-        opts.custom_flags(0x10000 | 0x800);
+        // Linux arch/{arm64,arm}/include/uapi/asm/fcntl.h:
+        // O_NOFOLLOW = 0o100000 (0x8000 = 1 << 15), O_NONBLOCK = 0o4000 (0x800).
+        // (0o200000 = 0x10000 is O_DIRECT on arm/arm64; 0o400000 = 0x20000 is O_LARGEFILE.)
+        opts.custom_flags(0o100000 | 0o4000);
     }
     let mut file = opts.open(path).map_err(|e| format!("open failed: {e}"))?;
     let fmeta = file.metadata().map_err(|e| format!("fstat failed: {e}"))?;

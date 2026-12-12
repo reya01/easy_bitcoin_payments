@@ -26,19 +26,24 @@ pub fn format_sats(n: i64) -> String {
 /// Build the `mempool.space` lookup link for an on-chain Bitcoin transaction id.
 ///
 /// Mainnet addresses (`bc1...`, `1...`, `3...`) use the main site; signet /
-/// testnet addresses use `/signet/tx/...`. Returns `None` if `txid` is not a
-/// valid 64-character hex string.
+/// testnet addresses (`tb1...`, `m...`, `n...`, `2...`) use `/signet/tx/...`.
+/// Returns `None` if `txid` is not a valid 64-character hex string or `address`
+/// is missing / not a recognizable Bitcoin on-chain address (e.g. an Ark address).
 pub fn mempool_tx_url(address: Option<&str>, txid: &str) -> Option<String> {
     if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let clean_txid = txid.to_ascii_lowercase();
-    let a = address.unwrap_or("").trim().to_ascii_lowercase();
-    let is_mainnet = a.starts_with("bc1") || a.starts_with('1') || a.starts_with('3');
-    Some(format!(
-        "https://mempool.space/{}tx/{clean_txid}",
-        if is_mainnet { "" } else { "signet/" }
-    ))
+    let a = address?.trim().to_ascii_lowercase();
+    let prefix = if a.starts_with("bc1") || a.starts_with('1') || a.starts_with('3') {
+        ""
+    } else if a.starts_with("tb1") || a.starts_with('m') || a.starts_with('n') || a.starts_with('2')
+    {
+        "signet/"
+    } else {
+        return None;
+    };
+    Some(format!("https://mempool.space/{prefix}tx/{clean_txid}"))
 }
 
 /// Canonical plain-English result message for `"Send my money now"` (`POST /admin/sweep`).
@@ -141,6 +146,9 @@ mod tests {
             mempool_tx_url(Some("tb1qxyz"), &tx).as_deref(),
             Some(format!("https://mempool.space/signet/tx/{tx}").as_str())
         );
+        assert_eq!(mempool_tx_url(None, &tx), None);
+        assert_eq!(mempool_tx_url(Some("ark1qxyz"), &tx), None);
+        assert_eq!(mempool_tx_url(Some("tark1qxyz"), &tx), None);
         assert_eq!(mempool_tx_url(Some("bc1qxyz"), "not-a-txid"), None);
     }
 

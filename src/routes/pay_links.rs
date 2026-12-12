@@ -1,8 +1,9 @@
 //! HTTP routes for opt-in public Payment Links (`/pay`, `/pay/{slug}`) and
 //! their owner-authenticated admin API (`/api/v1/admin/pay-links/...`).
 
-use axum::extract::{Form, Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Form, Path, Request, State};
+use axum::http::{header::CACHE_CONTROL, HeaderValue, StatusCode};
+use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -105,7 +106,11 @@ pub async fn public_directory(State(state): State<AppState>) -> Result<Response,
         &links,
         state.config.mode == "test",
     );
-    Ok(Html(html).into_response())
+    Ok((
+        [(CACHE_CONTROL, HeaderValue::from_static("no-cache"))],
+        Html(html),
+    )
+        .into_response())
 }
 
 /// `GET /pay/{slug}` — public payment link form (zero JS, strict CSP).
@@ -145,42 +150,103 @@ pub async fn public_link(
         paused,
         None,
     );
-    Ok(Html(html).into_response())
+    Ok((
+        [(CACHE_CONTROL, HeaderValue::from_static("no-cache"))],
+        Html(html),
+    )
+        .into_response())
 }
 
 /// Block drive-by cross-site POSTs (e.g. a hidden form on an attacker's page
 /// trying to burn our rate limit or open invoices). Normal visitors clicking a
 /// link land on `GET /pay/{slug}` first and submit from our own origin.
+///
+/// Fails closed whenever `Sec-Fetch-Site` is present and not `"same-origin"`,
+/// or whenever `Origin` is present and `"null"`, unparseable, or does not
+/// match `(scheme, host, port)` of `public_base_url` / the request `Host`.
 fn is_cross_site_post(headers: &axum::http::HeaderMap, public_base_url: &str) -> bool {
-    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        if sfs.eq_ignore_ascii_case("cross-site") {
+    if let Some(raw_sfs) = headers.get("sec-fetch-site") {
+        let Some(sfs) = raw_sfs.to_str().ok() else {
+            return true;
+        };
+        if !sfs.trim().eq_ignore_ascii_case("same-origin") {
             return true;
         }
     }
-    if let Some(origin) = headers
-        .get(axum::http::header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-    {
-        let origin_host = origin
-            .strip_prefix("https://")
-            .or_else(|| origin.strip_prefix("http://"))
-            .map(|rest| rest.split('/').next().unwrap_or(rest));
-        if let Some(oh) = origin_host {
-            let req_host = headers
-                .get(axum::http::header::HOST)
-                .and_then(|v| v.to_str().ok());
-            let base_host = public_base_url
-                .strip_prefix("https://")
-                .or_else(|| public_base_url.strip_prefix("http://"))
-                .map(|rest| rest.split('/').next().unwrap_or(rest));
-            let matches_req = req_host.is_some_and(|h| h.eq_ignore_ascii_case(oh));
-            let matches_base = base_host.is_some_and(|h| h.eq_ignore_ascii_case(oh));
-            if !matches_req && !matches_base {
-                return true;
-            }
+    if let Some(raw_origin) = headers.get(axum::http::header::ORIGIN) {
+        let Some(origin_str) = raw_origin.to_str().ok().map(str::trim) else {
+            return true;
+        };
+        if origin_str.eq_ignore_ascii_case("null") {
+            return true;
+        }
+        let Ok(origin_url) = reqwest::Url::parse(origin_str) else {
+            return true;
+        };
+        if !matches!(origin_url.scheme(), "http" | "https") {
+            return true;
+        }
+        let Some(origin_host) = origin_url.host_str() else {
+            return true;
+        };
+        let origin_port = origin_url.port_or_known_default();
+
+        let base_url = reqwest::Url::parse(public_base_url).ok();
+        let matches_base = base_url.as_ref().is_some_and(|b| {
+            b.scheme() == origin_url.scheme()
+                && b.host_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(origin_host))
+                && b.port_or_known_default() == origin_port
+        });
+
+        let matches_req = headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|h| !h.is_empty() && !h.contains('/') && !h.contains('@') && !h.contains('\\'))
+            .and_then(|h| reqwest::Url::parse(&format!("{}://{h}", origin_url.scheme())).ok())
+            .is_some_and(|req_url| {
+                let host_ok = req_url
+                    .host_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(origin_host));
+                let port_ok = req_url.port_or_known_default() == origin_port;
+                let scheme_ok = match base_url.as_ref().map(|b| b.scheme()) {
+                    Some("https")
+                        if !matches!(
+                            origin_host.to_ascii_lowercase().as_str(),
+                            "localhost" | "127.0.0.1" | "[::1]"
+                        ) =>
+                    {
+                        origin_url.scheme() == "https"
+                    }
+                    _ => true,
+                };
+                host_ok && port_ok && scheme_ok
+            });
+
+        if !matches_base && !matches_req {
+            return true;
         }
     }
     false
+}
+
+/// Outermost middleware on `POST /pay/{slug}`: refuses cross-site POSTs BEFORE
+/// rate limiters run so a third-party site cannot burn our global or per-IP
+/// invoice-creation quota.
+pub async fn reject_cross_site_post(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if is_cross_site_post(req.headers(), &state.config.public_base_url) {
+        return (
+            StatusCode::FORBIDDEN,
+            "Cross-site payment submissions are not allowed. Please open this payment link directly.",
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 /// `POST /pay/{slug}` — validate submission in Rust, create a fresh single-use
@@ -235,7 +301,12 @@ pub async fn public_submit(
             paused,
             Some(msg),
         );
-        (status, Html(html)).into_response()
+        (
+            status,
+            [(CACHE_CONTROL, HeaderValue::from_static("no-cache"))],
+            Html(html),
+        )
+            .into_response()
     };
 
     if paused {
@@ -283,35 +354,6 @@ pub async fn public_submit(
     let note = pay_links::clean_note(&link, form.note.as_deref());
     let invoice_id = new_id("inv");
 
-    let fresh_address = || {
-        let wallet = state.wallet.clone();
-        let id = invoice_id.clone();
-        async move {
-            tokio::task::spawn_blocking(move || wallet.receive_addresses(&id))
-                .await
-                .map_err(|e| AppError::Internal(format!("wallet task failed: {e}")))?
-                .map_err(|e| AppError::Internal(format!("wallet unavailable: {e}")))
-        }
-    };
-    let mut addresses = fresh_address().await?;
-    for attempt in 0..2 {
-        let ark = addresses.ark_address.clone();
-        let taken = state
-            .db
-            .call(move |conn| invoice::ark_address_in_use(conn, &ark))
-            .await?;
-        if !taken {
-            break;
-        }
-        if attempt == 1 {
-            return Ok(render_err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "The wallet could not give a new payment address just now. Please try again in a moment.",
-            ));
-        }
-        addresses = fresh_address().await?;
-    }
-
     let mut metadata = serde_json::Map::new();
     metadata.insert(
         "pay_link_id".into(),
@@ -351,43 +393,96 @@ pub async fn public_submit(
             );
         }
     }
+    let metadata_json = serde_json::Value::Object(metadata).to_string();
 
-    let new_invoice = NewInvoice {
-        id: invoice_id.clone(),
-        store_id: s.id.clone(),
-        order_id: None,
-        amount_sats: charge.amount_sats,
-        fiat_currency: charge.fiat_currency,
-        fiat_amount: charge.fiat_amount,
-        rate: charge.rate,
-        rate_source: charge.rate_source,
-        rate_locked_at: charge.rate_locked_at,
-        ark_address: addresses.ark_address,
-        expires_at: now + pay_links::OPEN_SECS,
-        confs_required: 1,
-        metadata_json: serde_json::Value::Object(metadata).to_string(),
+    let fresh_address = || {
+        let wallet = state.wallet.clone();
+        let id = invoice_id.clone();
+        async move {
+            tokio::task::spawn_blocking(move || wallet.receive_addresses(&id))
+                .await
+                .map_err(|e| AppError::Internal(format!("wallet task failed: {e}")))?
+                .map_err(|e| AppError::Internal(format!("wallet unavailable: {e}")))
+        }
     };
 
-    let store_id = s.id.clone();
-    let note_for_db = note.or_else(|| Some(link.title.clone()));
-    state
-        .db
-        .call(move |conn| {
-            // Re-check open cap atomically inside the DB lock before inserting.
-            if pay_links::count_open_invoices(conn, now)? >= pay_links::MAX_OPEN_INVOICES {
-                return Err(AppError::TooManyRequests(
-                    "Too many open payments right now. Please try again in a few minutes.".into(),
+    // Fetch a fresh address and atomically check cap + address uniqueness +
+    // insert + source tagging inside one SQLite transaction. Retry once if an
+    // address collides concurrently.
+    let mut created_ok = false;
+    for attempt in 0..2 {
+        let addresses = fresh_address().await?;
+        let new_invoice = NewInvoice {
+            id: invoice_id.clone(),
+            store_id: s.id.clone(),
+            order_id: None,
+            amount_sats: charge.amount_sats,
+            fiat_currency: charge.fiat_currency.clone(),
+            fiat_amount: charge.fiat_amount.clone(),
+            rate: charge.rate.clone(),
+            rate_source: charge.rate_source.clone(),
+            rate_locked_at: charge.rate_locked_at,
+            ark_address: addresses.ark_address,
+            expires_at: now + pay_links::OPEN_SECS,
+            confs_required: 1,
+            metadata_json: metadata_json.clone(),
+        };
+        let store_id = s.id.clone();
+        let note_for_db = note.clone().or_else(|| Some(link.title.clone()));
+        let res = state
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                if pay_links::count_open_invoices(&tx, now)? >= pay_links::MAX_OPEN_INVOICES {
+                    return Err(AppError::TooManyRequests(
+                        "Too many open payments right now. Please try again in a few minutes."
+                            .into(),
+                    ));
+                }
+                if invoice::ark_address_in_use(&tx, &new_invoice.ark_address)? {
+                    return Err(AppError::Conflict("ark_address_in_use".into()));
+                }
+                invoice::insert_with_cap(
+                    &tx,
+                    &new_invoice,
+                    invoice::MAX_OPEN_INVOICES,
+                    invoice::MAX_OPEN_INVOICES_PER_STORE,
+                )?;
+                pay_links::finish_new_invoice(
+                    &tx,
+                    &store_id,
+                    &new_invoice.id,
+                    note_for_db.as_deref(),
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await;
+
+        match res {
+            Ok(()) => {
+                created_ok = true;
+                break;
+            }
+            Err(AppError::TooManyRequests(msg)) => {
+                return Ok(render_err(StatusCode::TOO_MANY_REQUESTS, &msg));
+            }
+            Err(AppError::Conflict(_)) if attempt == 0 => continue,
+            Err(AppError::Conflict(_)) => {
+                return Ok(render_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The wallet could not give a new payment address just now. Please try again in a moment.",
                 ));
             }
-            invoice::insert_with_cap(
-                conn,
-                &new_invoice,
-                invoice::MAX_OPEN_INVOICES,
-                invoice::MAX_OPEN_INVOICES_PER_STORE,
-            )?;
-            pay_links::finish_new_invoice(conn, &store_id, &new_invoice.id, note_for_db.as_deref())
-        })
-        .await?;
+            Err(e) => return Err(e),
+        }
+    }
+    if !created_ok {
+        return Ok(render_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The wallet could not give a new payment address just now. Please try again in a moment.",
+        ));
+    }
 
     let _ = issue_lightning(
         &state,
@@ -504,4 +599,59 @@ pub async fn admin_delete(
         return Err(AppError::NotFound);
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod cross_site_tests {
+    use super::is_cross_site_post;
+    use axum::http::{header, HeaderMap, HeaderValue};
+
+    #[test]
+    fn rejects_non_same_origin_sec_fetch_site_and_bad_origins() {
+        let base = "https://pay.example.com";
+
+        for bad_sfs in ["cross-site", "same-site", "none", ""] {
+            let mut h = HeaderMap::new();
+            h.insert("sec-fetch-site", HeaderValue::from_str(bad_sfs).unwrap());
+            assert!(
+                is_cross_site_post(&h, base),
+                "Sec-Fetch-Site: {bad_sfs:?} must be refused"
+            );
+        }
+
+        for bad_origin in [
+            "null",
+            "not-a-url",
+            "https://evil.example",
+            "http://pay.example.com",
+            "https://pay.example.com:8443",
+            "https://sub.pay.example.com",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_static("pay.example.com"));
+            h.insert(header::ORIGIN, HeaderValue::from_str(bad_origin).unwrap());
+            assert!(
+                is_cross_site_post(&h, base),
+                "Origin: {bad_origin:?} must be refused"
+            );
+        }
+
+        let mut ok = HeaderMap::new();
+        ok.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        ok.insert(header::HOST, HeaderValue::from_static("pay.example.com"));
+        ok.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://pay.example.com"),
+        );
+        assert!(!is_cross_site_post(&ok, base));
+
+        // Loopback dev/test servers work over http with matching Host/Origin.
+        let mut local = HeaderMap::new();
+        local.insert(header::HOST, HeaderValue::from_static("localhost:3000"));
+        local.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:3000"),
+        );
+        assert!(!is_cross_site_post(&local, "http://localhost:3000"));
+    }
 }

@@ -134,6 +134,29 @@ impl RateLimiter {
     }
 }
 
+/// Collapse IPv6 client addresses to their `/64` prefix (and unwrap IPv4-mapped
+/// IPv6 addresses like `::ffff:203.0.113.9` to plain IPv4) so one visitor with
+/// an IPv6 `/64` allocation cannot rotate addresses to bypass per-IP rate
+/// limits or poison the `"overflow"` bucket.
+fn normalize_ip(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.to_string(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.to_string();
+            }
+            let seg = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", seg[0], seg[1], seg[2], seg[3])
+        }
+        Err(_) => trimmed.to_string(),
+    }
+}
+
 /// The address a request came from. With `trust_proxy_headers` the RIGHTMOST
 /// `X-Forwarded-For` entry is used: it is the one our own proxy appended (the
 /// address it actually saw). The leftmost is whatever the client claimed, so
@@ -156,12 +179,12 @@ pub fn client_ip(
             .map(str::trim)
             .filter(|v| !v.is_empty())
         {
-            return last.to_string();
+            return normalize_ip(last);
         }
     }
     extensions
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip().to_string())
+        .map(|ci| normalize_ip(&ci.0.ip().to_string()))
         .unwrap_or_else(|| "unknown".to_string())
 }
 
@@ -409,5 +432,31 @@ mod tests {
         for i in 0..1000 {
             assert!(l.allow("a", i));
         }
+    }
+
+    #[test]
+    fn ipv6_clients_share_a_slash_64_bucket() {
+        let l = RateLimiter::new(2, true);
+        let req_a = axum::http::Request::builder()
+            .header("x-forwarded-for", "2001:db8:abcd:1::1")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let req_b = axum::http::Request::builder()
+            .header("x-forwarded-for", "2001:db8:abcd:1:dead:beef:cafe:99")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let req_other = axum::http::Request::builder()
+            .header("x-forwarded-for", "2001:db8:abcd:2::1")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(l.client_key(&req_a), "2001:db8:abcd:1::/64");
+        assert_eq!(l.client_key(&req_a), l.client_key(&req_b));
+        assert_ne!(l.client_key(&req_a), l.client_key(&req_other));
+
+        let mapped = axum::http::Request::builder()
+            .header("x-forwarded-for", "::ffff:203.0.113.9")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(l.client_key(&mapped), "203.0.113.9");
     }
 }

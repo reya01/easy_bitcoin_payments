@@ -99,8 +99,9 @@ pub struct CreatePayLink {
 ///
 /// Blank / whitespace-only values mean "no custom return page" (paid checkouts
 /// automatically return to this link's own `/pay/{slug}` page). Non-empty values
-/// must be plain `https://` or `http://` URLs with a host, no whitespace or
-/// control characters, and no embedded `@` userinfo in the authority.
+/// must be plain `https://` or `http://` URLs with a valid host, at most 512
+/// bytes, no whitespace, control characters, backslashes, or embedded `@`
+/// userinfo in the authority.
 pub fn validate_return_url(raw: Option<&str>) -> Result<Option<String>, AppError> {
     let Some(raw_str) = raw else {
         return Ok(None);
@@ -114,22 +115,9 @@ pub fn validate_return_url(raw: Option<&str>) -> Result<Option<String>, AppError
     if s.is_empty() {
         return Ok(None);
     }
-    if !crate::routes::invoices::valid_return_url(s) {
+    if s.len() > 512 || !crate::routes::invoices::valid_return_url(s) {
         return Err(AppError::BadRequest(
             "Return page must start with https:// or http:// and be a valid web address.".into(),
-        ));
-    }
-    let after_scheme = s
-        .strip_prefix("https://")
-        .or_else(|| s.strip_prefix("http://"))
-        .unwrap_or("");
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or(after_scheme);
-    if authority.contains('@') || authority.is_empty() {
-        return Err(AppError::BadRequest(
-            "Return page must be a plain https:// or http:// web address.".into(),
         ));
     }
     Ok(Some(s.to_string()))
@@ -295,6 +283,11 @@ pub fn resolve_charge(
                 "Bitcoin price is temporarily unavailable. Please try again in a minute.".into(),
             )
         })?;
+        if !q.currency.eq_ignore_ascii_case(&link.currency) {
+            return Err(AppError::Unavailable(
+                "Bitcoin price is temporarily unavailable. Please try again in a minute.".into(),
+            ));
+        }
         let sats = fiat_to_sats(parsed, q.fiat_per_btc)?;
         (
             sats,
@@ -356,12 +349,12 @@ pub fn set_enabled(conn: &Connection, on: bool) -> Result<(), AppError> {
     settings::set(conn, ENABLED_KEY, if on { "true" } else { "false" })
 }
 
-/// Count currently open (`pending` and unexpired) invoices created by public
-/// payment links across the whole server.
+/// Count currently open (`pending` or `underpaid`, and unexpired) invoices
+/// created by public payment links across the whole server.
 pub fn count_open_invoices(conn: &Connection, now: i64) -> Result<i64, AppError> {
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM invoices
-         WHERE source = 'pay_link' AND status = 'pending' AND expires_at > ?1",
+         WHERE source = 'pay_link' AND status IN ('pending', 'underpaid') AND expires_at > ?1",
         params![now],
         |r| r.get(0),
     )?;
@@ -475,6 +468,12 @@ pub fn create(
         .min_sats
         .unwrap_or(MIN_AMOUNT_SATS)
         .max(MIN_AMOUNT_SATS);
+    if min_sats > crate::invoice::MAX_INVOICE_SATS {
+        return Err(AppError::BadRequest(format!(
+            "Minimum amount cannot exceed {} sats.",
+            format_sats(crate::invoice::MAX_INVOICE_SATS)
+        )));
+    }
     let max_sats = match input.max_sats {
         Some(m) if m < min_sats => {
             return Err(AppError::BadRequest(
@@ -484,6 +483,28 @@ pub fn create(
         Some(m) => Some(m.min(crate::invoice::MAX_INVOICE_SATS)),
         None => None,
     };
+    if is_sats {
+        let ceiling = max_sats.unwrap_or(crate::invoice::MAX_INVOICE_SATS);
+        let check_sats = |amt: &str| -> Result<(), AppError> {
+            let n: i64 = amt
+                .parse()
+                .map_err(|_| AppError::BadRequest("Invalid sats amount.".into()))?;
+            if n < min_sats || n > ceiling {
+                return Err(AppError::BadRequest(format!(
+                    "Amounts in sats must be between {} and {} sats.",
+                    format_sats(min_sats),
+                    format_sats(ceiling)
+                )));
+            }
+            Ok(())
+        };
+        if let Some(fixed) = fixed_amount.as_deref() {
+            check_sats(fixed)?;
+        }
+        for preset in &presets {
+            check_sats(preset)?;
+        }
+    }
 
     let existing: Option<String> = conn
         .query_row(
@@ -767,6 +788,14 @@ pub fn render_link_html(
             .to_string()
     } else {
         let mut body = format!("<form method=\"post\" action=\"/pay/{safe_slug}\">\n");
+        if link.fixed_amount.is_none() && link.allow_custom {
+            // HTML forms submit via their first submit button on Enter; put a
+            // visually-hidden default button first so pressing Enter in the
+            // custom amount or note box never accidentally picks preset #1.
+            body.push_str(
+                "<button class=\"sr-only\" type=\"submit\" tabindex=\"-1\" aria-hidden=\"true\">Continue to Bitcoin checkout</button>\n",
+            );
+        }
         if link.allow_note {
             body.push_str(&format!(
                 "<label class=\"lbl\" for=\"note\">Note (optional)</label>\n\
@@ -893,6 +922,11 @@ mod tests {
             "data:text/html,hi",
             "/pay/coffee",
             "https://example.org@evil.example/donate",
+            "https://\\evil.example/donate",
+            "https://example.org\\@evil.example/donate",
+            "https://#evil",
+            "https://:443/",
+            "https://[bad",
             "https://example.com/a b",
             "https://example.com/\n",
             "ftp://example.com",
@@ -902,6 +936,8 @@ mod tests {
                 "{bad:?} must be refused"
             );
         }
+        let overlong = format!("https://example.org/{}", "a".repeat(500));
+        assert!(validate_return_url(Some(&overlong)).is_err());
     }
 
     #[test]
@@ -935,6 +971,14 @@ mod tests {
         .unwrap();
         assert_eq!(r.amount_sats, 50_000);
         assert_eq!(r.fiat_amount.as_deref(), Some("50"));
+
+        // A quote in the wrong currency is refused instead of converting with the wrong rate.
+        let mut eur_quote = usd_quote();
+        eur_quote.currency = "EUR".into();
+        assert!(matches!(
+            resolve_charge(&link, None, None, Some(&eur_quote), 10_000_000),
+            Err(AppError::Unavailable(_))
+        ));
     }
 
     #[test]
@@ -1014,6 +1058,90 @@ mod tests {
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html.contains("Bob&#39;s &lt;Shop&gt;"));
         assert!(html.contains("&lt;b&gt;bad&lt;/b&gt;"));
+
+        // Pressing Enter in the custom amount input must activate a default submit
+        // button WITHOUT name="preset", not the first preset button.
+        let form = html.split("<form ").nth(1).unwrap();
+        let first_btn = form.split("<button ").nth(1).unwrap();
+        assert!(
+            !first_btn
+                .split('>')
+                .next()
+                .unwrap()
+                .contains("name=\"preset\""),
+            "first submit button must not be a preset button: {first_btn}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_rejects_out_of_range_sats_amounts() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Test Shop", None)?;
+            // Fixed sats below MIN_AMOUNT_SATS rejected at creation time.
+            assert!(create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "too-small".into(),
+                    title: "Too small".into(),
+                    description: String::new(),
+                    currency: "SATS".into(),
+                    fixed_amount: Some("500".into()),
+                    presets: vec![],
+                    allow_custom: false,
+                    min_sats: None,
+                    max_sats: None,
+                    allow_note: false,
+                    return_url: None,
+                },
+                1_700_000_000,
+            )
+            .is_err());
+            // Preset above max_sats rejected at creation time.
+            assert!(create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "preset-over".into(),
+                    title: "Preset over".into(),
+                    description: String::new(),
+                    currency: "SATS".into(),
+                    fixed_amount: None,
+                    presets: vec!["5000".into(), "60000".into()],
+                    allow_custom: false,
+                    min_sats: Some(1_000),
+                    max_sats: Some(50_000),
+                    allow_note: false,
+                    return_url: None,
+                },
+                1_700_000_000,
+            )
+            .is_err());
+            // min_sats above MAX_INVOICE_SATS rejected.
+            assert!(create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "min-over".into(),
+                    title: "Min over".into(),
+                    description: String::new(),
+                    currency: "SATS".into(),
+                    fixed_amount: None,
+                    presets: vec![],
+                    allow_custom: true,
+                    min_sats: Some(crate::invoice::MAX_INVOICE_SATS + 1),
+                    max_sats: None,
+                    allow_note: false,
+                    return_url: None,
+                },
+                1_700_000_000,
+            )
+            .is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

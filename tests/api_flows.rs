@@ -6903,3 +6903,84 @@ async fn payment_links_custom_return_url_and_validation() {
         .unwrap();
     assert_eq!(inv_ret["return_url"], "https://example.org/thanks");
 }
+
+#[tokio::test]
+async fn checkout_server_renders_html_and_rust_qr_svg() {
+    let (base, _state, _store_id, key) = serve().await;
+    let client = reqwest::Client::new();
+    let (status, created) = create(&client, &base, &key, "ssr-1", 4_200).await;
+    assert_eq!(status, 201);
+    let id = created["id"].as_str().unwrap();
+
+    // GET /i/{id} server-renders amount, store name, and Rust QR <img> on first paint.
+    let page = client
+        .get(format!("{base}/i/{id}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 200);
+    let html = page.text().await.unwrap();
+    assert!(html.contains("4,200 sats"), "expected SSR amount in HTML");
+    assert!(
+        html.contains(&format!("/i/{id}/qr/")),
+        "expected server-rendered QR image URL in HTML"
+    );
+
+    // Pure-Rust SVG QR endpoint serves valid image/svg+xml and 404s unknown rails.
+    let qr = client
+        .get(format!("{base}/i/{id}/qr/ark.svg"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(qr.status(), 200);
+    assert_eq!(qr.headers()["content-type"], "image/svg+xml; charset=utf-8");
+    let svg = qr.text().await.unwrap();
+    assert!(svg.starts_with("<svg "));
+    assert!(svg.ends_with("</svg>"));
+
+    let bad = client
+        .get(format!("{base}/i/{id}/qr/evil.svg"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 404);
+
+    // JSON payload also includes pure-Rust ark_qr_svg.
+    let j: serde_json::Value = client
+        .get(format!("{base}/i/{id}/json"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(j["ark_qr_svg"].as_str().unwrap().starts_with("<svg "));
+
+    // Terminal invoices must NOT server-render a scannable QR code on first paint.
+    let cancel = client
+        .post(format!("{base}/api/v1/invoices/{id}/cancel"))
+        .header("host", "localhost")
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel.status(), 200);
+    let closed_html = client
+        .get(format!("{base}/i/{id}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !closed_html.contains(&format!("/i/{id}/qr/")),
+        "cancelled invoice must not server-render a QR image"
+    );
+    assert!(closed_html.contains("This payment was cancelled."));
+}

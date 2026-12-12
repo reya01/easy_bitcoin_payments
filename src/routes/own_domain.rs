@@ -47,6 +47,8 @@ async fn load_state(state: &AppState) -> Result<(bool, MoveState), AppError> {
             let mut st = od::load(c)?;
             let before = st.clone();
             od::reconcile(&mut st, &cur, now_unix());
+            let helper_ok = st.request_id.as_deref().and_then(od::helper_result);
+            od::reconcile_helper(&mut st, helper_ok);
             if st != before {
                 od::save(c, &st)?;
             }
@@ -64,10 +66,7 @@ fn view(
 ) -> Value {
     let cur = current(state);
     let now = now_unix();
-    let record_name = st
-        .name
-        .as_deref()
-        .map(|n| n.split('.').next().unwrap_or(n).to_string());
+    let record_name = st.name.as_deref().map(od::dns_record_name);
     json!({
         "enabled": enabled,
         "helper_installed": od::helper_installed(),
@@ -170,13 +169,14 @@ pub async fn check(
     Json(req): Json<CheckReq>,
 ) -> Result<Json<Value>, AppError> {
     let mut st = require_on(&state).await?;
+    if matches!(st.step, Step::ServeRequested | Step::Serving) {
+        return Err(AppError::BadRequest(
+            "Cancel the current domain move first before checking a different name.".into(),
+        ));
+    }
     if matches!(
         st.step,
-        Step::Main
-            | Step::MainRequested
-            | Step::RetireRequested
-            | Step::Retired
-            | Step::BackRequested
+        Step::Main | Step::MainRequested | Step::RetireRequested | Step::BackRequested
     ) {
         return Err(AppError::BadRequest(
             "A move is already done or in progress. Use Go back first to start over.".into(),
@@ -190,24 +190,32 @@ pub async fn check(
         ));
     }
     let now = now_unix();
-    if st.name.as_deref() != Some(name.as_str()) {
+    if st.step == Step::Retired || st.name.as_deref() != Some(name.as_str()) {
         st = MoveState {
             name: Some(name.clone()),
             ..MoveState::default()
         };
     }
     let token = od::new_token(&mut st, now);
-    store_state(&state, st.clone()).await?;
+    store_state(&state, st).await?;
     let finding = od::precheck(&name, &token, server_ip(&cur)).await;
-    if finding == Finding::Ready && st.step == Step::Idle {
-        st.step = Step::Checked;
-    }
     let words = finding.words();
     let (store_id, detail) = (auth.store.id.clone(), format!("{name}: {words}"));
+    let expected_token = token;
+    let ready = finding == Finding::Ready;
     state
         .db
         .call(move |c| {
-            od::save(c, &st)?;
+            let mut latest = od::load(c)?;
+            if latest.token.as_deref() != Some(expected_token.as_str()) {
+                return Err(AppError::Conflict(
+                    "Another address change happened at the same time. Please try again.".into(),
+                ));
+            }
+            if ready && latest.step == Step::Idle {
+                latest.step = Step::Checked;
+            }
+            od::save(c, &latest)?;
             crate::audit::record(c, &store_id, "address.checked", Some(&detail))
         })
         .await?;
@@ -230,11 +238,23 @@ pub async fn serve(
     let cur = current(&state);
     // Check again right now: DNS may have changed since.
     let token = od::new_token(&mut st, now_unix());
-    store_state(&state, st.clone()).await?;
+    store_state(&state, st).await?;
     let finding = od::precheck(&name, &token, server_ip(&cur)).await;
     if finding != Finding::Ready {
-        st.step = Step::Idle;
-        store_state(&state, st).await?;
+        let expected_token = token;
+        state
+            .db
+            .call(move |c| {
+                let mut latest = od::load(c)?;
+                if latest.token.as_deref() == Some(expected_token.as_str())
+                    && latest.step == Step::Checked
+                {
+                    latest.step = Step::Idle;
+                    od::save(c, &latest)?;
+                }
+                Ok(())
+            })
+            .await?;
         return Ok(Json(
             json!({ "finding": finding, "words": finding.words() }),
         ));
@@ -244,16 +264,27 @@ pub async fn serve(
         .clone()
         .ok_or_else(|| AppError::Internal("no main address".into()))?;
     let mut others = cur.backups.clone();
-    others.retain(|b| b != &name);
+    others.retain(|b| b != &name && b != &main);
     others.push(name.clone());
-    let id = od::request_serve(&Serve { main, others })?;
-    st.step = Step::ServeRequested;
-    st.request_id = Some(id);
-    let (store_id, detail) = (auth.store.id.clone(), name.clone());
+    let (store_id, detail, expected_token, expected_name) =
+        (auth.store.id.clone(), name.clone(), token, name);
     state
         .db
         .call(move |c| {
-            od::save(c, &st)?;
+            let mut latest = od::load(c)?;
+            if latest.step != Step::Checked
+                || latest.name.as_deref() != Some(expected_name.as_str())
+                || latest.token.as_deref() != Some(expected_token.as_str())
+            {
+                return Err(AppError::Conflict(
+                    "Another address change happened at the same time. Please try again.".into(),
+                ));
+            }
+            let id = od::request_serve(&Serve { main, others })?;
+            latest.step = Step::ServeRequested;
+            latest.request_id = Some(id);
+            latest.last_problem = None;
+            od::save(c, &latest)?;
             crate::audit::record(c, &store_id, "address.serve_requested", Some(&detail))
         })
         .await?;
@@ -280,9 +311,12 @@ pub async fn make_main(
             "The new name is not being served yet.".into(),
         ));
     };
+    if !od::helper_installed() {
+        return Err(AppError::BadRequest(NO_HELPER.into()));
+    }
     check_second_step(&state, &headers, req.code).await?;
     let token = od::new_token(&mut st, now_unix());
-    store_state(&state, st.clone()).await?;
+    store_state(&state, st).await?;
     if !od::token_answers("https", &name, &token).await {
         let f = Finding::NoCertificate;
         return Ok(Json(json!({ "finding": f, "words": f.words() })));
@@ -299,18 +333,29 @@ pub async fn make_main(
             .filter(|b| **b != name && **b != old_main)
             .cloned(),
     );
-    let id = od::request_serve(&Serve {
-        main: name.clone(),
-        others,
-    })?;
-    st.step = Step::MainRequested;
-    st.backup = Some(old_main);
-    st.request_id = Some(id);
-    let (store_id, detail) = (auth.store.id.clone(), name);
+    let (store_id, detail, expected_token, expected_name) =
+        (auth.store.id.clone(), name.clone(), token, name);
     state
         .db
         .call(move |c| {
-            od::save(c, &st)?;
+            let mut latest = od::load(c)?;
+            if latest.step != Step::Serving
+                || latest.name.as_deref() != Some(expected_name.as_str())
+                || latest.token.as_deref() != Some(expected_token.as_str())
+            {
+                return Err(AppError::Conflict(
+                    "Another address change happened at the same time. Please try again.".into(),
+                ));
+            }
+            let id = od::request_serve(&Serve {
+                main: expected_name,
+                others,
+            })?;
+            latest.step = Step::MainRequested;
+            latest.backup = Some(old_main);
+            latest.request_id = Some(id);
+            latest.last_problem = None;
+            od::save(c, &latest)?;
             crate::audit::record(c, &store_id, "address.main_requested", Some(&detail))
         })
         .await?;
@@ -334,12 +379,16 @@ pub async fn go_back(
             "Your own address is not the main address, so there is nothing to go back from.".into(),
         ));
     }
+    if !od::helper_installed() {
+        return Err(AppError::BadRequest(NO_HELPER.into()));
+    }
     let id = od::request_serve(&Serve {
         main: backup.clone(),
         others: vec![name.clone()],
     })?;
     st.step = Step::BackRequested;
     st.request_id = Some(id);
+    st.last_problem = None;
     let (store_id, detail) = (auth.store.id.clone(), format!("{name} -> {backup}"));
     state
         .db
@@ -403,7 +452,9 @@ pub async fn cancel(
     }
     let cur = current(&state);
     if let (Some(name), Some(main)) = (st.name.clone(), cur.main.clone()) {
-        if cur.backups.contains(&name) && od::helper_installed() {
+        if (cur.backups.contains(&name) || st.step == Step::ServeRequested)
+            && od::helper_installed()
+        {
             let others = cur
                 .backups
                 .iter()

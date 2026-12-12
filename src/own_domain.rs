@@ -470,30 +470,99 @@ impl Current {
     }
 }
 
+/// Compute the DNS A-record `Name` (host/subdomain part) a domain registrar or
+/// Cloudflare expects for `fqdn`. Returns `"@"` for an apex domain (`myshop.com`
+/// or `myshop.co.uk`), and preserves multi-level subdomains (`pay.eu.myshop.com`
+/// -> `"pay.eu"`).
+pub fn dns_record_name(fqdn: &str) -> String {
+    const TWO_LABEL_SUFFIXES: &[&str] = &[
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "com.au", "net.au", "org.au",
+        "co.nz", "co.jp", "ne.jp", "or.jp", "com.br", "com.mx", "co.za", "co.in", "com.sg",
+        "com.hk", "co.kr", "com.tw", "com.tr", "com.ar", "co.il", "com.pl", "com.ua", "com.cn",
+        "co.id", "com.my", "com.ph", "com.vn", "com.co", "com.pe", "com.ng", "co.ke",
+    ];
+    let labels: Vec<&str> = fqdn
+        .trim()
+        .trim_end_matches('.')
+        .split('.')
+        .filter(|l| !l.is_empty())
+        .collect();
+    let zone_labels = if labels.len() >= 2 {
+        let suffix = format!(
+            "{}.{}",
+            labels[labels.len() - 2].to_ascii_lowercase(),
+            labels[labels.len() - 1].to_ascii_lowercase()
+        );
+        if TWO_LABEL_SUFFIXES.contains(&suffix.as_str()) {
+            3
+        } else {
+            2
+        }
+    } else {
+        2
+    };
+    if labels.len() <= zone_labels {
+        "@".to_string()
+    } else {
+        labels[..labels.len() - zone_labels].join(".")
+    }
+}
+
 /// After a restart, see whether a change we asked the helper for has happened,
 /// and move the state on. Pure: easy to test.
 pub fn reconcile(st: &mut MoveState, cur: &Current, now: i64) {
     let Some(name) = st.name.clone() else { return };
     match st.step {
-        Step::ServeRequested if cur.serves(&name) => st.step = Step::Serving,
+        Step::ServeRequested if cur.serves(&name) => {
+            st.step = Step::Serving;
+            st.request_id = None;
+            st.last_problem = None;
+        }
         Step::MainRequested if cur.main.as_deref() == Some(name.as_str()) => {
             st.step = Step::Main;
             st.switched_at = Some(now);
             st.failures = 0;
             st.last_problem = None;
+            st.request_id = None;
             st.told.clear();
         }
         Step::RetireRequested
             if cur.backups.is_empty() && cur.main.as_deref() == Some(name.as_str()) =>
         {
             st.step = Step::Retired;
+            st.request_id = None;
+            st.last_problem = None;
         }
         Step::BackRequested if cur.main.as_deref() != Some(name.as_str()) => {
             st.step = Step::Serving;
             st.switched_at = None;
+            st.request_id = None;
+            st.last_problem = None;
         }
         _ => {}
     }
+}
+
+/// If the host address helper reported failure (`Some(false)`) for the active
+/// `request_id`, unwind the pending `*Requested` step back to its prior stable
+/// step and record a plain-English `last_problem` so the move never deadlocks.
+pub fn reconcile_helper(st: &mut MoveState, helper_ok: Option<bool>) {
+    if helper_ok != Some(false) {
+        return;
+    }
+    let prior = match st.step {
+        Step::ServeRequested => Step::Checked,
+        Step::MainRequested => Step::Serving,
+        Step::RetireRequested => Step::Main,
+        Step::BackRequested => Step::Main,
+        _ => return,
+    };
+    st.step = prior;
+    st.request_id = None;
+    st.last_problem = Some(
+        "The server could not apply that address change. Nothing was changed; please try again or check the server logs."
+            .into(),
+    );
 }
 
 /// What the watch should do now.
@@ -591,6 +660,8 @@ pub async fn watch_once(db: &crate::db::Db, cur: &Current) -> Result<(), AppErro
             let mut st = load(c)?;
             let loaded = st.step;
             reconcile(&mut st, &cur2, now);
+            let helper_ok = st.request_id.as_deref().and_then(helper_result);
+            reconcile_helper(&mut st, helper_ok);
             Ok((loaded, st, settings::get(c, SHOP_HOST_KEY)?))
         })
         .await?;
@@ -1274,5 +1345,57 @@ mod tests {
         assert_eq!(st.failures, 2);
         assert_eq!(st.told, vec!["own_address_problem"], "told once");
         assert_eq!(notices(db.clone()).await, "", "no second phone notice");
+    }
+
+    #[test]
+    fn reconcile_helper_unwinds_every_pending_step_on_failure() {
+        for (pending, expected) in [
+            (Step::ServeRequested, Step::Checked),
+            (Step::MainRequested, Step::Serving),
+            (Step::RetireRequested, Step::Main),
+            (Step::BackRequested, Step::Main),
+        ] {
+            let mut st = MoveState {
+                step: pending,
+                name: Some("pay.myshop.com".into()),
+                request_id: Some("0123456789abcdef".into()),
+                ..Default::default()
+            };
+            // Still in flight or succeeded: untouched.
+            reconcile_helper(&mut st, None);
+            assert_eq!(st.step, pending);
+            reconcile_helper(&mut st, Some(true));
+            assert_eq!(st.step, pending);
+
+            // Failed helper result unwinds the pending step and sets a plain-English message.
+            reconcile_helper(&mut st, Some(false));
+            assert_eq!(
+                st.step, expected,
+                "{pending:?} should unwind to {expected:?}"
+            );
+            assert_eq!(st.request_id, None);
+            assert!(st.last_problem.is_some());
+        }
+
+        // Stable steps are unaffected even if Some(false) is passed.
+        let mut stable = MoveState {
+            step: Step::Main,
+            name: Some("pay.myshop.com".into()),
+            ..Default::default()
+        };
+        reconcile_helper(&mut stable, Some(false));
+        assert_eq!(stable.step, Step::Main);
+        assert_eq!(stable.last_problem, None);
+    }
+
+    #[test]
+    fn dns_record_name_handles_apex_subdomains_and_two_label_suffixes() {
+        assert_eq!(dns_record_name("pay.myshop.com"), "pay");
+        assert_eq!(dns_record_name("myshop.com"), "@");
+        assert_eq!(dns_record_name("pay.eu.myshop.com"), "pay.eu");
+        assert_eq!(dns_record_name("myshop.co.uk"), "@");
+        assert_eq!(dns_record_name("pay.myshop.co.uk"), "pay");
+        assert_eq!(dns_record_name("eu.pay.myshop.co.uk"), "eu.pay");
+        assert_eq!(dns_record_name("myshop.com.au."), "@");
     }
 }

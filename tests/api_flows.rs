@@ -6215,6 +6215,97 @@ async fn use_your_own_address_is_off_until_turned_on_and_checks_before_changing_
         .await
         .unwrap();
     assert_eq!(a["shop_host"], "pay.myshop.com");
+
+    // Checking a second domain while already Serving or ServeRequested is refused
+    // (must cancel first so aliases never leak).
+    for busy in [
+        easy_bitcoin_payments::own_domain::Step::Serving,
+        easy_bitcoin_payments::own_domain::Step::ServeRequested,
+    ] {
+        state
+            .db
+            .call(move |c| {
+                easy_bitcoin_payments::own_domain::save(
+                    c,
+                    &easy_bitcoin_payments::own_domain::MoveState {
+                        step: busy,
+                        name: Some("pay.first.example".into()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        let res = post(
+            "/api/v1/admin/address/check",
+            serde_json::json!({"name": "pay.second.example"}),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(res.status(), 400, "check must be refused during {busy:?}");
+    }
+
+    // make-main and go-back refuse cleanly when the host address helper is missing.
+    state
+        .db
+        .call(|c| {
+            easy_bitcoin_payments::own_domain::save(
+                c,
+                &easy_bitcoin_payments::own_domain::MoveState {
+                    step: easy_bitcoin_payments::own_domain::Step::Main,
+                    name: Some("pay.myshop.com".into()),
+                    backup: Some("203-0-113-7.sslip.io".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .await
+        .unwrap();
+    let gb = post("/api/v1/admin/address/go-back", serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gb.status(), 400, "go-back needs host helper installed");
+
+    // After a move reaches Retired, starting a new move via /check is allowed
+    // and an apex domain reports DNS record name "@".
+    state
+        .db
+        .call(|c| {
+            easy_bitcoin_payments::own_domain::save(
+                c,
+                &easy_bitcoin_payments::own_domain::MoveState {
+                    step: easy_bitcoin_payments::own_domain::Step::Retired,
+                    name: Some("old.myshop.com".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .await
+        .unwrap();
+    let retired_check = post(
+        "/api/v1/admin/address/check",
+        serde_json::json!({"name": "newshop.invalid"}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        retired_check.status(),
+        200,
+        "starting a fresh move from Retired must be allowed"
+    );
+    let apex: serde_json::Value = get("/api/v1/admin/address")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(apex["step"], "idle");
+    assert_eq!(apex["name"], "newshop.invalid");
+    assert_eq!(apex["record"]["name"], "@");
 }
 
 /// Invoice drill 7.3: while new payments are paused, the Invoices tab makes no invoice

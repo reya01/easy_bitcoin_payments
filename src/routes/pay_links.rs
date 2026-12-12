@@ -56,6 +56,8 @@ pub struct CreateLinkRequest {
     pub max_sats: Option<i64>,
     #[serde(default)]
     pub allow_note: bool,
+    #[serde(default)]
+    pub return_url: Option<String>,
 }
 
 fn default_currency() -> String {
@@ -323,6 +325,16 @@ pub async fn public_submit(
         "pay_link_title".into(),
         serde_json::Value::String(link.title.clone()),
     );
+    let return_url = link.return_url.clone().unwrap_or_else(|| {
+        format!(
+            "{}/pay/{}",
+            state.config.public_base_url.trim_end_matches('/'),
+            link.slug
+        )
+    });
+    if crate::routes::invoices::valid_return_url(&return_url) {
+        metadata.insert("return_url".into(), serde_json::Value::String(return_url));
+    }
     if is_test {
         metadata.insert("test".into(), serde_json::Value::Bool(true));
     }
@@ -448,6 +460,7 @@ pub async fn admin_create(
         min_sats: req.min_sats,
         max_sats: req.max_sats,
         allow_note: req.allow_note,
+        return_url: req.return_url,
     };
     let created = state
         .db

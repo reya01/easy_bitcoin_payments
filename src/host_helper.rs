@@ -77,10 +77,18 @@ pub fn read_regular_no_symlink(path: &Path, max_bytes: usize) -> Result<Vec<u8>,
 
     let mut opts = OpenOptions::new();
     opts.read(true);
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+    ))]
     {
-        // O_NOFOLLOW (0x20000) | O_NONBLOCK (0x800) on Linux x86_64/aarch64.
+        // O_NOFOLLOW (0o400000 = 0x20000) | O_NONBLOCK (0o4000 = 0x800).
         opts.custom_flags(0x20000 | 0x800);
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        // On Linux aarch64/arm, O_NOFOLLOW is 0o100000 (0x10000); 0x20000 is O_DIRECT!
+        opts.custom_flags(0x10000 | 0x800);
     }
     let mut file = opts.open(path).map_err(|e| format!("open failed: {e}"))?;
     let fmeta = file.metadata().map_err(|e| format!("fstat failed: {e}"))?;

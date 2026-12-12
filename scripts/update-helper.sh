@@ -42,9 +42,10 @@ main() {
   local req="$inbox/request.json" status_file="$outdir/status.json" verify_file="$outdir/verify.json"
   [ -d "$inbox" ] && [ -d "$outdir" ] || { echo "update helper: $inbox or $outdir is missing (run scripts/install-update-helper.sh)" >&2; exit 1; }
 
-  # One run at a time.
+  # One run at a time (wait rather than exiting immediately so systemd PathExists=
+  # does not trip StartLimitBurst if two requests land back-to-back).
   exec 9>"$outdir/.lock"
-  flock -n 9 || exit 0
+  flock -w 600 9 || exit 0
 
   # Tell EBP the helper is installed, and which version.
   write_json "$outdir/helper.json" "{\"helper_version\":$HELPER_VERSION,\"at\":$(date +%s)}"
@@ -62,7 +63,11 @@ main() {
   # Read the request strictly, then remove it before acting, so a request is used once.
   local parsed=""
   parsed="$(parse_request "$req" || true)"
-  rm -f -- "$req"
+  if [ -d "$req" ] && [ ! -L "$req" ]; then
+    rm -rf -- "$req"
+  else
+    rm -f -- "$req"
+  fi
 
   local action="" version="" digest="" id=""
   if [ -n "$parsed" ]; then
@@ -110,14 +115,22 @@ main() {
 }
 
 pick_rust_bin() {
-  local cand
-  for cand in "${EBP_HOST_BIN:-}" "$PWD/updates/bin/ebp" "$PWD/ebp"; do
+  local cand pdir mode pmode
+  for cand in "${EBP_HOST_BIN:-}" "$PWD/updates/bin/ebp"; do
     [ -n "$cand" ] || continue
     [ -f "$cand" ] && [ ! -L "$cand" ] && [ -x "$cand" ] || continue
-    # When running as root, never execute a binary owned by a non-root user.
-    if [ "$(id -u)" = 0 ] && [ "$(stat -c %u "$cand" 2>/dev/null || echo 1)" != 0 ]; then
-      continue
+    # When running as root, require root ownership and no group/world write bits
+    # on both the binary and its parent directory.
+    if [ "$(id -u)" = 0 ]; then
+      pdir="$(dirname "$cand")"
+      [ "$(stat -c %u "$cand" 2>/dev/null || echo 1)" = 0 ] || continue
+      [ "$(stat -c %u "$pdir" 2>/dev/null || echo 1)" = 0 ] || continue
+      mode="$(stat -c %a "$cand" 2>/dev/null || echo 777)"
+      pmode="$(stat -c %a "$pdir" 2>/dev/null || echo 777)"
+      (( (8#$mode & 8#022) == 0 )) || continue
+      (( (8#$pmode & 8#022) == 0 )) || continue
     fi
+    [ "$("$cand" host-helper self-test 2>/dev/null || true)" = "ok" ] || continue
     printf '%s\n' "$cand"
     return 0
   done
@@ -133,7 +146,7 @@ parse_request() {
   fi
   python3 -I - "$1" <<'PY'
 import json, os, re, stat, sys
-VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$")
+VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 ID = re.compile(r"^[0-9a-f]{16,64}$")
 try:
@@ -145,6 +158,8 @@ try:
         data = os.read(fd, 1025)
     finally:
         os.close(fd)
+    if len(data) > 1024:
+        sys.exit(1)
     d = json.loads(data.decode("utf-8"))
     if not isinstance(d, dict):
         sys.exit(1)
@@ -180,8 +195,8 @@ write_json() {
 
 write_status() {
   local file="$1" state="$2" code="$3" id="$4" version="$5"
-  printf '%s' "$id" | grep -Eq '^[0-9a-f]{16,64}$' || id=""
-  printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || version=""
+  [[ "$id" =~ ^[0-9a-f]{16,64}$ ]] || id=""
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]] || version=""
   write_json "$file" "{\"state\":\"$state\",\"code\":\"$code\",\"request_id\":\"$id\",\"running\":\"\",\"version\":\"$version\",\"digest\":\"\",\"commit\":\"\",\"run_url\":\"\",\"at\":$(date +%s)}"
 }
 

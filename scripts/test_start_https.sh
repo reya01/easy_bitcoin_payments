@@ -39,11 +39,13 @@ grep -qx 'EBP_SITE_NAMES=pay.myshop.com, 203-0-113-7.sslip.io' .env || fail "own
 grep -qx 'EBP_PUBLIC_ALIASES=https://203-0-113-7.sslip.io' .env || fail "backup address not written"
 grep -qx 'EBP_PUBLIC_BASE_URL=https://pay.myshop.com' .env || fail "main address not the own domain"
 
-for bad in 'pay.myshop.com;rm' 'PAY.myshop.com' '203.0.113.7' 'nodot' 'pay..myshop.com' '-pay.myshop.com'; do
+for bad in 'pay.myshop.com;rm' 'PAY.myshop.com' '203.0.113.7' 'nodot' 'pay..myshop.com' '-pay.myshop.com' $'pay.myshop.com\nEBP_IMAGE=evil'; do
   out="$(PATH="$work/bin:$PATH" ./scripts/start.sh --domain "$bad" 2>&1 || true)"
   printf '%s' "$out" | grep -q 'is not a domain name' || fail "bad domain accepted: $bad"
 done
 grep -qx 'EBP_DOMAIN=pay.myshop.com' .env || fail "a refused name changed the settings"
+! grep -q 'EBP_IMAGE=evil' .env || fail "multiline domain injected into .env"
+[ "$(stat -c %a .env)" = 600 ] || fail "new .env must be mode 600, got $(stat -c %a .env)"
 PATH="$work/bin:$PATH" ./scripts/start.sh --domain localhost >/dev/null || fail "localhost (local tests) refused"
 grep -qx 'EBP_DOMAIN=localhost' .env || fail "localhost not written"
 grep -qx 'EBP_SITE_NAMES=localhost' .env || fail "localhost got a backup address"

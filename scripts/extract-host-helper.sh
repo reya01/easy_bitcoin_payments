@@ -42,28 +42,29 @@ main() {
   [ -n "$img" ] || return 0
 
   if [ "$(id -u)" = 0 ]; then
-    install -d -m 0755 -o root -g root "$bindir"
+    install -d -m 0755 -o root -g root "$bindir" 2>/dev/null || return 0
   else
-    mkdir -p "$bindir"
-    chmod 0755 "$bindir"
+    mkdir -p "$bindir" 2>/dev/null || return 0
+    chmod 0755 "$bindir" 2>/dev/null || return 0
   fi
 
   TMP_CID="$(docker create "$img" 2>/dev/null || true)"
   [ -n "$TMP_CID" ] || return 0
-  TMP_DIR="$(mktemp -d "$bindir/.extract.XXXXXX")"
+  TMP_DIR="$(mktemp -d "$bindir/.extract.XXXXXX" 2>/dev/null || true)"
+  [ -n "$TMP_DIR" ] || return 0
 
   if docker cp "$TMP_CID:/usr/local/bin/ebp" "$TMP_DIR/ebp" >/dev/null 2>&1 \
     && [ -f "$TMP_DIR/ebp" ] && [ ! -L "$TMP_DIR/ebp" ]; then
     if [ "$(id -u)" = 0 ]; then
-      chown root:root "$TMP_DIR/ebp"
+      chown root:root "$TMP_DIR/ebp" 2>/dev/null || return 0
     fi
-    chmod 0755 "$TMP_DIR/ebp"
+    chmod 0755 "$TMP_DIR/ebp" 2>/dev/null || return 0
     if [ "$("$TMP_DIR/ebp" host-helper self-test 2>/dev/null || true)" = "ok" ]; then
-      mv -f -T "$TMP_DIR/ebp" "$target"
+      mv -f -T "$TMP_DIR/ebp" "$target" 2>/dev/null || return 0
     else
       # New image's binary is incompatible with this host's libc or lacks
       # host-helper support; drop any stale older copy so the current fallback runs.
-      rm -f "$target"
+      rm -f "$target" 2>/dev/null || return 0
     fi
   fi
 }

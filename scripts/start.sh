@@ -42,10 +42,13 @@ while [ "$#" -gt 0 ]; do
         echo "error: --domain needs a name, e.g. --domain pay.myshop.com" >&2
         exit 1
       fi
-      # Only a plain host name: it ends up in the web server's settings.
+      # Only a plain single-line host name: it ends up in .env and Caddy's config.
       # (localhost is allowed for tests on your own computer.)
-      if [ "$domain" != localhost ] && ! printf '%s' "$domain" | grep -Eq '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$' \
-        || [ "${#domain}" -gt 253 ]; then
+      if [ "$domain" != localhost ] && {
+        [[ "$domain" == *$'\n'* || "$domain" == *$'\r'* ]] \
+          || [ "${#domain}" -gt 253 ] \
+          || [[ ! "$domain" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$ ]]
+      }; then
         echo "error: '$domain' is not a domain name like pay.myshop.com (small letters, digits, dots and dashes)" >&2
         exit 1
       fi
@@ -58,16 +61,26 @@ done
 
 # Write or replace KEY=VALUE in .env (docker compose reads it automatically).
 set_env() {
-  touch .env
-  grep -v "^$1=" .env > .env.new || true
-  echo "$1=$2" >> .env.new
-  mv .env.new .env
+  local tmp rc=0
+  tmp="$(umask 077 && mktemp .env.XXXXXX)"
+  if [ -f .env ]; then
+    grep -v "^$1=" .env > "$tmp" || rc=$?
+    if [ "$rc" -gt 1 ]; then
+      rm -f "$tmp"
+      return 1
+    fi
+    chmod --reference=.env "$tmp" 2>/dev/null || chmod 0600 "$tmp"
+  else
+    chmod 0600 "$tmp"
+  fi
+  printf '%s=%s\n' "$1" "$2" >> "$tmp"
+  mv -f -T "$tmp" .env
 }
 
 if [ -n "$want_https" ]; then
   ip="$(curl -fsS -m 10 https://api.ipify.org 2>/dev/null || curl -fsS -m 10 https://ifconfig.me 2>/dev/null || true)"
   sslip=""
-  if printf '%s' "$ip" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+  if [[ "$ip" != *$'\n'* && "$ip" != *$'\r'* && "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     # sslip.io turns 203-0-113-7.sslip.io into 203.0.113.7: a free name with
     # a real certificate, no domain purchase and no DNS settings needed.
     sslip="$(printf '%s' "$ip" | tr . -).sslip.io"
@@ -160,7 +173,10 @@ done
 
 base="${EBP_PUBLIC_BASE_URL:-http://localhost:8080}"
 if [ "${COMPOSE_PROFILES:-}" = "https" ] || grep -q '^COMPOSE_PROFILES=https' .env 2>/dev/null; then
-  base="$(grep '^EBP_PUBLIC_BASE_URL=' .env | tail -n 1 | cut -d= -f2-)"
+  if [ -f .env ]; then
+    env_base="$(grep '^EBP_PUBLIC_BASE_URL=' .env | tail -n 1 | cut -d= -f2- || true)"
+    [ -n "$env_base" ] && base="$env_base"
+  fi
   echo "==> waiting for the https padlock (the first time can take a minute)"
   https_ok=""
   for _ in $(seq 1 45); do

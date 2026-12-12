@@ -47,6 +47,7 @@ pub fn check_logo(bytes: &[u8]) -> Result<&'static str, AppError> {
 
 /// Strip metadata (EXIF/GPS, XMP, comments, text chunks) and trailing polyglot
 /// bytes from PNG, JPEG, and WebP logos in pure Rust before storing them.
+/// Refuses malformed/truncated uploads rather than storing unstripped raw bytes.
 pub fn sanitize_logo(bytes: &[u8]) -> Result<Vec<u8>, AppError> {
     let kind = check_logo(bytes)?;
     let cleaned = match kind {
@@ -55,7 +56,11 @@ pub fn sanitize_logo(bytes: &[u8]) -> Result<Vec<u8>, AppError> {
         "image/webp" => strip_webp_metadata(bytes),
         _ => None,
     };
-    Ok(cleaned.unwrap_or_else(|| bytes.to_vec()))
+    cleaned.ok_or_else(|| {
+        AppError::BadRequest(
+            "That picture looks damaged — please export it again as PNG, JPEG or WebP.".into(),
+        )
+    })
 }
 
 /// Keep only safe rendering PNG chunks (`IHDR`, `PLTE`, `tRNS`, `gAMA`, `cHRM`,
@@ -154,9 +159,14 @@ fn strip_jpeg_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
             let scan_start = pos;
             while pos < bytes.len() {
                 if bytes[pos] == 0xFF {
-                    let next = *bytes.get(pos + 1)?;
+                    // ITU-T T.81 §B.1.1.2 allows consecutive 0xFF fill bytes before a marker.
+                    let mut mpos = pos + 1;
+                    while mpos < bytes.len() && bytes[mpos] == 0xFF {
+                        mpos += 1;
+                    }
+                    let next = *bytes.get(mpos)?;
                     if next == 0x00 || matches!(next, 0xD0..=0xD7) {
-                        pos += 2;
+                        pos = mpos + 1;
                         continue;
                     }
                     // Found next marker (typically EOI 0xD9 or another scan/table).
@@ -328,7 +338,12 @@ pub fn admin_view(conn: &Connection) -> Result<Value, AppError> {
 mod tests {
     use super::*;
 
-    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+    const PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0,
+        0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89, 0, 0, 0, 10, b'I', b'D', b'A',
+        b'T', 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4,
+        0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
 
     #[test]
     fn only_real_png_jpeg_and_webp_pictures_are_taken() {
@@ -466,16 +481,17 @@ mod tests {
         raw.extend_from_slice(&[0xFF, 0xFE]);
         raw.extend_from_slice(&((com.len() + 2) as u16).to_be_bytes());
         raw.extend_from_slice(com);
-        // SOS + entropy scan + EOI — kept
+        // SOS + entropy scan (including 0xFF 0xFF fill-byte before RST0) + EOI — kept
         raw.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02]);
-        raw.extend_from_slice(&[0xAA, 0xFF, 0x00, 0xBB]);
-        raw.extend_from_slice(&[0xFF, 0xD9]);
+        raw.extend_from_slice(&[0xAA, 0xFF, 0x00, 0xBB, 0xFF, 0xFF, 0xD0, 0xCC]);
+        raw.extend_from_slice(&[0xFF, 0xFF, 0xD9]);
         // Trailing polyglot bytes — stripped
         raw.extend_from_slice(b"<html>polyglot</html>");
 
         let cleaned = sanitize_logo(&raw).unwrap();
         assert!(cleaned.starts_with(&[0xFF, 0xD8, 0xFF, 0xE0]));
         assert!(cleaned.ends_with(&[0xFF, 0xD9]));
+        assert!(cleaned.windows(4).any(|w| w == [0xFF, 0xFF, 0xD0, 0xCC]));
         assert!(!cleaned.windows(7).any(|w| w == b"GPS-LAT"));
         assert!(!cleaned.windows(14).any(|w| w == b"SECRET-COMMENT"));
         assert!(!cleaned.windows(8).any(|w| w == b"polyglot"));
@@ -522,6 +538,19 @@ mod tests {
     }
 
     #[test]
+    fn malformed_magic_byte_uploads_are_rejected_not_stored_unstripped() {
+        let fake_png = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, b'<', b's', b'c', b'r', b'i', b'p',
+            b't', b'>',
+        ];
+        let fake_jpg = [0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x10, b'E', b'x', b'i', b'f'];
+        let fake_webp = b"RIFF\x20\x00\x00\x00WEBPEXIF\x04\x00\x00\x00GPS!";
+        assert!(sanitize_logo(&fake_png).is_err());
+        assert!(sanitize_logo(&fake_jpg).is_err());
+        assert!(sanitize_logo(fake_webp).is_err());
+    }
+
+    #[test]
     fn metadata_strippers_never_panic_on_malformed_inputs() {
         let prefixes: &[&[u8]] = &[
             &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
@@ -538,8 +567,9 @@ mod tests {
                     x ^= x << 17;
                     buf.push((x & 0xff) as u8);
                 }
-                let res = sanitize_logo(&buf).unwrap();
-                assert!(logo_type(&res).is_some());
+                if let Ok(res) = sanitize_logo(&buf) {
+                    assert!(logo_type(&res).is_some());
+                }
             }
         }
     }

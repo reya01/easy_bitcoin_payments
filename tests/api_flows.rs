@@ -6380,7 +6380,12 @@ async fn the_checkout_shows_the_shops_logo_and_colour_and_takes_only_real_pictur
             .json(&body)
             .send()
     };
-    let png: Vec<u8> = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13].to_vec();
+    let png: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0,
+        0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89, 0, 0, 0, 10, b'I', b'D', b'A',
+        b'T', 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4,
+        0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
 
     // Nothing set: no logo to serve.
     let none = client
@@ -6734,6 +6739,14 @@ async fn payment_links_end_to_end_security_and_flows() {
         .await
         .unwrap();
     assert_eq!(inv_json["amount_sats"], 5000);
+    let expected_default_return = format!(
+        "{}/pay/coffee",
+        state.config.public_base_url.trim_end_matches('/')
+    );
+    assert_eq!(
+        inv_json["return_url"].as_str(),
+        Some(expected_default_return.as_str())
+    );
 
     // 7. Pause new payments -> 503 Service Unavailable.
     state
@@ -6803,4 +6816,90 @@ async fn payment_links_end_to_end_security_and_flows() {
         .await
         .unwrap();
     assert_eq!(del.status(), 204);
+}
+
+#[tokio::test]
+async fn payment_links_custom_return_url_and_validation() {
+    let (base, state, _store_id, _key) = serve().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+
+    let en = client
+        .post(format!("{base}/api/v1/admin/pay-links/enabled"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(en.status(), 200);
+
+    // Unsafe return_url is refused with 400.
+    let bad_ret = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "slug": "bad-ret",
+            "title": "Bad Return",
+            "currency": "SATS",
+            "fixed_amount": "2000",
+            "allow_custom": false,
+            "return_url": "javascript:alert(1)"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ret.status(), 400);
+
+    // Valid owner-configured return_url is stored and propagated to checkout JSON.
+    let custom_ret = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "slug": "donate",
+            "title": "Donate",
+            "currency": "SATS",
+            "fixed_amount": "2000",
+            "allow_custom": false,
+            "return_url": "https://example.org/thanks"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(custom_ret.status(), 201);
+
+    let sub_ret = client
+        .post(format!("{base}/pay/donate"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("amount", "2000")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_ret.status(), 303);
+    let loc_ret = sub_ret
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let inv_ret: serde_json::Value = client
+        .get(format!("{base}{loc_ret}/json"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inv_ret["return_url"], "https://example.org/thanks");
 }

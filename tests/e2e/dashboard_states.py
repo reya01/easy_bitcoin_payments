@@ -1971,6 +1971,7 @@ def main():
                         "currency": b.get("currency", "USD"), "fixed_amount": b.get("fixed_amount"),
                         "presets": b.get("presets", []), "allow_custom": b.get("allow_custom", True),
                         "min_sats": 1000, "max_sats": None, "allow_note": b.get("allow_note", False),
+                        "return_url": b.get("return_url"),
                         "active": True, "created_at": 1700000000, "updated_at": 1700000000,
                     }
                     pl_state["links"].append(item)
@@ -2003,21 +2004,23 @@ def main():
             want(pr, "directory shown", p.inner_text("#inv-links-body"), "https://pay.example.com/pay")
             want(pr, "fixed helper visible", p.inner_text("#inv-links-body"), "Leave blank to let visitors pick a preset button")
             want(pr, "presets helper visible", p.inner_text("#inv-links-body"), "Comma-separated quick-pick amounts")
+            want(pr, "return helper visible", p.inner_text("#inv-links-body"), "Leave blank to return them to this invoice link page.")
             bad_inputs = p.evaluate("""() => {
                 const curW = document.getElementById('pl-cur').getBoundingClientRect().width;
                 const bad = [];
-                for (const id of ['pl-title', 'pl-slug', 'pl-desc', 'pl-fixed', 'pl-presets']) {
+                for (const [id, wantType] of [['pl-title','text'], ['pl-slug','text'], ['pl-desc','text'], ['pl-fixed','text'], ['pl-presets','text'], ['pl-return','url']]) {
                     const el = document.getElementById(id);
-                    if (el.getAttribute('type') !== 'text') bad.push(id + ':type=' + el.getAttribute('type'));
+                    if (el.getAttribute('type') !== wantType) bad.push(id + ':type=' + el.getAttribute('type'));
                     if (Math.abs(el.getBoundingClientRect().width - curW) > 4) bad.push(id + ':width=' + Math.round(el.getBoundingClientRect().width) + '!==' + Math.round(curW));
                 }
                 return bad;
             }""")
-            if bad_inputs: pr.append("Invoice Links inputs must be full-width type=text: " + ", ".join(bad_inputs))
-            p.fill("#pl-title", "Buy a coffee"); p.fill("#pl-slug", "coffee"); p.fill("#pl-fixed", "5")
+            if bad_inputs: pr.append("Invoice Links inputs must be full-width styled: " + ", ".join(bad_inputs))
+            p.fill("#pl-title", "Buy a coffee"); p.fill("#pl-slug", "coffee"); p.fill("#pl-fixed", "5"); p.fill("#pl-return", "https://example.org/thanks")
             p.click('#inv-links-body button:text-is("Create invoice link")'); p.wait_for_timeout(400)
             want(pr, "link listed", p.inner_text("#inv-links-body"), "Buy a coffee")
             want(pr, "slug listed", p.inner_text("#inv-links-body"), "/pay/coffee")
+            want(pr, "return url listed", p.inner_text("#inv-links-body"), "Returns to https://example.org/thanks")
             p.click('#inv-links-body button:text-is("Pause")'); p.wait_for_timeout(400)
             want(pr, "paused shown", p.inner_text("#inv-links-body"), "(paused)")
             p.click('#inv-links-body button:text-is("Delete")'); p.wait_for_timeout(400)

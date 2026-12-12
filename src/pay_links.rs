@@ -1090,4 +1090,70 @@ mod tests {
         .await
         .unwrap();
     }
+
+    #[test]
+    fn fuzz_pay_links_validation() {
+        use crate::fuzz::{cases, Rng};
+
+        let url_seeds: &[&[u8]] = &[
+            b"https://example.org/thanks",
+            b"http://localhost:8080/done",
+            b"javascript:alert(1)",
+            b"https://user:pass@example.org/",
+            b"https://example.org/\r\nX-Injected: 1",
+        ];
+
+        for case in 0..cases(600) {
+            let mut rng = Rng::for_case(0x9A71_110C, case);
+            let raw_url = if rng.below(2) == 0 {
+                let s = url_seeds[rng.below(url_seeds.len() as u64) as usize];
+                rng.mutate(s)
+            } else {
+                rng.bytes(180)
+            };
+            let url_str = String::from_utf8_lossy(&raw_url);
+            if let Ok(Some(u)) = validate_return_url(Some(&url_str)) {
+                assert!(
+                    u.starts_with("https://") || u.starts_with("http://"),
+                    "case {case}: non-http(s) url accepted: {u}"
+                );
+                assert!(u.len() <= 512, "case {case}: overlong url");
+                assert!(
+                    !u.chars().any(|c| c.is_control() || c.is_whitespace()),
+                    "case {case}: control/whitespace in url: {u:?}"
+                );
+                let after_scheme = u
+                    .strip_prefix("https://")
+                    .or_else(|| u.strip_prefix("http://"))
+                    .unwrap();
+                let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+                assert!(
+                    !authority.contains('@'),
+                    "case {case}: credentials in authority: {u}"
+                );
+            }
+
+            let raw_slug = rng.bytes(60);
+            let slug_str = String::from_utf8_lossy(&raw_slug);
+            if let Ok(slug) = validate_slug(&slug_str) {
+                assert!((1..=MAX_SLUG_LEN).contains(&slug.len()), "case {case}");
+                assert!(
+                    slug.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                    "case {case}: bad slug {slug}"
+                );
+                assert!(!slug.starts_with('-') && !slug.ends_with('-') && !slug.contains("--"));
+            }
+
+            let raw_amt = rng.bytes(24);
+            let amt_str = String::from_utf8_lossy(&raw_amt);
+            let is_sats = rng.below(2) == 0;
+            if let Ok((_canon, val)) = validate_amount_str(&amt_str, is_sats) {
+                assert!(
+                    val.is_finite() && val > 0.0,
+                    "case {case}: non-positive {val}"
+                );
+            }
+        }
+    }
 }

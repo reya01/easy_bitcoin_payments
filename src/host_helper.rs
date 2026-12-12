@@ -174,11 +174,13 @@ fn is_valid_hostname(s: &str) -> bool {
         .is_some_and(|b| b.is_ascii_lowercase())
 }
 
-/// Strictly parse and validate an update helper request file.
-pub fn parse_update_request_file(path: &Path) -> Result<UpdateRequest, String> {
-    let data = read_regular_no_symlink(path, MAX_UPDATE_REQ_BYTES)?;
+/// Strictly parse and validate an update helper request JSON buffer.
+pub fn parse_update_request_bytes(data: &[u8]) -> Result<UpdateRequest, String> {
+    if data.len() > MAX_UPDATE_REQ_BYTES {
+        return Err("request exceeded maximum size".into());
+    }
     let raw: RawUpdateReq =
-        serde_json::from_slice(&data).map_err(|e| format!("invalid json: {e}"))?;
+        serde_json::from_slice(data).map_err(|e| format!("invalid json: {e}"))?;
     if !matches!(raw.action.as_str(), "check" | "apply" | "verify") {
         return Err("unsupported action".into());
     }
@@ -204,11 +206,19 @@ pub fn parse_update_request_file(path: &Path) -> Result<UpdateRequest, String> {
     })
 }
 
-/// Strictly parse and validate an address helper request file.
-pub fn parse_address_request_file(path: &Path) -> Result<AddressRequest, String> {
-    let data = read_regular_no_symlink(path, MAX_ADDRESS_REQ_BYTES)?;
+/// Strictly parse and validate an update helper request file.
+pub fn parse_update_request_file(path: &Path) -> Result<UpdateRequest, String> {
+    let data = read_regular_no_symlink(path, MAX_UPDATE_REQ_BYTES)?;
+    parse_update_request_bytes(&data)
+}
+
+/// Strictly parse and validate an address helper request JSON buffer.
+pub fn parse_address_request_bytes(data: &[u8]) -> Result<AddressRequest, String> {
+    if data.len() > MAX_ADDRESS_REQ_BYTES {
+        return Err("request exceeded maximum size".into());
+    }
     let raw: RawAddressReq =
-        serde_json::from_slice(&data).map_err(|e| format!("invalid json: {e}"))?;
+        serde_json::from_slice(data).map_err(|e| format!("invalid json: {e}"))?;
     if raw.action != "address" {
         return Err("unsupported action".into());
     }
@@ -242,6 +252,12 @@ pub fn parse_address_request_file(path: &Path) -> Result<AddressRequest, String>
         site_names,
         aliases,
     })
+}
+
+/// Strictly parse and validate an address helper request file.
+pub fn parse_address_request_file(path: &Path) -> Result<AddressRequest, String> {
+    let data = read_regular_no_symlink(path, MAX_ADDRESS_REQ_BYTES)?;
+    parse_address_request_bytes(&data)
 }
 
 /// Write a JSON status file atomically (temp file + mode 0644 + rename so any
@@ -640,5 +656,103 @@ mod tests {
             done,
             r#"{"state":"done","code":"ok","id":"0123456789abcdef","at":456}"#
         );
+    }
+
+    #[test]
+    fn validator_boundary_cases_kill_off_by_one_mutants() {
+        // ID length boundaries: 15 (bad), 16 (ok), 64 (ok), 65 (bad), uppercase (bad)
+        assert!(!is_valid_id(&"a".repeat(15)));
+        assert!(is_valid_id(&"a".repeat(16)));
+        assert!(is_valid_id(&"f".repeat(64)));
+        assert!(!is_valid_id(&"a".repeat(65)));
+        assert!(!is_valid_id(&"A".repeat(16)));
+
+        // Digest boundaries: 63 (bad), 64 (ok), 65 (bad), wrong prefix (bad)
+        assert!(!is_valid_digest(&format!("sha256:{}", "a".repeat(63))));
+        assert!(is_valid_digest(&format!("sha256:{}", "0".repeat(64))));
+        assert!(!is_valid_digest(&format!("sha256:{}", "a".repeat(65))));
+        assert!(!is_valid_digest(&format!("sha512:{}", "a".repeat(64))));
+
+        // Version boundaries: empty, 2 parts, 4 parts, empty pre, 64 vs 65 chars
+        assert!(!is_valid_version(""));
+        assert!(!is_valid_version("0.3"));
+        assert!(!is_valid_version("0.3.6.1"));
+        assert!(!is_valid_version("0.3.6-"));
+        assert!(is_valid_version("0.3.6-rc4"));
+        let v64 = format!("1.2.3-{}", "a".repeat(58));
+        assert_eq!(v64.len(), 64);
+        assert!(is_valid_version(&v64));
+        assert!(!is_valid_version(&format!("{v64}b")));
+
+        // Hostname boundaries: single label, leading/trailing hyphen, numeric TLD, 63 vs 64 label
+        assert!(!is_valid_hostname("localhost"));
+        assert!(!is_valid_hostname("-a.com"));
+        assert!(!is_valid_hostname("a-.com"));
+        assert!(!is_valid_hostname("127.0.0.1"));
+        let lab63 = "a".repeat(63);
+        assert!(is_valid_hostname(&format!("{lab63}.com")));
+        assert!(!is_valid_hostname(&format!("{lab63}a.com")));
+        let long253 = format!("{lab63}.{lab63}.{lab63}.{}.com", "b".repeat(57));
+        assert_eq!(long253.len(), 253);
+        assert!(is_valid_hostname(&long253));
+        assert!(!is_valid_hostname(&format!("a.{long253}")));
+    }
+
+    #[test]
+    fn fuzz_host_helper_parsers() {
+        use crate::fuzz::{cases, Rng};
+
+        let id = "0123456789abcdef0123";
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let upd_seed = format!(
+            r#"{{"action":"apply","version":"0.3.6-rc4","digest":"{digest}","id":"{id}"}}"#
+        );
+        let addr_seed = format!(
+            r#"{{"action":"address","id":"{id}","main":"pay.myshop.com","others":["203-0-113-7.sslip.io"]}}"#
+        );
+        let forbidden = |s: &str| {
+            s.bytes().any(|b| {
+                b < 0x20 || matches!(b, b';' | b'$' | b'`' | b'|' | b'&' | b'\'' | b'"' | b'\\')
+            }) || s.contains("..")
+        };
+
+        for case in 0..cases(600) {
+            let mut rng = Rng::for_case(0x4057_0E19, case);
+
+            let upd_bytes = if rng.below(2) == 0 {
+                rng.mutate(upd_seed.as_bytes())
+            } else {
+                rng.bytes(1100)
+            };
+            if let Ok(req) = parse_update_request_bytes(&upd_bytes) {
+                assert!(matches!(req.action.as_str(), "check" | "apply" | "verify"));
+                assert!(!forbidden(&req.version), "case {case}: {}", req.version);
+                assert!(!forbidden(&req.id), "case {case}: {}", req.id);
+                assert!(!forbidden(&req.digest), "case {case}: {}", req.digest);
+                if req.action == "apply" {
+                    assert_eq!(req.digest.len(), 71, "case {case}");
+                    assert!(req.digest.starts_with("sha256:"), "case {case}");
+                } else {
+                    assert!(req.digest.is_empty(), "case {case}");
+                }
+            }
+
+            let addr_bytes = if rng.below(2) == 0 {
+                rng.mutate(addr_seed.as_bytes())
+            } else {
+                rng.bytes(2100)
+            };
+            if let Ok(req) = parse_address_request_bytes(&addr_bytes) {
+                assert!(!forbidden(&req.id), "case {case}: {}", req.id);
+                assert!(!forbidden(&req.main), "case {case}: {}", req.main);
+                assert!(
+                    !forbidden(&req.site_names),
+                    "case {case}: {}",
+                    req.site_names
+                );
+                assert!(!forbidden(&req.aliases), "case {case}: {}", req.aliases);
+                assert!(req.site_names.split(", ").count() <= 3, "case {case}");
+            }
+        }
     }
 }

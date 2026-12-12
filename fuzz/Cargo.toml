@@ -52,3 +52,31 @@ path = "fuzz_targets/fiat_amount.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "logo_sanitize"
+path = "fuzz_targets/logo_sanitize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "host_helper"
+path = "fuzz_targets/host_helper.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "qr_encode"
+path = "fuzz_targets/qr_encode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pay_links_url"
+path = "fuzz_targets/pay_links_url.rs"
+test = false
+doc = false
+bench = false

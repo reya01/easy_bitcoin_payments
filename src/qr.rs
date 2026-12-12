@@ -521,4 +521,72 @@ mod tests {
         let huge = "a".repeat(3500);
         assert!(encode(&huge).is_err());
     }
+
+    #[test]
+    fn fuzz_qr_encoder() {
+        use crate::fuzz::{cases, Rng};
+
+        // Explicit version-boundary lengths: empty, v1/v2, v9/v10 (8->16 bit length), v32, v40 max, oversize.
+        let boundary_lens = [0usize, 1, 17, 18, 229, 230, 231, 1600, 2953, 2954];
+        for &len in &boundary_lens {
+            let text = "a".repeat(len);
+            let res = encode(&text);
+            if len <= 2953 {
+                let m = res.unwrap_or_else(|e| panic!("len {len} failed: {e}"));
+                assert_eq!(m.size, m.version * 4 + 17);
+                assert_eq!(m.modules.len(), m.size * m.size);
+            } else {
+                assert!(res.is_err(), "len {len} should exceed v40 capacity");
+            }
+        }
+
+        for case in 0..cases(120) {
+            let mut rng = Rng::for_case(0x0000_0051_C0DE, case);
+            let max_len = if rng.below(10) == 0 { 600 } else { 140 };
+            let raw = rng.bytes(max_len);
+            let text = String::from_utf8_lossy(&raw);
+            let m = encode(&text).unwrap_or_else(|e| panic!("case {case}: {e}"));
+            assert!((1..=40).contains(&m.version), "case {case}");
+            assert_eq!(m.size, m.version * 4 + 17, "case {case}");
+            assert_eq!(m.modules.len(), m.size * m.size, "case {case}");
+
+            // All 3 finder pattern centers + white inner ring + outer border intact after masking.
+            for (cx, cy) in [(3usize, 3usize), (m.size - 4, 3), (3, m.size - 4)] {
+                assert!(m.modules[cy * m.size + cx], "case {case}: finder center");
+                assert!(
+                    !m.modules[(cy - 2) * m.size + cx],
+                    "case {case}: finder ring"
+                );
+                assert!(
+                    m.modules[(cy - 3) * m.size + cx],
+                    "case {case}: finder edge"
+                );
+            }
+            // Fixed dark module at (8, size - 8).
+            assert!(
+                m.modules[(m.size - 8) * m.size + 8],
+                "case {case}: dark module"
+            );
+            // Alternating timing pattern along row 6 and col 6.
+            for i in 8..(m.size - 8) {
+                let expected = i % 2 == 0;
+                assert_eq!(
+                    m.modules[6 * m.size + i],
+                    expected,
+                    "case {case}: row timing"
+                );
+                assert_eq!(
+                    m.modules[i * m.size + 6],
+                    expected,
+                    "case {case}: col timing"
+                );
+            }
+
+            let out = svg(&text).unwrap();
+            assert!(out.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 "));
+            assert!(out.ends_with("\"/></svg>"));
+            assert!(!out.contains("<script"));
+            assert!(!out.contains("javascript:"));
+        }
+    }
 }

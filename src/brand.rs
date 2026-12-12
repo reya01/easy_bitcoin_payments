@@ -573,4 +573,124 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn fuzz_logo_sanitizer() {
+        use crate::fuzz::{cases, Rng};
+
+        let mut valid_jpg = vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x07, b'J', b'F', b'I', b'F', 0,
+        ];
+        valid_jpg.extend_from_slice(&[
+            0xFF, 0xE1, 0x00, 0x0A, b'E', b'x', b'i', b'f', 0, 0, b'G', b'P',
+        ]);
+        valid_jpg.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02, 0xAA, 0xFF, 0x00, 0xBB, 0xFF, 0xD9,
+        ]);
+
+        let mut valid_webp = Vec::new();
+        valid_webp.extend_from_slice(b"RIFF");
+        valid_webp.extend_from_slice(&28u32.to_le_bytes());
+        valid_webp.extend_from_slice(b"WEBP");
+        valid_webp.extend_from_slice(b"VP8L");
+        valid_webp.extend_from_slice(&4u32.to_le_bytes());
+        valid_webp.extend_from_slice(&[0x2F, 1, 2, 3]);
+        valid_webp.extend_from_slice(b"EXIF");
+        valid_webp.extend_from_slice(&4u32.to_le_bytes());
+        valid_webp.extend_from_slice(b"GPS!");
+
+        let seeds: &[&[u8]] = &[PNG, &valid_jpg, &valid_webp];
+
+        for case in 0..cases(600) {
+            let mut rng = Rng::for_case(0xB4A1_D001, case);
+            let input = match rng.below(4) {
+                0 => rng.bytes(512),
+                1 => {
+                    let seed = seeds[rng.below(seeds.len() as u64) as usize];
+                    let mut v = rng.mutate(seed);
+                    if rng.below(2) == 0 {
+                        v.extend_from_slice(b"<script>alert(1)</script>");
+                    }
+                    v
+                }
+                2 => {
+                    // Valid PNG with random metadata chunks and trailing bytes.
+                    let mut raw = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+                    raw.extend(png_chunk(b"IHDR", &[0u8; 13]));
+                    let payload = rng.bytes(64);
+                    let meta_kind = match rng.below(4) {
+                        0 => b"tEXt",
+                        1 => b"zTXt",
+                        2 => b"iTXt",
+                        _ => b"eXIf",
+                    };
+                    raw.extend(png_chunk(meta_kind, &payload));
+                    raw.extend(png_chunk(b"IDAT", &[1, 2, 3]));
+                    raw.extend(png_chunk(b"IEND", &[]));
+                    raw.extend(rng.bytes(48));
+                    raw
+                }
+                _ => {
+                    // Valid JPEG with random APP1..APP15 / COM segments and fill bytes.
+                    let mut raw = vec![
+                        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x07, b'J', b'F', b'I', b'F', 0,
+                    ];
+                    let marker = if rng.below(2) == 0 {
+                        0xFEu8
+                    } else {
+                        0xE1u8 + rng.below(15) as u8
+                    };
+                    let seg = rng.bytes(40);
+                    raw.extend_from_slice(&[0xFF, marker]);
+                    raw.extend_from_slice(&((seg.len() + 2) as u16).to_be_bytes());
+                    raw.extend_from_slice(&seg);
+                    raw.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02]);
+                    raw.extend_from_slice(&[0x11, 0xFF, 0x00, 0xFF, 0xFF, 0xD0, 0x22]);
+                    raw.extend_from_slice(&[0xFF, 0xD9]);
+                    raw.extend(rng.bytes(48));
+                    raw
+                }
+            };
+
+            if let Ok(cleaned) = sanitize_logo(&input) {
+                assert!(cleaned.len() <= MAX_LOGO_BYTES, "case {case}: oversize");
+                let kind = logo_type(&cleaned).expect("sanitized output must remain a valid type");
+                // Idempotency: a second pass must accept its own output unchanged.
+                assert_eq!(
+                    sanitize_logo(&cleaned).unwrap(),
+                    cleaned,
+                    "case {case}: sanitize_logo not idempotent"
+                );
+                match kind {
+                    "image/png" => {
+                        assert!(!cleaned.windows(4).any(|w| w == b"tEXt"), "case {case}");
+                        assert!(!cleaned.windows(4).any(|w| w == b"zTXt"), "case {case}");
+                        assert!(!cleaned.windows(4).any(|w| w == b"iTXt"), "case {case}");
+                        assert!(!cleaned.windows(4).any(|w| w == b"eXIf"), "case {case}");
+                        assert!(
+                            cleaned.len() >= 12
+                                && &cleaned[cleaned.len() - 8..cleaned.len() - 4] == b"IEND",
+                            "case {case}: trailing bytes past IEND"
+                        );
+                    }
+                    "image/jpeg" => {
+                        assert!(
+                            cleaned.ends_with(&[0xFF, 0xD9]),
+                            "case {case}: JPEG must end cleanly at EOI"
+                        );
+                    }
+                    "image/webp" => {
+                        let riff_len =
+                            u32::from_le_bytes(cleaned[4..8].try_into().unwrap()) as usize;
+                        assert_eq!(
+                            riff_len + 8,
+                            cleaned.len(),
+                            "case {case}: trailing bytes past WebP RIFF container"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
 }

@@ -101,7 +101,7 @@ pub fn read_regular_no_symlink(path: &Path, max_bytes: usize) -> Result<Vec<u8>,
         .unwrap_or(max_bytes)
         .min(max_bytes);
     let mut buf = Vec::with_capacity(cap + 1);
-    file.by_ref()
+    Read::by_ref(&mut file)
         .take((max_bytes + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|e| format!("read failed: {e}"))?;

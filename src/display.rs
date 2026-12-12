@@ -174,4 +174,84 @@ mod tests {
         assert_eq!(milestone_label(1), "Your first payment!");
         assert_eq!(milestone_label(100_000), "100,000 sats received!");
     }
+
+    #[test]
+    fn fuzz_display_helpers() {
+        use crate::fuzz::{cases, Rng};
+
+        for extreme in [
+            i64::MIN,
+            i64::MIN + 1,
+            -1_000_000,
+            -1,
+            0,
+            1,
+            999,
+            1_000,
+            i64::MAX,
+        ] {
+            let s = format_sats(extreme);
+            assert!(s.ends_with(" sats"), "extreme={extreme} gave {s}");
+            if extreme < 0 {
+                assert!(s.starts_with('-'));
+            }
+        }
+
+        for case in 0..cases(600) {
+            let mut rng = Rng::for_case(0xD159_1A01, case);
+            let n = rng.next() as i64;
+            let formatted = format_sats(n);
+            assert!(formatted.ends_with(" sats"), "case {case}");
+            let digits_only: String = formatted
+                .chars()
+                .filter(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            assert_eq!(digits_only, n.to_string(), "case {case}");
+
+            let addr_bytes = rng.bytes(48);
+            let addr = String::from_utf8_lossy(&addr_bytes);
+            let tx_bytes = rng.bytes(72);
+            let tx = if rng.below(3) == 0 {
+                let mut h = String::with_capacity(64);
+                for _ in 0..64 {
+                    let nib = (rng.below(16)) as u8;
+                    let ch = match nib {
+                        0..=9 => (b'0' + nib) as char,
+                        _ => {
+                            if rng.below(2) == 0 {
+                                (b'a' + (nib - 10)) as char
+                            } else {
+                                (b'A' + (nib - 10)) as char
+                            }
+                        }
+                    };
+                    h.push(ch);
+                }
+                h
+            } else {
+                String::from_utf8_lossy(&tx_bytes).into_owned()
+            };
+
+            if let Some(url) = mempool_tx_url(Some(&addr), &tx) {
+                assert!(url.starts_with("https://mempool.space/"), "case {case}");
+                let suffix = url.rsplit('/').next().unwrap();
+                assert_eq!(suffix.len(), 64, "case {case}");
+                assert!(
+                    suffix
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                    "case {case}: non-lowercase-hex txid in {url}"
+                );
+            }
+
+            let held = [
+                ("renewing", (rng.below(50_000)) as i64),
+                ("collecting", (rng.below(50_000)) as i64),
+                ("confirming", (rng.below(50_000)) as i64),
+            ];
+            let msg = sweep_message((rng.below(100_000)) as i64, &held, None);
+            assert!(!msg.is_empty(), "case {case}");
+            assert!(!milestone_label((rng.below(5_000_000)) as i64).is_empty());
+        }
+    }
 }

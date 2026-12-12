@@ -745,3 +745,37 @@ fn no_live_private_keys_or_tokens_committed() {
         hits.join("\n")
     );
 }
+
+#[test]
+fn repo_safety_guards_detect_synthetic_violations() {
+    // Construct synthetic WIF-shaped Base58 strings dynamically so no literal
+    // key-like token appears in source.
+    let body49 = "p28f7K9mQ3nR5tV8wX2yZ4aB6cD7eF9gH1jK2mN3pQ4rS5tU6";
+    assert_eq!(body49.len(), 49);
+    let wif_uncomp = format!("5H{body49}");
+    let wif_comp = format!("Kw{body49}A");
+    let wif_testnet = format!("cV{body49}9");
+    assert!(looks_like_wif_key(&wif_uncomp), "5H uncompressed WIF");
+    assert!(looks_like_wif_key(&wif_comp), "K compressed WIF");
+    assert!(looks_like_wif_key(&wif_testnet), "c testnet WIF");
+    // Non-Base58 characters (0, O, I, l), wrong lengths, and all-lowercase hex must not trigger.
+    assert!(!looks_like_wif_key(&format!("5H0{}", &body49[1..])));
+    assert!(!looks_like_wif_key(&format!("K{}", "a".repeat(51))));
+    assert!(!looks_like_wif_key("short_token"));
+
+    // SQL interpolation guard flags dynamic format placeholders while allowing clean parameter numbers.
+    let bad_sql = "SELECT * FROM invoices WHERE id = '{}'";
+    assert!(contains_sql_word(bad_sql) && has_format_placeholder(bad_sql));
+    let safe_sql = "SELECT * FROM invoices WHERE id = ?1 AND status = ?2";
+    assert!(contains_sql_word(safe_sql));
+    assert!(!has_format_placeholder(&strip_param_number_placeholders(
+        safe_sql
+    )));
+
+    // Container image pin helper requires @sha256:<64 hex>.
+    assert!(is_pinned(&format!(
+        "rust:1-bookworm@sha256:{}",
+        "a".repeat(64)
+    )));
+    assert!(!is_pinned("rust:1-bookworm"));
+}

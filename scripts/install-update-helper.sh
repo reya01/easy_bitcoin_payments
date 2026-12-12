@@ -29,6 +29,7 @@ main() {
     systemctl disable --now ebp-update-helper.path ebp-address-helper.path 2>/dev/null || true
     rm -f "$units/ebp-update-helper.path" "$units/ebp-update-helper.service" \
       "$units/ebp-address-helper.path" "$units/ebp-address-helper.service"
+    rm -rf "$dir/updates/bin"
     systemctl daemon-reload 2>/dev/null || true
     echo "The update helper was removed. Update from the Console with ./scripts/update.sh instead."
     exit 0
@@ -42,8 +43,14 @@ main() {
   command -v python3 >/dev/null || { echo "python3 is needed (it is on Ubuntu by default)." >&2; exit 1; }
   command -v flock >/dev/null || { echo "flock is needed (package util-linux)." >&2; exit 1; }
 
-  install -d -m 0755 -o root -g root "$dir/updates" "$dir/updates/status"
+  install -d -m 0755 -o root -g root "$dir/updates" "$dir/updates/status" "$dir/updates/bin"
   install -d -m 0770 -o "$ebp_uid" -g "$ebp_uid" "$dir/updates/inbox"
+
+  # Refresh the compiled Rust host helper from the verified Docker image layer
+  # (self-tested before atomic install; safe no-op if Docker hasn't started yet).
+  if [ -x ./scripts/extract-host-helper.sh ]; then
+    ./scripts/extract-host-helper.sh "$dir" || true
+  fi
 
   for u in ebp-update-helper.path ebp-update-helper.service ebp-address-helper.path ebp-address-helper.service; do
     sed "s#/opt/ebp#$dir#g" "deploy/systemd/$u" > "$units/$u.new"

@@ -109,10 +109,25 @@ main() {
   fi
 }
 
+pick_rust_bin() {
+  local cand
+  for cand in "${EBP_HOST_BIN:-}" "$PWD/updates/bin/ebp" "$PWD/ebp"; do
+    [ -n "$cand" ] || continue
+    [ -f "$cand" ] && [ ! -L "$cand" ] && [ -x "$cand" ] || continue
+    # When running as root, never execute a binary owned by a non-root user.
+    if [ "$(id -u)" = 0 ] && [ "$(stat -c %u "$cand" 2>/dev/null || echo 1)" != 0 ]; then
+      continue
+    fi
+    printf '%s\n' "$cand"
+    return 0
+  done
+  return 1
+}
+
 # Prints four lines (action, version, digest, id) when the request is valid; nothing otherwise.
 parse_request() {
-  local rust_bin="${EBP_HOST_BIN:-$PWD/ebp}"
-  if [ -x "$rust_bin" ]; then
+  local rust_bin=""
+  if rust_bin="$(pick_rust_bin)"; then
     "$rust_bin" host-helper parse-update "$1" 2>/dev/null
     return $?
   fi

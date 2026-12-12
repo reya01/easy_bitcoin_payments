@@ -31,8 +31,8 @@ main() {
   flock -n 9 || exit 0
 
   # Prefer the compiled Rust host-helper when available (zero Python / sed).
-  local rust_bin="${EBP_HOST_BIN:-$PWD/ebp}"
-  if [ -x "$rust_bin" ]; then
+  local rust_bin=""
+  if rust_bin="$(pick_rust_bin)"; then
     exec "$rust_bin" host-helper address "$PWD"
   fi
 
@@ -128,6 +128,21 @@ write_json() {
   printf '%s\n' "$body" > "$tmp"
   chmod 0644 "$tmp"
   mv -f -T "$tmp" "$target"
+}
+
+pick_rust_bin() {
+  local cand
+  for cand in "${EBP_HOST_BIN:-}" "$PWD/updates/bin/ebp" "$PWD/ebp"; do
+    [ -n "$cand" ] || continue
+    [ -f "$cand" ] && [ ! -L "$cand" ] && [ -x "$cand" ] || continue
+    # When running as root, never execute a binary owned by a non-root user.
+    if [ "$(id -u)" = 0 ] && [ "$(stat -c %u "$cand" 2>/dev/null || echo 1)" != 0 ]; then
+      continue
+    fi
+    printf '%s\n' "$cand"
+    return 0
+  done
+  return 1
 }
 
 main "$@"

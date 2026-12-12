@@ -23,7 +23,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::util::{now_unix, random_hex};
 
@@ -315,6 +315,32 @@ pub fn set_env_key(env_path: &Path, key: &str, value: &str) -> Result<(), String
     })
 }
 
+#[derive(Serialize)]
+struct AddressHelperStamp {
+    helper_version: u32,
+    at: i64,
+}
+
+#[derive(Serialize)]
+struct AddressStatus<'a> {
+    state: &'static str,
+    code: &'static str,
+    id: &'a str,
+    at: i64,
+}
+
+fn serialize_status(state: &'static str, code: &'static str, id: &str, at: i64) -> String {
+    serde_json::to_string(&AddressStatus {
+        state,
+        code,
+        id,
+        at,
+    })
+    .unwrap_or_else(|_| {
+        format!("{{\"state\":\"{state}\",\"code\":\"{code}\",\"id\":\"\",\"at\":{at}}}")
+    })
+}
+
 /// Run the full own-domain address helper cycle in pure Rust.
 pub fn run_address_helper(root_dir: &Path, updates_dir: Option<&Path>) -> Result<(), String> {
     let dir = updates_dir
@@ -330,11 +356,11 @@ pub fn run_address_helper(root_dir: &Path, updates_dir: Option<&Path>) -> Result
         ));
     }
 
-    let helper_json = serde_json::json!({
-        "helper_version": ADDRESS_HELPER_VERSION,
-        "at": now_unix(),
+    let helper_json = serde_json::to_string(&AddressHelperStamp {
+        helper_version: ADDRESS_HELPER_VERSION,
+        at: now_unix(),
     })
-    .to_string();
+    .map_err(|e| format!("serialize helper stamp failed: {e}"))?;
     write_json_atomic(&outdir.join("address-helper.json"), &helper_json)?;
 
     let req_path = inbox.join("address-request.json");
@@ -349,25 +375,13 @@ pub fn run_address_helper(root_dir: &Path, updates_dir: Option<&Path>) -> Result
     let req = match parsed {
         Ok(r) => r,
         Err(_) => {
-            let body = serde_json::json!({
-                "state": "failed",
-                "code": "bad_request",
-                "id": "",
-                "at": now_unix(),
-            })
-            .to_string();
+            let body = serialize_status("failed", "bad_request", "", now_unix());
             write_json_atomic(&status_file, &body)?;
             return Ok(());
         }
     };
 
-    let working = serde_json::json!({
-        "state": "working",
-        "code": "ok",
-        "id": req.id,
-        "at": now_unix(),
-    })
-    .to_string();
+    let working = serialize_status("working", "ok", &req.id, now_unix());
     write_json_atomic(&status_file, &working)?;
 
     let env_path = root_dir.join(".env");
@@ -403,13 +417,12 @@ pub fn run_address_helper(root_dir: &Path, updates_dir: Option<&Path>) -> Result
         }
     };
 
-    let final_body = serde_json::json!({
-        "state": if ok { "done" } else { "failed" },
-        "code": if ok { "ok" } else { "restart_failed" },
-        "id": req.id,
-        "at": now_unix(),
-    })
-    .to_string();
+    let final_body = serialize_status(
+        if ok { "done" } else { "failed" },
+        if ok { "ok" } else { "restart_failed" },
+        &req.id,
+        now_unix(),
+    );
     write_json_atomic(&status_file, &final_body)
 }
 
@@ -417,6 +430,10 @@ pub fn run_address_helper(root_dir: &Path, updates_dir: Option<&Path>) -> Result
 pub fn cli(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     match sub {
+        "self-test" => {
+            println!("ok");
+            Ok(())
+        }
         "parse-update" => {
             let path = args
                 .get(1)
@@ -450,7 +467,10 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             let updates = std::env::var_os("EBP_UPDATES_DIR").map(std::path::PathBuf::from);
             run_address_helper(root, updates.as_deref())
         }
-        _ => Err("usage: ebp host-helper <parse-update|parse-address|set-env|address> ...".into()),
+        _ => Err(
+            "usage: ebp host-helper <self-test|parse-update|parse-address|set-env|address> ..."
+                .into(),
+        ),
     }
 }
 
@@ -605,5 +625,20 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "{\"ok\":true}\n");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_test_and_status_json_order() {
+        assert!(cli(&["self-test".to_string()]).is_ok());
+        let bad = serialize_status("failed", "bad_request", "", 123);
+        assert_eq!(
+            bad,
+            r#"{"state":"failed","code":"bad_request","id":"","at":123}"#
+        );
+        let done = serialize_status("done", "ok", "0123456789abcdef", 456);
+        assert_eq!(
+            done,
+            r#"{"state":"done","code":"ok","id":"0123456789abcdef","at":456}"#
+        );
     }
 }

@@ -219,10 +219,25 @@ def main():
                    "backups": [SSLIP], "switched_at": 1, "days_left": {"watch": 5, "backup": 20}, "failures": 1,
                    "last_problem": "https://pay.myshop.com did not answer"})
 
-        def s_no_helper(p, pr, box, posts):
-            if "install-update-helper.sh" not in text(p):
-                pr.append("explains how to install the helper")
-        ok &= run(pw, "without the helper it says what to run", s_no_helper, {"enabled": True, "helper_installed": False})
+        def s_no_helper_updatable(p, pr, box, posts):
+            t = text(p)
+            if "Home → Update" not in t:
+                pr.append("points to Home -> Update when update helper is installed")
+            if "sudo" in t or "install-update-helper.sh" in t:
+                pr.append("must not ask beginners to run CLI commands")
+            if "Serve pay.myshop.com" in t:
+                pr.append("must hide Serve button while helper is not installed")
+        ok &= run(pw, "without address helper (updatable server) points to Home -> Update with no CLI", s_no_helper_updatable,
+                  {"enabled": True, "step": "checked", "name": "pay.myshop.com", "helper_installed": False, "update_helper_installed": True})
+
+        def s_no_helper_manual(p, pr, box, posts):
+            t = text(p)
+            if "docs/OWN_DOMAIN.md" not in t:
+                pr.append("points manual servers to docs/OWN_DOMAIN.md")
+            if "sudo" in t or "install-update-helper.sh" in t:
+                pr.append("must not show sudo CLI command in default UI")
+        ok &= run(pw, "without any helper (manual server) points to docs with no sudo CLI", s_no_helper_manual,
+                  {"enabled": True, "helper_installed": False, "update_helper_installed": False})
     sys.exit(0 if ok else 1)
 
 

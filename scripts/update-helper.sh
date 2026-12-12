@@ -49,6 +49,14 @@ main() {
   # Tell EBP the helper is installed, and which version.
   write_json "$outdir/helper.json" "{\"helper_version\":$HELPER_VERSION,\"at\":$(date +%s)}"
 
+  # Self-heal the address helper on existing servers that predate own-domain support,
+  # so owners never have to open a Console or run a CLI command.
+  if [ "$(id -u)" = 0 ] && command -v systemctl >/dev/null 2>&1 \
+    && [ -x ./scripts/install-update-helper.sh ] \
+    && { [ ! -f "${EBP_SYSTEMD_DIR:-/etc/systemd/system}/ebp-address-helper.path" ] || [ ! -f "$outdir/address-helper.json" ]; }; then
+    ./scripts/install-update-helper.sh --refresh >/dev/null 2>&1 || true
+  fi
+
   [ -e "$req" ] || [ -L "$req" ] || exit 0
 
   # Read the request strictly, then remove it before acting, so a request is used once.

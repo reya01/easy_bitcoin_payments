@@ -320,6 +320,10 @@ fn read_status_snapshot(
         // The largest milestone reached (0, 1 for the first payment, 100,000, 500,000,
         // then every million). Home celebrates each one once.
         "milestone_sats": crate::milestones::reached(received_sats_total),
+        "milestone_label": {
+            let ms = crate::milestones::reached(received_sats_total);
+            (ms > 0).then(|| crate::display::milestone_label(ms))
+        },
     });
     // `sent_later`: the same rule as the transfers list (see `settlements`).
     let mut stmt = conn.prepare(

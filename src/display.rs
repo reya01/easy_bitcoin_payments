@@ -111,7 +111,7 @@ pub fn payout_min_why(is_onchain: bool, floor_sats: i64) -> String {
 /// Canonical milestone headline text for Home celebrations.
 pub fn milestone_label(sats: i64) -> String {
     if sats <= 1 {
-        "Your first Bitcoin payment!".into()
+        "Your first payment!".into()
     } else {
         format!("{} received!", format_sats(sats))
     }
@@ -171,7 +171,7 @@ mod tests {
         assert_eq!(payout_kind_label("onchain"), "On-chain");
         assert!(payout_min_why(false, 1_500).contains("1,500 sats"));
         assert!(payout_min_why(true, 50_000).contains("on-chain withdrawal"));
-        assert_eq!(milestone_label(1), "Your first Bitcoin payment!");
+        assert_eq!(milestone_label(1), "Your first payment!");
         assert_eq!(milestone_label(100_000), "100,000 sats received!");
     }
 }

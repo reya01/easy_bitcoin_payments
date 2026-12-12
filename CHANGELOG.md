@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Host helper (`src/host_helper.rs`): fix Linux `aarch64`/`arm` `O_NOFOLLOW` constant:** replaced the misconverted hex literal (`0x10000`, which is `O_DIRECT` on arm/arm64) with exact Linux UAPI octal literals (`0o100000 | 0o4000` = `0x8000 | 0x800` on `aarch64`/`arm`, `0o400000 | 0o4000` on `x86_64`/`x86`/`riscv64`). No effect on current `amd64` releases; prevents `EINVAL` and ensures symlink protection on ARM/ARM64 Linux. No database change.
+
 ## 0.3.6-rc4 — Zero-CLI own-domain setup, Payment Links auto-return & pure-Rust core hardening (12 December 2026)
 
 **No breaking changes for existing `barkd 0.9.0` servers. Additive database migration `0019_pay_links_return_url.sql` (schema `18` → `19`) runs automatically on startup.** The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too: the zip is attached to the release (in the plugin, only the version number changed: `0.3.6-rc3` → `0.3.6-rc4`).

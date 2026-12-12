@@ -6954,4 +6954,28 @@ async fn checkout_server_renders_html_and_rust_qr_svg() {
         .await
         .unwrap();
     assert!(j["ark_qr_svg"].as_str().unwrap().starts_with("<svg "));
+
+    // Terminal invoices must NOT server-render a scannable QR code on first paint.
+    let cancel = client
+        .post(format!("{base}/api/v1/invoices/{id}/cancel"))
+        .header("host", "localhost")
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel.status(), 200);
+    let closed_html = client
+        .get(format!("{base}/i/{id}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !closed_html.contains(&format!("/i/{id}/qr/")),
+        "cancelled invoice must not server-render a QR image"
+    );
+    assert!(closed_html.contains("This payment was cancelled."));
 }

@@ -288,24 +288,56 @@ pub async fn page(
         &format!("<div class=\"sats\" id=\"sats\">{sub_sats}</div>"),
         1,
     );
-    let (rail_file, shown_code) = match bolt11.as_deref() {
-        Some(b) if !b.is_empty() => ("ln.svg", b),
-        _ => ("ark.svg", inv.ark_address.as_str()),
-    };
-    if !shown_code.is_empty() {
-        let qr_src = format!("/i/{}/qr/{rail_file}", escape_html(&inv.id));
+    let payable = matches!(
+        inv.status,
+        crate::models::InvoiceStatus::Pending | crate::models::InvoiceStatus::Underpaid
+    );
+    if payable {
+        let (rail_file, shown_code) = match bolt11.as_deref() {
+            Some(b) if !b.is_empty() => ("ln.svg", b),
+            _ => ("ark.svg", inv.ark_address.as_str()),
+        };
+        if !shown_code.is_empty() {
+            let qr_src = format!("/i/{}/qr/{rail_file}", escape_html(&inv.id));
+            html = html.replacen(
+                "<div class=\"qr\" id=\"qr\">Use the button below to pay.</div>",
+                &format!(
+                    "<div class=\"qr on\" id=\"qr\"><img alt=\"QR code for this payment\" src=\"{qr_src}\"></div>"
+                ),
+                1,
+            );
+            html = html.replacen(
+                "<button class=\"address\" id=\"address\" type=\"button\" title=\"Tap to copy\">—</button>",
+                &format!(
+                    "<button class=\"address\" id=\"address\" type=\"button\" title=\"Tap to copy\">{}</button>",
+                    escape_html(shown_code)
+                ),
+                1,
+            );
+        }
+    } else {
+        let (status_cls, status_msg) = match inv.status {
+            crate::models::InvoiceStatus::Paid | crate::models::InvoiceStatus::Overpaid => {
+                (" ok", "Payment received. Thank you!")
+            }
+            crate::models::InvoiceStatus::Expired => (
+                " err",
+                "This payment request expired. Please start a new payment from the shop.",
+            ),
+            crate::models::InvoiceStatus::Cancelled => (" err", "This payment was cancelled."),
+            crate::models::InvoiceStatus::Pending | crate::models::InvoiceStatus::Underpaid => {
+                unreachable!()
+            }
+        };
         html = html.replacen(
             "<div class=\"qr\" id=\"qr\">Use the button below to pay.</div>",
-            &format!(
-                "<div class=\"qr on\" id=\"qr\"><img alt=\"QR code for this payment\" src=\"{qr_src}\"></div>"
-            ),
+            "<div class=\"qr\" id=\"qr\"></div>",
             1,
         );
         html = html.replacen(
-            "<button class=\"address\" id=\"address\" type=\"button\" title=\"Tap to copy\">—</button>",
+            "<div class=\"status\" id=\"status\" role=\"status\" aria-live=\"polite\">Waiting for your payment. This page updates by itself.</div>",
             &format!(
-                "<button class=\"address\" id=\"address\" type=\"button\" title=\"Tap to copy\">{}</button>",
-                escape_html(shown_code)
+                "<div class=\"status{status_cls}\" id=\"status\" role=\"status\" aria-live=\"polite\">{status_msg}</div>"
             ),
             1,
         );

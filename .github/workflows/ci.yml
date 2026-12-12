@@ -268,6 +268,22 @@ jobs:
             /opt/ebp/scripts/vps-setup.sh
           sudo grep -q '^EBP_DOMAIN=localhost' .env
 
+      - name: Host helper installs and runs compiled Rust binary from Docker image
+        run: |
+          sudo /opt/ebp/scripts/install-update-helper.sh
+          test -f /opt/ebp/updates/bin/ebp
+          test ! -L /opt/ebp/updates/bin/ebp
+          test "$(stat -c %u:%g:%a /opt/ebp/updates/bin/ebp)" = "0:0:755"
+          test "$(/opt/ebp/updates/bin/ebp host-helper self-test)" = "ok"
+          grep -q '"helper_version":1' /opt/ebp/updates/status/address-helper.json
+          grep -q '"helper_version":2' /opt/ebp/updates/status/helper.json
+          # Exercise every address-helper and update-helper test through the real extracted Rust binary
+          EBP_HOST_BIN=/opt/ebp/updates/bin/ebp bash scripts/test_address_helper.sh
+          EBP_HOST_BIN=/opt/ebp/updates/bin/ebp bash scripts/test_update_helper.sh
+          # Upgrade refresh keeps the extracted Rust binary working
+          sudo /opt/ebp/scripts/install-update-helper.sh --refresh
+          test "$(/opt/ebp/updates/bin/ebp host-helper self-test)" = "ok"
+
       # Not a pass/fail check: a first number for "how much memory does the
       # server need" (used when choosing a hosting plan).
       - name: Idle memory of the running containers
@@ -421,6 +437,8 @@ jobs:
         run: bash scripts/test_update_helper.sh
       - name: address helper (moving to your own domain)
         run: bash scripts/test_address_helper.sh
+      - name: host helper extractor (safe image extraction, self-test, symlink protection)
+        run: bash scripts/test_host_helper_install.sh
       - name: The docs-only rule skips only plain documents
         run: bash scripts/test_is_docs_only.sh
       - name: The pinned cosign (if any) still matches its fingerprint

@@ -1,0 +1,747 @@
+//! Repository safety invariants enforced directly by `cargo test` in pure Rust.
+//!
+//! Brings the repo's safety guards (SQL parameter binding, pinned `barkd`
+//! OpenAPI field contract, container image digest pinning, Render blueprint
+//! wallet-disk rules, and committed private-key / token scanning) into the
+//! standard Rust test suite with zero extra dependencies.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    items.sort();
+    for path in items {
+        if path.is_dir() {
+            collect_files_with_ext(&path, ext, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
+            out.push(path);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. SQL parameter-binding safety (mirrors scripts/check_sql_safety.py)
+// ---------------------------------------------------------------------------
+
+const SQL_WORDS: &[&str] = &[
+    "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "PRAGMA", "ATTACH", "WHERE",
+    "ORDER BY", "LIMIT", "FROM",
+];
+
+const SQL_ALLOWED: &[(&str, &str)] = &[
+    ("src/invoice.rs", "let mut stmt = conn.prepare(&format!("),
+    (
+        "src/invoice.rs",
+        "&format!(\"SELECT {ONCHAIN_HOLD_SQL} FROM invoices WHERE id = ?2\"),",
+    ),
+    (
+        "src/backup.rs",
+        "conn.query_row(&format!(\"SELECT COUNT(*) FROM {table}\"), [], |r| r.get(0))",
+    ),
+    (
+        "src/backup.rs",
+        ".query_row(&format!(\"SELECT count(*) FROM {table}\"), [], |r| r.get(0))",
+    ),
+    (
+        "src/webhook_outbox.rs",
+        "&format!(\"SELECT COUNT(*) FROM webhook_deliveries WHERE {where_sql}\"),",
+    ),
+];
+
+fn find_builder_end(s: &str) -> Option<usize> {
+    for needle in ["format!(", "push_str(", "concat!("] {
+        if let Some(pos) = s.find(needle) {
+            return Some(pos + needle.len());
+        }
+    }
+    None
+}
+
+fn extract_first_string_literal(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let start = bytes.iter().position(|&b| b == b'"')? + 1;
+    let mut out = String::new();
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => {
+                out.push('\\');
+                out.push(bytes[i + 1] as char);
+                i += 2;
+            }
+            b'"' => return Some(out),
+            b => {
+                out.push(b as char);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn strip_param_number_placeholders(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'?' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if let Some(close) = s[i + 2..].find('}') {
+                out.push_str("?N");
+                i = i + 2 + close + 1;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn contains_sql_word(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for &word in SQL_WORDS {
+        let mut offset = 0;
+        while let Some(pos) = s[offset..].find(word) {
+            let abs = offset + pos;
+            let end = abs + word.len();
+            let left_ok =
+                abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+            let right_ok =
+                end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if left_ok && right_ok {
+                return true;
+            }
+            offset = abs + 1;
+        }
+    }
+    false
+}
+
+fn has_format_placeholder(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                i += 2;
+                continue;
+            }
+            if let Some(rel_close) = s[i + 1..].find('}') {
+                let inner = &s[i + 1..i + 1 + rel_close];
+                if inner.is_empty() {
+                    return true;
+                }
+                let head = inner.split(':').next().unwrap_or(inner);
+                if let Some(first) = head.bytes().next() {
+                    if (first.is_ascii_alphabetic() || first == b'_')
+                        && head.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[test]
+fn sql_queries_use_bound_parameters() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect_files_with_ext(&root.join("src"), "rs", &mut files);
+    assert!(!files.is_empty(), "expected Rust source files under src/");
+
+    let mut bad = Vec::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, &line) in lines.iter().enumerate() {
+            if find_builder_end(line).is_none() {
+                continue;
+            }
+            let mut stmt = Vec::new();
+            for &l in lines.iter().skip(i).take(8) {
+                stmt.push(l);
+                if l.trim_end().ends_with(';') {
+                    break;
+                }
+            }
+            let joined = stmt.join(" ");
+            let Some(start) = find_builder_end(&joined) else {
+                continue;
+            };
+            let Some(lit) = extract_first_string_literal(&joined[start..]) else {
+                continue;
+            };
+            let cleaned = strip_param_number_placeholders(&lit);
+            if contains_sql_word(&cleaned) && has_format_placeholder(&cleaned) {
+                let trimmed = line.trim();
+                let allowed = SQL_ALLOWED.iter().any(|&(f, l)| rel == f && trimmed == l);
+                if !allowed {
+                    bad.push(format!("{rel}:{}: {trimmed}", i + 1));
+                }
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "SQL text built with format!/push_str instead of bound parameters:\n{}",
+        bad.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Field-level barkd OpenAPI contract (mirrors scripts/check_barkd_contract.py)
+// ---------------------------------------------------------------------------
+
+fn resolve_schema<'a>(
+    mut node: &'a Value,
+    schemas: &'a serde_json::Map<String, Value>,
+) -> &'a Value {
+    while let Some(ref_str) = node.get("$ref").and_then(Value::as_str) {
+        let name = ref_str.rsplit('/').next().unwrap_or(ref_str);
+        match schemas.get(name) {
+            Some(target) => node = target,
+            None => break,
+        }
+    }
+    node
+}
+
+fn schema_variants<'a>(
+    node: &'a Value,
+    schemas: &'a serde_json::Map<String, Value>,
+    depth: usize,
+) -> Vec<&'a Value> {
+    let resolved = resolve_schema(node, schemas);
+    if !resolved.is_object() || depth > 8 {
+        return Vec::new();
+    }
+    let mut out = vec![resolved];
+    for key in ["oneOf", "anyOf", "allOf"] {
+        if let Some(arr) = resolved.get(key).and_then(Value::as_array) {
+            for sub in arr {
+                out.extend(schema_variants(sub, schemas, depth + 1));
+            }
+        }
+    }
+    out
+}
+
+fn schema_props<'a>(
+    node: &'a Value,
+    schemas: &'a serde_json::Map<String, Value>,
+) -> (BTreeMap<String, &'a Value>, BTreeSet<String>) {
+    let mut merged = BTreeMap::new();
+    let mut required = BTreeSet::new();
+    for v in schema_variants(node, schemas, 0) {
+        if let Some(props) = v.get("properties").and_then(Value::as_object) {
+            for (k, val) in props {
+                merged.insert(k.clone(), val);
+            }
+        }
+        if let Some(req) = v.get("required").and_then(Value::as_array) {
+            for r in req.iter().filter_map(Value::as_str) {
+                required.insert(r.to_string());
+            }
+        }
+    }
+    (merged, required)
+}
+
+fn schema_has_path(node: &Value, dotted: &str, schemas: &serde_json::Map<String, Value>) -> bool {
+    let (head, rest) = match dotted.split_once('.') {
+        Some((h, r)) => (h, Some(r)),
+        None => (dotted, None),
+    };
+    for v in schema_variants(node, schemas, 0) {
+        if v.get("type").and_then(Value::as_str) == Some("array") || v.get("items").is_some() {
+            if let Some(items) = v.get("items") {
+                if schema_has_path(items, dotted, schemas) {
+                    return true;
+                }
+            }
+        }
+    }
+    let (props, _) = schema_props(node, schemas);
+    let Some(child) = props.get(head) else {
+        return false;
+    };
+    match rest {
+        Some(r) => schema_has_path(child, r, schemas),
+        None => true,
+    }
+}
+
+fn json_schema_of(content: Option<&Value>) -> Option<&Value> {
+    content?.get("application/json")?.get("schema")
+}
+
+#[test]
+fn barkd_contract_matches_pinned_openapi() {
+    let root = repo_root();
+    let spec: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("docs/barkd-openapi.json")).unwrap())
+            .unwrap();
+    let table: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("docs/barkd-contract.json")).unwrap())
+            .unwrap();
+    let schemas = spec
+        .get("components")
+        .and_then(|c| c.get("schemas"))
+        .and_then(Value::as_object)
+        .expect("OpenAPI spec must have components.schemas");
+
+    let mut errors = Vec::new();
+    let mut checked = 0usize;
+    let endpoints = table
+        .get("endpoints")
+        .and_then(Value::as_array)
+        .expect("barkd-contract.json must have endpoints array");
+
+    for e in endpoints {
+        let method_orig = e["method"].as_str().unwrap();
+        let path_orig = e["path"].as_str().unwrap();
+        let method = method_orig.to_ascii_lowercase();
+        let full_path = format!("/api/v1{path_orig}");
+        let label = format!("{method_orig} {path_orig}");
+
+        let Some(op) = spec["paths"].get(&full_path).and_then(|p| p.get(&method)) else {
+            errors.push(format!("{label}: not in the pinned spec"));
+            continue;
+        };
+        checked += 1;
+        if op.get("deprecated").and_then(Value::as_bool) == Some(true) {
+            errors.push(format!("{label}: DEPRECATED in the pinned spec"));
+        }
+
+        if let Some(sends_arr) = e.get("sends").and_then(Value::as_array) {
+            let sends: BTreeSet<String> = sends_arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect();
+            let body = json_schema_of(op.get("requestBody").and_then(|rb| rb.get("content")));
+            let (sp, req) = match body {
+                Some(b) => schema_props(b, schemas),
+                None => (BTreeMap::new(), BTreeSet::new()),
+            };
+            for f in &sends {
+                if !sp.contains_key(f) {
+                    errors.push(format!(
+                        "{label}: we send '{f}' but the request schema has no such field"
+                    ));
+                }
+            }
+            for f in req.difference(&sends) {
+                errors.push(format!("{label}: spec REQUIRES '{f}' but we never send it"));
+            }
+            if body.is_none() && !sends.is_empty() {
+                errors.push(format!("{label}: we send a body but the spec defines none"));
+            }
+        }
+
+        let mut qspec = BTreeMap::new();
+        if let Some(params) = op.get("parameters").and_then(Value::as_array) {
+            for p in params {
+                let p = resolve_schema(p, schemas);
+                if p.get("in").and_then(Value::as_str) == Some("query") {
+                    if let Some(name) = p.get("name").and_then(Value::as_str) {
+                        qspec.insert(name.to_string(), p);
+                    }
+                }
+            }
+        }
+        let queries: BTreeSet<String> = e
+            .get("query")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for q in &queries {
+            if !qspec.contains_key(q) {
+                errors.push(format!("{label}: query '{q}' is not a spec parameter"));
+            }
+        }
+        for (name, p) in &qspec {
+            if p.get("required").and_then(Value::as_bool) == Some(true) && !queries.contains(name) {
+                errors.push(format!(
+                    "{label}: spec REQUIRES query '{name}' but we never send it"
+                ));
+            }
+        }
+
+        let resp = json_schema_of(
+            op.get("responses")
+                .and_then(|r| r.get("200"))
+                .and_then(|r| r.get("content")),
+        );
+        if let Some(reads) = e.get("reads").and_then(Value::as_array) {
+            for f in reads.iter().filter_map(Value::as_str) {
+                if resp.is_none_or(|r| !schema_has_path(r, f, schemas)) {
+                    errors.push(format!(
+                        "{label}: we read '{f}' but the 200 response schema has no such field"
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(checked > 0, "expected at least one barkd endpoint checked");
+    assert!(
+        errors.is_empty(),
+        "barkd contract mismatches:\n{}",
+        errors.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Container image digest pinning (mirrors scripts/check_image_pins.py)
+// ---------------------------------------------------------------------------
+
+fn is_pinned(image_ref: &str) -> bool {
+    image_ref.contains("@sha256:")
+}
+
+fn is_public_image_token(tok: &str) -> bool {
+    let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+    let Some((repo, _tag)) = clean.split_once(':') else {
+        return false;
+    };
+    let repo = repo
+        .strip_prefix("docker.io/")
+        .or_else(|| repo.strip_prefix("ghcr.io/"))
+        .or_else(|| repo.strip_prefix("quay.io/"))
+        .unwrap_or(repo);
+    let repo = repo.strip_prefix("library/").unwrap_or(repo);
+    matches!(
+        repo,
+        "ubuntu" | "debian" | "alpine" | "busybox" | "caddy" | "rust" | "python" | "node"
+    ) || repo.starts_with("secondark/")
+}
+
+#[test]
+fn all_container_images_are_pinned_by_digest() {
+    let root = repo_root();
+    let mut bad = Vec::new();
+
+    // 1. Dockerfile and docker/*Dockerfile
+    let mut dockerfiles = vec![root.join("Dockerfile")];
+    if let Ok(entries) = fs::read_dir(root.join("docker")) {
+        let mut extra: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("Dockerfile"))
+            })
+            .collect();
+        extra.sort();
+        dockerfiles.extend(extra);
+    }
+
+    for path in dockerfiles {
+        let rel = path.strip_prefix(&root).unwrap().to_string_lossy();
+        let mut stages = BTreeSet::new();
+        for (idx, line) in fs::read_to_string(&path).unwrap().lines().enumerate() {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens
+                .first()
+                .is_none_or(|t| !t.eq_ignore_ascii_case("FROM"))
+            {
+                continue;
+            }
+            let mut pos = 1;
+            if tokens
+                .get(pos)
+                .is_some_and(|t| t.starts_with("--platform="))
+            {
+                pos += 1;
+            }
+            let Some(&image_ref) = tokens.get(pos) else {
+                continue;
+            };
+            if !stages.contains(&image_ref.to_ascii_lowercase())
+                && image_ref != "scratch"
+                && !is_pinned(image_ref)
+            {
+                bad.push(format!("{rel}:{}: {image_ref}", idx + 1));
+            }
+            if tokens
+                .get(pos + 1)
+                .is_some_and(|t| t.eq_ignore_ascii_case("AS"))
+            {
+                if let Some(&alias) = tokens.get(pos + 2) {
+                    stages.insert(alias.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    // 2. docker-compose.yml
+    for (idx, line) in fs::read_to_string(root.join("docker-compose.yml"))
+        .unwrap()
+        .lines()
+        .enumerate()
+    {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("image:") {
+            if let Some(image_ref) = rest.split_whitespace().next() {
+                if !image_ref.starts_with("${") && !is_pinned(image_ref) {
+                    bad.push(format!("docker-compose.yml:{}: {image_ref}", idx + 1));
+                }
+            }
+        }
+    }
+
+    // 3. Public images pulled in .github/workflows/*.yml
+    let mut workflows = Vec::new();
+    collect_files_with_ext(&root.join(".github/workflows"), "yml", &mut workflows);
+    for path in workflows {
+        let rel = path.strip_prefix(&root).unwrap().to_string_lossy();
+        for (idx, line) in fs::read_to_string(&path).unwrap().lines().enumerate() {
+            let has_docker_cmd = line.contains("docker run")
+                || line.contains("docker pull")
+                || line.contains("docker create");
+            if !has_docker_cmd {
+                continue;
+            }
+            for tok in line.split_whitespace() {
+                if is_public_image_token(tok) && !is_pinned(tok) {
+                    bad.push(format!("{rel}:{}: {tok}", idx + 1));
+                }
+            }
+        }
+    }
+
+    assert!(
+        bad.is_empty(),
+        "Container images not pinned by @sha256 digest:\n{}",
+        bad.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Render blueprint wallet-disk & digest guards (mirrors check_render_blueprints.py)
+// ---------------------------------------------------------------------------
+
+fn parse_simple_yaml_kv(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut section = String::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim_end();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = line.trim().trim_start_matches("- ").trim();
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if val.is_empty() {
+                if indent >= 4 {
+                    section = key.to_string();
+                } else {
+                    section.clear();
+                }
+            } else if indent >= 6 && !section.is_empty() {
+                out.insert(format!("{section}.{key}"), val.to_string());
+            } else {
+                section.clear();
+                out.insert(key.to_string(), val.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn check_render_blueprint(path: &Path, image_variant: bool) -> Vec<String> {
+    let kv = parse_simple_yaml_kv(&fs::read_to_string(path).unwrap());
+    let mut errs = Vec::new();
+    match kv.get("plan").map(String::as_str) {
+        None | Some("free") => errs
+            .push("plan must be a paid plan (free plan has no disk and erases the wallet)".into()),
+        _ => {}
+    }
+    if kv.get("autoDeploy").map(String::as_str) != Some("false") {
+        errs.push("autoDeploy must be false".into());
+    }
+    if kv.get("disk.mountPath").map(String::as_str) != Some("/data")
+        || kv
+            .get("disk.sizeGB")
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_none_or(|n| n == 0)
+    {
+        errs.push("a persistent disk must be mounted at /data with positive sizeGB".into());
+    }
+    if kv.get("healthCheckPath").map(String::as_str) != Some("/api/v1/health") {
+        errs.push("healthCheckPath must be /api/v1/health".into());
+    }
+    if image_variant {
+        if kv.get("runtime").map(String::as_str) != Some("image") {
+            errs.push("the image template must use runtime: image".into());
+        }
+        let url = kv.get("image.url").map(String::as_str).unwrap_or("");
+        if url != "IMAGE_DIGEST_FROM_RELEASE_NOTES" && !url.contains("@sha256:") {
+            errs.push("image.url must be the placeholder or an @sha256 digest".into());
+        }
+    } else if kv.get("runtime").map(String::as_str) != Some("docker") {
+        errs.push("render.yaml must use runtime: docker".into());
+    }
+    errs
+}
+
+#[test]
+fn render_blueprints_protect_wallet_disk_and_digests() {
+    let root = repo_root();
+    for (rel, is_image) in [
+        ("render.yaml", false),
+        ("deploy/render-image.yaml.template", true),
+    ] {
+        let errs = check_render_blueprint(&root.join(rel), is_image);
+        assert!(
+            errs.is_empty(),
+            "{rel} blueprint safety check failed:\n{}",
+            errs.join("\n")
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Committed private-key / live-token scanner (replaces scripts/secret_scan.py)
+// ---------------------------------------------------------------------------
+
+fn walk_repo_text_files(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if matches!(name, ".git" | "target" | "node_modules" | "__pycache__") {
+                continue;
+            }
+        }
+        if path.is_dir() {
+            walk_repo_text_files(&path, root, out);
+        } else {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel == "tests/repo_safety.rs" {
+                continue;
+            }
+            out.push(path);
+        }
+    }
+}
+
+fn looks_like_wif_key(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    let valid_len = match bytes.first().copied() {
+        Some(b'5') => {
+            bytes.len() == 51 && matches!(bytes.get(1).copied(), Some(b'H' | b'J' | b'K'))
+        }
+        Some(b'9') => bytes.len() == 51,
+        Some(b'K' | b'L' | b'c') => bytes.len() == 52,
+        _ => false,
+    };
+    if !valid_len {
+        return false;
+    }
+    let is_base58 = |b: u8| matches!(b, b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z');
+    if !bytes.iter().all(|&b| is_base58(b)) {
+        return false;
+    }
+    let has_digit = bytes.iter().any(|b| b.is_ascii_digit());
+    let has_upper = bytes.iter().any(|b| b.is_ascii_uppercase());
+    let has_lower = bytes.iter().any(|b| b.is_ascii_lowercase());
+    has_digit && has_upper && has_lower
+}
+
+#[test]
+fn no_live_private_keys_or_tokens_committed() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    walk_repo_text_files(&root, &root, &mut files);
+
+    let pem_markers = [
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+    ];
+    let mut hits = Vec::new();
+
+    for path in files {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (idx, line) in text.lines().enumerate() {
+            for marker in pem_markers {
+                if line.contains(marker) {
+                    hits.push(format!("{rel}:{}: private key marker ({marker})", idx + 1));
+                }
+            }
+            if let Some(pos) = line.find("EBP_BARKD_TOKEN=") {
+                let after = &line[pos + "EBP_BARKD_TOKEN=".len()..];
+                let token_part: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .collect();
+                if token_part.len() >= 16 {
+                    hits.push(format!(
+                        "{rel}:{}: literal EBP_BARKD_TOKEN value committed",
+                        idx + 1
+                    ));
+                }
+            }
+            if rel != "Cargo.lock" {
+                for tok in line.split(|c: char| !c.is_ascii_alphanumeric()) {
+                    if looks_like_wif_key(tok) {
+                        hits.push(format!(
+                            "{rel}:{}: possible Bitcoin WIF private key committed",
+                            idx + 1
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        hits.is_empty(),
+        "Potential committed secret(s) detected:\n{}",
+        hits.join("\n")
+    );
+}

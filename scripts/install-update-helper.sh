@@ -34,6 +34,11 @@ main() {
     exit 0
   fi
 
+  local refresh=0
+  if [ "${1:-}" = "--refresh" ]; then
+    refresh=1
+  fi
+
   command -v python3 >/dev/null || { echo "python3 is needed (it is on Ubuntu by default)." >&2; exit 1; }
   command -v flock >/dev/null || { echo "flock is needed (package util-linux)." >&2; exit 1; }
 
@@ -49,12 +54,18 @@ main() {
   systemctl enable --now ebp-update-helper.path ebp-address-helper.path >/dev/null
 
   # Run once so the admin page can see the helpers are installed.
-  ./scripts/update-helper.sh || true
+  # Under --refresh (called from start.sh or update-helper.sh during an update),
+  # skip re-running update-helper.sh because it is already running and holds the lock.
+  if [ "$refresh" = 0 ]; then
+    ./scripts/update-helper.sh || true
+  fi
   ./scripts/address-helper.sh || true
 
-  echo "The update helper is installed. From now on you can update from the admin"
-  echo "page: Home tab, Update card. You decide twice and see the signature first."
-  echo "To remove it: sudo $0 --uninstall"
+  if [ "$refresh" = 0 ]; then
+    echo "The update helper is installed. From now on you can update from the admin"
+    echo "page: Home tab, Update card. You decide twice and see the signature first."
+    echo "To remove it: sudo $0 --uninstall"
+  fi
 }
 
 main "$@"

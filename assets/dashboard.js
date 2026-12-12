@@ -2854,6 +2854,7 @@ function renderPayLinks() {
   });
   var fFixed = el("input"); fFixed.type = "text"; fFixed.id = "pl-fixed"; fFixed.inputMode = "decimal"; fFixed.autocomplete = "off";
   var fPresets = el("input"); fPresets.type = "text"; fPresets.id = "pl-presets"; fPresets.autocomplete = "off"; fPresets.placeholder = "5, 10, 25";
+  var fReturn = el("input"); fReturn.type = "url"; fReturn.id = "pl-return"; fReturn.maxLength = 2048; fReturn.autocomplete = "off"; fReturn.spellcheck = false; fReturn.placeholder = "https://yoursite.com/thanks";
   var fCustomWrap = el("label", "", "ack"); var fCustom = el("input"); fCustom.type = "checkbox"; fCustom.id = "pl-custom"; fCustom.checked = true;
   fCustomWrap.appendChild(fCustom); fCustomWrap.appendChild(el("span", "Allow visitors to enter a custom amount"));
   var fNoteWrap = el("label", "", "ack"); var fNote = el("input"); fNote.type = "checkbox"; fNote.id = "pl-note";
@@ -2865,7 +2866,8 @@ function renderPayLinks() {
     ["Description (optional)", fDesc, "A short line shown to visitors on the payment page."],
     ["Currency", fCur, ""],
     ["Fixed price (optional)", fFixed, "Leave blank to let visitors pick a preset button or enter their own amount."],
-    ["Preset buttons (optional)", fPresets, "Comma-separated quick-pick amounts shown to visitors (ignored when a fixed price is set)."]
+    ["Preset buttons (optional)", fPresets, "Comma-separated quick-pick amounts shown to visitors (ignored when a fixed price is set)."],
+    ["Return page after paying (optional)", fReturn, "Where visitors go after paying (after a 6-second pause). Leave blank to return them to this invoice link page."]
   ].forEach(function (item) {
     var l = el("label", item[0]); l.setAttribute("for", item[1].id); f.appendChild(l);
     f.appendChild(item[1]);
@@ -2885,7 +2887,8 @@ function renderPayLinks() {
       fixed_amount: fFixed.value.trim() || null,
       presets: presets,
       allow_custom: fCustom.checked,
-      allow_note: fNote.checked
+      allow_note: fNote.checked,
+      return_url: fReturn.value.trim() || null
     };
     api("POST", "/api/v1/admin/pay-links", body)
       .then(function () { say("pl-msg", "Invoice link created."); return loadPayLinks(); })
@@ -2905,6 +2908,7 @@ function renderPayLinks() {
       info.appendChild(el("strong", l.title + (l.active ? "" : " (paused)")));
       var priceDesc = l.fixed_amount ? (l.currency + " " + l.fixed_amount) : (l.currency + " (flexible)");
       info.appendChild(el("div", "/pay/" + l.slug + " · " + priceDesc, "muted"));
+      if (l.return_url) info.appendChild(el("div", "Returns to " + l.return_url, "muted"));
       row.appendChild(info);
       var acts = el("div", "", "btns");
       acts.appendChild(button("Copy link", function () { if (navigator.clipboard) navigator.clipboard.writeText(url).then(function () { say("pl-msg", "Link copied."); }); }, "small"));
@@ -2974,7 +2978,16 @@ function renderAddress(st) {
     var cur = el("p", "", "muted");
     cur.textContent = "Main address: " + (st.main || "—") + (st.backups && st.backups.length ? ". Backup: " + st.backups.join(", ") + "." : ".");
     box.appendChild(cur);
-    if (!st.helper_installed) box.appendChild(el("p", "This server cannot change its address from here yet: run sudo ./scripts/install-update-helper.sh once in the Console. You can still check a name.", "msg warn"));
+    if (!st.helper_installed) {
+      if (st.update_helper_installed) {
+        box.appendChild(el("p", "Update your server from Home → Update once to turn on one-tap domain changes from your browser. You can still check your domain name below.", "msg warn"));
+        var goUpd = el("div", "", "btns");
+        goUpd.appendChild(button("Go to Home → Update", function () { show("home"); }, "primary"));
+        box.appendChild(goUpd);
+      } else {
+        box.appendChild(el("p", "Automatic address switching is not active on this server. You can still check your domain name below; see docs/OWN_DOMAIN.md for manual servers.", "msg warn"));
+      }
+    }
     var step = st.step;
     if (step === "idle" || step === "checked") odStart(box, st, msgId);
     else if (OD_BUSY.indexOf(step) >= 0) box.appendChild(el("p", step === "serve_requested" ? "Setting up " + st.name + " next to your current address. Getting the padlock certificate usually takes under a minute…" : "Switching… this page updates by itself.", "msg"));
@@ -3017,8 +3030,8 @@ function odStart(box, st, msgId) {
     odPost("/api/v1/admin/address/check", { name: inp.value }, msgId, btn, function (r) {
       return loadAddress().then(function () { if (r && r.words) say(msgId, r.words, r.finding.result !== "ready"); });
     });
-  }, st.step === "checked" ? "" : "primary"));
-  if (st.step === "checked") b.appendChild(button("Serve " + st.name + " next to my current address", function (btn) {
+  }, (st.step === "checked" && st.helper_installed) ? "" : "primary"));
+  if (st.step === "checked" && st.helper_installed) b.appendChild(button("Serve " + st.name + " next to my current address", function (btn) {
     odPost("/api/v1/admin/address/serve", {}, msgId, btn);
   }, "primary"));
   box.appendChild(b);
@@ -3028,7 +3041,7 @@ function odServing(box, st, msgId) {
   box.appendChild(el("h3", "4. Make it your main address"));
   box.appendChild(el("p", "New payment links and QR codes will use https://" + st.name + ". Links you already sent keep working. Passkeys you made on the old address only work there: add a passkey on the new address afterwards, or sign in with your app code.", "muted"));
   var lab = el("label", "Code from your authenticator app (if two-step sign-in is on)"); lab.setAttribute("for", "od-code");
-  var code = el("input"); code.id = "od-code"; code.inputMode = "numeric"; code.autocomplete = "off"; code.placeholder = "6 digits";
+  var code = el("input"); code.type = "text"; code.id = "od-code"; code.inputMode = "numeric"; code.autocomplete = "off"; code.placeholder = "6 digits";
   box.appendChild(lab); box.appendChild(code);
   var b = el("div", "", "btns");
   b.appendChild(button("Make " + st.name + " my main address", function (btn) {

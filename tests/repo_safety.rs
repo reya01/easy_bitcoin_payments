@@ -661,6 +661,29 @@ fn walk_repo_text_files(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn looks_like_wif_key(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    let valid_len = match bytes.first().copied() {
+        Some(b'5') => {
+            bytes.len() == 51 && matches!(bytes.get(1).copied(), Some(b'H' | b'J' | b'K'))
+        }
+        Some(b'9') => bytes.len() == 51,
+        Some(b'K' | b'L' | b'c') => bytes.len() == 52,
+        _ => false,
+    };
+    if !valid_len {
+        return false;
+    }
+    let is_base58 = |b: u8| matches!(b, b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z');
+    if !bytes.iter().all(|&b| is_base58(b)) {
+        return false;
+    }
+    let has_digit = bytes.iter().any(|b| b.is_ascii_digit());
+    let has_upper = bytes.iter().any(|b| b.is_ascii_uppercase());
+    let has_lower = bytes.iter().any(|b| b.is_ascii_lowercase());
+    has_digit && has_upper && has_lower
+}
+
 #[test]
 fn no_live_private_keys_or_tokens_committed() {
     let root = repo_root();
@@ -701,6 +724,16 @@ fn no_live_private_keys_or_tokens_committed() {
                         "{rel}:{}: literal EBP_BARKD_TOKEN value committed",
                         idx + 1
                     ));
+                }
+            }
+            if rel != "Cargo.lock" {
+                for tok in line.split(|c: char| !c.is_ascii_alphanumeric()) {
+                    if looks_like_wif_key(tok) {
+                        hits.push(format!(
+                            "{rel}:{}: possible Bitcoin WIF private key committed",
+                            idx + 1
+                        ));
+                    }
                 }
             }
         }

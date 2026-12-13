@@ -3013,6 +3013,29 @@ function renderAddress(st) {
     else if (step === "retired") box.appendChild(el("p", "Done. Your server uses only https://" + st.name + ". The free sslip.io address was given up.", "msg ok"));
   }
   var m = el("p", "", "msg hidden"); m.id = msgId; box.appendChild(m);
+  if (st.enabled) box.appendChild(odHelpBox());
+}
+function odHelpBox() {
+  var d = el("details", "", "more");
+  d.id = "od-help";
+  d.appendChild(el("summary", "Further help needed (troubleshooting & FAQ)"));
+  var items = [
+    ["Check says \"Not there yet\"", "DNS changes usually take 1–5 minutes to show up, and a brand-new domain can take up to 24 hours. Double-check that you saved the record at your DNS provider, wait a few minutes, and press Check again."],
+    ["Check says \"Goes through Cloudflare's proxy\"", "In Cloudflare → DNS → Records, edit your A record and turn the orange cloud OFF so it says DNS only. EBP fetches its own HTTPS padlock certificate directly, and a proxy gets in the way."],
+    ["Check says \"Points somewhere else\" or mentions an IPv6 (AAAA) record", "Make sure your A record's IPv4 address matches the exact server IP shown above (with no extra spaces). Also check for any AAAA (IPv6) record on the same name pointing to another server and delete it."],
+    ["What do I type in the Name / Host box?", "For pay.myshop.com, type just pay (most DNS providers add .myshop.com automatically). For a bare root domain like myshop.com with no prefix, type @. Never include https:// or a trailing slash."],
+    ["Padlock certificate (HTTPS) won't appear", "If your domain has CAA records, make sure one allows letsencrypt.org. Also check that no proxy, firewall, or CDN is sitting in front of ports 80 and 443 on your server."],
+    ["Will my shop, old links, or passkeys break?", "Your old sslip.io address stays active as a backup (for 30 days by default), so old links keep working and you can switch back in one tap. After switching, update Server address in WordPress (WooCommerce → Settings → Payments → Bitcoin) to your new https:// address. Passkeys only work on the address where you created them: sign in at the new address with your 6-digit authenticator app code (or a backup code), then add a new passkey under Settings → Two-step sign-in."],
+    ["Should I move my whole domain to Cloudflare?", "No. If your domain is at GoDaddy, Namecheap, or another provider, just add the single A record there. Moving your whole domain's DNS can accidentally break your website or email."],
+    ["Tip for DigitalOcean: keep your server's IP", "In DigitalOcean → Networking → Reserved IPs, you can reserve your server's IP address so rebuilding your server later never changes the IP your DNS points to."]
+  ];
+  items.forEach(function (pair) {
+    var p = el("p", "", "muted");
+    p.appendChild(el("strong", pair[0] + ": "));
+    p.appendChild(document.createTextNode(pair[1]));
+    d.appendChild(p);
+  });
+  return d;
 }
 function odStart(box, st, msgId) {
   box.appendChild(el("h3", "1. Choose the name"));

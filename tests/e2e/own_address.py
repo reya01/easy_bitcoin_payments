@@ -169,6 +169,17 @@ def main():
             serve.click(); p.wait_for_timeout(500)
             if "Both addresses work now" not in text(p):
                 pr.append("then both addresses work")
+            # Further help needed starts collapsed, expands to show FAQ, and collapses on tab switch.
+            if p.evaluate("document.getElementById('od-help').open"):
+                pr.append("Further help needed must start collapsed")
+            p.click("#od-help summary"); p.wait_for_timeout(150)
+            if not p.evaluate("document.getElementById('od-help').open"):
+                pr.append("Further help needed should open when clicked")
+            if "Cloudflare" not in p.inner_text("#od-help") or "authenticator app" not in p.inner_text("#od-help"):
+                pr.append("Further help needed should include troubleshooting and passkey FAQ")
+            p.click('#tabs button[data-v="home"]'); p.wait_for_timeout(200)
+            if p.evaluate("document.getElementById('od-help').open"):
+                pr.append("Further help needed must auto-collapse when switching tabs")
         ok &= run(pw, "shows the record, explains a failed check, serves only after a pass", s_record_and_check,
                   {"enabled": True})
 

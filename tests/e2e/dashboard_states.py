@@ -226,6 +226,7 @@ def main():
 
         def c_upkeep(p, pr, calls):
             p.wait_for_timeout(300)
+            p.evaluate("document.getElementById('fold-upkeep').open = true")
             txt = p.inner_text("#upkeep")
             want(pr, "reason shown for the failed line", txt, "Why: the coins were not taken into a round")
             if txt.lower().count("why:") != 1: pr.append(f"only the failed line should say why, saw: {txt}")
@@ -319,6 +320,7 @@ def main():
 
         def c_five(p, pr, calls):
             p.wait_for_timeout(300)
+            p.evaluate("document.getElementById('fold-upkeep').open = true")
             for box in ("#sweeps", "#upkeep"):
                 txt = p.inner_text(box)
                 want(pr, box + " shows the newest five", txt, "1,005")
@@ -397,7 +399,7 @@ def main():
             want(pr, "pending line", txt, "Waiting for the Ark server to refresh your coins before sending")
             want(pr, "next round time", txt, "Next round in: 1")
             bal = p.inner_text("#balance")
-            want(pr, "balance note", bal, "being renewed by the Ark server. It is yours")
+            want(pr, "balance note", bal, "Routine upkeep in progress")
         ok &= run_case(pw, "transfers: a round the wallet started itself is shown too", wallet_round_handler, c_wallet_round)
         def received_handler_for(counters):
             def h(path, req, calls):
@@ -412,8 +414,11 @@ def main():
             p.wait_for_timeout(400)
             if not p.is_visible("#bal-received"): pr.append("the total received shows under the balance"); return
             t = p.inner_text("#bal-received")
-            want(pr, "the server's total, with dollars", t, "Received so far: 1,234,567 sats ($")
-            want(pr, "how many payments", t, "in 64 payments, orders and invoices together")
+            want(pr, "the server's total, with dollars", t, "All-time received: 1,234,567 sats ($")
+            want(pr, "how many payments", t, "64 payments")
+            if p.evaluate("document.getElementById('health-details').open"): pr.append("all-green health card should start collapsed")
+            if p.is_visible("#attention-sec"): pr.append("empty Needs attention section should stay hidden")
+            if p.evaluate("document.getElementById('fold-upkeep').open"): pr.append("Routine upkeep should start folded")
         def c_no_received(p, pr, calls):
             p.wait_for_timeout(400)
             if p.locator("#bal-received").count(): pr.append("no total line before the first payment, or from an older server")
@@ -690,6 +695,7 @@ def main():
         soon = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=37, seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
         def c_round_soon(p, pr, calls):
             p.wait_for_timeout(400)
+            p.evaluate("document.getElementById('fold-upkeep').open = true")
             txt = p.inner_text("#upkeep")
             if not _re.search(r"Next round in: (37|38) minutes", txt): pr.append("the waiting renewal should say how many minutes to the next round, saw: " + txt)
             if txt.count("Next round") != 1: pr.append("only the waiting renewal should show it, saw: " + txt)
@@ -698,11 +704,13 @@ def main():
         late = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
         def c_round_late(p, pr, calls):
             p.wait_for_timeout(400)
+            p.evaluate("document.getElementById('fold-upkeep').open = true")
             want(pr, "a round time in the past", p.inner_text("#upkeep"), "starting any moment now")
         ok &= run_case(pw, "a round time that has just passed says any moment now", round_handler_for(late), c_round_late)
 
         def c_round_unknown(p, pr, calls):
             p.wait_for_timeout(400)
+            p.evaluate("document.getElementById('fold-upkeep').open = true")
             if "Next round" in p.inner_text("#upkeep"): pr.append("no round time known, so nothing should be claimed")
         ok &= run_case(pw, "no round time known: the line is left out", round_handler_for(None), c_round_unknown)
         def off_handler(path, req, calls):

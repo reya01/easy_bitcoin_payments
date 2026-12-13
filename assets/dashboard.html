@@ -49,16 +49,18 @@
   <h2>Is everything OK?</h2>
   <div class="card" id="health"></div>
   <div class="card hidden" id="recon"></div>
-  <h2>Needs attention</h2>
-  <div class="card" id="attention"></div>
+  <div id="attention-sec" class="hidden">
+    <h2>Needs attention</h2>
+    <div class="card" id="attention"></div>
+  </div>
   <h2>Recent transfers to your own wallet</h2>
   <div class="card" id="sweeps"></div>
-  <h2>Routine upkeep</h2>
-  <p class="muted">Coins are renewed shortly before they expire so they never become hard to spend. No action needed.</p>
-  <div class="card" id="upkeep"></div>
   <div class="btns btns-gap"><button id="tcsv-go" type="button">Download transfers and upkeep (CSV)</button></div>
   <p class="muted">Every transfer and upkeep step, oldest first, for your spreadsheet.</p>
   <p class="msg hidden" id="tcsv-msg"></p>
+  <details class="fold" id="fold-upkeep"><summary><span class="fx"><span class="ft">Routine upkeep</span><span class="fs">Coins are renewed automatically before they expire. No action needed.</span></span></summary>
+    <div class="card" id="upkeep"></div>
+  </details>
 </section>
 
 <section id="v-orders" class="hidden">
@@ -142,6 +144,9 @@
   <h2>Phone alerts</h2>
   <p class="muted">Sends a short message to your phone if something needs you.</p>
   <div class="card" id="phone-set"></div>
+  <h2>Browser sound</h2>
+  <p class="muted">Plays a short sound in this browser when a new payment arrives while Home is open.</p>
+  <div class="card" id="sound-card"></div>
 </section>
 
 <section id="v-hooks" class="hidden">

@@ -160,8 +160,15 @@ details.more>summary::-webkit-details-marker{display:none}details.more>summary::
 .bal-sats{font-size:40px;line-height:1.1;font-weight:800;letter-spacing:-.02em;font-variant-numeric:tabular-nums;margin-top:2px;overflow-wrap:anywhere}
 .bal-fiat{font-size:16px;color:var(--muted);font-variant-numeric:tabular-nums}
 .bal-note{font-size:13px;color:var(--muted);margin-top:8px}
+.bal-div{margin-top:12px;padding-top:10px;border-top:1.5px solid rgba(28,25,23,.12);font-size:13px;color:var(--muted)}
 .hsum{font-weight:800;font-size:18px;padding:2px 0 8px}
 .hsum.ok{color:var(--ok)}.hsum.warn{color:var(--warn)}
+.health-fold>summary{list-style:none;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:2px 0}
+.health-fold>summary::-webkit-details-marker{display:none}
+.health-fold>summary .hsum{padding:0}
+.health-hint{font-size:13px;color:var(--muted);font-weight:600;white-space:nowrap}
+.health-fold[open]>summary{padding-bottom:8px;border-bottom:1.5px solid var(--soft);margin-bottom:4px}
+.upd-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .check-ok{padding:6px 0;font-size:14px}
 .check-steps{margin:6px 0 0;padding-left:22px}.check-steps li{margin:5px 0}.check-steps a{color:inherit;word-break:break-all}
 

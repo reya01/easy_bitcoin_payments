@@ -170,17 +170,20 @@ def main():
         def s_sound(p, pr, st, check, shown):
             p.evaluate(FAKE_AUDIO)
             check()
-            if not p.is_visible("#sound-toggle"): pr.append("the sound switch is under the balance"); return
+            p.click('#tabs button[data-v="alerts"]'); p.wait_for_timeout(200)
+            if not p.is_visible("#sound-toggle"): pr.append("the sound switch is on the Alerts tab"); return
             want_text = p.inner_text("#sound-toggle")
             if "Off" not in want_text: pr.append(f"sound starts off: {want_text!r}")
             p.click("#sound-toggle"); p.wait_for_timeout(100)
             if "On" not in p.inner_text("#sound-toggle"): pr.append("the switch says On after a tap")
             if p.evaluate("window.__plays") != 1: pr.append("turning it on plays the sound once as a preview")
             if p.evaluate("localStorage.getItem('ebp-cheer-sound')") != "1": pr.append("the choice is kept in this browser")
+            p.click('#tabs button[data-v="home"]'); p.wait_for_timeout(200)
             st["list"] = [inv(3, ago=2), inv(1, ago=4000)]
             check()
             if not shown(): pr.append("the new payment cheers")
             if p.evaluate("window.__plays") < 2: pr.append("with sound on, a new payment plays the ka-ching")
+            p.click('#tabs button[data-v="alerts"]'); p.wait_for_timeout(200)
             p.click("#sound-toggle"); p.wait_for_timeout(100)
             if "Off" not in p.inner_text("#sound-toggle"): pr.append("a second tap turns it off")
         ok &= run(pw, "the ka-ching is off until turned on, then plays for each new payment", s_sound)

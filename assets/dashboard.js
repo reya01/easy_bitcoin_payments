@@ -378,7 +378,7 @@ function show(name) {
   if (name === "home" || name === "set") loadTwofa();
   if (name === "home") loadRecon();
 }
-function signedOut() { var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; loginPasskey = null; $("login-pk").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); show("login"); }
+function signedOut() { var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; loginPasskey = null; $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); show("login"); }
 function signedIn(token) { csrf = token; loadInvSettings(); loadPayLinks(); $("tabs").classList.remove("hidden"); $("logout").classList.remove("hidden"); $("base").textContent = location.origin; show(location.hash === "#test" ? "orders" : "home"); if (location.hash === "#test") { try { $("tp-sats").focus(); } catch (e) {} } }
 
 function boot() {
@@ -398,11 +398,18 @@ $("login-form").addEventListener("submit", function (e) {
   api("POST", "/admin/login", body).then(function (r) {
     if (r.code_required) {
       $("code-box").classList.remove("hidden"); $("code").focus();
+      var moved = $("login-pk-moved");
+      if (r.passkey_domain_moved) {
+        moved.textContent = "You moved to a new web address, so passkeys from your old address won't work here. Sign in with your 6-digit authenticator app code (or a backup code), then go to Settings → Two-step sign-in to add a new passkey for this address.";
+        moved.classList.remove("hidden");
+      } else {
+        moved.classList.add("hidden");
+      }
       loginPasskey = r.passkey || null;
       $("login-pk").classList.toggle("hidden", !(loginPasskey && passkeysCanSignIn()));
       return;
     }
-    $("pw").value = ""; $("code").value = ""; $("code-box").classList.add("hidden"); $("login-pk").classList.add("hidden"); loginPasskey = null; signedIn(r.csrf);
+    $("pw").value = ""; $("code").value = ""; $("code-box").classList.add("hidden"); $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); loginPasskey = null; signedIn(r.csrf);
   })
     .catch(function (e) {
       var m = $("login-err");
@@ -2235,7 +2242,7 @@ $("login-pk-btn").addEventListener("click", function () {
   navigator.credentials.get(requestOptions(o)).then(function (cred) {
     return api("POST", "/admin/login/passkey", assertionBody(o.challenge, cred));
   }).then(function (r) {
-    $("pw").value = ""; $("code").value = ""; $("code-box").classList.add("hidden"); $("login-pk").classList.add("hidden"); loginPasskey = null; signedIn(r.csrf);
+    $("pw").value = ""; $("code").value = ""; $("code-box").classList.add("hidden"); $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); loginPasskey = null; signedIn(r.csrf);
   }).catch(function (e) {
     m.textContent = passkeyUseErrorText(e) + (/expired/i.test(e && e.message || "") ? " Press Sign in again to start over." : "");
     m.classList.remove("hidden");
@@ -3049,15 +3056,29 @@ function odStart(box, st, msgId) {
 function odServing(box, st, msgId) {
   box.appendChild(el("p", "Both addresses work now. Try it: open https://" + st.name + "/admin in a new tab.", "msg ok"));
   box.appendChild(el("h3", "4. Make it your main address"));
-  box.appendChild(el("p", "New payment links and QR codes will use https://" + st.name + ". Links you already sent keep working. Passkeys you made on the old address only work there: add a passkey on the new address afterwards, or sign in with your app code.", "muted"));
+  box.appendChild(el("p", "New payment links and QR codes will use https://" + st.name + ". Links you already sent keep working.", "muted"));
+  box.appendChild(el("p", "Passkeys you made on the old address only work there — they will stop working on https://" + st.name + ". You will need your 6-digit authenticator app code (or a backup code) to sign in on the new address. Check that you still have your authenticator app or backup codes before switching, then add a new passkey after signing in at https://" + st.name + ".", "msg warn"));
   var lab = el("label", "Code from your authenticator app (if two-step sign-in is on)"); lab.setAttribute("for", "od-code");
   var code = el("input"); code.type = "text"; code.id = "od-code"; code.inputMode = "numeric"; code.autocomplete = "off"; code.placeholder = "6 digits";
   box.appendChild(lab); box.appendChild(code);
   var b = el("div", "", "btns");
   b.appendChild(button("Make " + st.name + " my main address", function (btn) {
-    odPost("/api/v1/admin/address/make-main", { code: code.value.trim() || null }, msgId, btn, function (r) {
-      return loadAddress().then(function () { if (r && r.words) say(msgId, r.words, true); });
-    });
+    var go = function () {
+      odPost("/api/v1/admin/address/make-main", { code: code.value.trim() || null }, msgId, btn, function (r) {
+        return loadAddress().then(function () { if (r && r.words) say(msgId, r.words, true); });
+      });
+    };
+    if (passkeysOn) {
+      askConfirm({
+        title: "Check your authenticator app before switching",
+        body: "Your current passkeys will stop working on https://" + st.name + ". Make sure you still have your 6-digit authenticator app (or backup codes) so you can sign in on the new address and add a new passkey there.",
+        cancel: "Wait, let me check",
+        ok: "Yes, I have my app code",
+        danger: false
+      }).then(function (yes) { if (yes) go(); });
+    } else {
+      go();
+    }
   }, "primary"));
   b.appendChild(button("Stop and remove " + st.name, function (btn) { odPost("/api/v1/admin/address/cancel", {}, msgId, btn); }));
   box.appendChild(b);

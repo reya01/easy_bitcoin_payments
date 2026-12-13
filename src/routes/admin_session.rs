@@ -77,8 +77,13 @@ pub struct LoginRequest {
 
 enum LoginOutcome {
     Session(aa::Session),
-    /// Password right, second step needed. Carries the passkey options when there are passkeys.
-    NeedCode(Option<serde_json::Value>),
+    /// Password right, second step needed. Carries the passkey options when there are passkeys,
+    /// plus whether the owner is signing in on a newly switched custom domain where old passkeys
+    /// won't work yet.
+    NeedCode {
+        passkey: Option<serde_json::Value>,
+        passkey_domain_moved: bool,
+    },
     WrongCode,
     Locked(String),
     Denied,
@@ -186,12 +191,16 @@ pub async fn login(
             if crate::totp::is_enabled(c)? {
                 let Some(code) = code.filter(|x| !x.trim().is_empty()) else {
                     let mut options = None;
+                    let mut passkey_domain_moved = false;
                     if let Some(rp) = &rp {
-                        let ids = crate::passkey::list(c)?
-                            .into_iter()
-                            .map(|p| p.credential_id)
-                            .collect::<Vec<_>>();
-                        if !ids.is_empty() {
+                        let keys = crate::passkey::list(c)?;
+                        if !keys.is_empty() {
+                            let od = crate::own_domain::load(c)?;
+                            passkey_domain_moved = passkey_needs_new_domain(&od, &rp.id, &keys);
+                            let ids = keys
+                                .into_iter()
+                                .map(|p| p.credential_id)
+                                .collect::<Vec<_>>();
                             let challenge = crate::passkey::challenges().issue(
                                 crate::passkey::Purpose::SignIn,
                                 crate::routes::passkeys::LOGIN_BINDING,
@@ -200,7 +209,10 @@ pub async fn login(
                             options = Some(crate::passkey::assertion_options(rp, &challenge, &ids));
                         }
                     }
-                    return Ok(LoginOutcome::NeedCode(options));
+                    return Ok(LoginOutcome::NeedCode {
+                        passkey: options,
+                        passkey_domain_moved,
+                    });
                 };
                 match crate::totp::verify(c, &code, crate::util::now_unix(), false)? {
                     crate::totp::Second::Ok => {}
@@ -229,10 +241,17 @@ pub async fn login(
         .await?;
     let s = match outcome {
         LoginOutcome::Session(s) => s,
-        LoginOutcome::NeedCode(passkey) => {
+        LoginOutcome::NeedCode {
+            passkey,
+            passkey_domain_moved,
+        } => {
             return Ok((
                 StatusCode::OK,
-                Json(json!({ "code_required": true, "passkey": passkey })),
+                Json(json!({
+                    "code_required": true,
+                    "passkey": passkey,
+                    "passkey_domain_moved": passkey_domain_moved,
+                })),
             )
                 .into_response())
         }
@@ -367,4 +386,97 @@ pub async fn change_password(
         (StatusCode::OK, Json(json!({ "changed": true }))).into_response(),
         &aa::clear_cookie_value(secure(&state)),
     ))
+}
+
+/// True when the owner is signing in on their newly added/switched custom domain
+/// and all saved passkeys were created before the switch (so WebAuthn passkeys
+/// from the old address won't match the new RP ID until a new passkey is added).
+fn passkey_needs_new_domain(
+    od: &crate::own_domain::MoveState,
+    rp_id: &str,
+    keys: &[crate::passkey::StoredPasskey],
+) -> bool {
+    use crate::own_domain::Step;
+    if keys.is_empty() {
+        return false;
+    }
+    let Some(name) = od.name.as_deref() else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case(rp_id) {
+        return false;
+    }
+    match od.step {
+        Step::Serving => true,
+        Step::MainRequested | Step::Main | Step::RetireRequested | Step::Retired => {
+            match od.switched_at {
+                Some(ts) => keys.iter().all(|k| k.created_at < ts),
+                None => true,
+            }
+        }
+        Step::Idle | Step::Checked | Step::ServeRequested | Step::BackRequested => false,
+    }
+}
+
+#[cfg(test)]
+mod passkey_domain_tests {
+    use super::passkey_needs_new_domain;
+    use crate::own_domain::{MoveState, Step};
+    use crate::passkey::StoredPasskey;
+
+    fn key(created_at: i64) -> StoredPasskey {
+        StoredPasskey {
+            id: 1,
+            credential_id: "cred".into(),
+            public_key: vec![0; 65],
+            sign_count: 0,
+            name: "Laptop".into(),
+            backup_eligible: true,
+            backed_up: true,
+            created_at,
+            last_used_at: None,
+        }
+    }
+
+    #[test]
+    fn reminds_only_on_new_domain_until_new_passkey_is_added() {
+        let moved = MoveState {
+            step: Step::Main,
+            name: Some("pay.myshop.com".into()),
+            switched_at: Some(2_000),
+            ..Default::default()
+        };
+        // Old passkey created before switch on new domain -> remind.
+        assert!(passkey_needs_new_domain(
+            &moved,
+            "pay.myshop.com",
+            &[key(1_000)]
+        ));
+        // Case-insensitive host match -> remind.
+        assert!(passkey_needs_new_domain(
+            &moved,
+            "PAY.MYSHOP.COM",
+            &[key(1_000)]
+        ));
+        // Signing in on the old backup sslip.io domain -> old passkeys still work.
+        assert!(!passkey_needs_new_domain(
+            &moved,
+            "203-0-113-7.sslip.io",
+            &[key(1_000)]
+        ));
+        // Once a new passkey is created after switched_at -> stop reminding.
+        assert!(!passkey_needs_new_domain(
+            &moved,
+            "pay.myshop.com",
+            &[key(1_000), key(2_050)]
+        ));
+        // No passkeys at all -> nothing to remind about.
+        assert!(!passkey_needs_new_domain(&moved, "pay.myshop.com", &[]));
+        // Idle state -> no reminder.
+        assert!(!passkey_needs_new_domain(
+            &MoveState::default(),
+            "pay.myshop.com",
+            &[key(1_000)]
+        ));
+    }
 }

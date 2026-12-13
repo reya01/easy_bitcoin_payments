@@ -2,7 +2,10 @@
 //! their owner-authenticated admin API (`/api/v1/admin/pay-links/...`).
 
 use axum::extract::{Form, Path, Request, State};
-use axum::http::{header::CACHE_CONTROL, HeaderValue, StatusCode};
+use axum::http::{
+    header::{CACHE_CONTROL, REFERRER_POLICY},
+    HeaderValue, Method, StatusCode,
+};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::Json;
@@ -107,7 +110,10 @@ pub async fn public_directory(State(state): State<AppState>) -> Result<Response,
         state.config.mode == "test",
     );
     Ok((
-        [(CACHE_CONTROL, HeaderValue::from_static("no-cache"))],
+        [
+            (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (REFERRER_POLICY, HeaderValue::from_static("same-origin")),
+        ],
         Html(html),
     )
         .into_response())
@@ -151,7 +157,10 @@ pub async fn public_link(
         None,
     );
     Ok((
-        [(CACHE_CONTROL, HeaderValue::from_static("no-cache"))],
+        [
+            (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (REFERRER_POLICY, HeaderValue::from_static("same-origin")),
+        ],
         Html(html),
     )
         .into_response())
@@ -162,9 +171,18 @@ pub async fn public_link(
 /// link land on `GET /pay/{slug}` first and submit from our own origin.
 ///
 /// Fails closed whenever `Sec-Fetch-Site` is present and not `"same-origin"`,
-/// or whenever `Origin` is present and `"null"`, unparseable, or does not
-/// match `(scheme, host, port)` of `public_base_url` / the request `Host`.
+/// or whenever `Origin` is present and unparseable or does not match
+/// `(scheme, host, port)` of `public_base_url` / the request `Host`.
+///
+/// Note: per the WHATWG Fetch spec, browsers send `Origin: null` alongside
+/// `Sec-Fetch-Site: same-origin` on HTML `<form method="post">` submissions
+/// whenever a page or privacy extension enforces `Referrer-Policy: no-referrer`.
+/// Because `Sec-Fetch-Site` is a browser-enforced forbidden request header
+/// (sandboxed iframes and cross-site forms send `Sec-Fetch-Site: cross-site`),
+/// `Origin: null` is accepted **only** when `Sec-Fetch-Site: same-origin` is
+/// explicitly present; otherwise `Origin: null` is still rejected.
 fn is_cross_site_post(headers: &axum::http::HeaderMap, public_base_url: &str) -> bool {
+    let mut sfs_same_origin = false;
     if let Some(raw_sfs) = headers.get("sec-fetch-site") {
         let Some(sfs) = raw_sfs.to_str().ok() else {
             return true;
@@ -172,13 +190,14 @@ fn is_cross_site_post(headers: &axum::http::HeaderMap, public_base_url: &str) ->
         if !sfs.trim().eq_ignore_ascii_case("same-origin") {
             return true;
         }
+        sfs_same_origin = true;
     }
     if let Some(raw_origin) = headers.get(axum::http::header::ORIGIN) {
         let Some(origin_str) = raw_origin.to_str().ok().map(str::trim) else {
             return true;
         };
         if origin_str.eq_ignore_ascii_case("null") {
-            return true;
+            return !sfs_same_origin;
         }
         let Ok(origin_url) = reqwest::Url::parse(origin_str) else {
             return true;
@@ -239,7 +258,9 @@ pub async fn reject_cross_site_post(
     req: Request,
     next: Next,
 ) -> Response {
-    if is_cross_site_post(req.headers(), &state.config.public_base_url) {
+    if req.method() == Method::POST
+        && is_cross_site_post(req.headers(), &state.config.public_base_url)
+    {
         return (
             StatusCode::FORBIDDEN,
             "Cross-site payment submissions are not allowed. Please open this payment link directly.",
@@ -303,7 +324,10 @@ pub async fn public_submit(
         );
         (
             status,
-            [(CACHE_CONTROL, HeaderValue::from_static("no-cache"))],
+            [
+                (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                (REFERRER_POLICY, HeaderValue::from_static("same-origin")),
+            ],
             Html(html),
         )
             .into_response()
@@ -644,6 +668,22 @@ mod cross_site_tests {
             HeaderValue::from_static("https://pay.example.com"),
         );
         assert!(!is_cross_site_post(&ok, base));
+
+        // Browsers send Origin: null + Sec-Fetch-Site: same-origin on HTML
+        // form POSTs when Referrer-Policy: no-referrer is active (e.g. privacy
+        // extensions or cached pages). Same-origin Sec-Fetch-Site vouches for
+        // it, while cross-site + Origin: null is still rejected.
+        let mut ok_null_same_origin = HeaderMap::new();
+        ok_null_same_origin.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        ok_null_same_origin.insert(header::HOST, HeaderValue::from_static("pay.example.com"));
+        ok_null_same_origin.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(!is_cross_site_post(&ok_null_same_origin, base));
+
+        let mut bad_null_cross_site = HeaderMap::new();
+        bad_null_cross_site.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        bad_null_cross_site.insert(header::HOST, HeaderValue::from_static("pay.example.com"));
+        bad_null_cross_site.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(is_cross_site_post(&bad_null_cross_site, base));
 
         // Loopback dev/test servers work over http with matching Host/Origin.
         let mut local = HeaderMap::new();

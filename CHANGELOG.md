@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Payment Links (`/pay/{slug}`): fix false "Cross-site payment submissions are not allowed" error in real browsers:** `security_headers` sets `Referrer-Policy: no-referrer` globally, which causes browsers to send `Origin: null` alongside `Sec-Fetch-Site: same-origin` on plain HTML `<form method="post">` submissions. `/pay` and `/pay/{slug}` now set `Referrer-Policy: same-origin` (so browsers send the real `Origin` while still never leaking `/pay/{slug}` to external sites), and `is_cross_site_post` allows `Origin: null` only when `Sec-Fetch-Site: same-origin` is explicitly present (still rejecting `Origin: null` when `Sec-Fetch-Site` is cross-site or absent). No database schema change.
+
 ## 0.3.6-rc5 — Security, checkout, host-helper, own-domain & logo sanitizer hardening (12 December 2026)
 
 **No breaking changes for existing `barkd 0.9.0` servers, and no database schema change (stays at schema `19`).** The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too: the zip is attached to the release (in the plugin, only the version number changed: `0.3.6-rc4` → `0.3.6-rc5`).

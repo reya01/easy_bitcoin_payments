@@ -6818,12 +6818,29 @@ async fn payment_links_end_to_end_security_and_flows() {
         .unwrap();
     assert_eq!(xsite_null.status(), 403);
 
-    // 6. Same-origin POST with tampered amount=1 still creates a fixed 5,000-sat invoice
-    //    and redirects 303 to /i/{invoice_id}.
+    let get_link = client
+        .get(format!("{base}/pay/coffee"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_link.status(), 200);
+    assert_eq!(
+        get_link
+            .headers()
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("same-origin")
+    );
+
+    // 6. Same-origin POST (including Origin: null sent by browsers under
+    //    no-referrer) with tampered amount=1 still creates a fixed 5,000-sat
+    //    invoice and redirects 303 to /i/{invoice_id}.
     let sub = client
         .post(format!("{base}/pay/coffee"))
         .header("host", "localhost")
         .header("sec-fetch-site", "same-origin")
+        .header("origin", "null")
         .form(&[("amount", "1")])
         .send()
         .await

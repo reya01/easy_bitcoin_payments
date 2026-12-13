@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Invoices → Invoice Links: confirm before deleting a link.** Pressing **Delete** on an invoice link now opens the in-page confirmation dialog (**Keep it** / **Delete link**) so an accidental tap cannot delete a live link. Past payments remain in your history. Display only; no database schema change.
 - **Payment Links (`/pay/{slug}`): fix false "Cross-site payment submissions are not allowed" error in real browsers:** `security_headers` sets `Referrer-Policy: no-referrer` globally, which causes browsers to send `Origin: null` alongside `Sec-Fetch-Site: same-origin` on plain HTML `<form method="post">` submissions. `/pay` and `/pay/{slug}` now set `Referrer-Policy: same-origin` (so browsers send the real `Origin` while still never leaking `/pay/{slug}` to external sites), and `is_cross_site_post` allows `Origin: null` only when `Sec-Fetch-Site: same-origin` is explicitly present (still rejecting `Origin: null` when `Sec-Fetch-Site` is cross-site or absent). No database schema change.
 
 ## 0.3.6-rc5 — Security, checkout, host-helper, own-domain & logo sanitizer hardening (12 December 2026)

@@ -2922,11 +2922,19 @@ function renderPayLinks() {
           .then(function () { btn.disabled = false; });
       }, "small"));
       acts.appendChild(button("Delete", function (btn) {
-        btn.disabled = true;
-        api("DELETE", "/api/v1/admin/pay-links/" + encodeURIComponent(l.id))
-          .then(function () { say("pl-msg", "Invoice link deleted."); return loadPayLinks(); })
-          .catch(function (e) { say("pl-msg", e.message, true); })
-          .then(function () { btn.disabled = false; });
+        askConfirm({
+          title: "Delete \"" + l.title + "\"?",
+          body: "The link /pay/" + l.slug + " will stop working right away. Past payments made through it stay in your history.",
+          cancel: "Keep it",
+          ok: "Delete link"
+        }).then(function (yes) {
+          if (!yes) return;
+          btn.disabled = true;
+          api("DELETE", "/api/v1/admin/pay-links/" + encodeURIComponent(l.id))
+            .then(function () { say("pl-msg", "Invoice link deleted."); return loadPayLinks(); })
+            .catch(function (e) { say("pl-msg", e.message, true); })
+            .then(function () { btn.disabled = false; });
+        });
       }, "small"));
       row.appendChild(acts);
       listCard.appendChild(row);

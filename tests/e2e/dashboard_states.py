@@ -2023,7 +2023,12 @@ def main():
             want(pr, "return url listed", p.inner_text("#inv-links-body"), "Returns to https://example.org/thanks")
             p.click('#inv-links-body button:text-is("Pause")'); p.wait_for_timeout(400)
             want(pr, "paused shown", p.inner_text("#inv-links-body"), "(paused)")
-            p.click('#inv-links-body button:text-is("Delete")'); p.wait_for_timeout(400)
+            p.click('#inv-links-body button:text-is("Delete")'); p.wait_for_timeout(200)
+            want(pr, "delete confirm dialog shown", p.inner_text("#dlg-back"), 'Delete "Buy a coffee"?')
+            p.click('#dlg-back button:text-is("Keep it")'); p.wait_for_timeout(200)
+            want(pr, "link kept after cancel", p.inner_text("#inv-links-body"), "Buy a coffee")
+            p.click('#inv-links-body button:text-is("Delete")'); p.wait_for_timeout(200)
+            p.click('#dlg-back button:text-is("Delete link")'); p.wait_for_timeout(400)
             if "Buy a coffee" in p.inner_text("#inv-links-body"): pr.append("deleted link should disappear")
 
         ok &= run_case(pw, "Invoices & Settings: Payment links stays hidden until turned on, then appears under Invoices -> Invoice Links",

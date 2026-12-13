@@ -106,6 +106,7 @@ def main():
             want(pr, "refresh after installing", t, "refresh this admin page")
             want(pr, "fallback", t, "./scripts/update.sh --check " + NEW)
             if p.locator('#update button:text-is("Start update")').count(): pr.append("no Start update without the helper")
+            p.click("#health-details summary"); p.wait_for_timeout(150)
             want(pr, "version row", p.inner_text("#version-row"), "Update available")
         ok &= run_case(pw, "helper missing: install line and Console fallback", missing, c_missing, shot="update-missing")
 
@@ -114,6 +115,7 @@ def main():
             return (200, version(available=False)) if path == "/api/v1/admin/version" else None
 
         def c_uptodate(p, pr, calls):
+            p.click("#health-details summary"); p.wait_for_timeout(150)
             want(pr, "version row", p.inner_text("#version-row"), CUR + " · up to date")
             if p.is_visible("#update"): pr.append("card should be hidden when up to date")
         ok &= run_case(pw, "up to date: Version row says so, no card", uptodate, c_uptodate)
@@ -223,6 +225,8 @@ def main():
             p.fill("#upd-pw", "pw"); p.check("#upd-ack-backup"); p.check("#upd-ack-seed"); p.click('#update button:text-is("Update now")')
             p.wait_for_timeout(14000)
             want(pr, "done", p.inner_text("body"), "Updated to version " + NEW)
+            p.click('#update button:text-is("Dismiss")'); p.wait_for_timeout(150)
+            if p.is_visible("#update"): pr.append("Dismiss button should hide the Updated banner")
             loads = len([c for c in calls if c[1] == "/admin/session"])
             if loads < 2: pr.append("the page should reload itself after Done")
         ok &= run_case(pw, "done: says so, then reloads the page", done, c_done)

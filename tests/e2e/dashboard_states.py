@@ -414,8 +414,11 @@ def main():
             p.wait_for_timeout(400)
             if not p.is_visible("#bal-received"): pr.append("the total received shows under the balance"); return
             t = p.inner_text("#bal-received")
-            want(pr, "the server's total, with dollars", t, "Received so far: 1,234,567 sats ($")
-            want(pr, "how many payments", t, "in 64 payments, orders and invoices together")
+            want(pr, "the server's total, with dollars", t, "All-time received: 1,234,567 sats ($")
+            want(pr, "how many payments", t, "64 payments")
+            if p.evaluate("document.getElementById('health-details').open"): pr.append("all-green health card should start collapsed")
+            if p.is_visible("#attention-sec"): pr.append("empty Needs attention section should stay hidden")
+            if p.evaluate("document.getElementById('fold-upkeep').open"): pr.append("Routine upkeep should start folded")
         def c_no_received(p, pr, calls):
             p.wait_for_timeout(400)
             if p.locator("#bal-received").count(): pr.append("no total line before the first payment, or from an older server")

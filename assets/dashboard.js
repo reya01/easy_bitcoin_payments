@@ -367,7 +367,7 @@ function show(name) {
   views.forEach(function (v) { $("v-" + v).classList.toggle("hidden", v !== name); });
   var tabs = document.querySelectorAll("#tabs button");
   for (var i = 0; i < tabs.length; i++) tabs[i].classList.toggle("on", tabs[i].getAttribute("data-v") === name);
-  if (name === "home") { PAGE.sweeps = 0; PAGE.upkeep = 0; loadHome(); cheerCheck(); }
+  if (name === "home") { PAGE.sweeps = 0; PAGE.upkeep = 0; loadHome(); cheerCheck(); } else { if ($("fold-upkeep")) $("fold-upkeep").open = false; if ($("health-details") && !$("health-details").dataset.hasWarn) $("health-details").open = false; }
   if (name === "orders") { PAGE.orders = 0; loadOrders(); }
   if (name === "inv") { PAGE.inv = 0; loadInvSettings(); loadPayLinks(); loadInvList(); } else { invStopWatch(); if ($("fold-manual-inv")) $("fold-manual-inv").open = false; if ($("fold-inv-links")) $("fold-inv-links").open = false; }
   if (name === "alerts") loadAlerts();
@@ -379,7 +379,7 @@ function show(name) {
   if (name === "home") loadRecon();
 }
 function signedOut() { var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; loginPasskey = null; $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); show("login"); }
-function signedIn(token) { csrf = token; loadInvSettings(); loadPayLinks(); $("tabs").classList.remove("hidden"); $("logout").classList.remove("hidden"); $("base").textContent = location.origin; show(location.hash === "#test" ? "orders" : "home"); if (location.hash === "#test") { try { $("tp-sats").focus(); } catch (e) {} } }
+function signedIn(token) { csrf = token; loadInvSettings(); loadPayLinks(); renderSoundCard(); $("tabs").classList.remove("hidden"); $("logout").classList.remove("hidden"); $("base").textContent = location.origin; show(location.hash === "#test" ? "orders" : "home"); if (location.hash === "#test") { try { $("tp-sats").focus(); } catch (e) {} } }
 
 function boot() {
   fetch("/admin/session", { credentials: "same-origin" }).then(function (r) { return r.json(); }).then(function (s) {
@@ -462,7 +462,7 @@ function loadVersion() {
 }
 
 function renderVersionRow(v) {
-  var h = $("health");
+  var h = $("health-details") || $("health");
   var r = el("div", "", "row"); r.id = "version-row";
   r.appendChild(el("span", "Version"));
   var right = el("span", v.current + (v.update_available && v.latest ? " · " : (v.check_enabled ? " · up to date" : "")));
@@ -476,6 +476,11 @@ function renderVersionRow(v) {
   h.appendChild(r);
   var oldv = $("verify-line"); if (oldv && oldv.parentNode) oldv.parentNode.removeChild(oldv);
   var vl = verifyLine(v); if (vl) h.appendChild(vl);
+  var fd = $("health-details");
+  if (fd) {
+    var st = v.verify_status && v.verify_status.version === v.current ? v.verify_status : null;
+    if (VER.timer || (st && st.state !== "verified" && st.code !== "built_locally")) fd.open = true;
+  }
 }
 
 // "Is this server running exactly its signed release?" The update helper (outside EBP) compares
@@ -536,14 +541,28 @@ function verifyPoll() {
   }, 3000);
 }
 
+var UPD_DISMISS_KEY = "ebp-update-dismissed";
 function renderUpdate(v) {
   var u = $("update"); clear(u);
   var st = v.helper_status || null;
-  // Just updated: say so once (for a day), with the result.
+  // Just updated: say so once (for a day, or until dismissed), with the result.
   if (st && st.state === "done" && st.version === v.current && (Date.now() / 1000 - st.at) < 86400) {
-    u.classList.remove("hidden");
-    u.appendChild(el("strong", "Updated to version " + v.current, "ok"));
-    u.appendChild(el("p", "The update finished. Check above that the wallet is connected before you take payments again.", "muted"));
+    var dismissId = v.current + ":" + st.at;
+    var dismissed = false;
+    try { dismissed = localStorage.getItem(UPD_DISMISS_KEY) === dismissId; } catch (e) {}
+    if (!dismissed) {
+      u.classList.remove("hidden");
+      var head = el("div", "", "upd-head");
+      head.appendChild(el("strong", "Updated to version " + v.current, "ok"));
+      head.appendChild(button("Dismiss", function () {
+        try { localStorage.setItem(UPD_DISMISS_KEY, dismissId); } catch (e) {}
+        u.classList.add("hidden");
+      }, "small"));
+      u.appendChild(head);
+      u.appendChild(el("p", "The update finished. Check below that everything looks good before taking payments again.", "muted"));
+    } else {
+      u.classList.add("hidden");
+    }
     if (!v.update_available) return;
     clear(u);
   }
@@ -1294,6 +1313,11 @@ function soundToggle() {
   });
   return b;
 }
+function renderSoundCard() {
+  var c = $("sound-card"); if (!c) return;
+  clear(c);
+  c.appendChild(soundToggle());
+}
 
 // Milestones of money received (first payment, 100,000 sats, 500,000, then every million). The
 // server says which one was reached; the page celebrates each one once in this browser. The first
@@ -1350,6 +1374,8 @@ function milestoneCheck(m, serverLabel) {
 
 function loadHome() {
   api("GET", "/api/v1/admin/status").then(function (s) {
+    var prevDetails = $("health-details");
+    var keepHealthOpen = !!(prevDetails && prevDetails.open && !prevDetails.dataset.hasWarn);
     var h = $("health"); clear(h);
     var mb = $("mode-banner");
     EBP_MODE = s.mode || "";
@@ -1379,10 +1405,23 @@ function loadHome() {
     SWEEP_WAITS = !!(s.payout_set && (Number((s.counters || {}).renewals_waiting || 0) > 0 || IN_ROUND.sats > 0) && Number(w.offchain_sats || 0) + Number(w.in_transit_sats || 0) > 0);
     var go = { late: "alerts", webhooks: "hooks", reserve: "set", backup: "backup" };
     var sym = { ok: "\u2713 ", warn: "! ", bad: "\u2715 " };
-    // One summary line first: all good, or how many things need a look. Problems come first.
+    // One summary line first: all good (collapsed by default), or auto-expanded when anything needs a look.
     var checks = (s.checks || []).slice(), bad = checks.filter(function (k) { return k.level !== "ok"; }).length;
-    var sum = el("div", bad ? "! " + (bad === 1 ? "1 thing needs a look" : bad + " things need a look") : "\u2713 All good", "hsum " + (bad ? "warn" : "ok"));
-    h.appendChild(sum);
+    var det = document.createElement("details");
+    det.className = "health-fold";
+    det.id = "health-details";
+    if (bad > 0) { det.open = true; det.dataset.hasWarn = "1"; }
+    else if (keepHealthOpen) { det.open = true; }
+    var sm = document.createElement("summary");
+    sm.appendChild(el("span", bad ? "! " + (bad === 1 ? "1 thing needs a look" : bad + " things need a look") : "\u2713 All good", "hsum " + (bad ? "warn" : "ok")));
+    var hint = el("span", "", "health-hint");
+    function setHint() {
+      hint.textContent = det.open ? "Hide details" : ("Show details (" + checks.length + " checks)");
+    }
+    setHint();
+    det.addEventListener("toggle", setHint);
+    sm.appendChild(hint);
+    det.appendChild(sm);
     checks.sort(function (a, b) { return (a.level === "ok") - (b.level === "ok"); });
     checks.forEach(function (k) {
       var d = el("div", "", "check" + (k.level === "ok" ? " check-ok" : ""));
@@ -1424,35 +1463,39 @@ function loadHome() {
         });
         d.appendChild(tb);
       }
-      h.appendChild(d);
+      det.appendChild(d);
     });
-    // The balance, wallet style: big sats, money on the line under it.
+    h.appendChild(det);
+    // The balance, wallet style: big sats, fiat under it, one calm status line, and all-time total.
     var bal = $("balance"); clear(bal);
     if (w.offchain_sats !== undefined) {
       var transit = Number(w.in_transit_sats || 0), total = Number(w.offchain_sats) + transit;
       bal.appendChild(el("div", "Held on your server", "bal-label"));
       bal.appendChild(el("div", total.toLocaleString("en-US") + " sats", "bal-sats"));
       if (FIAT) bal.appendChild(el("div", fmtSats(total).replace(/^.*\(|\)$/g, ""), "bal-fiat"));
-      if (transit > 0) bal.appendChild(el("div", fmtSats(transit) + " of this is still arriving or being renewed. It is yours; it just cannot be moved for a few minutes.", "muted"));
-      if (IN_ROUND.sats > transit) bal.appendChild(el("div", fmtSats(IN_ROUND.sats) + " of this is being renewed by the Ark server. It is yours; it cannot be moved until the renewal is done.", "muted"));
-      bal.appendChild(el("div", s.payout_set ? "Sent on to your own wallet automatically." : "Set where your money goes in Settings.", "bal-note"));
+      var statusNote = transit > 0
+        ? fmtSats(transit) + " is still arriving or in routine upkeep — it will send automatically once done."
+        : (IN_ROUND.sats > transit
+          ? "Routine upkeep in progress (" + fmtSats(IN_ROUND.sats) + ") — it will send automatically once done."
+          : (s.payout_set ? "Sent to your own wallet automatically." : "Set where your money goes in Settings."));
+      bal.appendChild(el("div", statusNote, "bal-note"));
       // The server's own total of counted payments (orders and invoices); shown, never worked out here.
       var rc = s.counters || {}, rn = Number(rc.payments_counted || 0);
       milestoneCheck(rc.milestone_sats, rc.milestone_label);
       if (rc.received_sats_total !== undefined && rn > 0) {
-        var rl = el("div", "Received so far: " + fmtSats(Number(rc.received_sats_total)) + " in " + rn.toLocaleString("en-US") + (rn === 1 ? " payment" : " payments") + ", orders and invoices together.", "muted");
+        var rl = el("div", "All-time received: " + fmtSats(Number(rc.received_sats_total)) + " · " + rn.toLocaleString("en-US") + (rn === 1 ? " payment" : " payments"), "bal-div");
         rl.id = "bal-received"; bal.appendChild(rl);
       }
-      bal.appendChild(soundToggle());
       bal.classList.remove("hidden");
     } else { bal.classList.add("hidden"); }
-    var c = s.counters || {}, a = $("attention"); clear(a);
+    var c = s.counters || {}, a = $("attention"), asec = $("attention-sec"); clear(a);
     var n = 0;
     function add(label, count, view) { if (count > 0) { n++; var r = row(label, String(count), "bad"); r.style.cursor = "pointer"; r.addEventListener("click", function () { show(view); }); a.appendChild(r); } }
     add("Payments that need you", c.unmatched_payments_open || 0, "alerts");
     add("Notifications failing to reach your shop", c.webhooks_failed || 0, "hooks");
-    if (!n) a.appendChild(el("span", "Nothing needs your attention.", "ok"));
-    a.appendChild(row("Open orders", String(c.invoices_pending || 0)));
+    var pendingOrders = Number(c.invoices_pending || 0);
+    if (pendingOrders > 0) a.appendChild(row("Open orders", String(pendingOrders)));
+    if (asec) asec.classList.toggle("hidden", n === 0 && pendingOrders === 0);
     var b = $("alert-badge"); var open = c.unmatched_payments_open || 0; b.textContent = String(open); b.classList.toggle("hidden", !open);
     loadSettlementLists();
   }).catch(function (e) { var h = $("health"); clear(h); h.appendChild(el("span", e.message, "bad")); });
@@ -1752,6 +1795,7 @@ var OTHER_WHY = {
 };
 
 function loadAlerts() {
+  renderSoundCard();
   api("GET", "/api/v1/unmatched-payments").then(function (list) {
     var u = $("unmatched"); clear(u);
     list.forEach(function (p) {

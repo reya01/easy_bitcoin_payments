@@ -269,6 +269,7 @@ def main():
                 return None
             return h
         def c_verify(p, pr, calls):
+            p.click("#health-details summary"); p.wait_for_timeout(150)
             if not p.is_visible("#verify-start"): pr.append("a button to check the running release"); return
             want(pr, "button", p.inner_text("#verify-start"), "Check that this server runs the real release")
             p.click("#verify-start"); p.wait_for_timeout(500)
@@ -294,10 +295,12 @@ def main():
             if not p.locator("#verify-line .bad").count(): pr.append("shown as a problem (red)")
         ok &= run_case(pw, "verify: a different running image is a red line with what to do", answer(vst("refused", "running_mismatch")), c_mismatch)
         def c_local(p, pr, calls):
+            p.click("#health-details summary"); p.wait_for_timeout(150)
             want(pr, "said plainly, not called wrong", p.inner_text("#verify-line"), "built on this computer")
             if p.locator("#verify-line .bad").count(): pr.append("a local build is not a red line")
         ok &= run_case(pw, "verify: a server built on its own computer is said plainly", answer(vst("refused", "built_locally")), c_local)
         def c_stale(p, pr, calls):
+            p.click("#health-details summary"); p.wait_for_timeout(150)
             t = p.inner_text("#verify-line") if p.is_visible("#verify-line") else ""
             if "Runs exactly" in t: pr.append("an answer about an older version is not shown as today's")
             want(pr, "offers a fresh check", t, "Check that this server runs the real release")

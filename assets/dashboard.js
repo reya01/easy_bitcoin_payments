@@ -369,7 +369,7 @@ function show(name) {
   for (var i = 0; i < tabs.length; i++) tabs[i].classList.toggle("on", tabs[i].getAttribute("data-v") === name);
   if (name === "home") { PAGE.sweeps = 0; PAGE.upkeep = 0; loadHome(); cheerCheck(); } else { if ($("fold-upkeep")) $("fold-upkeep").open = false; if ($("health-details") && !$("health-details").dataset.hasWarn) $("health-details").open = false; }
   if (name === "orders") { PAGE.orders = 0; loadOrders(); }
-  if (name === "inv") { PAGE.inv = 0; loadInvSettings(); loadPayLinks(); loadInvList(); } else { invStopWatch(); if ($("fold-manual-inv")) $("fold-manual-inv").open = false; if ($("fold-inv-links")) $("fold-inv-links").open = false; }
+  if (name === "inv") { PAGE.inv = 0; loadInvSettings(); loadPayLinks(); loadInvList(); } else { PL.creating = false; PL.tpl = null; PL.msg = ""; PL.msgErr = false; invStopWatch(); if (INV.enabled && PL.enabled) { if ($("fold-manual-inv")) $("fold-manual-inv").open = false; if ($("fold-inv-links")) $("fold-inv-links").open = false; } }
   if (name === "alerts") loadAlerts();
   if (name === "hooks") { PAGE.deliveries = 0; loadDeliveries(); loadKeylock(); }
   // The emergency answer is fetched ahead, so the section is usually ready when it is opened.
@@ -378,7 +378,7 @@ function show(name) {
   if (name === "home" || name === "set") loadTwofa();
   if (name === "home") loadRecon();
 }
-function signedOut() { var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; loginPasskey = null; $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); show("login"); }
+function signedOut() { var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; loginPasskey = null; INV.enabled = false; PL.enabled = false; PL.links = []; PL.creating = false; PL.tpl = null; PL.msg = ""; PL.msgErr = false; invDualMode = false; $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); show("login"); }
 function signedIn(token) { csrf = token; loadInvSettings(); loadPayLinks(); renderSoundCard(); $("tabs").classList.remove("hidden"); $("logout").classList.remove("hidden"); $("base").textContent = location.origin; show(location.hash === "#test" ? "orders" : "home"); if (location.hash === "#test") { try { $("tp-sats").focus(); } catch (e) {} } }
 
 function boot() {
@@ -2799,17 +2799,48 @@ var INV_WARN_T = "Send this privately.";
 var INV_WARN = "EBP cannot stop an email or chat message from being read or changed on the way. Someone who gets into your account or your customer's could swap in their own payment details. We recommend an encrypted email provider such as Proton Mail or an encrypted messenger such as Signal. For a large amount, confirm the amount and the last few characters of the address with your customer another way, for example by phone.";
 var INV_STATUS = { pending: "Open", paid: "Paid", overpaid: "Paid (a little extra)", underpaid: "Part paid", expired: "Expired", cancelled: "Cancelled" };
 
+var invDualMode = false;
+function invTabLabel() {
+  if (INV.enabled && PL.enabled) return "Get Paid";
+  if (PL.enabled) return "Pay Pages";
+  return "Invoices";
+}
 function updateInvTab() {
-  $("tab-inv").classList.toggle("hidden", !(INV.enabled || PL.enabled));
-  if ($("fold-manual-inv")) $("fold-manual-inv").classList.toggle("hidden", !INV.enabled);
-  if ($("fold-inv-links")) $("fold-inv-links").classList.toggle("hidden", !PL.enabled);
+  var tab = $("tab-inv");
+  var both = INV.enabled && PL.enabled;
+  var single = INV.enabled !== PL.enabled;
+  var label = invTabLabel();
+  tab.classList.toggle("hidden", !(INV.enabled || PL.enabled));
+  tab.textContent = label;
+  if ($("inv-page-title")) $("inv-page-title").textContent = label;
+  if ($("inv-page-sub")) {
+    $("inv-page-sub").textContent = both
+      ? "Shareable pay pages for tips & donations, or one-time invoices for a specific customer. Tap one to open it."
+      : (PL.enabled
+          ? "Shareable pages for tips, donations, or quick payments. Drop a link on any website or social bio."
+          : "Make a one-time invoice for a customer and send it by email or chat.");
+  }
+  if ($("v-inv")) $("v-inv").classList.toggle("single-view", single);
+  var fm = $("fold-manual-inv"), fl = $("fold-inv-links");
+  if (fm) {
+    fm.classList.toggle("hidden", !INV.enabled);
+    if (single && INV.enabled) fm.open = true;
+    else if (!INV.enabled || (both && !invDualMode)) fm.open = false;
+  }
+  if (fl) {
+    fl.classList.toggle("hidden", !PL.enabled);
+    if (single && PL.enabled) fl.open = true;
+    else if (!PL.enabled || (both && !invDualMode)) fl.open = false;
+  }
+  invDualMode = both;
+  renderInvSettings();
+  renderPayLinksSettings();
 }
 function loadInvSettings() {
   return api("GET", "/api/v1/admin/invoices/settings").then(function (s) {
     INV.s = s; INV.enabled = !!s.enabled;
     if (!INV.enabled) invStopWatch();
     updateInvTab();
-    renderInvSettings();
     // sats first, then each currency the server has a recent price for.
     var unit = $("inv-unit"), keepUnit = unit.value;
     clear(unit);
@@ -2823,9 +2854,11 @@ function loadInvSettings() {
   }).catch(function () {});
 }
 function renderInvSettings() {
-  var box = $("inv-set"); clear(box);
+  var box = $("inv-set");
+  if (!box) return;
+  clear(box);
   box.appendChild(el("p", INV.enabled
-    ? "Manual Invoices are on. Manage them on the Invoices tab at the bottom of the screen. Invoices already sent still get paid if you turn this off."
+    ? "Invoices are on. Manage them on the " + invTabLabel() + " tab at the bottom of the screen. Invoices already sent still get paid if you turn this off."
     : "Make an invoice for a customer who is not using your shop (a job, a market stall, a friend), then send it yourself by email or chat. In testing: not ready for everyday use yet.", "muted"));
   var b = el("div", "", "btns");
   b.appendChild(button(INV.enabled ? "Turn invoices off" : "Turn invoices on", function (btn) {
@@ -2839,148 +2872,300 @@ function renderInvSettings() {
   var m = el("p", "", "msg hidden"); m.id = "inv-set-msg"; box.appendChild(m);
 }
 
-var PL = { enabled: false, base: "", links: [] };
+var PL = { enabled: false, base: "", links: [], creating: false, tpl: null, msg: "", msgErr: false };
+var PL_TEMPLATES = [
+  { id: "coffee", name: "Tip / Coffee", desc: "Quick buttons (3, 5, 10) + custom amount & note", title: "Buy me a coffee", slug: "coffee", fixed: "", presets: "3, 5, 10", custom: true, note: true },
+  { id: "donate", name: "Donation", desc: "Quick buttons (5, 15, 50) + custom amount & note", title: "Support my work", slug: "donate", fixed: "", presets: "5, 15, 50", custom: true, note: true },
+  { id: "fixed", name: "Fixed price", desc: "One set price for a product, service, or ticket", title: "", slug: "", fixed: "25", presets: "", custom: false, note: false }
+];
+function plSlugify(text) {
+  return String(text || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
+}
+function plPriceSummary(l) {
+  if (l.fixed_amount) return l.currency + " " + l.fixed_amount;
+  var parts = [];
+  if (l.presets && l.presets.length) parts.push(l.presets.join(", "));
+  if (l.allow_custom) parts.push("custom amount");
+  return l.currency + " · " + (parts.length ? parts.join(" + ") : "flexible");
+}
+function plOpenLink(url, label) {
+  if (!/^https?:\/\//i.test(url)) return null;
+  var a = el("a", label, "btn small");
+  a.href = url; a.target = "_blank"; a.rel = "noopener noreferrer";
+  return a;
+}
+function renderPayLinksSettings() {
+  var sbox = $("pay-links-card");
+  if (!sbox) return;
+  clear(sbox);
+  sbox.appendChild(el("p", PL.enabled
+    ? "Pay Pages are on. Manage them on the " + invTabLabel() + " tab at the bottom of the screen. Turning this off makes /pay pages stop working right away."
+    : "Create shareable pages for tips, donations, or fixed prices (like /pay/coffee) that you can paste into any website, button, or social bio — no shop plugin needed. Off until you turn it on.", "muted"));
+  var tb = el("div", "", "btns");
+  tb.appendChild(button(PL.enabled ? "Turn Pay Pages off" : "Turn Pay Pages on", function (btn) {
+    btn.disabled = true;
+    api("POST", "/api/v1/admin/pay-links/enabled", { enabled: !PL.enabled })
+      .then(function () { return loadPayLinks(); })
+      .catch(function (e) { say("pl-set-msg", e.message, true); })
+      .then(function () { btn.disabled = false; });
+  }, PL.enabled ? "" : "primary"));
+  sbox.appendChild(tb);
+  var sm = el("p", "", "msg hidden"); sm.id = "pl-set-msg"; sbox.appendChild(sm);
+}
 function loadPayLinks() {
   return api("GET", "/api/v1/admin/pay-links").then(function (r) {
     PL.enabled = !!r.enabled;
     PL.base = (r.public_base || location.origin).replace(/\/$/, "");
     PL.links = r.links || [];
     updateInvTab();
-    renderPayLinks();
+    // Never wipe an open creation form if a background refresh finishes while the owner is typing.
+    if (PL.enabled && PL.creating && $("pl-create-card") && $("pl-list-wrap")) {
+      renderPayLinksList();
+      if (PL.msg) say("pl-msg", PL.msg, PL.msgErr);
+    } else {
+      renderPayLinks();
+    }
   }).catch(function () {});
 }
-function renderPayLinks() {
-  // 1. Settings row: clean opt-in switch (mirrors Invoices (in testing)).
-  var sbox = $("pay-links-card");
-  if (sbox) {
-    clear(sbox);
-    sbox.appendChild(el("p", PL.enabled
-      ? "Invoice Links are on. Manage them on the Invoices tab at the bottom of the screen under Invoice Links. Turning this off makes /pay links return 404 right away."
-      : "Create shareable /pay links (fixed price or choose-your-amount) that you can paste into any website, button, or social bio — no WooCommerce or backend needed. Off until you turn it on.", "muted"));
-    var tb = el("div", "", "btns");
-    tb.appendChild(button(PL.enabled ? "Turn payment links off" : "Turn payment links on", function (btn) {
-      btn.disabled = true;
-      api("POST", "/api/v1/admin/pay-links/enabled", { enabled: !PL.enabled })
-        .then(function () { return loadPayLinks(); })
-        .catch(function (e) { say("pl-set-msg", e.message, true); })
-        .then(function () { btn.disabled = false; });
-    }, PL.enabled ? "" : "primary"));
-    sbox.appendChild(tb);
-    var sm = el("p", "", "msg hidden"); sm.id = "pl-set-msg"; sbox.appendChild(sm);
-  }
-
-  // 2. Invoices tab -> Invoice Links collapsible body.
-  var box = $("inv-links-body");
-  if (!box) return;
-  clear(box);
-  if (!PL.enabled) return;
-
-  var intro = el("div", "", "card");
-  intro.appendChild(el("p", "Every visitor click creates a fresh single-use Lightning/Ark checkout (15-minute expiry, rate-limited per visitor and overall).", "muted"));
-  var dirUrl = PL.base + "/pay";
-  var dirRow = el("div", "", "btns");
-  dirRow.appendChild(el("span", "Public page: " + dirUrl, "muted"));
-  dirRow.appendChild(button("Copy /pay link", function () { if (navigator.clipboard) navigator.clipboard.writeText(dirUrl).then(function () { say("pl-msg", "Link copied."); }); }, "small"));
-  intro.appendChild(dirRow);
-  var msg = el("p", "", "msg hidden"); msg.id = "pl-msg"; intro.appendChild(msg);
-  box.appendChild(intro);
-
-  var f = el("div", "", "card");
-  f.appendChild(el("h3", "New invoice link"));
-  var fTitle = el("input"); fTitle.type = "text"; fTitle.id = "pl-title"; fTitle.maxLength = 80; fTitle.autocomplete = "off"; fTitle.placeholder = "Buy me a coffee";
-  var fSlug = el("input"); fSlug.type = "text"; fSlug.id = "pl-slug"; fSlug.maxLength = 48; fSlug.autocomplete = "off"; fSlug.spellcheck = false; fSlug.placeholder = "coffee";
-  var fDesc = el("input"); fDesc.type = "text"; fDesc.id = "pl-desc"; fDesc.maxLength = 240; fDesc.autocomplete = "off";
-  var fCur = el("select"); fCur.id = "pl-cur";
-  ["USD", "EUR", "GBP", "CAD", "AUD", "CHF", "JPY", "SATS"].forEach(function (c) {
-    var o = el("option", c); o.value = c; fCur.appendChild(o);
-  });
-  var fFixed = el("input"); fFixed.type = "text"; fFixed.id = "pl-fixed"; fFixed.inputMode = "decimal"; fFixed.autocomplete = "off";
-  var fPresets = el("input"); fPresets.type = "text"; fPresets.id = "pl-presets"; fPresets.autocomplete = "off"; fPresets.placeholder = "5, 10, 25";
-  var fReturn = el("input"); fReturn.type = "text"; fReturn.inputMode = "url"; fReturn.id = "pl-return"; fReturn.maxLength = 2048; fReturn.autocomplete = "off"; fReturn.spellcheck = false; fReturn.placeholder = "yoursite.com/thanks";
-  var fCustomWrap = el("label", "", "ack"); var fCustom = el("input"); fCustom.type = "checkbox"; fCustom.id = "pl-custom"; fCustom.checked = true;
-  fCustomWrap.appendChild(fCustom); fCustomWrap.appendChild(el("span", "Allow visitors to enter a custom amount"));
-  var fNoteWrap = el("label", "", "ack"); var fNote = el("input"); fNote.type = "checkbox"; fNote.id = "pl-note";
-  fNoteWrap.appendChild(fNote); fNoteWrap.appendChild(el("span", "Allow visitors to include an optional short note"));
-
-  [
-    ["Title", fTitle, "Shown at the top of the payment page."],
-    ["Link address (/pay/...)", fSlug, "Letters, numbers, and hyphens only. Visitors open " + PL.base + "/pay/your-name."],
-    ["Description (optional)", fDesc, "A short line shown to visitors on the payment page."],
-    ["Currency", fCur, ""],
-    ["Fixed price (optional)", fFixed, "Leave blank to let visitors pick a preset button or enter their own amount."],
-    ["Preset buttons (optional)", fPresets, "Comma-separated quick-pick amounts shown to visitors (ignored when a fixed price is set)."],
-    ["Return page after paying (optional)", fReturn, "Where visitors go after paying (after a 6-second pause). Leave blank to return them to this invoice link page."]
-  ].forEach(function (item) {
-    var l = el("label", item[0]); l.setAttribute("for", item[1].id); f.appendChild(l);
-    f.appendChild(item[1]);
-    if (item[2]) f.appendChild(el("div", item[2], "muted"));
-  });
-  f.appendChild(fCustomWrap);
-  f.appendChild(fNoteWrap);
-  var cb = el("div", "", "btns");
-  cb.appendChild(button("Create invoice link", function (btn) {
-    btn.disabled = true;
-    var presets = fPresets.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
-    var body = {
-      title: fTitle.value,
-      slug: fSlug.value,
-      description: fDesc.value,
-      currency: fCur.value,
-      fixed_amount: fFixed.value.trim() || null,
-      presets: presets,
-      allow_custom: fCustom.checked,
-      allow_note: fNote.checked,
-      return_url: fReturn.value.trim() || null
-    };
-    api("POST", "/api/v1/admin/pay-links", body)
-      .then(function () { say("pl-msg", "Invoice link created."); return loadPayLinks(); })
-      .catch(function (e) { say("pl-msg", e.message, true); })
-      .then(function () { btn.disabled = false; });
-  }, "primary"));
-  f.appendChild(cb);
-  box.appendChild(f);
-
+function renderPayLinksList() {
+  var wrap = $("pl-list-wrap");
+  if (!wrap) return;
+  clear(wrap);
   if (PL.links.length) {
-    box.appendChild(el("h3", "Your invoice links"));
+    wrap.appendChild(el("h3", "Your pay pages"));
     var listCard = el("div", "", "card");
     PL.links.forEach(function (l) {
       var url = PL.base + "/pay/" + l.slug;
-      var row = el("div", "", "row");
-      var info = el("div");
-      info.appendChild(el("strong", l.title + (l.active ? "" : " (paused)")));
-      var priceDesc = l.fixed_amount ? (l.currency + " " + l.fixed_amount) : (l.currency + " (flexible)");
-      info.appendChild(el("div", "/pay/" + l.slug + " · " + priceDesc, "muted"));
-      if (l.return_url) info.appendChild(el("div", "Returns to " + l.return_url, "muted"));
-      row.appendChild(info);
+      var item = el("div", "", "pl-item");
+      var head = el("div", "", "pl-item-head");
+      head.appendChild(el("strong", l.title));
+      if (!l.active) head.appendChild(el("span", "Paused", "st st-warn"));
+      item.appendChild(head);
+      item.appendChild(el("div", "/pay/" + l.slug + " · " + plPriceSummary(l), "muted"));
+      if (l.return_url) item.appendChild(el("div", "Returns to " + l.return_url, "muted"));
       var acts = el("div", "", "btns");
-      acts.appendChild(button("Copy link", function () { if (navigator.clipboard) navigator.clipboard.writeText(url).then(function () { say("pl-msg", "Link copied."); }); }, "small"));
+      acts.appendChild(button("Copy link", function () {
+        if (navigator.clipboard) navigator.clipboard.writeText(url).then(function () { say("pl-msg", "Link copied."); });
+      }, "small"));
+      if (l.active) {
+        var openBtn = plOpenLink(url, "Open");
+        if (openBtn) acts.appendChild(openBtn);
+      }
       acts.appendChild(button(l.active ? "Pause" : "Resume", function (btn) {
         btn.disabled = true;
         api("POST", "/api/v1/admin/pay-links/" + encodeURIComponent(l.id) + "/toggle", { active: !l.active })
-          .then(function () { return loadPayLinks(); })
+          .then(function () { PL.msg = l.active ? "Pay page paused." : "Pay page resumed."; PL.msgErr = false; return loadPayLinks(); })
           .catch(function (e) { say("pl-msg", e.message, true); })
           .then(function () { btn.disabled = false; });
       }, "small"));
       acts.appendChild(button("Delete", function (btn) {
         askConfirm({
           title: "Delete \"" + l.title + "\"?",
-          body: "The link /pay/" + l.slug + " will stop working right away. Past payments made through it stay in your history.",
+          body: "The page /pay/" + l.slug + " will stop working right away. Past payments made through it stay in your history.",
           cancel: "Keep it",
-          ok: "Delete link"
+          ok: "Delete pay page"
         }).then(function (yes) {
           if (!yes) return;
           btn.disabled = true;
           api("DELETE", "/api/v1/admin/pay-links/" + encodeURIComponent(l.id))
-            .then(function () { say("pl-msg", "Invoice link deleted."); return loadPayLinks(); })
+            .then(function () { PL.msg = "Pay page deleted."; PL.msgErr = false; return loadPayLinks(); })
             .catch(function (e) { say("pl-msg", e.message, true); })
             .then(function () { btn.disabled = false; });
         });
       }, "small"));
-      row.appendChild(acts);
-      listCard.appendChild(row);
+      item.appendChild(acts);
+      listCard.appendChild(item);
     });
-    box.appendChild(listCard);
+    wrap.appendChild(listCard);
+  } else if (!PL.creating) {
+    // Warm beginner-friendly empty state with 1-tap starter templates.
+    var empty = el("div", "", "card");
+    empty.id = "pl-empty";
+    empty.appendChild(el("h3", "Start with a template"));
+    empty.appendChild(el("p", "Pick one below to make your first pay page in seconds — you can change anything before saving.", "muted"));
+    var eg = el("div", "", "pl-tpls");
+    PL_TEMPLATES.forEach(function (tpl) {
+      var b = el("button", "", "pl-tpl");
+      b.type = "button"; b.setAttribute("data-tpl", tpl.id);
+      b.appendChild(el("strong", tpl.name));
+      b.appendChild(el("span", tpl.desc));
+      b.addEventListener("click", function () {
+        PL.creating = true; PL.tpl = tpl.id;
+        PL.msg = ""; PL.msgErr = false;
+        renderPayLinks();
+      });
+      eg.appendChild(b);
+    });
+    empty.appendChild(eg);
+    wrap.appendChild(empty);
   }
+}
+function renderPayLinks() {
+  renderPayLinksSettings();
+
+  var box = $("inv-links-body");
+  if (!box) return;
+  clear(box);
+  if (!PL.enabled) return;
+
+  // 1. Compact top bar: your public /pay page + New pay page CTA.
+  var intro = el("div", "", "card");
+  intro.appendChild(el("strong", "Your public Pay Pages address"));
+  var dirUrl = PL.base + "/pay";
+  intro.appendChild(el("div", dirUrl, "pl-url"));
+  intro.appendChild(el("p", "Share this main page or any individual page below. Every visitor gets a fresh Lightning & Ark checkout.", "muted"));
+  var dirRow = el("div", "", "btns");
+  dirRow.appendChild(button(PL.creating ? "Close form" : "+ New pay page", function () {
+    PL.creating = !PL.creating;
+    if (!PL.creating) PL.tpl = null;
+    PL.msg = ""; PL.msgErr = false;
+    renderPayLinks();
+  }, PL.creating ? "" : "primary"));
+  var dirOpen = plOpenLink(dirUrl, "Open");
+  if (dirOpen) dirRow.appendChild(dirOpen);
+  dirRow.appendChild(button("Copy main link", function () {
+    if (navigator.clipboard) navigator.clipboard.writeText(dirUrl).then(function () { say("pl-msg", "Link copied."); });
+  }, "small"));
+  intro.appendChild(dirRow);
+  var msg = el("p", PL.msg || "", "msg" + (PL.msg ? (PL.msgErr ? " bad" : " ok") : " hidden"));
+  msg.id = "pl-msg";
+  intro.appendChild(msg);
+  box.appendChild(intro);
+
+  // 2. Creation form (shown on demand via "+ New pay page" or clicking a starter template).
+  if (PL.creating) {
+    var f = el("div", "", "card");
+    f.id = "pl-create-card";
+    f.appendChild(el("h3", "New pay page"));
+    f.appendChild(el("p", "Pick a starter or fill in your own details:", "muted"));
+
+    var fTitle = el("input"); fTitle.type = "text"; fTitle.id = "pl-title"; fTitle.maxLength = 80; fTitle.autocomplete = "off"; fTitle.placeholder = "Buy me a coffee";
+    var fSlug = el("input"); fSlug.type = "text"; fSlug.id = "pl-slug"; fSlug.maxLength = 48; fSlug.autocomplete = "off"; fSlug.spellcheck = false; fSlug.placeholder = "coffee";
+    var fSlugHint = el("div", "Visitors open " + PL.base + "/pay/your-name", "muted");
+    var fCur = el("select"); fCur.id = "pl-cur";
+    var curList = ["USD", "EUR", "GBP", "CAD", "AUD", "CHF", "JPY", "SATS"];
+    curList.forEach(function (c) { var o = el("option", c); o.value = c; fCur.appendChild(o); });
+    if (FIAT && curList.indexOf(FIAT.code) >= 0) fCur.value = FIAT.code;
+    var fPresets = el("input"); fPresets.type = "text"; fPresets.id = "pl-presets"; fPresets.autocomplete = "off"; fPresets.placeholder = "3, 5, 10";
+    var fFixed = el("input"); fFixed.type = "text"; fFixed.id = "pl-fixed"; fFixed.inputMode = "decimal"; fFixed.autocomplete = "off"; fFixed.placeholder = "Leave blank for tips & donations";
+    var fCustomWrap = el("label", "", "ack"); var fCustom = el("input"); fCustom.type = "checkbox"; fCustom.id = "pl-custom"; fCustom.checked = true;
+    fCustomWrap.appendChild(fCustom); fCustomWrap.appendChild(el("span", "Allow visitors to enter a custom amount"));
+
+    var fDesc = el("input"); fDesc.type = "text"; fDesc.id = "pl-desc"; fDesc.maxLength = 240; fDesc.autocomplete = "off"; fDesc.placeholder = "Thanks for supporting what I build!";
+    var fReturn = el("input"); fReturn.type = "text"; fReturn.inputMode = "url"; fReturn.id = "pl-return"; fReturn.maxLength = 2048; fReturn.autocomplete = "off"; fReturn.spellcheck = false; fReturn.placeholder = "yoursite.com/thanks";
+    var fNoteWrap = el("label", "", "ack"); var fNote = el("input"); fNote.type = "checkbox"; fNote.id = "pl-note";
+    fNoteWrap.appendChild(fNote); fNoteWrap.appendChild(el("span", "Allow visitors to include an optional short note"));
+
+    function updateSlugPreview() {
+      var slug = fSlug.value.trim() || "your-name";
+      fSlugHint.textContent = "Visitors open " + PL.base + "/pay/" + slug;
+    }
+    fTitle.addEventListener("input", function () {
+      if (!fSlug.dataset.edited) { fSlug.value = plSlugify(fTitle.value); updateSlugPreview(); }
+    });
+    fSlug.addEventListener("input", function () {
+      fSlug.dataset.edited = fSlug.value ? "1" : "";
+      updateSlugPreview();
+    });
+
+    var tplGrid = el("div", "", "pl-tpls");
+    var tplBtns = {};
+    function applyTemplate(tpl) {
+      PL.tpl = tpl.id;
+      Object.keys(tplBtns).forEach(function (k) { tplBtns[k].classList.toggle("on", k === tpl.id); });
+      fTitle.value = tpl.title;
+      fSlug.value = tpl.slug;
+      fSlug.dataset.edited = tpl.slug ? "1" : "";
+      fFixed.value = tpl.fixed;
+      fPresets.value = tpl.presets;
+      fCustom.checked = tpl.custom;
+      fNote.checked = tpl.note;
+      updateSlugPreview();
+    }
+    PL_TEMPLATES.forEach(function (tpl) {
+      var b = el("button", "", "pl-tpl" + (PL.tpl === tpl.id ? " on" : ""));
+      b.type = "button"; b.setAttribute("data-tpl", tpl.id);
+      b.appendChild(el("strong", tpl.name));
+      b.appendChild(el("span", tpl.desc));
+      b.addEventListener("click", function () { applyTemplate(tpl); });
+      tplBtns[tpl.id] = b;
+      tplGrid.appendChild(b);
+    });
+    f.appendChild(tplGrid);
+
+    [
+      ["Page title", fTitle, "Shown at the top of the page."],
+      ["Web address (/pay/...)", fSlug, fSlugHint],
+      ["Currency", fCur, ""],
+      ["Quick-pick buttons (optional)", fPresets, "Comma-separated amounts visitors can tap (ignored when a fixed price is set)."],
+      ["Fixed price (optional)", fFixed, "Leave blank to let visitors pick a button or enter their own amount."]
+    ].forEach(function (item) {
+      var l = el("label", item[0]); l.setAttribute("for", item[1].id); f.appendChild(l);
+      f.appendChild(item[1]);
+      if (item[2]) {
+        if (typeof item[2] === "string") f.appendChild(el("div", item[2], "muted"));
+        else f.appendChild(item[2]);
+      }
+    });
+    f.appendChild(fCustomWrap);
+
+    var more = el("details", "", "more"); more.id = "pl-more";
+    more.appendChild(el("summary", "More options (description, return page, visitor note)"));
+    [
+      ["Description (optional)", fDesc, "A short line shown to visitors on the payment page."],
+      ["Return page after paying (optional)", fReturn, "Where visitors go after paying (after a 6-second pause). Leave blank to return them to this pay page."]
+    ].forEach(function (item) {
+      var l = el("label", item[0]); l.setAttribute("for", item[1].id); more.appendChild(l);
+      more.appendChild(item[1]);
+      if (item[2]) more.appendChild(el("div", item[2], "muted"));
+    });
+    more.appendChild(fNoteWrap);
+    f.appendChild(more);
+
+    var formMsg = el("p", "", "msg hidden"); formMsg.id = "pl-form-msg"; f.appendChild(formMsg);
+
+    var cb = el("div", "", "btns");
+    cb.appendChild(button("Create pay page", function (btn) {
+      btn.disabled = true;
+      var presets = fPresets.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+      var body = {
+        title: fTitle.value,
+        slug: fSlug.value,
+        description: fDesc.value,
+        currency: fCur.value,
+        fixed_amount: fFixed.value.trim() || null,
+        presets: presets,
+        allow_custom: fCustom.checked,
+        allow_note: fNote.checked,
+        return_url: fReturn.value.trim() || null
+      };
+      api("POST", "/api/v1/admin/pay-links", body)
+        .then(function () {
+          PL.creating = false; PL.tpl = null;
+          PL.msg = "Pay page created."; PL.msgErr = false;
+          return loadPayLinks();
+        })
+        .catch(function (e) { say("pl-form-msg", e.message, true); })
+        .then(function () { btn.disabled = false; });
+    }, "primary"));
+    cb.appendChild(button("Cancel", function () {
+      PL.creating = false; PL.tpl = null;
+      renderPayLinks();
+    }));
+    f.appendChild(cb);
+    box.appendChild(f);
+
+    if (PL.tpl) {
+      var picked = PL_TEMPLATES.filter(function (t) { return t.id === PL.tpl; })[0];
+      if (picked) applyTemplate(picked);
+    }
+  }
+
+  // 3. Your live Pay Pages — front and center!
+  var listWrap = el("div");
+  listWrap.id = "pl-list-wrap";
+  box.appendChild(listWrap);
+  renderPayLinksList();
 }
 
 // Settings, Use your own address (in testing; docs/OWN_DOMAIN.md). Every check and

@@ -1964,9 +1964,15 @@ def main():
         ok &= run_case(pw, "Home: an older WooCommerce plugin is a yellow line with numbered steps and a link to the releases",
                        plugin_handler, c_plugin)
 
-        # Settings: Payment links (in testing) — off by default, opt-in enable, create, pause, delete.
-        pl_state = {"enabled": False, "links": []}
+        # Settings: Pay Pages (in testing) — off by default, adaptive tab label (Pay Pages / Get Paid),
+        # starter templates, live-list-first layout, More options drawer, pause, and confirm-delete.
+        pl_state = {"enabled": False, "inv_enabled": False, "links": []}
         def pl_handler(path, req, calls):
+            if path == "/api/v1/admin/invoices/settings":
+                return 200, {"enabled": pl_state["inv_enabled"], "currencies": ["USD"], "next_number": "1", "customer_names": []}
+            if path == "/api/v1/admin/invoices/enabled" and req.method == "POST":
+                pl_state["inv_enabled"] = bool(json.loads(req.post_data or "{}").get("enabled"))
+                return 200, {"enabled": pl_state["inv_enabled"]}
             if path == "/api/v1/admin/pay-links":
                 if req.method == "POST":
                     b = json.loads(req.post_data or "{}")
@@ -1996,20 +2002,29 @@ def main():
             return signed_in(path, req, calls)
 
         def c_pay_links(p, pr, calls):
-            if p.is_visible("#tab-inv"): pr.append("Invoices tab must stay hidden while both Manual Invoices and Payment links are off")
+            if p.is_visible("#tab-inv"): pr.append("Get Paid tab must stay hidden while both Invoices and Pay Pages are off")
             p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(400)
             p.evaluate("document.getElementById('fold-pay-links').open = true"); p.wait_for_timeout(200)
-            want(pr, "off by default", p.inner_text("#pay-links-card"), "Turn payment links on")
-            p.click('#pay-links-card button:text-is("Turn payment links on")'); p.wait_for_timeout(400)
-            if not p.is_visible("#tab-inv"): pr.append("Invoices tab must appear once Payment links is turned on")
+            want(pr, "off by default", p.inner_text("#pay-links-card"), "Turn Pay Pages on")
+            p.click('#pay-links-card button:text-is("Turn Pay Pages on")'); p.wait_for_timeout(400)
+            if not p.is_visible("#tab-inv"): pr.append("Pay Pages tab must appear once turned on")
+            want(pr, "adaptive tab says Pay Pages", p.inner_text("#tab-inv"), "Pay Pages")
             p.click("#tab-inv"); p.wait_for_timeout(400)
-            if p.evaluate("document.getElementById('fold-inv-links').open"): pr.append("Invoice Links must start folded")
-            if p.is_visible("#fold-manual-inv"): pr.append("Manual Invoices must stay hidden while Invoices is off")
-            p.click("#fold-inv-links summary"); p.wait_for_timeout(200)
-            want(pr, "directory shown", p.inner_text("#inv-links-body"), "https://pay.example.com/pay")
-            want(pr, "fixed helper visible", p.inner_text("#inv-links-body"), "Leave blank to let visitors pick a preset button")
-            want(pr, "presets helper visible", p.inner_text("#inv-links-body"), "Comma-separated quick-pick amounts")
-            want(pr, "return helper visible", p.inner_text("#inv-links-body"), "Leave blank to return them to this invoice link page.")
+            if p.is_visible("#fold-manual-inv"): pr.append("Invoices fold must stay hidden while Invoices is off")
+            want(pr, "directory shown straight away (single-view)", p.inner_text("#inv-links-body"), "https://pay.example.com/pay")
+            want(pr, "empty state shows starter templates", p.inner_text("#pl-empty"), "Tip / Coffee")
+            # Click Fixed price starter, test auto-slug from title, then switch to Tip / Coffee starter.
+            p.click('#pl-empty button[data-tpl="fixed"]'); p.wait_for_timeout(200)
+            if p.input_value("#pl-fixed") != "25" or p.is_checked("#pl-custom"): pr.append("Fixed price template sets fixed=25 and unchecks custom")
+            p.fill("#pl-title", "Support My Podcast!")
+            if p.input_value("#pl-slug") != "support-my-podcast": pr.append("typing title auto-fills slug")
+            p.click('#pl-create-card button[data-tpl="coffee"]'); p.wait_for_timeout(150)
+            if p.input_value("#pl-title") != "Buy me a coffee": pr.append("Tip / Coffee template pre-fills title")
+            if p.input_value("#pl-slug") != "coffee": pr.append("Tip / Coffee template pre-fills slug")
+            if p.input_value("#pl-presets") != "3, 5, 10": pr.append("Tip / Coffee template pre-fills presets")
+            if p.evaluate("document.getElementById('pl-more').open"): pr.append("More options must start collapsed")
+            p.click("#pl-more summary"); p.wait_for_timeout(150)
+            want(pr, "return helper visible", p.inner_text("#pl-more"), "Leave blank to return them to this pay page.")
             bad_inputs = p.evaluate("""() => {
                 const curW = document.getElementById('pl-cur').getBoundingClientRect().width;
                 const bad = [];
@@ -2020,23 +2035,42 @@ def main():
                 }
                 return bad;
             }""")
-            if bad_inputs: pr.append("Invoice Links inputs must be full-width styled: " + ", ".join(bad_inputs))
-            p.fill("#pl-title", "Buy a coffee"); p.fill("#pl-slug", "coffee"); p.fill("#pl-fixed", "5"); p.fill("#pl-return", "https://example.org/thanks")
-            p.click('#inv-links-body button:text-is("Create invoice link")'); p.wait_for_timeout(400)
-            want(pr, "link listed", p.inner_text("#inv-links-body"), "Buy a coffee")
+            if bad_inputs: pr.append("Pay Pages inputs must be full-width styled: " + ", ".join(bad_inputs))
+            p.fill("#pl-return", "https://example.org/thanks")
+            p.click('#inv-links-body button:text-is("Create pay page")'); p.wait_for_timeout(400)
+            want(pr, "created message stays visible", p.inner_text("#pl-msg"), "Pay page created.")
+            if p.locator("#pl-create-card").count(): pr.append("creation form closes after creating a pay page")
+            want(pr, "page listed", p.inner_text("#inv-links-body"), "Buy me a coffee")
             want(pr, "slug listed", p.inner_text("#inv-links-body"), "/pay/coffee")
             want(pr, "return url listed", p.inner_text("#inv-links-body"), "Returns to https://example.org/thanks")
+            if not p.locator('#pl-list-wrap a:text-is("Open")').count(): pr.append("active pay page shows Open link")
             p.click('#inv-links-body button:text-is("Pause")'); p.wait_for_timeout(400)
-            want(pr, "paused shown", p.inner_text("#inv-links-body"), "(paused)")
+            want(pr, "paused pill shown", p.inner_text("#inv-links-body"), "Paused")
+            if p.locator('#pl-list-wrap a:text-is("Open")').count(): pr.append("paused pay page must not show dead Open link")
             p.click('#inv-links-body button:text-is("Delete")'); p.wait_for_timeout(200)
-            want(pr, "delete confirm dialog shown", p.inner_text("#dlg-back"), 'Delete "Buy a coffee"?')
+            want(pr, "delete confirm dialog shown", p.inner_text("#dlg-back"), 'Delete "Buy me a coffee"?')
             p.click('#dlg-back button:text-is("Keep it")'); p.wait_for_timeout(200)
-            want(pr, "link kept after cancel", p.inner_text("#inv-links-body"), "Buy a coffee")
+            want(pr, "page kept after cancel", p.inner_text("#inv-links-body"), "Buy me a coffee")
             p.click('#inv-links-body button:text-is("Delete")'); p.wait_for_timeout(200)
-            p.click('#dlg-back button:text-is("Delete link")'); p.wait_for_timeout(400)
-            if "Buy a coffee" in p.inner_text("#inv-links-body"): pr.append("deleted link should disappear")
+            p.click('#dlg-back button:text-is("Delete pay page")'); p.wait_for_timeout(400)
+            if "Buy me a coffee" in p.inner_text("#inv-links-body"): pr.append("deleted pay page should disappear")
+            # Now also turn Invoices on -> tab adapts to "Get Paid" with both folds starting collapsed.
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(300)
+            p.evaluate("document.getElementById('fold-inv').open = true"); p.wait_for_timeout(150)
+            p.click('#inv-set button:text-is("Turn invoices on")'); p.wait_for_timeout(400)
+            want(pr, "adaptive tab says Get Paid when both on", p.inner_text("#tab-inv"), "Get Paid")
+            p.click("#tab-inv"); p.wait_for_timeout(400)
+            want(pr, "Get Paid heading shown", p.inner_text("#inv-page-title"), "Get Paid")
+            if p.evaluate("document.getElementById('fold-inv-links').open"): pr.append("Pay Pages fold must start closed when both are on")
+            if p.evaluate("document.getElementById('fold-manual-inv').open"): pr.append("Invoices fold must start closed when both are on")
+            # Open Pay Pages fold, leave tab, come back -> auto-collapsed again.
+            p.click("#fold-inv-links summary"); p.wait_for_timeout(150)
+            if not p.evaluate("document.getElementById('fold-inv-links').open"): pr.append("Pay Pages fold opens on click")
+            p.click('#tabs button[data-v="home"]'); p.wait_for_timeout(250)
+            p.click("#tab-inv"); p.wait_for_timeout(300)
+            if p.evaluate("document.getElementById('fold-inv-links').open"): pr.append("Pay Pages fold must auto-collapse when leaving Get Paid tab")
 
-        ok &= run_case(pw, "Invoices & Settings: Payment links stays hidden until turned on, then appears under Invoices -> Invoice Links",
+        ok &= run_case(pw, "Get Paid & Pay Pages: adaptive tab, starter templates, live list first, pause, and confirm-delete",
                        pl_handler, c_pay_links)
     sys.exit(0 if ok else 1)
 

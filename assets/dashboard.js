@@ -909,35 +909,24 @@ function fmtSats(n) {
 function loadRecon() {
   api("POST", "/admin/reconcile/status", {}).then(function (r) {
     var box = $("recon"); clear(box);
-    if (!r.paid_orders && !r.swept_sats) { box.classList.add("hidden"); return; }
+    // Stay completely hidden until a weekly check is actually due so Home stays calm.
+    if (!r.due || (!r.paid_orders && !r.swept_sats)) { box.classList.add("hidden"); return; }
     box.classList.remove("hidden");
-    // Checked within the last week: fold it away to one line so it does not take
-    // up room on the Home page. It opens out again on a tap, and by itself when due.
-    var host = box;
-    if (r.due) {
-      box.appendChild(el("strong", "Time for your weekly wallet check", "bad"));
-    } else {
-      host = document.createElement("details");
-      host.style.margin = "0";
-      host.appendChild(el("summary", r.last_checked_at
-        ? "Weekly wallet check: done " + when(r.last_checked_at * 1000) + ". Tap to check again."
-        : "Weekly wallet check: your first one is due " + (r.next_due_at ? "on " + new Date(r.next_due_at * 1000).toLocaleDateString(undefined, { month: "long", day: "numeric" }) : "in about a week") + ". Tap to check now."));
-      box.appendChild(host);
-    }
+    box.appendChild(el("strong", "Time for your weekly wallet check", "bad"));
     var days = r.days + " days";
     if (r.swept_sats > 0) {
-      host.appendChild(el("p", "Open your own wallet. Does it show about " + fmtSats(r.swept_sats) + " received from this server in the last " + days + "?"));
+      box.appendChild(el("p", "Open your own wallet. Does it show about " + fmtSats(r.swept_sats) + " received from this server in the last " + days + "?"));
     } else {
-      host.appendChild(el("p", "This server says it has not sent anything on to your wallet in the last " + days + ". Open your own wallet and check that nothing arrived from it either."));
+      box.appendChild(el("p", "This server says it has not sent anything on to your wallet in the last " + days + ". Open your own wallet and check that nothing arrived from it either."));
     }
-    host.appendChild(el("p", "This is the one check that does not depend on this server telling the truth. Payments are sent on in batches, so the amount in your wallet can lag a little behind your orders.", "muted"));
-    host.appendChild(el("p", "For reference: in the last " + days + " this server marked " + r.paid_orders + " order" + (r.paid_orders === 1 ? "" : "s") + " paid (" + fmtSats(r.paid_sats) + ").", "muted"));
-    if (r.last_checked_at) host.appendChild(el("p", "Last checked " + when(r.last_checked_at * 1000) + ".", "muted"));
+    box.appendChild(el("p", "This is the one check that does not depend on this server telling the truth. Payments are sent on in batches, so the amount in your wallet can lag a little behind your orders.", "muted"));
+    box.appendChild(el("p", "For reference: in the last " + days + " this server marked " + r.paid_orders + " order" + (r.paid_orders === 1 ? "" : "s") + " paid (" + fmtSats(r.paid_sats) + ").", "muted"));
+    if (r.last_checked_at) box.appendChild(el("p", "Last checked " + when(r.last_checked_at * 1000) + ".", "muted"));
     var btns = el("div", "", "btns");
-    var ok = el("button", "I checked: it matches"); ok.type = "button"; ok.className = r.due ? "primary" : "";
+    var ok = el("button", "I checked: it matches", "primary"); ok.type = "button";
     ok.addEventListener("click", function () { ok.disabled = true; api("POST", "/admin/reconcile/done", {}).then(loadRecon).catch(function () { ok.disabled = false; }); });
     btns.appendChild(ok);
-    host.appendChild(btns);
+    box.appendChild(btns);
     var d = document.createElement("details");
     d.appendChild(el("summary", "It doesn't match"));
     d.appendChild(el("p", "1. In Settings, press \"Pause new payments\". Then in your shop, turn off the Bitcoin payment method (WooCommerce: Settings, Payments, Bitcoin, untick Enable).", "muted"));
@@ -946,7 +935,7 @@ function loadRecon() {
     p3.appendChild(docLink("wrong", "\"If something looks wrong\""));
     p3.appendChild(document.createTextNode(" before you do anything else. Never type your recovery words anywhere while fixing this."));
     d.appendChild(p3);
-    host.appendChild(d);
+    box.appendChild(d);
   }).catch(function () { retryCard($("recon"), "We couldn't check your backup.", loadRecon); });
 }
 

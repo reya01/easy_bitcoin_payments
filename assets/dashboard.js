@@ -3333,7 +3333,7 @@ function odMain(box, st, msgId) {
   if (st.backups && st.backups.length) box.appendChild(el("p", good
     ? "The free backup address (" + st.backups.join(", ") + ") is given up in " + d.backup + " day" + (d.backup === 1 ? "" : "s") + " if all stays well, so a free service is not held for nothing."
     : "The backup address is not given up while there are problems.", "muted"));
-  if (st.shop_moved === false) box.appendChild(el("p", "Your shop still uses the old address. In WordPress, open WooCommerce, Settings, Payments, Bitcoin, and change Server address to https://" + st.name + ". The backup is kept until it does.", "msg warn"));
+  if (st.shop_moved === false) box.appendChild(el("p", "Your shop still uses the old address. In WordPress, open WooCommerce, Settings, Payments, Bitcoin, and change Server address to https://" + st.name + ". Then come back here, open the Connect tab, and press Send a test notification to confirm it works. The backup is kept until your shop uses the new address.", "msg warn"));
   var b = el("div", "", "btns");
   if (st.backups && st.backups.length && d.backup <= 3) b.appendChild(button("Keep the backup a little longer", function (btn) { odPost("/api/v1/admin/address/keep-backup", {}, msgId, btn); }));
   if (st.backups && st.backups.length) b.appendChild(button("Go back to the backup address", function (btn) {

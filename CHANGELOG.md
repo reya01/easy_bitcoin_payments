@@ -9,6 +9,7 @@
 - **Invoice Links: automatically add `https://` to return page addresses.** Typing a plain web address like `yoursite.com` or `yoursite.com/thanks` into **Return page after paying (optional)** now works automatically without needing to type `https://` first (unsafe schemes like `javascript:` or `ftp://` and malformed inputs are still refused in Rust). No database schema change.
 - **Customer checkout: bigger, framed, centered shop logo.** When you have a shop logo uploaded, the customer checkout page now displays it prominently at `112px` tall in a crisp framed card matching the rest of the checkout design, centered above your shop name and payment amount. Display only; no database schema change.
 - **Home: hide the Weekly wallet check card until it is actually due.** Instead of showing a folded "Weekly wallet check: done …" card all week, `#recon` now stays completely hidden until a weekly check is due (and hides again right after you confirm it). Display only; no database schema change.
+- **Use your own address: remind owners to test the connection on the Connect tab after updating WooCommerce.** When your shop still uses the old address, the yellow reminder under **Settings → Look and web address → Use your own address** now also tells you to open the **Connect** tab and press **Send a test notification** to confirm everything works. Display only; no database schema change.
 
 ## 0.3.6-rc6 — Payment Links browser fix, simplified Home cards & beginner own-domain guidance (13 December 2026)
 

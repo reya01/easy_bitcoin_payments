@@ -2013,7 +2013,7 @@ def main():
             bad_inputs = p.evaluate("""() => {
                 const curW = document.getElementById('pl-cur').getBoundingClientRect().width;
                 const bad = [];
-                for (const [id, wantType] of [['pl-title','text'], ['pl-slug','text'], ['pl-desc','text'], ['pl-fixed','text'], ['pl-presets','text'], ['pl-return','url']]) {
+                for (const [id, wantType] of [['pl-title','text'], ['pl-slug','text'], ['pl-desc','text'], ['pl-fixed','text'], ['pl-presets','text'], ['pl-return','text']]) {
                     const el = document.getElementById(id);
                     if (el.getAttribute('type') !== wantType) bad.push(id + ':type=' + el.getAttribute('type'));
                     if (Math.abs(el.getBoundingClientRect().width - curW) > 4) bad.push(id + ':width=' + Math.round(el.getBoundingClientRect().width) + '!==' + Math.round(curW));

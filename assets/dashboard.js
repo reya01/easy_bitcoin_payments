@@ -2896,7 +2896,7 @@ function renderPayLinks() {
   });
   var fFixed = el("input"); fFixed.type = "text"; fFixed.id = "pl-fixed"; fFixed.inputMode = "decimal"; fFixed.autocomplete = "off";
   var fPresets = el("input"); fPresets.type = "text"; fPresets.id = "pl-presets"; fPresets.autocomplete = "off"; fPresets.placeholder = "5, 10, 25";
-  var fReturn = el("input"); fReturn.type = "url"; fReturn.id = "pl-return"; fReturn.maxLength = 2048; fReturn.autocomplete = "off"; fReturn.spellcheck = false; fReturn.placeholder = "https://yoursite.com/thanks";
+  var fReturn = el("input"); fReturn.type = "text"; fReturn.inputMode = "url"; fReturn.id = "pl-return"; fReturn.maxLength = 2048; fReturn.autocomplete = "off"; fReturn.spellcheck = false; fReturn.placeholder = "yoursite.com/thanks";
   var fCustomWrap = el("label", "", "ack"); var fCustom = el("input"); fCustom.type = "checkbox"; fCustom.id = "pl-custom"; fCustom.checked = true;
   fCustomWrap.appendChild(fCustom); fCustomWrap.appendChild(el("span", "Allow visitors to enter a custom amount"));
   var fNoteWrap = el("label", "", "ack"); var fNote = el("input"); fNote.type = "checkbox"; fNote.id = "pl-note";

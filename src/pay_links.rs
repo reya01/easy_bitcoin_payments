@@ -95,13 +95,20 @@ pub struct CreatePayLink {
     pub return_url: Option<String>,
 }
 
-/// Validate an optional owner-configured return page URL.
+/// Normalize and validate an optional owner-configured return page URL.
 ///
 /// Blank / whitespace-only values mean "no custom return page" (paid checkouts
-/// automatically return to this link's own `/pay/{slug}` page). Non-empty values
-/// must be plain `https://` or `http://` URLs with a valid host, at most 512
-/// bytes, no whitespace, control characters, backslashes, or embedded `@`
-/// userinfo in the authority.
+/// automatically return to this link's own `/pay/{slug}` page).
+///
+/// Beginner-friendly: if the owner omits `https://` (e.g. `yoursite.com/thanks`
+/// or `easybitcoinpayments.xyz`), `https://` is added automatically as long as
+/// no other scheme (`javascript:`, `data:`, `ftp://`, etc.) is present and the
+/// host is a dot-separated domain. Explicit `http://` and `https://` prefixes
+/// are also accepted (case-insensitively normalized to lowercase).
+///
+/// Final URLs must pass [`crate::routes::invoices::valid_return_url`] and be
+/// at most 512 bytes, with no whitespace, control characters, backslashes, or
+/// embedded `@` userinfo in the authority.
 pub fn validate_return_url(raw: Option<&str>) -> Result<Option<String>, AppError> {
     let Some(raw_str) = raw else {
         return Ok(None);
@@ -115,12 +122,53 @@ pub fn validate_return_url(raw: Option<&str>) -> Result<Option<String>, AppError
     if s.is_empty() {
         return Ok(None);
     }
-    if s.len() > 512 || !crate::routes::invoices::valid_return_url(s) {
-        return Err(AppError::BadRequest(
-            "Return page must start with https:// or http:// and be a valid web address.".into(),
-        ));
+    let err = || {
+        AppError::BadRequest(
+            "Return page must be a valid web address (for example, yoursite.com/thanks).".into(),
+        )
+    };
+    if s.starts_with('/') || s.chars().any(|c| c.is_whitespace() || c == '\\') {
+        return Err(err());
     }
-    Ok(Some(s.to_string()))
+
+    let lower = s.to_ascii_lowercase();
+    let candidate = if lower.starts_with("https://") {
+        format!("https://{}", &s[8..])
+    } else if lower.starts_with("http://") {
+        format!("http://{}", &s[7..])
+    } else {
+        // Reject any other explicit scheme (`ftp://`, `javascript:`, `data:`,
+        // `mailto:`, etc.) before ever prepending `https://`.
+        let authority = s.split(['/', '?', '#']).next().unwrap_or(s);
+        if authority.contains("://") {
+            return Err(err());
+        }
+        // Without a scheme, `:` is only valid before a numeric port
+        // (e.g. `example.com:8443`), never as a scheme separator.
+        let host = match authority.split_once(':') {
+            Some((h, port)) => {
+                if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(err());
+                }
+                h
+            }
+            None => authority,
+        };
+        if host.is_empty()
+            || !host.contains('.')
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.contains("..")
+        {
+            return Err(err());
+        }
+        format!("https://{s}")
+    };
+
+    if candidate.len() > 512 || !crate::routes::invoices::valid_return_url(&candidate) {
+        return Err(err());
+    }
+    Ok(Some(candidate))
 }
 
 /// Validated, Rust-computed charge for a single public payment-link submission.
@@ -914,13 +962,38 @@ mod tests {
             Some("https://example.org/donate".into())
         );
         assert_eq!(
+            validate_return_url(Some("HTTPS://Example.Org/Thanks")).unwrap(),
+            Some("https://Example.Org/Thanks".into())
+        );
+        assert_eq!(
             validate_return_url(Some("http://localhost:8080/thanks")).unwrap(),
             Some("http://localhost:8080/thanks".into())
         );
+        // Bare domain addresses without a scheme default cleanly to https://.
+        assert_eq!(
+            validate_return_url(Some("easybitcoinpayments.xyz")).unwrap(),
+            Some("https://easybitcoinpayments.xyz".into())
+        );
+        assert_eq!(
+            validate_return_url(Some(" www.example.org/thanks?ok=1#done ")).unwrap(),
+            Some("https://www.example.org/thanks?ok=1#done".into())
+        );
+        assert_eq!(
+            validate_return_url(Some("example.com:8443/thanks")).unwrap(),
+            Some("https://example.com:8443/thanks".into())
+        );
         for bad in [
             "javascript:alert(1)",
+            "javascript:123",
             "data:text/html,hi",
+            "mailto:owner@example.com",
             "/pay/coffee",
+            "//evil.example/donate",
+            "thanks",
+            ".example.com",
+            "example..com",
+            "example.com.",
+            "example.org@evil.example/donate",
             "https://example.org@evil.example/donate",
             "https://\\evil.example/donate",
             "https://example.org\\@evil.example/donate",
@@ -928,6 +1001,7 @@ mod tests {
             "https://:443/",
             "https://[bad",
             "https://example.com/a b",
+            "example.com/a b",
             "https://example.com/\n",
             "ftp://example.com",
         ] {

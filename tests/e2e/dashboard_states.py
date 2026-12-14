@@ -1468,21 +1468,18 @@ def main():
 
         def c_recon_wait(p, pr, calls):
             p.wait_for_timeout(300)
-            t = p.inner_text("#recon")
-            want(pr, "says the first check is not due yet", t, "your first one is due")
-            want(pr, "offers a check now", t, "Tap to check now")
-            if "Time for your weekly wallet check" in t: pr.append("a new server must not be told it is time yet")
-            if "done" in t.lower(): pr.append("must not say 'done' when no check has happened")
-            hb = p.locator("#health").bounding_box()
-            rb = p.locator("#recon").bounding_box()
-            if not hb or not rb or rb["y"] < hb["y"] + hb["height"]:
-                pr.append(f"weekly wallet check should sit below 'Is everything OK?' (health={hb}, recon={rb})")
+            if p.is_visible("#recon"):
+                pr.append("weekly wallet check must stay hidden until it is due")
 
-        ok &= run_case(pw, "weekly wallet check: not due in a server's first week", recon_handler(False, None, 1900000000), c_recon_wait)
+        ok &= run_case(pw, "weekly wallet check: hidden until due", recon_handler(False, None, 1900000000), c_recon_wait)
 
         def c_recon_due(p, pr, calls):
             p.wait_for_timeout(300)
             want(pr, "due card", p.inner_text("#recon"), "Time for your weekly wallet check")
+            hb = p.locator("#health").bounding_box()
+            rb = p.locator("#recon").bounding_box()
+            if not hb or not rb or rb["y"] < hb["y"] + hb["height"]:
+                pr.append(f"weekly wallet check should sit below 'Is everything OK?' (health={hb}, recon={rb})")
 
         ok &= run_case(pw, "weekly wallet check: due after a week", recon_handler(True, None, 1700000000), c_recon_due)
 

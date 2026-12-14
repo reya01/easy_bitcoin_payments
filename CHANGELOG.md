@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Home: hide the Weekly wallet check card until it is actually due.** Instead of showing a folded "Weekly wallet check: done …" card all week, `#recon` now stays completely hidden until a weekly check is due (and hides again right after you confirm it). Display only; no database schema change.
+
 ## 0.3.6-rc6 — Payment Links browser fix, simplified Home cards & beginner own-domain guidance (13 December 2026)
 
 **No breaking changes for existing `barkd 0.9.0` servers, and no database schema change (stays at schema `19`).** The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too: the zip is attached to the release (in the plugin, only the version number changed: `0.3.6-rc5` → `0.3.6-rc6`).

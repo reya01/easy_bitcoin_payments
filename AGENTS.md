@@ -59,14 +59,18 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
   `settlement.rs`, and add or adjust a proof statement with it.
 
 **Do not break existing users (marked BREAKING, tested, or not done)**
+- **Do not make breaking changes.** Breaking changes are an **absolute last resort**, considered only
+  after every non-breaking option (additive migrations, compatibility shims, automatic fallbacks,
+  keeping the old behavior alongside the new) has been exhausted.
 - Migrations only add: new tables, new columns with a default. Never rename or drop a column, change
   what a stored value means, or edit a migration that has shipped.
 - API answers, plugin answers and CSV columns only add (new CSV columns go at the end). Removing,
   renaming or changing the meaning of anything is breaking.
 - A change is breaking if, after updating, a server, plugin, setting, backup, API caller or habit stops
-  working or needs a step from the owner. If you think a change must be breaking, **stop and ask the
-  owner first.** If it is approved: `BREAKING:` at the start of the PR title and CHANGELOG line, say what
-  the owner must do, and put that step in the release notes.
+  working or needs a step from the owner. If you truly believe every non-breaking option is exhausted
+  and a breaking change is unavoidable, **stop and ask the owner first.** If it is approved: `BREAKING:`
+  at the start of the PR title and CHANGELOG line, say what the owner must do, and put that step in the
+  release notes.
 - Prefer keeping the old way working next to the new one for at least a release.
 - Test the update, not only the new code: the `upgrade` CI job starts the last release with real data,
   then this build on the same data (and restores a backup). Add the data your change touches to

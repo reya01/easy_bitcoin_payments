@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Customer checkout: bigger, framed, centered shop logo.** When you have a shop logo uploaded, the customer checkout page now displays it prominently at `112px` tall in a crisp framed card matching the rest of the checkout design, centered above your shop name and payment amount. Display only; no database schema change.
 - **Home: hide the Weekly wallet check card until it is actually due.** Instead of showing a folded "Weekly wallet check: done …" card all week, `#recon` now stays completely hidden until a weekly check is due (and hides again right after you confirm it). Display only; no database schema change.
 
 ## 0.3.6-rc6 — Payment Links browser fix, simplified Home cards & beginner own-domain guidance (13 December 2026)

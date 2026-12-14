@@ -415,8 +415,8 @@ def main():
         def c_brand(a, pr):
             pg = a["page"]; pg.wait_for_timeout(300)
             if not pg.is_visible("#store-logo"): pr.append("the shop's logo shows next to its name")
-            elif not pg.evaluate("(function(){var i=document.getElementById('store-logo');return i.complete&&i.naturalWidth>0&&new URL(i.src).pathname==='/brand/logo'&&i.getBoundingClientRect().height>=60})()"):
-                pr.append("the logo loads from this server at a readable size (>= 60px tall)")
+            elif not pg.evaluate("(function(){var i=document.getElementById('store-logo');return i.complete&&i.naturalWidth>0&&new URL(i.src).pathname==='/brand/logo'&&i.getBoundingClientRect().height>=100})()"):
+                pr.append("the logo loads from this server at a prominent size (>= 100px tall)")
             if pg.is_visible("header .dot"): pr.append("the logo takes the place of the orange dot")
             acc = pg.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()")
             if acc != "#1a3f8f": pr.append(f"the shop's colour is used: {acc!r}")

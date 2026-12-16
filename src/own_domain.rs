@@ -1421,7 +1421,8 @@ mod tests {
         for case in 0..cases(600) {
             let mut rng = Rng::for_case(0x0D0A_A11E, case);
             let raw = if rng.below(2) == 0 {
-                rng.mutate(seeds[rng.below(seeds.len() as u64) as usize])
+                let seed = seeds[rng.below(seeds.len() as u64) as usize];
+                rng.mutate(seed)
             } else {
                 rng.bytes(120)
             };

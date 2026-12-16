@@ -739,7 +739,8 @@ mod cross_site_tests {
             let sfs_bytes = if rng.below(3) == 0 {
                 None
             } else if rng.below(2) == 0 {
-                Some(rng.mutate(sfs_seeds[rng.below(sfs_seeds.len() as u64) as usize]))
+                let seed = sfs_seeds[rng.below(sfs_seeds.len() as u64) as usize];
+                Some(rng.mutate(seed))
             } else {
                 Some(rng.bytes(32))
             };
@@ -750,7 +751,8 @@ mod cross_site_tests {
             }
             if rng.below(3) != 0 {
                 let ob = if rng.below(2) == 0 {
-                    rng.mutate(origin_seeds[rng.below(origin_seeds.len() as u64) as usize])
+                    let seed = origin_seeds[rng.below(origin_seeds.len() as u64) as usize];
+                    rng.mutate(seed)
                 } else {
                     rng.bytes(64)
                 };
@@ -760,7 +762,8 @@ mod cross_site_tests {
             }
             if rng.below(3) != 0 {
                 let hb = if rng.below(2) == 0 {
-                    rng.mutate(host_seeds[rng.below(host_seeds.len() as u64) as usize])
+                    let seed = host_seeds[rng.below(host_seeds.len() as u64) as usize];
+                    rng.mutate(seed)
                 } else {
                     rng.bytes(48)
                 };

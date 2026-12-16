@@ -24,6 +24,9 @@ on:
       - "src/brand.rs"
       - "src/qr.rs"
       - "src/display.rs"
+      - "src/routes/pay_links.rs"
+      - "src/own_domain.rs"
+      - "src/ratelimit.rs"
       - "src/wallet/**"
       - ".github/workflows/mutants-pr.yml"
 
@@ -50,7 +53,8 @@ jobs:
         run: |
           set -u
           git diff "$BASE"...HEAD -- src/admin_auth.rs src/credit_rule.rs src/payout_rule.rs src/invoice.rs src/manual_invoice.rs src/pay_links.rs src/payout.rs src/rates.rs \
-            src/reconcile.rs src/watcher.rs src/emergency_exit.rs src/host_helper.rs src/brand.rs src/qr.rs src/display.rs src/wallet > pr.diff
+            src/reconcile.rs src/watcher.rs src/emergency_exit.rs src/host_helper.rs src/brand.rs src/qr.rs src/display.rs \
+            src/routes/pay_links.rs src/own_domain.rs src/ratelimit.rs src/wallet > pr.diff
           if [ ! -s pr.diff ]; then echo "No money code changed." >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
           cargo mutants --no-shuffle --in-diff pr.diff || code=$?
           code=${code:-0}

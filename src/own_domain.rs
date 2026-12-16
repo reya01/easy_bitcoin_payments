@@ -1398,4 +1398,81 @@ mod tests {
         assert_eq!(dns_record_name("eu.pay.myshop.co.uk"), "eu.pay");
         assert_eq!(dns_record_name("myshop.com.au."), "@");
     }
+
+    #[test]
+    fn fuzz_own_domain_clean_name_and_helpers() {
+        use crate::fuzz::{cases, Rng};
+
+        let seeds: &[&[u8]] = &[
+            b"pay.myshop.com",
+            b"https://Pay.MyShop.COM/path?a=1",
+            b"myshop.co.uk.",
+            b"203-0-113-7.sslip.io",
+            b"1.2.3.4.nip.io",
+            b"-bad.example.com",
+            b"bad-.example.com",
+            b"a..b.com",
+            b"localhost",
+            b"127.0.0.1",
+            b"pay.myshop.com:443",
+            b"pay.myshop.com\nEBP_MODE=test",
+        ];
+
+        for case in 0..cases(600) {
+            let mut rng = Rng::for_case(0x0D0A_A11E, case);
+            let raw = if rng.below(2) == 0 {
+                let seed = seeds[rng.below(seeds.len() as u64) as usize];
+                rng.mutate(seed)
+            } else {
+                rng.bytes(120)
+            };
+            let s = String::from_utf8_lossy(&raw);
+
+            // Helper functions must never panic on arbitrary input.
+            let _ = host_of(&s);
+            let _ = sslip_ip(&s);
+            let _ = dns_record_name(&s);
+
+            if let Ok(domain) = clean_name(&s) {
+                assert!(
+                    !domain.is_empty() && domain.len() <= 253,
+                    "case {case}: bad domain len: {domain}"
+                );
+                assert!(
+                    !is_free_ip_name(&domain),
+                    "case {case}: free IP name accepted: {domain}"
+                );
+                let labels: Vec<&str> = domain.split('.').collect();
+                assert!(
+                    labels.len() >= 2,
+                    "case {case}: fewer than 2 labels: {domain}"
+                );
+                for label in &labels {
+                    assert!(
+                        !label.is_empty()
+                            && label.len() <= 63
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                        "case {case}: invalid label {label:?} in {domain}"
+                    );
+                }
+                assert!(
+                    labels
+                        .last()
+                        .unwrap()
+                        .starts_with(|c: char| c.is_ascii_lowercase()),
+                    "case {case}: TLD must start with ascii letter: {domain}"
+                );
+                // Idempotent: cleaning a cleaned domain returns the exact same domain.
+                assert_eq!(
+                    clean_name(&domain).unwrap(),
+                    domain,
+                    "case {case}: clean_name not idempotent on {domain}"
+                );
+            }
+        }
+    }
 }

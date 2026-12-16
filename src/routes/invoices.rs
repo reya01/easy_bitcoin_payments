@@ -134,6 +134,7 @@ pub fn valid_return_url(u: &str) -> bool {
     };
     matches!(parsed.scheme(), "http" | "https")
         && parsed.host().is_some()
+        && parsed.port() != Some(0)
         && parsed.username().is_empty()
         && parsed.password().is_none()
 }

@@ -147,7 +147,11 @@ pub fn validate_return_url(raw: Option<&str>) -> Result<Option<String>, AppError
         // (e.g. `example.com:8443`), never as a scheme separator.
         let host = match authority.split_once(':') {
             Some((h, port)) => {
-                if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+                if port.is_empty()
+                    || port.len() > 5
+                    || !port.bytes().all(|b| b.is_ascii_digit())
+                    || !matches!(port.parse::<u16>(), Ok(1..))
+                {
                     return Err(err());
                 }
                 h
@@ -1361,10 +1365,19 @@ mod tests {
         let url_seeds: &[&[u8]] = &[
             b"https://example.org/thanks",
             b"http://localhost:8080/done",
+            b"example.org/thanks",
+            b"example.org:8443/done",
+            b"example.org:0/done",
+            b"https://example.org:0/done",
             b"javascript:alert(1)",
+            b"javascript:123",
+            b"//evil.example/donate",
             b"https://user:pass@example.org/",
             b"https://example.org/\r\nX-Injected: 1",
         ];
+
+        assert!(validate_return_url(Some("example.org:0/done")).is_err());
+        assert!(validate_return_url(Some("https://example.org:0/done")).is_err());
 
         for case in 0..cases(600) {
             let mut rng = Rng::for_case(0x9A71_110C, case);
@@ -1382,8 +1395,9 @@ mod tests {
                 );
                 assert!(u.len() <= 512, "case {case}: overlong url");
                 assert!(
-                    !u.chars().any(|c| c.is_control() || c.is_whitespace()),
-                    "case {case}: control/whitespace in url: {u:?}"
+                    !u.chars()
+                        .any(|c| c.is_control() || c.is_whitespace() || c == '\\'),
+                    "case {case}: control/whitespace/backslash in url: {u:?}"
                 );
                 let after_scheme = u
                     .strip_prefix("https://")
@@ -1394,6 +1408,8 @@ mod tests {
                     !authority.contains('@'),
                     "case {case}: credentials in authority: {u}"
                 );
+                let parsed = reqwest::Url::parse(&u).expect("accepted URL must parse");
+                assert_ne!(parsed.port(), Some(0), "case {case}: port 0 accepted: {u}");
             }
 
             let raw_slug = rng.bytes(60);
@@ -1415,6 +1431,181 @@ mod tests {
                 assert!(
                     val.is_finite() && val > 0.0,
                     "case {case}: non-positive {val}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_resolve_charge_bounds_and_tamper_resistance() {
+        use crate::fuzz::{cases, Rng};
+
+        let quote = usd_quote();
+        let wrong_quote = RateQuote {
+            currency: "EUR".into(),
+            fiat_per_btc: 90_000.0,
+            source: "median(test)".into(),
+            quoted_at: 1_700_000_000,
+        };
+        let base_link = PayLink {
+            id: "pl_fuzz".into(),
+            store_id: "st_fuzz".into(),
+            slug: "tip".into(),
+            title: "Tip".into(),
+            description: String::new(),
+            currency: "USD".into(),
+            fixed_amount: None,
+            presets: vec!["5".into(), "10".into(), "25".into()],
+            allow_custom: true,
+            min_sats: 1_500,
+            max_sats: Some(500_000),
+            allow_note: true,
+            return_url: None,
+            active: true,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        };
+
+        for case in 0..cases(500) {
+            let mut rng = Rng::for_case(0x7A39_E412, case);
+            let raw_preset = rng.bytes(24);
+            let raw_custom = rng.bytes(24);
+            let preset_s = String::from_utf8_lossy(&raw_preset);
+            let custom_s = String::from_utf8_lossy(&raw_custom);
+            let server_max = (rng.below(400_000) as i64) + 50_000;
+
+            // 1. Fixed-amount links must ALWAYS ignore tampered client preset/custom inputs.
+            let mut fixed = base_link.clone();
+            fixed.fixed_amount = Some("10".into());
+            let fixed_res = resolve_charge(
+                &fixed,
+                Some(&preset_s),
+                Some(&custom_s),
+                Some(&quote),
+                server_max,
+            )
+            .expect("fixed USD $10 at $100k/BTC = 10_000 sats fits bounds");
+            assert_eq!(
+                fixed_res.amount_sats, 10_000,
+                "case {case}: tampered inputs altered fixed charge"
+            );
+
+            // 2. Wrong-currency quotes must ALWAYS fail closed for fiat links.
+            assert!(
+                resolve_charge(&fixed, None, None, Some(&wrong_quote), server_max).is_err(),
+                "case {case}: wrong currency quote accepted"
+            );
+
+            // 3. Preset-only links must refuse any submitted preset not in link.presets.
+            let mut preset_only = base_link.clone();
+            preset_only.allow_custom = false;
+            let trimmed_p = preset_s.trim();
+            if !trimmed_p.is_empty() && !preset_only.presets.iter().any(|x| x == trimmed_p) {
+                assert!(
+                    resolve_charge(
+                        &preset_only,
+                        Some(&preset_s),
+                        Some(&custom_s),
+                        Some(&quote),
+                        server_max
+                    )
+                    .is_err(),
+                    "case {case}: non-preset {preset_s:?} accepted on preset-only link"
+                );
+            }
+
+            // 4. Custom-amount links must obey floor and ceiling for every accepted submission.
+            if let Ok(resolved) =
+                resolve_charge(&base_link, None, Some(&custom_s), Some(&quote), server_max)
+            {
+                let floor = base_link.min_sats.max(MIN_AMOUNT_SATS);
+                let ceiling = base_link
+                    .max_sats
+                    .map(|m| m.min(server_max))
+                    .unwrap_or(server_max)
+                    .min(crate::invoice::MAX_INVOICE_SATS);
+                assert!(
+                    resolved.amount_sats >= floor && resolved.amount_sats <= ceiling,
+                    "case {case}: resolved {} outside [{floor}, {ceiling}]",
+                    resolved.amount_sats
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_render_link_html_escapes_untrusted_text() {
+        use crate::fuzz::{cases, Rng};
+
+        let xss_seeds: &[&[u8]] = &[
+            b"<script>alert(1)</script>",
+            b"\"><img src=x onerror=alert(1)>",
+            b"/brand/logo?v=\" onerror=\"alert(1)",
+            b"javascript:alert(1)",
+            b"' onmouseover='alert(1)",
+            b"</title><script>evil()</script>",
+        ];
+
+        for case in 0..cases(400) {
+            let mut rng = Rng::for_case(0xB41D_8821, case);
+            let mut pick = || {
+                if rng.below(2) == 0 {
+                    let s = xss_seeds[rng.below(xss_seeds.len() as u64) as usize];
+                    String::from_utf8_lossy(&rng.mutate(s)).into_owned()
+                } else {
+                    String::from_utf8_lossy(&rng.bytes(80)).into_owned()
+                }
+            };
+            let store_name = pick();
+            let logo = pick();
+            let err = pick();
+            let link = PayLink {
+                id: "pl_xss".into(),
+                store_id: "st_xss".into(),
+                slug: "coffee".into(),
+                title: pick(),
+                description: pick(),
+                currency: "USD".into(),
+                fixed_amount: None,
+                presets: vec!["5".into()],
+                allow_custom: true,
+                min_sats: 1_500,
+                max_sats: None,
+                allow_note: true,
+                return_url: None,
+                active: true,
+                created_at: 1_700_000_000,
+                updated_at: 1_700_000_000,
+            };
+
+            let html = render_link_html(
+                &store_name,
+                Some(&logo),
+                &link,
+                rng.below(2) == 0,
+                rng.below(2) == 0,
+                Some(&err),
+            );
+            let lower = html.to_ascii_lowercase();
+            assert!(
+                !lower.contains("<script"),
+                "case {case}: raw <script in rendered HTML"
+            );
+            assert!(
+                !lower.contains("src=\"javascript:"),
+                "case {case}: javascript: img src in rendered HTML"
+            );
+            // Every `<img` tag in the output must come exclusively from our safe
+            // `/brand/logo` template with exactly 6 double-quotes (`class`, `src`, `alt`).
+            for (idx, _) in lower.match_indices("<img") {
+                let tail = &html[idx..];
+                let end = tail.find('>').expect("img tag must close");
+                let tag = &tail[..=end];
+                assert!(
+                    tag.starts_with("<img class=\"logo\" src=\"/brand/logo")
+                        && tag.ends_with("\" alt=\"\">")
+                        && tag.bytes().filter(|&b| b == b'"').count() == 6,
+                    "case {case}: unexpected img tag: {tag}"
                 );
             }
         }

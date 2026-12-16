@@ -340,7 +340,7 @@ pub fn resolve_charge(
         (
             sats,
             Some(q.currency.clone()),
-            Some(clean_str),
+            Some(format_fiat_amount(&q.currency, &clean_str)),
             Some(format!("{:.2}", q.fiat_per_btc)),
             Some(q.source.clone()),
             Some(q.quoted_at),
@@ -715,6 +715,38 @@ fn format_sats(n: i64) -> String {
     out.chars().rev().collect()
 }
 
+/// Format a fiat amount string with two decimal places for standard fiat
+/// currencies (`"1"` → `"1.00"`, `"1.5"` → `"1.50"`, `"1.25"` → `"1.25"`),
+/// while keeping zero-decimal `JPY` whole (`"500"` → `"500"`).
+/// Uses pure string manipulation so there is zero floating-point rounding drift.
+pub fn format_fiat_amount(currency: &str, amt: &str) -> String {
+    let t = amt.trim();
+    if currency.eq_ignore_ascii_case("JPY") {
+        return t.to_string();
+    }
+    let mut parts = t.split('.');
+    let whole_raw = parts.next().unwrap_or("");
+    let frac_opt = parts.next();
+    if parts.next().is_some()
+        || whole_raw.is_empty()
+        || !whole_raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return t.to_string();
+    }
+    let whole = whole_raw.trim_start_matches('0');
+    let whole = if whole.is_empty() { "0" } else { whole };
+    match frac_opt {
+        None => format!("{whole}.00"),
+        Some(f) if f.len() == 1 && f.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{whole}.{f}0")
+        }
+        Some(f) if f.len() == 2 && f.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{whole}.{f}")
+        }
+        Some(_) => t.to_string(),
+    }
+}
+
 fn format_display_amount(currency: &str, amt: &str) -> String {
     if currency == "SATS" {
         if let Ok(n) = amt.parse::<i64>() {
@@ -722,7 +754,7 @@ fn format_display_amount(currency: &str, amt: &str) -> String {
         }
         format!("{amt} sats")
     } else {
-        format!("{currency} {amt}")
+        format!("{currency} {}", format_fiat_amount(currency, amt))
     }
 }
 
@@ -876,6 +908,8 @@ pub fn render_link_html(
                 };
                 let ph = if link.currency == "SATS" {
                     "5000"
+                } else if link.currency == "JPY" {
+                    "1000"
                 } else {
                     "10.00"
                 };
@@ -1044,7 +1078,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.amount_sats, 50_000);
-        assert_eq!(r.fiat_amount.as_deref(), Some("50"));
+        assert_eq!(r.fiat_amount.as_deref(), Some("50.00"));
 
         // A quote in the wrong currency is refused instead of converting with the wrong rate.
         let mut eur_quote = usd_quote();
@@ -1053,6 +1087,31 @@ mod tests {
             resolve_charge(&link, None, None, Some(&eur_quote), 10_000_000),
             Err(AppError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn fiat_display_always_shows_two_decimals_except_jpy_and_sats() {
+        assert_eq!(format_fiat_amount("USD", "1"), "1.00");
+        assert_eq!(format_fiat_amount("USD", "001"), "1.00");
+        assert_eq!(format_fiat_amount("USD", "0.5"), "0.50");
+        assert_eq!(format_fiat_amount("EUR", "1.5"), "1.50");
+        assert_eq!(format_fiat_amount("GBP", "12.34"), "12.34");
+        assert_eq!(format_fiat_amount("USD", " 25 "), "25.00");
+        // Zero-decimal currency stays whole.
+        assert_eq!(format_fiat_amount("JPY", "500"), "500");
+        assert_eq!(format_fiat_amount("jpy", "1000"), "1000");
+        // Fallback leaves unexpected strings unchanged rather than corrupting them.
+        assert_eq!(format_fiat_amount("USD", "abc"), "abc");
+        assert_eq!(format_fiat_amount("USD", "1.2.3"), "1.2.3");
+        assert_eq!(format_fiat_amount("USD", "1.234"), "1.234");
+        assert_eq!(format_fiat_amount("USD", ".5"), ".5");
+        assert_eq!(format_fiat_amount("USD", "1.a"), "1.a");
+        assert_eq!(format_fiat_amount("USD", "1.2a"), "1.2a");
+
+        assert_eq!(format_display_amount("USD", "1"), "USD 1.00");
+        assert_eq!(format_display_amount("USD", "2.5"), "USD 2.50");
+        assert_eq!(format_display_amount("JPY", "500"), "JPY 500");
+        assert_eq!(format_display_amount("SATS", "5000"), "5,000 sats");
     }
 
     #[test]
@@ -1132,6 +1191,8 @@ mod tests {
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html.contains("Bob&#39;s &lt;Shop&gt;"));
         assert!(html.contains("&lt;b&gt;bad&lt;/b&gt;"));
+        // Stored whole preset "5" renders as "USD 5.00" while keeping value="5" for backwards compatibility.
+        assert!(html.contains("value=\"5\">USD 5.00</button>"));
 
         // Pressing Enter in the custom amount input must activate a default submit
         // button WITHOUT name="preset", not the first preset button.

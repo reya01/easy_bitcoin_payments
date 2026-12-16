@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Pay Pages (`/pay` & `/pay/{slug}`): always show two decimal places for fiat amounts.** Preset buttons, fixed-price labels, and resulting checkout amounts now display as `USD 1.00`, `USD 2.50`, etc. even when you entered `1` or `2.5` (including pages already saved; `JPY` and `SATS` stay whole numbers). Pure Rust; no breaking changes or database schema change.
 - **Pay Pages & adaptive Get Paid tab (`assets/dashboard.html`, `assets/dashboard.css`, `assets/dashboard.js`):**
   - Renamed **Invoice Links** / **Payment links** to **Pay Pages** (*"Shareable pages for tips, donations, or fixed prices on your own web address"*). All existing `/pay/...` URLs and saved links stay untouched.
   - Made the bottom tab adapt automatically to what you turned on in Settings: **Pay Pages** when only Pay Pages is on (opening straight to your pages with no extra fold), **Invoices** when only Invoices is on, and **Get Paid** when both are on (with collapsible **Pay Pages** and **Invoices** cards).

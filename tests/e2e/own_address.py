@@ -201,8 +201,8 @@ def main():
 
         def s_watch(p, pr, box, posts):
             t = text(p)
-            if "Your shop still uses the old address" not in t or "https://pay.myshop.com" not in t:
-                pr.append("warns while the shop still calls the old address")
+            if "Your shop still uses the old address" not in t or "https://pay.myshop.com" not in t or "Connect tab" not in t or "Send a test notification" not in t:
+                pr.append("warns while the shop still calls the old address and tells owner to test on Connect tab")
             p.click("#od-set >> text=Keep the backup a little longer"); p.wait_for_timeout(400)
             if posts[-1][0] != "keep-backup":
                 pr.append("keep longer is sent")

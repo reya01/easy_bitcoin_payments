@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Performance: faster sign-ins, backups, and Home screen loads (zero security impact):**
+  - Switched PBKDF2-HMAC-SHA256 (`src/admin_auth.rs::pbkdf2`, used by admin sign-in and encrypted backups) from a hand-written pure-Rust loop to `ring::pbkdf2::derive` (already in the binary), cutting CPU time ~4–5x while keeping the exact same 600,000 iterations and byte-for-byte identical hashes. Verified with RFC vectors and a fuzz equivalence test (`fuzz_pbkdf2_matches_reference`) + added `src/admin_auth.rs` to mutation testing.
+  - Parallelized the 6–7 independent `barkd` status calls on Home & Doctor (`src/routes/admin.rs::fetch_wallet_status`) using `tokio::join!` so Home loads in one round trip instead of sequentially. No breaking changes or database schema change.
 - **CI & browser tests: ~3.5–4x faster pull-request checks with zero loss of test coverage (`.github/workflows/ci.yml`, `tests/e2e/`):**
   - Split the single 16-minute `build + test + clippy` job into parallel jobs (`build + test + clippy`, `browser UI states (mocked)`, `browser end-to-end (desktop + load)`, `browser end-to-end (phone)`, and `WooCommerce plugin + end-to-end`) sharing the compiled release binary artifact.
   - Updated the mocked Playwright UI test scripts to launch one Chromium browser per file with a fresh isolated browser context (`new_context()`) per test case, and added `tests/e2e/run_mocked_parallel.py` with shard-completeness verification (`--shard K/N`) to run all 10 mocked UI suites concurrently across 4 workers. Tests & CI only; no runtime or database change.

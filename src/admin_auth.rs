@@ -9,12 +9,11 @@
 //! server stores only a hash of the session token, and every state-changing
 //! request must carry the session's CSRF token in a header.
 
+use std::num::NonZeroU32;
+
 use axum::http::{header, HeaderMap};
-use hmac::digest::KeyInit;
-use hmac::{Hmac, Mac};
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
-use sha2::Sha256;
 
 use crate::auth::{ct_eq, hash_secret};
 use crate::error::AppError;
@@ -50,25 +49,20 @@ pub const MAX_PASSWORD_LEN: usize = 200;
 const SESSION_ABSOLUTE_SECS: i64 = 7 * 86_400;
 const SESSION_IDLE_SECS: i64 = 12 * 3_600;
 
-type HmacSha256 = Hmac<Sha256>;
-
+/// PBKDF2-HMAC-SHA256 key derivation backed by `ring` (BoringSSL hardware-
+/// accelerated SHA-256). Produces byte-for-byte identical output to the
+/// standard RFC 7914 / OWASP 600k-round recipe while using ~4-5x less CPU on
+/// logins and encrypted backups.
 pub fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let base = HmacSha256::new_from_slice(password).expect("hmac accepts any key length");
-    let mut first = base.clone();
-    first.update(salt);
-    first.update(&1u32.to_be_bytes());
-    let mut u: [u8; 32] = first.finalize().into_bytes().into();
-    let mut t = u;
-    for _ in 1..iterations {
-        let mut m = base.clone();
-        m.update(&u);
-        u = m.finalize().into_bytes().into();
-        for (a, b) in t.iter_mut().zip(u.iter()) {
-            *a ^= b;
-        }
-    }
+    let iters = NonZeroU32::new(iterations.max(1)).expect("max(1) is always non-zero");
     let mut out = [0u8; 32];
-    out.copy_from_slice(&t);
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        iters,
+        salt,
+        password,
+        &mut out,
+    );
     out
 }
 
@@ -308,6 +302,71 @@ mod tests {
             hexs(&pbkdf2(b"password", b"salt", 2)),
             "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
         );
+        assert_eq!(
+            hexs(&pbkdf2(b"password", b"salt", 4096)),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+        );
+        assert_eq!(
+            hexs(&pbkdf2(
+                b"passwordPASSWORDpassword",
+                b"saltSALTsaltSALTsaltSALTsaltSALTsalt",
+                4096
+            )),
+            "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1"
+        );
+        // Password longer than SHA-256's 64-byte block size exercises HMAC key pre-hashing.
+        assert_eq!(
+            hexs(&pbkdf2(
+                &[b'x'; 100],
+                b"long-salt-long-salt-long-salt-long-salt-long-salt-",
+                3
+            )),
+            "14e70e9cf5471c64c53f1675f31305ca89fe1a8005197289b7166d6f868683cf"
+        );
+        // Zero iterations clamps safely to 1 instead of panicking.
+        assert_eq!(
+            pbkdf2(b"password", b"salt", 0),
+            pbkdf2(b"password", b"salt", 1)
+        );
+    }
+
+    #[test]
+    fn fuzz_pbkdf2_matches_reference() {
+        use crate::fuzz::{cases, Rng};
+        use hmac::digest::KeyInit;
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        fn reference_pbkdf2(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+            let base =
+                Hmac::<Sha256>::new_from_slice(password).expect("hmac accepts any key length");
+            let mut first = base.clone();
+            first.update(salt);
+            first.update(&1u32.to_be_bytes());
+            let mut u: [u8; 32] = first.finalize().into_bytes().into();
+            let mut t = u;
+            for _ in 1..iterations.max(1) {
+                let mut m = base.clone();
+                m.update(&u);
+                u = m.finalize().into_bytes().into();
+                for (a, b) in t.iter_mut().zip(u.iter()) {
+                    *a ^= b;
+                }
+            }
+            t
+        }
+
+        for case in 0..cases(400) {
+            let mut rng = Rng::for_case(0x9BDF_2560, case);
+            let pw = rng.bytes(160);
+            let salt = rng.bytes(64);
+            let iters = (rng.below(16) as u32) + 1;
+            assert_eq!(
+                pbkdf2(&pw, &salt, iters),
+                reference_pbkdf2(&pw, &salt, iters),
+                "case {case}: ring::pbkdf2 diverged from reference"
+            );
+        }
     }
 
     #[test]

@@ -885,3 +885,90 @@ async fn list_pages_without_gaps_or_repeats_and_export_has_everything() {
         .unwrap();
     assert_eq!(neg.len(), 10);
 }
+
+#[tokio::test]
+async fn idless_payment_is_refused_in_record_payment_and_record_unmatched() {
+    let (db, store_id) = setup().await;
+    let sid = store_id.clone();
+    db.call(move |conn| {
+        insert(conn, &new_invoice(&sid, "inv_open", 10_000))?;
+        let mut closed = new_invoice(&sid, "inv_closed", 10_000);
+        closed.ark_address = "ark1qinv_closed".into();
+        insert(conn, &closed)?;
+        cancel(conn, &sid, "inv_closed")?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Repeated deliveries with neither vtxo_id nor txid (None or blank) must
+    // never insert payment rows or increment paid_sats.
+    for (vtxo_id, txid) in [
+        (None, None),
+        (None, None),
+        (Some(""), None),
+        (Some("   "), Some("")),
+    ] {
+        let mut o = obs("inv_open", "ark", 2_500, vtxo_id);
+        o.txid = txid.map(str::to_string);
+        let res = db.call(move |conn| record_payment(conn, &o)).await.unwrap();
+        assert!(
+            res.is_none(),
+            "id-less payment ({vtxo_id:?}, {txid:?}) must not be credited"
+        );
+    }
+
+    let (status, paid_sats, pay_rows): (String, i64, i64) = db
+        .call(|conn| {
+            let (st, ps): (String, i64) = conn.query_row(
+                "SELECT status, paid_sats FROM invoices WHERE id = 'inv_open'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM payments", [], |r| r.get(0))?;
+            Ok((st, ps, cnt))
+        })
+        .await
+        .unwrap();
+    assert_eq!(status, "pending");
+    assert_eq!(paid_sats, 0);
+    assert_eq!(pay_rows, 0);
+
+    // Same for record_unmatched on a closed invoice: id-less events are refused.
+    for (vtxo_id, txid) in [(None, None), (Some(""), Some("  "))] {
+        let written = db
+            .call(move |conn| {
+                record_unmatched(
+                    conn,
+                    &UnmatchedInput {
+                        address: "ark1qinv_closed",
+                        rail: "ark",
+                        amount_sats: 1_000,
+                        vtxo_id,
+                        txid,
+                        detected_at: now_unix(),
+                        reason_override: None,
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        assert!(!written, "id-less unmatched payment must not be written");
+    }
+    let unm_rows: i64 = db
+        .call(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM unmatched_payments", [], |r| r.get(0))?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(unm_rows, 0);
+
+    // A normal payment with a real dedupe id still credits cleanly.
+    let (inv, st) = db
+        .call(|conn| record_payment(conn, &obs("inv_open", "ark", 10_000, Some("vtxo_real"))))
+        .await
+        .unwrap()
+        .expect("real payment should credit");
+    assert_eq!(st, InvoiceStatus::Paid);
+    assert_eq!(inv.paid_sats, 10_000);
+}

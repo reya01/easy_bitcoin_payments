@@ -9,6 +9,7 @@ name: mutants-pr
 on:
   pull_request:
     paths:
+      - "src/admin_auth.rs"
       - "src/credit_rule.rs"
       - "src/payout_rule.rs"
       - "src/invoice.rs"
@@ -48,7 +49,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -u
-          git diff "$BASE"...HEAD -- src/credit_rule.rs src/payout_rule.rs src/invoice.rs src/manual_invoice.rs src/pay_links.rs src/payout.rs src/rates.rs \
+          git diff "$BASE"...HEAD -- src/admin_auth.rs src/credit_rule.rs src/payout_rule.rs src/invoice.rs src/manual_invoice.rs src/pay_links.rs src/payout.rs src/rates.rs \
             src/reconcile.rs src/watcher.rs src/emergency_exit.rs src/host_helper.rs src/brand.rs src/qr.rs src/display.rs src/wallet > pr.diff
           if [ ! -s pr.diff ]; then echo "No money code changed." >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
           cargo mutants --no-shuffle --in-diff pr.diff || code=$?

@@ -423,6 +423,83 @@ fn read_status_snapshot(
     })
 }
 
+/// Read all best-effort wallet figures from `barkd` concurrently so Home and
+/// Doctor load in one round trip instead of 6–7 sequential HTTP calls.
+async fn fetch_wallet_status(client: &BarkdClient, renewals_waiting: bool) -> Value {
+    let mut out = serde_json::Map::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    let (balances, onchain, vtxos, rounds, connected, network, pre_next_round) = tokio::join!(
+        client.balances(),
+        client.onchain_balance_raw(),
+        client.vtxos(),
+        client.round_participations(),
+        client.connected(),
+        client.ark_network(),
+        async {
+            if renewals_waiting {
+                client.next_round_unix().await.ok().flatten()
+            } else {
+                None
+            }
+        }
+    );
+
+    match balances {
+        Ok(b) => {
+            out.insert("offchain_sats".into(), json!(b.offchain_sats));
+            out.insert("needs_refresh_sats".into(), json!(b.needs_refresh_sats));
+            out.insert("in_transit_sats".into(), json!(b.in_transit_sats()));
+        }
+        Err(e) => errors.push(format!("balances: {e}")),
+    }
+    // The on-chain side lives on its own endpoint (the balances call reports 0
+    // for it). Only confirmed coins can pay exit fees, so that is the figure.
+    // If it cannot be read it is left out, and nothing is said about fee money
+    // rather than a false warning.
+    if let Ok(v) = onchain {
+        if let Some(n) = crate::emergency_exit::confirmed_onchain_sats(&v) {
+            out.insert("onchain_sats".into(), json!(n));
+        }
+    }
+    // Coins the wallet's own round list holds, whoever started the round (this
+    // server or the wallet itself). The wallet's balance figure can say 0
+    // "in a round" while a round holds them, so the round list is read
+    // directly. Best effort: left out when either list cannot be read.
+    let mut in_round_sats = 0i64;
+    if let (Ok(coins), Ok(rounds)) = (vtxos, rounds) {
+        let (sats, count) = crate::wallet::settlement::locked_in_rounds(&coins.spendable, &rounds);
+        in_round_sats = sats;
+        out.insert("in_round_sats".into(), json!(sats));
+        out.insert("in_round_coins".into(), json!(count));
+    }
+    // Only asked while a renewal is waiting for a round; best effort. If we
+    // already knew a renewal was waiting, it ran in the join! above; otherwise
+    // fetch it now if the wallet itself has coins in a round.
+    let next_round_at = if pre_next_round.is_some() {
+        pre_next_round
+    } else if !renewals_waiting && in_round_sats > 0 {
+        client.next_round_unix().await.ok().flatten()
+    } else {
+        None
+    };
+    if let Some(at) = next_round_at {
+        out.insert("next_round_at".into(), json!(to_rfc3339(at)));
+    }
+    if let Ok(c) = connected {
+        if let Some(v) = c.connected {
+            out.insert("asp_connected".into(), json!(v));
+        }
+    }
+    if let Ok(Some(net)) = network {
+        out.insert("network".into(), json!(net));
+    }
+    if !errors.is_empty() {
+        out.insert("error".into(), json!(errors.join("; ")));
+    }
+    Value::Object(out)
+}
+
 pub async fn status(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -440,62 +517,10 @@ pub async fn status(
 
     let renewals_waiting = snap.counters["renewals_waiting"].as_i64().unwrap_or(0) > 0;
 
-    // Wallet figures straight from barkd (best effort).
+    // Wallet figures straight from barkd (best effort, fetched concurrently).
     let wallet = match BarkdClient::from_app_config(&state.config) {
         Err(err) => json!({ "error": err.to_string() }),
-        Ok(client) => {
-            let mut out = serde_json::Map::new();
-            let mut errors: Vec<String> = Vec::new();
-            match client.balances().await {
-                Ok(b) => {
-                    out.insert("offchain_sats".into(), json!(b.offchain_sats));
-                    out.insert("needs_refresh_sats".into(), json!(b.needs_refresh_sats));
-                    out.insert("in_transit_sats".into(), json!(b.in_transit_sats()));
-                }
-                Err(e) => errors.push(format!("balances: {e}")),
-            }
-            // The on-chain side lives on its own endpoint (the balances call
-            // reports 0 for it). Only confirmed coins can pay exit fees, so
-            // that is the figure. If it cannot be read it is left out, and
-            // nothing is said about fee money rather than a false warning.
-            if let Ok(v) = client.onchain_balance_raw().await {
-                if let Some(n) = crate::emergency_exit::confirmed_onchain_sats(&v) {
-                    out.insert("onchain_sats".into(), json!(n));
-                }
-            }
-            // Coins the wallet's own round list holds, whoever started the round
-            // (this server or the wallet itself). The wallet's balance figure can
-            // say 0 "in a round" while a round holds them, so the round list is
-            // read directly. Best effort: left out when either list cannot be read.
-            let mut in_round_sats = 0i64;
-            if let (Ok(coins), Ok(rounds)) =
-                (client.vtxos().await, client.round_participations().await)
-            {
-                let (sats, count) =
-                    crate::wallet::settlement::locked_in_rounds(&coins.spendable, &rounds);
-                in_round_sats = sats;
-                out.insert("in_round_sats".into(), json!(sats));
-                out.insert("in_round_coins".into(), json!(count));
-            }
-            // Only asked while a renewal is waiting for a round; best effort.
-            if renewals_waiting || in_round_sats > 0 {
-                if let Ok(Some(at)) = client.next_round_unix().await {
-                    out.insert("next_round_at".into(), json!(to_rfc3339(at)));
-                }
-            }
-            if let Ok(c) = client.connected().await {
-                if let Some(v) = c.connected {
-                    out.insert("asp_connected".into(), json!(v));
-                }
-            }
-            if let Ok(Some(net)) = client.ark_network().await {
-                out.insert("network".into(), json!(net));
-            }
-            if !errors.is_empty() {
-                out.insert("error".into(), json!(errors.join("; ")));
-            }
-            Value::Object(out)
-        }
+        Ok(client) => fetch_wallet_status(&client, renewals_waiting).await,
     };
 
     // Plain-language checklist for the Home tab (pure rules in health_checks).
@@ -794,5 +819,193 @@ mod status_snapshot_tests {
         assert!(snap.webhook_configured);
         assert_eq!(snap.plugin_seen.as_deref(), Some("0.3.5-rc1"));
         assert_eq!(snap.display["code"], "USD");
+    }
+
+    #[tokio::test]
+    async fn fetch_wallet_status_runs_barkd_calls_concurrently_and_handles_partial_errors() {
+        use axum::{http::StatusCode, routing::get, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let delay = Duration::from_millis(120);
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let bump = |cur: Arc<AtomicUsize>, max: Arc<AtomicUsize>| {
+            let now = cur.fetch_add(1, Ordering::SeqCst) + 1;
+            max.fetch_max(now, Ordering::SeqCst);
+        };
+
+        let make_delayed = |body: &'static str,
+                            status: StatusCode,
+                            cur: Arc<AtomicUsize>,
+                            max: Arc<AtomicUsize>| {
+            move || {
+                let cur = cur.clone();
+                let max = max.clone();
+                async move {
+                    bump(cur.clone(), max);
+                    tokio::time::sleep(delay).await;
+                    cur.fetch_sub(1, Ordering::SeqCst);
+                    (status, [("content-type", "application/json")], body)
+                }
+            }
+        };
+
+        let app = Router::new()
+            .route(
+                "/api/v1/wallet/balance",
+                get(make_delayed(
+                    r#"{"spendable_sat":1500,"needs_refresh_sat":0,"pending_lightning_send_sat":0,"claimable_lightning_receive_sat":0,"pending_in_round_sat":0,"pending_board_sat":0,"pending_arkoor_send_sat":0,"pending_offboard_sat":0,"pending_exit_sat":0}"#,
+                    StatusCode::OK,
+                    in_flight.clone(),
+                    max_in_flight.clone(),
+                )),
+            )
+            .route(
+                "/api/v1/onchain/balance",
+                get(make_delayed(
+                    r#"{"trusted_spendable_sat":10000,"immature_sat":0,"trusted_pending_sat":0,"untrusted_pending_sat":0,"confirmed_sat":10000}"#,
+                    StatusCode::OK,
+                    in_flight.clone(),
+                    max_in_flight.clone(),
+                )),
+            )
+            .route(
+                "/api/v1/wallet/vtxos",
+                get(make_delayed(
+                    r#"[]"#,
+                    StatusCode::OK,
+                    in_flight.clone(),
+                    max_in_flight.clone(),
+                )),
+            )
+            .route(
+                "/api/v1/wallet/rounds",
+                get(make_delayed(
+                    r#"[]"#,
+                    StatusCode::OK,
+                    in_flight.clone(),
+                    max_in_flight.clone(),
+                )),
+            )
+            .route(
+                "/api/v1/wallet/connected",
+                get(make_delayed(
+                    r#"{"connected":true}"#,
+                    StatusCode::OK,
+                    in_flight.clone(),
+                    max_in_flight.clone(),
+                )),
+            )
+            .route(
+                "/api/v1/wallet/ark-info",
+                get(make_delayed(
+                    r#"{"network":"signet"}"#,
+                    StatusCode::OK,
+                    in_flight.clone(),
+                    max_in_flight.clone(),
+                )),
+            )
+            .route(
+                "/api/v1/wallet/next-round",
+                get(make_delayed(
+                    r#"{"start_time":"2027-01-01T00:00:00Z"}"#,
+                    StatusCode::OK,
+                    in_flight.clone(),
+                    max_in_flight.clone(),
+                )),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(
+            format!("http://{addr}/api/v1"),
+            "test-token",
+        ))
+        .unwrap();
+
+        let t0 = Instant::now();
+        let w = fetch_wallet_status(&client, true).await;
+        let elapsed = t0.elapsed();
+        srv.abort();
+
+        // All 7 requests ran concurrently (peak concurrency >= 4) and finished
+        // well under the 7 * 120ms = 840ms sequential floor.
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 4,
+            "expected concurrent barkd calls, max_in_flight={}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        assert!(
+            elapsed < Duration::from_millis(650),
+            "expected concurrent fetch under 650ms, took {elapsed:?}"
+        );
+        assert_eq!(w["offchain_sats"], 1500);
+        assert_eq!(w["onchain_sats"], 10000);
+        assert_eq!(w["in_round_sats"], 0);
+        assert_eq!(w["in_round_coins"], 0);
+        assert_eq!(w["asp_connected"], true);
+        assert_eq!(w["network"], "signet");
+        assert!(w["next_round_at"].as_str().is_some());
+        assert!(w.get("error").is_none());
+
+        // Partial failure: balances fails (500), connected + ark-info still succeed.
+        let flaky = Router::new()
+            .route(
+                "/api/v1/wallet/balance",
+                get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+            )
+            .route(
+                "/api/v1/onchain/balance",
+                get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+            )
+            .route(
+                "/api/v1/wallet/vtxos",
+                get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+            )
+            .route(
+                "/api/v1/wallet/rounds",
+                get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+            )
+            .route(
+                "/api/v1/wallet/connected",
+                get(|| async {
+                    (
+                        [("content-type", "application/json")],
+                        r#"{"connected":true}"#,
+                    )
+                }),
+            )
+            .route(
+                "/api/v1/wallet/ark-info",
+                get(|| async {
+                    (
+                        [("content-type", "application/json")],
+                        r#"{"network":"bitcoin"}"#,
+                    )
+                }),
+            );
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let s2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, flaky).await;
+        });
+        let c2 = BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(
+            format!("http://{a2}/api/v1"),
+            "test-token",
+        ))
+        .unwrap();
+        let w2 = fetch_wallet_status(&c2, false).await;
+        s2.abort();
+        assert!(w2["error"].as_str().is_some_and(|e| e.contains("balances")));
+        assert_eq!(w2["asp_connected"], true);
+        assert_eq!(w2["network"], "bitcoin");
+        assert!(w2.get("onchain_sats").is_none());
     }
 }

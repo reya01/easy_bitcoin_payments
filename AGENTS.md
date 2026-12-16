@@ -58,6 +58,19 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
   and are machine-checked by Kani in `proofs/`. Change a rule there, not in `invoice.rs` or
   `settlement.rs`, and add or adjust a proof statement with it.
 
+**No hand-rolled cryptography**
+- **Never write custom or hand-rolled cryptography.** Always use vetted, audited, widely used
+  cryptographic libraries already in `Cargo.toml` (such as `ring`, `hmac`, `sha2`, and OS CSPRNG via
+  `getrandom`/`ring::rand::SystemRandom`) for every cryptographic primitive: password hashing and
+  KDFs (PBKDF2/HKDF), symmetric encryption/AEAD, MACs/HMACs, signatures, hashing, random token/key
+  generation, and constant-time comparison (`ring::constant_time::verify_slices_are_equal`).
+- Do not reimplement cryptographic loops, padding, modes, key schedules, or constant-time byte
+  comparisons by hand — even when "simple" — because compilers and subtle edge cases can introduce
+  timing side-channels or security bugs.
+- Every cryptographic change must keep full backwards compatibility with existing stored hashes,
+  backups, and secrets, and be verified with published test vectors (RFC/NIST) and fuzz equivalence
+  tests.
+
 **Do not break existing users (marked BREAKING, tested, or not done)**
 - **Do not make breaking changes.** Breaking changes are an **absolute last resort**, considered only
   after every non-breaking option (additive migrations, compatibility shims, automatic fallbacks,

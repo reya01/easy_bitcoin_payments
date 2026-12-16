@@ -87,11 +87,11 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
  && case "$TARGETARCH" in \
-      amd64) BARK_ARCH=x86_64; BARK_SHA=840d559de5a6b744bac0fedeea66e32d985e01c62763393f1e896e0c53dc1eb4 ;; \
-      arm64) BARK_ARCH=arm64; BARK_SHA=7dd4b94db8512cf021060c14828d916547326f93a625e78bfeb870ad3eadd344 ;; \
+      amd64) BARK_ARCH=x86_64; BARK_SHA=e3430865c1407214e9ec502631a5afbf0822a93b4df1b63ebb1c79026f767726 ;; \
+      arm64) BARK_ARCH=arm64; BARK_SHA=48ce525f0105a3577d907bbccab3812fa5dbba721eb254fbcc82be0f1b1c9241 ;; \
       *) echo "unsupported arch: $TARGETARCH" && exit 1 ;; \
     esac \
- && curl -fsSL "https://gitlab.com/api/v4/projects/ark-bitcoin%2Fbark/packages/generic/release-assets/bark-0.9.0/barkd-0.9.0-linux-${BARK_ARCH}" \
+ && curl -fsSL "https://gitlab.com/api/v4/projects/ark-bitcoin%2Fbark/packages/generic/release-assets/bark-0.9.1/barkd-0.9.1-linux-${BARK_ARCH}" \
       -o /usr/local/bin/barkd \
  && echo "${BARK_SHA}  /usr/local/bin/barkd" | sha256sum -c - \
  && chmod +x /usr/local/bin/barkd \

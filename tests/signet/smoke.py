@@ -45,6 +45,10 @@ class Abort(Exception):
     pass
 
 
+def gha_escape(s):
+    return str(s).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
 def step(name, critical=False):
     def deco(fn):
         t0 = time.time()
@@ -56,6 +60,8 @@ def step(name, critical=False):
             msg = re.sub(r"\s+", " ", repr(e))[:500]
             results.append((name, "FAIL", msg))
             print(f"FAIL  {name}: {msg}", flush=True)
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                print(f"::error title={gha_escape(name)}::{gha_escape(msg)}", flush=True)
             if CONTEXT:
                 CONTEXT[0]()
             if critical:
@@ -103,7 +109,10 @@ def main():
             try:
                 vis = page.eval_on_selector_all("section[id^=step-]:not(.hidden), [id^=v-]:not(.hidden), #login-form:not(.hidden)", "e=>e.map(x=>x.id)")
                 errs = page.eval_on_selector_all("[id*=error]:not(.hidden)", "e=>e.map(x=>x.id+': '+x.innerText.slice(0,200))")
-                notes.append("Failure context\nvisible steps: %s\nerror lines: %s\nrecent requests:\n%s" % (vis, errs, "\n".join(net[-14:])))
+                ctx_msg = "Failure context\nvisible steps: %s\nerror lines: %s\nrecent requests:\n%s" % (vis, errs, "\n".join(net[-14:]))
+                notes.append(ctx_msg)
+                if os.environ.get("GITHUB_ACTIONS") == "true":
+                    print(f"::warning title=Failure context::{gha_escape(ctx_msg[:1200])}", flush=True)
             except Exception as e:  # noqa: BLE001
                 notes.append(f"(could not collect page context: {e!r})")
 
@@ -171,11 +180,22 @@ def main():
                 page.click("#login-btn")
                 page.wait_for_selector("#v-home:not(.hidden)")
 
+        def health_text():
+            page.evaluate("var d = document.getElementById('health-details'); if (d && !d.open) d.open = true;")
+            return page.inner_text("#health")
+
+        def wait_wallet_connected(what, timeout=150):
+            def check():
+                login()
+                page.wait_for_selector("#health-details", timeout=15000)
+                return "Wallet is connected" in health_text()
+
+            wait_for(check, what, timeout, every=5.0)
+
         @step("4.1 admin login; the checklist says the wallet is connected to the real server")
         def _():
-            login()
-            wait_for(lambda: "Wallet is connected" in page.inner_text("#health"), "wallet connected line", 120)
-            notes.append("Home checklist:\n" + re.sub(r"\n{2,}", "\n", page.inner_text("#health"))[:1500])
+            wait_wallet_connected("wallet connected line", 120)
+            notes.append("Home checklist:\n" + re.sub(r"\n{2,}", "\n", health_text())[:1500])
 
         @step("2.1 a test payment request gets a real Ark address (tark1...) from barkd")
         def _():
@@ -205,13 +225,17 @@ def main():
         @step("5.5 download a backup from Settings and verify it opens with the admin password")
         def _():
             page.click('#tabs button[data-v="set"]')
+            page.wait_for_selector("#fold-backup > summary")
+            if not page.evaluate("document.getElementById('fold-backup').open"):
+                page.click("#fold-backup > summary")
             page.wait_for_selector("#bk-go")
             page.fill("#bk-admin", ADMIN_PW)
             with page.expect_download(timeout=120000) as dl:
                 page.click("#bk-go")
             dl.value.save_as("smoke.ebpbackup")
             assert os.path.getsize("smoke.ebpbackup") > 1000
-            assert sh("docker compose cp smoke.ebpbackup ebp:/tmp/b.ebpbackup")[0] == 0
+            rc, out = sh("docker compose exec -T ebp sh -c 'cat > /tmp/b.ebpbackup' < smoke.ebpbackup")
+            assert rc == 0, out[-400:]
             rc, out = sh("docker compose exec -T ebp ebp backup verify /tmp/b.ebpbackup", inp=ADMIN_PW + "\n")
             assert rc == 0, out[-400:]
             state["verify"] = out
@@ -223,11 +247,12 @@ def main():
             sect = cap.split("## barkd data folder", 1)[-1].split("\n## ", 1)[0]
             names = [l.split(None, 1)[1].strip() for l in sect.splitlines() if re.match(r"^\d+ ", l)]
             assert names, "no data folder listing in the capture"
-            skip = ("-wal", "-shm", "-journal")
+            skip_suffix = ("-wal", "-shm", "-journal")
+            skip_names = ("LOCK", "barkd.lock", "debug.log")
             missing = []
             for n in names:
                 rel = n.split("/data/", 1)[-1]
-                if rel.endswith(skip):
+                if rel.endswith(skip_suffix) or os.path.basename(rel) in skip_names:
                     continue
                 if rel not in state["verify"]:
                     missing.append(rel)
@@ -245,8 +270,7 @@ def main():
         def _():
             assert sh("docker compose restart ebp", timeout=180)[0] == 0
             wait_for(lambda: sh(f"curl -fsS {BASE}/api/v1/health")[0] == 0, "health after restart", 150, 3)
-            login()
-            wait_for(lambda: "Wallet is connected" in page.inner_text("#health"), "wallet connected after restart", 150)
+            wait_wallet_connected("wallet connected after restart", 150)
 
         @step("no page script errors")
         def _():

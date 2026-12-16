@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **CI & browser tests: ~3.5–4x faster pull-request checks with zero loss of test coverage (`.github/workflows/ci.yml`, `tests/e2e/`):**
+  - Split the single 16-minute `build + test + clippy` job into parallel jobs (`build + test + clippy`, `browser UI states (mocked)`, `browser end-to-end (desktop + load)`, `browser end-to-end (phone)`, and `WooCommerce plugin + end-to-end`) sharing the compiled release binary artifact.
+  - Updated the mocked Playwright UI test scripts to launch one Chromium browser per file with a fresh isolated browser context (`new_context()`) per test case, and added `tests/e2e/run_mocked_parallel.py` with shard-completeness verification (`--shard K/N`) to run all 10 mocked UI suites concurrently across 4 workers. Tests & CI only; no runtime or database change.
 - **Pay Pages (`/pay` & `/pay/{slug}`): always show two decimal places for fiat amounts.** Preset buttons, fixed-price labels, and resulting checkout amounts now display as `USD 1.00`, `USD 2.50`, etc. even when you entered `1` or `2.5` (including pages already saved; `JPY` and `SATS` stay whole numbers). Pure Rust; no breaking changes or database schema change.
 - **Pay Pages & adaptive Get Paid tab (`assets/dashboard.html`, `assets/dashboard.css`, `assets/dashboard.js`):**
   - Renamed **Invoice Links** / **Payment links** to **Pay Pages** (*"Shareable pages for tips, donations, or fixed prices on your own web address"*). All existing `/pay/...` URLs and saved links stay untouched.

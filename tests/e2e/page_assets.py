@@ -9,6 +9,7 @@ failure.
 """
 import os
 import re
+import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -52,3 +53,18 @@ def watch_csp(page, errors):
         if "Content Security Policy" in msg.text:
             errors.append("blocked by the Content-Security-Policy: " + msg.text[:200])
     page.on("console", on_console)
+
+
+def parse_shard(argv=None):
+    """Parse optional --shard K/N (1-indexed). Returns (1, 1) when omitted."""
+    args = sys.argv[1:] if argv is None else list(argv)
+    if not args:
+        return 1, 1
+    if len(args) == 2 and args[0] == "--shard":
+        parts = args[1].split("/")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            k, n = int(parts[0]), int(parts[1])
+            if 1 <= k <= n:
+                return k, n
+    raise SystemExit("usage: script.py [--shard K/N] (1 <= K <= N)")
+

@@ -9,13 +9,14 @@ script errors, no sideways scrolling.  Run: python3 tests/e2e/checkout_states.py
 """
 import json, os, sys, time
 from playwright.sync_api import sync_playwright
-from page_assets import HEADERS, serve_asset, watch_csp
+from page_assets import HEADERS, parse_shard, serve_asset, watch_csp
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 HTML = open(os.path.join(ROOT, "assets", "checkout.html")).read()
 QR = open(os.path.join(ROOT, "assets", "qr.js")).read()
 ORIGIN = "http://ebp.test"
 X = "<img src=x onerror=window.__xss=1>"
+_SHARD = {"i": 0, "ran": 0, "k": 1, "n": 1}
 
 
 def invoice(**kw):
@@ -27,9 +28,13 @@ def invoice(**kw):
     return d
 
 
-def run_case(pw, name, json_resp, statuses, checks, width=360, json_delay_ms=0, inv_id="inv_test", init_js=None):
+def run_case(b, name, json_resp, statuses, checks, width=360, json_delay_ms=0, inv_id="inv_test", init_js=None):
     """json_resp: dict, 404, or 'abort'. statuses: list of dicts / codes / 'abort', used in order, last repeats."""
-    b = pw.chromium.launch()
+    idx = _SHARD["i"]
+    _SHARD["i"] = idx + 1
+    if idx % _SHARD["n"] != _SHARD["k"] - 1:
+        return True
+    _SHARD["ran"] += 1
     ctx = b.new_context(viewport={"width": width, "height": 780})
     p = ctx.new_page()
     errs = []
@@ -98,7 +103,7 @@ def run_case(pw, name, json_resp, statuses, checks, width=360, json_delay_ms=0, 
         problems.append(f"page scrolls sideways by {api['overflow']()}px")
     if p.evaluate("window.__xss||0"):
         problems.append("hostile text ran as script")
-    b.close()
+    ctx.close()
     print(("FAIL  " if problems else "PASS  ") + name + ("  -> " + "; ".join(problems) if problems else ""))
     return not problems
 
@@ -110,8 +115,9 @@ def has(api, problems, what, text, in_=None):
 
 
 def main():
+    _SHARD["k"], _SHARD["n"] = parse_shard()
     ok = True
-    with sync_playwright() as pw:
+    with sync_playwright() as _pw, _pw.chromium.launch() as pw:
         def c_pending(a, pr):
             has(a, pr, "waiting message", "Waiting for your payment")
             if not a["card"](): pr.append("pay details must be visible while pending")
@@ -453,6 +459,7 @@ def main():
             pg = a["page"]; pg.wait_for_timeout(300)
             if pg.locator("#store-logo").count() or not pg.is_visible("header .dot"): pr.append("no brand set: the standard look")
         ok &= run_case(pw, "brand: none set (or an older server) keeps the standard look", invoice(), [{"status": "pending"}], c_nobrand)
+    print(f"SHARD_SUMMARY shard={_SHARD['k']}/{_SHARD['n']} ran={_SHARD['ran']} total={_SHARD['i']}")
     sys.exit(0 if ok else 1)
 
 

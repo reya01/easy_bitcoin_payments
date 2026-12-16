@@ -44,8 +44,7 @@ def inv(n, status="pending", ln_left=3 * 3600, name="Sam Rivera", refresh=False)
     }
 
 
-def run(pw, name, steps, clock=False):
-    b = pw.chromium.launch()
+def run(b, name, steps, clock=False):
     ctx = b.new_context(viewport={"width": 390, "height": 1400}, timezone_id="America/New_York")
     ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin=ORIGIN)
     p = ctx.new_page()
@@ -116,7 +115,7 @@ def run(pw, name, steps, clock=False):
         problems.append(f"script or policy errors: {errs}")
     if p.evaluate("document.documentElement.scrollWidth - window.innerWidth") > 0:
         problems.append("the page scrolls sideways")
-    b.close()
+    ctx.close()
     print(("FAIL  " if problems else "PASS  ") + name + ("  -> " + "; ".join(problems) if problems else ""))
     return not problems
 
@@ -143,7 +142,7 @@ def decode_picture(p):
 
 def main():
     ok = True
-    with sync_playwright() as pw:
+    with sync_playwright() as _pw, _pw.chromium.launch() as pw:
         def s_turn_on(p, pr, st, posts):
             if p.is_visible("#tab-inv"): pr.append("the tab must be hidden while invoices are off")
             p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(300)

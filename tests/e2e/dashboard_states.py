@@ -8,16 +8,21 @@ problem messages are announced.  Run: python3 tests/e2e/dashboard_states.py
 """
 import json, os, sys
 from playwright.sync_api import sync_playwright
-from page_assets import HEADERS, serve_asset, watch_csp
+from page_assets import HEADERS, parse_shard, serve_asset, watch_csp
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 HTML = open(os.path.join(ROOT, "assets", "dashboard.html")).read()
 QR = open(os.path.join(ROOT, "assets", "qr.js")).read()
 ORIGIN = "http://ebp.test"
+_SHARD = {"i": 0, "ran": 0, "k": 1, "n": 1}
 
 
-def run_case(pw, name, handler_for, checks):
-    b = pw.chromium.launch()
+def run_case(b, name, handler_for, checks):
+    idx = _SHARD["i"]
+    _SHARD["i"] = idx + 1
+    if idx % _SHARD["n"] != _SHARD["k"] - 1:
+        return True
+    _SHARD["ran"] += 1
     ctx = b.new_context(viewport={"width": 390, "height": 844})
     p = ctx.new_page()
     errs, calls = [], []
@@ -71,7 +76,7 @@ def run_case(pw, name, handler_for, checks):
         problems.append(f"script errors: {errs}")
     if p.evaluate("window.__nativeConfirm||false"):
         problems.append("the browser's own confirm() box was used")
-    b.close()
+    ctx.close()
     print(("FAIL  " if problems else "PASS  ") + name + ("  -> " + "; ".join(problems) if problems else ""))
     return not problems
 
@@ -94,8 +99,9 @@ def count(calls, method, path):
 
 
 def main():
+    _SHARD["k"], _SHARD["n"] = parse_shard()
     ok = True
-    with sync_playwright() as pw:
+    with sync_playwright() as _pw, _pw.chromium.launch() as pw:
         def hooks_handler(path, req, calls):
             if path == "/api/v1/stores/webhook":
                 return 200, {"webhook_secret": "whsec_NEW"}
@@ -2072,6 +2078,7 @@ def main():
 
         ok &= run_case(pw, "Get Paid & Pay Pages: adaptive tab, starter templates, live list first, pause, and confirm-delete",
                        pl_handler, c_pay_links)
+    print(f"SHARD_SUMMARY shard={_SHARD['k']}/{_SHARD['n']} ran={_SHARD['ran']} total={_SHARD['i']}")
     sys.exit(0 if ok else 1)
 
 

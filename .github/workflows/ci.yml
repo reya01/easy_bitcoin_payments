@@ -77,11 +77,59 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      # Browser end-to-end: this exact binary, a fake barkd that validates
-      # every request/response against the pinned OpenAPI spec, and desktop
-      # Chromium driving the setup wizard, admin page and payment flows.
-      # Retries: the browser's system packages come from Ubuntu's mirrors, which
-      # sometimes cannot be reached for a few minutes; that is not a code failure.
+      - name: Share release binary with parallel end-to-end jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ebp-release-bin
+          path: target/release/ebp
+          if-no-files-found: error
+          retention-days: 1
+
+  # Mocked browser UI suites: need only the static assets + Chromium, so they
+  # run in parallel right alongside `build + test + clippy`.
+  e2e-mocked:
+    name: browser UI states (mocked)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Playwright and Chromium
+        run: |
+          python3 -m pip install --user playwright
+          for attempt in 1 2 3 4; do
+            sudo apt-get update -qq || true
+            python3 -m playwright install --with-deps chromium && exit 0
+            echo "browser download failed (attempt $attempt of 4); waiting before trying again"
+            sleep $((attempt * 30))
+          done
+          exit 1
+      # All 10 mocked browser UI suites (checkout, setup wizard, admin dashboard,
+      # update card, payment cheer, invoices/pay pages, own address, cross-origin
+      # headers, payout form, mainnet screens) run in parallel across 4 workers
+      # with shard-completeness verification so 100% of checks execute.
+      - name: Mocked browser UI suites (parallel)
+        run: python3 tests/e2e/run_mocked_parallel.py
+
+  # Full-stack desktop browser E2E, startup-error checks, and 300-payment load test
+  # against the compiled release binary and OpenAPI-validating fake barkd.
+  e2e-browser:
+    name: browser end-to-end (desktop + load)
+    needs: [changes, test]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ebp-release-bin
+          path: target/release
+      - name: Mark downloaded binary executable
+        run: chmod +x target/release/ebp
       - name: Install end-to-end test dependencies
         run: |
           python3 -m pip install --user playwright jsonschema
@@ -92,74 +140,48 @@ jobs:
             sleep $((attempt * 30))
           done
           exit 1
-
-      # The customer's payment page in every state the server can report
-      # (server mocked; also needs the browser installed above).
-      - name: Checkout page states
-        run: python3 tests/e2e/checkout_states.py
-
-      # The setup wizard's new behaviours (restore question, word counter, Copy
-      # buttons, loading labels), server mocked.
-      - name: Setup wizard states
-        run: python3 tests/e2e/setup_wizard_states.py
-
-      # The admin page's confirmations, messages and retry buttons, server mocked.
-      - name: Admin page states
-        run: python3 tests/e2e/dashboard_states.py
-
-      # The Home tab's Update card: two decisions, signature and versions shown first, clear refusals.
-      - name: Update card states
-        run: python3 tests/e2e/update_card.py
-
-      # The Home tab's payment cheer: quiet on first look, once a minute at most, fails quietly.
-      - name: Payment cheer
-        run: python3 tests/e2e/payment_cheer.py
-
-      # The Invoices tab (in testing): off until turned on, text without the customer
-      # name, the picture, the send-privately warning, copy, run-out Lightning.
-      - name: Invoices tab
-        run: python3 tests/e2e/invoices_tab.py
-      - name: Settings, Use your own address (in testing)
-        run: python3 tests/e2e/own_address.py
-
-      # The cross-origin headers (opener and resource policy, both same-origin) in a real browser
-      # with two real local websites: the shop-to-checkout journey, Back, the page's own work,
-      # what another website can no longer embed, popups, and a control without the headers.
-      - name: Cross-origin headers
-        run: python3 tests/e2e/cross_origin_headers.py
-
-      # Settings, "Where your money goes": current address in groups, Ark / On-chain cards,
-      # the matching card selected when an address is pasted.
-      - name: Payout form
-        run: python3 tests/e2e/payout_form.py
-
-      # Real-money (mainnet) wording and guards on the setup and admin pages,
-      # server mocked: the tick-box, the REAL MONEY banners, address hints and the
-      # danger box, the emergency withdrawal being off.
-      - name: Mainnet screens
-        run: python3 tests/e2e/mainnet_screens.py
-
       # Mistakes in settings or commands: a plain message, never a crash.
       - name: Startup and command-line mistakes
         run: python3 tests/e2e/startup_errors.py target/release/ebp
-
       - name: Browser end-to-end test
         run: python3 tests/e2e/run_e2e.py target/release/ebp
-
       # Hundreds of checkouts and payments at once: every invoice paid exactly
       # once for its amount, nothing unmatched, nothing slow.
       - name: Load test (300 payments at once)
         run: python3 tests/e2e/load_payments.py target/release/ebp
 
-      # The same flow in an emulated iPhone: the whole point is that a shop
-      # owner can set this up and run it from a phone. Fails if a page scrolls
-      # sideways; prints small tap targets and zoom-on-focus inputs as notes.
+  # The same full-stack flow in an emulated iPhone: the whole point is that a
+  # shop owner can set this up and run it from a phone.
+  e2e-phone:
+    name: browser end-to-end (phone)
+    needs: [changes, test]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ebp-release-bin
+          path: target/release
+      - name: Mark downloaded binary executable
+        run: chmod +x target/release/ebp
+      - name: Install end-to-end test dependencies
+        run: |
+          python3 -m pip install --user playwright jsonschema
+          for attempt in 1 2 3 4; do
+            sudo apt-get update -qq || true
+            python3 -m playwright install --with-deps chromium && exit 0
+            echo "browser download failed (attempt $attempt of 4); waiting before trying again"
+            sleep $((attempt * 30))
+          done
+          exit 1
       - name: Browser end-to-end test (phone)
         env:
           EBP_E2E_DEVICE: iPhone 13
           EBP_E2E_SHOTS: ${{ runner.temp }}/phone-shots
         run: python3 tests/e2e/run_e2e.py target/release/ebp
-
       - name: Keep the phone screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -169,8 +191,25 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      # WooCommerce plugin: PHP syntax + logic tests, then a real WordPress +
-      # WooCommerce (docker) paying an order through this binary.
+  # WooCommerce plugin: PHP syntax + logic tests, then a real WordPress +
+  # WooCommerce (docker) paying an order through this binary.
+  e2e-woo:
+    name: WooCommerce plugin + end-to-end
+    needs: [changes, test]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ebp-release-bin
+          path: target/release
+      - name: Mark downloaded binary executable
+        run: chmod +x target/release/ebp
+      - name: Install jsonschema for fake barkd OpenAPI validation
+        run: python3 -m pip install --user jsonschema
       - name: WooCommerce plugin checks
         run: |
           for f in $(find integrations -name '*.php'); do php -l "$f" >/dev/null; done
@@ -183,7 +222,6 @@ jobs:
           v3=$(sed -n 's/^Stable tag: *//p' "$d/readme.txt")
           echo "plugin versions: header=$v1 constant=$v2 readme=$v3"
           test -n "$v1" && test "$v1" = "$v2" && test "$v1" = "$v3"
-
       # Test the zip that would be shipped (built the same way as in
       # release.yml), not the source folder, so a packaging mistake shows up here.
       - name: WooCommerce end-to-end test (from the packaged zip)
@@ -193,7 +231,6 @@ jobs:
           unzip -q "$RUNNER_TEMP/plugin-zip/ebp-bitcoin-woocommerce.zip" -d "$RUNNER_TEMP/plugin-unzipped"
           test -f "$RUNNER_TEMP/plugin-unzipped/ebp-bitcoin/ebp-bitcoin.php"
           EBP_PLUGIN_DIR="$RUNNER_TEMP/plugin-unzipped/ebp-bitcoin" python3 tests/woo/run_woo.py target/release/ebp
-
       # The same zip that was just tested, so the owner can install exactly it
       # on a test shop before any release exists.
       - name: Keep the plugin zip for download

@@ -13,7 +13,11 @@
 	# Not sent for the local test name, where it would only get in the way.
 	@public not host localhost
 	header @public Strict-Transport-Security "max-age=15552000"
-	reverse_proxy ebp:8080
+	reverse_proxy ebp:8080 {
+		# Always overwrite any client-supplied X-Forwarded-For header(s) with the
+		# real TCP peer address so no visitor can forge extra XFF lines or IPs.
+		header_up X-Forwarded-For {remote_host}
+	}
 }
 
 # Before a new name is served, the admin page checks that it already reaches
@@ -23,7 +27,9 @@
 # answered by Caddy itself before this.)
 http:// {
 	handle /.well-known/ebp-check/* {
-		reverse_proxy ebp:8080
+		reverse_proxy ebp:8080 {
+			header_up X-Forwarded-For {remote_host}
+		}
 	}
 	handle {
 		redir https://{host}{uri} 308

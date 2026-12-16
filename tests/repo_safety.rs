@@ -779,3 +779,21 @@ fn repo_safety_guards_detect_synthetic_violations() {
     )));
     assert!(!is_pinned("rust:1-bookworm"));
 }
+
+#[test]
+fn caddyfile_overwrites_client_x_forwarded_for() {
+    let caddyfile = fs::read_to_string(repo_root().join("docker/Caddyfile")).unwrap();
+    let proxy_blocks = caddyfile.matches("reverse_proxy ebp:8080").count();
+    let xff_pins = caddyfile
+        .matches("header_up X-Forwarded-For {remote_host}")
+        .count();
+    assert!(
+        proxy_blocks >= 2,
+        "expected reverse_proxy ebp:8080 blocks in docker/Caddyfile, found {proxy_blocks}"
+    );
+    assert_eq!(
+        xff_pins, proxy_blocks,
+        "every `reverse_proxy ebp:8080` in docker/Caddyfile must explicitly set \
+         `header_up X-Forwarded-For {{remote_host}}` so client-supplied XFF lines are overwritten"
+    );
+}

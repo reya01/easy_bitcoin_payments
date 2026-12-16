@@ -542,6 +542,13 @@ pub struct UnmatchedInput<'a> {
     pub reason_override: Option<&'a str>,
 }
 
+/// True when at least one non-blank dedupe key (`vtxo_id` or `txid`) is present.
+/// SQLite unique indexes ignore NULL, so id-less events cannot be safely deduplicated
+/// and must never be inserted into `payments` or `unmatched_payments`.
+fn has_dedupe_id(vtxo_id: Option<&str>, txid: Option<&str>) -> bool {
+    vtxo_id.is_some_and(|s| !s.trim().is_empty()) || txid.is_some_and(|s| !s.trim().is_empty())
+}
+
 /// Record a wallet payment that reached one of OUR invoice addresses but
 /// could not be applied because the invoice is no longer `pending`
 /// (expired, cancelled, already settled, or underpaid).
@@ -567,6 +574,14 @@ pub fn record_unmatched(conn: &Connection, input: &UnmatchedInput) -> Result<boo
         detected_at,
         reason_override,
     } = *input;
+    if !has_dedupe_id(vtxo_id, txid) {
+        tracing::warn!(
+            rail = %rail,
+            amount_sats,
+            "unmatched payment event has neither vtxo_id nor txid; not recorded"
+        );
+        return Ok(false);
+    }
     // A payment we already CREDITED to an invoice is not "unmatched". The
     // watcher re-reads wallet history every tick (barkd's /wallet/history has
     // no `since` filter and the cursor is inclusive), so credited payments
@@ -818,6 +833,15 @@ pub fn record_payment(
         return Err(AppError::BadRequest(
             "payment amount must be greater than zero".into(),
         ));
+    }
+    if !has_dedupe_id(vtxo_id.as_deref(), txid.as_deref()) {
+        tracing::warn!(
+            invoice_id = %invoice_id,
+            rail = %rail,
+            amount_sats,
+            "payment event has neither vtxo_id nor txid; refusing to credit so it cannot be double-counted"
+        );
+        return Ok(None);
     }
 
     let tx = conn.transaction()?;

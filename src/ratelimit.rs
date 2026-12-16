@@ -15,7 +15,9 @@
 //! Limits: state is per-process and resets on restart; it is a speed bump
 //! against casual abuse, not a DDoS defence.
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -29,6 +31,10 @@ use crate::util::now_unix;
 const WINDOW_SECS: i64 = 60;
 /// Prune stale windows when the table grows past this many clients.
 const PRUNE_ABOVE: usize = 10_000;
+/// Number of keyed-hash overflow shards used once more than `PRUNE_ABOVE` live
+/// clients are active at once. Keeps memory strictly bounded without collapsing
+/// every legitimate visitor and the owner into one shared bucket.
+const OVERFLOW_SHARDS: usize = 1_024;
 
 /// The password brake: every screen that checks the admin password or a code (sign-in,
 /// backup, payout address, emergency exit, two-step settings, password change, update)
@@ -41,6 +47,11 @@ pub const PASSWORD_TRIES_PER_HOUR: u32 = 30;
 /// who is who). Requests from a signed-in owner are not counted.
 pub const PASSWORD_TRIES_ALL_CLIENTS_PER_MINUTE: u32 = 20;
 
+fn overflow_shard_key(state: &RandomState, key: &str) -> String {
+    let shard = (state.hash_one(key) as usize) % OVERFLOW_SHARDS;
+    format!("overflow:{shard}")
+}
+
 pub struct RateLimiter {
     /// Requests allowed per window (the name is from when every window was a minute).
     per_minute: u32,
@@ -49,6 +60,9 @@ pub struct RateLimiter {
     /// One shared bucket for every client (a brake that does not depend on
     /// trusting any client address).
     global: bool,
+    /// Per-process OS-seeded hash state so an attacker cannot predict which
+    /// overflow shard a legitimate visitor or the shop owner maps to.
+    hash_state: RandomState,
     hits: Mutex<HashMap<String, (i64, u32)>>,
 }
 
@@ -59,6 +73,7 @@ impl RateLimiter {
             window_secs: WINDOW_SECS,
             trust_proxy_headers,
             global: false,
+            hash_state: RandomState::new(),
             hits: Mutex::new(HashMap::new()),
         }
     }
@@ -86,40 +101,42 @@ impl RateLimiter {
         self.take(key, now).0
     }
 
-    /// Like [`allow`](Self::allow), and also says which window the request was
-    /// counted in, so that a request that turns out fine can be given back with
-    /// [`refund`](Self::refund).
-    fn take(&self, key: &str, now: i64) -> (bool, i64) {
+    /// Like [`allow`](Self::allow), and also returns the actual bucket key
+    /// (which may be a sharded overflow bucket when > `PRUNE_ABOVE` live keys
+    /// are active) and window start, so that a request that turns out fine can
+    /// be given back to the exact same bucket with [`refund`](Self::refund).
+    fn take(&self, key: &str, now: i64) -> (bool, String, i64) {
         if self.per_minute == 0 {
-            return (true, now);
+            return (true, String::new(), now);
         }
         let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
         if hits.len() > PRUNE_ABOVE {
             hits.retain(|_, (start, _)| now - *start < self.window_secs);
         }
-        // Still too many live keys (an attacker rotating fake client
-        // addresses): share one overflow bucket instead of growing the map.
-        let key = if hits.len() > PRUNE_ABOVE && !hits.contains_key(key) {
-            "overflow"
+        // Still too many live keys (e.g. a botnet rotating many source IPs):
+        // route unknown keys across `OVERFLOW_SHARDS` keyed-hash buckets rather
+        // than growing the map unboundedly or collapsing everyone into one bucket.
+        let bucket = if hits.len() > PRUNE_ABOVE && !hits.contains_key(key) {
+            overflow_shard_key(&self.hash_state, key)
         } else {
-            key
+            key.to_string()
         };
-        let entry = hits.entry(key.to_string()).or_insert((now, 0));
+        let entry = hits.entry(bucket.clone()).or_insert((now, 0));
         if now - entry.0 >= self.window_secs {
             *entry = (now, 0);
         }
         entry.1 += 1;
-        (entry.1 <= self.per_minute, entry.0)
+        (entry.1 <= self.per_minute, bucket, entry.0)
     }
 
-    /// Give back one request counted in the window that began at `window_start`.
-    /// Does nothing if that window is over (the new window is not touched).
-    fn refund(&self, key: &str, window_start: i64) {
+    /// Give back one request counted in `bucket` during the window that began
+    /// at `window_start`. Does nothing if that window is over.
+    fn refund(&self, bucket: &str, window_start: i64) {
         if self.per_minute == 0 {
             return;
         }
         let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = hits.get_mut(key) {
+        if let Some(entry) = hits.get_mut(bucket) {
             if entry.0 == window_start && entry.1 > 0 {
                 entry.1 -= 1;
             }
@@ -196,6 +213,7 @@ pub fn client_ip(
 pub fn allow_keyed(limit: u32, key: &str, now: i64) -> bool {
     use std::sync::OnceLock;
     static HITS: OnceLock<Mutex<HashMap<String, (i64, u32)>>> = OnceLock::new();
+    static HASH_STATE: OnceLock<RandomState> = OnceLock::new();
     if limit == 0 {
         return true;
     }
@@ -206,7 +224,12 @@ pub fn allow_keyed(limit: u32, key: &str, now: i64) -> bool {
     if hits.len() > PRUNE_ABOVE {
         hits.retain(|_, (start, _)| now - *start < WINDOW_SECS);
     }
-    let entry = hits.entry(key.to_string()).or_insert((now, 0));
+    let bucket = if hits.len() > PRUNE_ABOVE && !hits.contains_key(key) {
+        overflow_shard_key(HASH_STATE.get_or_init(RandomState::new), key)
+    } else {
+        key.to_string()
+    };
+    let entry = hits.entry(bucket).or_insert((now, 0));
     if now - entry.0 >= WINDOW_SECS {
         *entry = (now, 0);
     }
@@ -241,7 +264,7 @@ pub async fn limit_failed_tries(
 ) -> Response {
     let key = limiter.client_key(&req);
     let refundable = good_try_is_given_back(req.uri().path());
-    let (allowed, window_start) = limiter.take(&key, now_unix());
+    let (allowed, bucket, window_start) = limiter.take(&key, now_unix());
     if !allowed {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -252,7 +275,7 @@ pub async fn limit_failed_tries(
     }
     let response = next.run(req).await;
     if refundable && response.status().is_success() {
-        limiter.refund(&key, window_start);
+        limiter.refund(&bucket, window_start);
     }
     response
 }
@@ -314,9 +337,9 @@ mod tests {
         let l = RateLimiter::new(2, false);
         // Good tries are given back: any number of them in a row is fine.
         for i in 0..10 {
-            let (ok, start) = l.take("a", 1000 + i);
+            let (ok, bucket, start) = l.take("a", 1000 + i);
             assert!(ok, "good try {i} must not be held up");
-            l.refund("a", start);
+            l.refund(&bucket, start);
         }
         // Wrong tries stay counted: the third in the window is refused.
         assert!(l.take("a", 1020).0);
@@ -324,9 +347,9 @@ mod tests {
         assert!(!l.take("a", 1022).0, "third wrong try is refused");
         // A refused try is never given back by the caller, and a refund cannot
         // reach into a newer window.
-        let (_, old_start) = l.take("a", 1023);
+        let (_, bucket, old_start) = l.take("a", 1023);
         assert!(l.allow("a", 1000 + WINDOW_SECS + 30), "new window");
-        l.refund("a", old_start);
+        l.refund(&bucket, old_start);
         assert!(l.allow("a", 1000 + WINDOW_SECS + 31));
         assert!(
             !l.allow("a", 1000 + WINDOW_SECS + 32),
@@ -567,5 +590,63 @@ mod tests {
                 "case {case}: allowed {allowed} != limit {limit}"
             );
         }
+    }
+
+    #[test]
+    fn overflow_is_sharded_and_memory_stays_bounded() {
+        let l = RateLimiter::new(2, false);
+        let now = 10_000;
+        // Fill exactly PRUNE_ABOVE + 1 live keys so the next unknown key enters
+        // overflow with zero pre-existing overflow shards.
+        for i in 0..=PRUNE_ABOVE {
+            assert!(l.allow(&format!("flood_{i}"), now));
+        }
+
+        // Exhaust one attacker key in overflow.
+        for _ in 0..20 {
+            let _ = l.allow("attacker_overflow", now);
+        }
+        assert!(!l.allow("attacker_overflow", now));
+
+        // Unrelated fresh visitors hash across 1,024 shards, so exhausting one
+        // attacker shard must not lock out legitimate customers or the owner.
+        let allowed_victims = (0..32)
+            .filter(|i| l.allow(&format!("legit_client_{i}"), now))
+            .count();
+        assert!(
+            allowed_victims >= 28,
+            "expected almost all fresh clients to pass across 1,024 overflow shards, only {allowed_victims}/32 passed"
+        );
+
+        let table_len = l.hits.lock().unwrap().len();
+        assert!(
+            table_len <= PRUNE_ABOVE + 1 + OVERFLOW_SHARDS,
+            "table grew past strict bound: {table_len}"
+        );
+    }
+
+    #[test]
+    fn refund_works_for_overflow_sharded_keys() {
+        let l = RateLimiter::new(1, false);
+        let now = 20_000;
+        for i in 0..=PRUNE_ABOVE {
+            let _ = l.allow(&format!("seed_{i}"), now);
+        }
+
+        let (allowed_1, bucket_1, start_1) = l.take("owner_ip", now);
+        assert!(allowed_1);
+        assert!(
+            bucket_1.starts_with("overflow:"),
+            "expected sharded overflow bucket, got {bucket_1}"
+        );
+
+        // Refunding the returned bucket restores the slot even under overflow.
+        l.refund(&bucket_1, start_1);
+        let (allowed_2, bucket_2, _) = l.take("owner_ip", now + 1);
+        assert_eq!(bucket_1, bucket_2);
+        assert!(
+            allowed_2,
+            "refunded overflow slot should allow the owner's next request"
+        );
     }
 }

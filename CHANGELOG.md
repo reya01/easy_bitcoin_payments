@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Security & resilience hardening (`src/invoice.rs`, `src/ratelimit.rs`, `docker/Caddyfile`):**
+  - Refused payment events lacking both `vtxo_id` and `txid` (or containing blank ids) directly inside `record_payment` and `record_unmatched` as defense-in-depth against SQLite `UNIQUE`-index NULL re-crediting.
+  - Explicitly pinned `header_up X-Forwarded-For {remote_host}` on `reverse_proxy ebp:8080` in `docker/Caddyfile` so client-supplied `X-Forwarded-For` headers are always overwritten with the real TCP peer address.
+  - Replaced the single shared `"overflow"` rate-limiter bucket above `10,000` live keys with `1,024` per-process OS-seeded hash shards (`overflow:0..1023`) and fixed `limit_failed_tries` to refund the actual overflow shard bucket so a botnet flood cannot lock out customers or the shop owner. No breaking changes or database schema change.
 - **Fuzz & mutation-testing hardening (`src/pay_links.rs`, `src/routes/pay_links.rs`, `src/routes/invoices.rs`, `src/own_domain.rs`, `src/ratelimit.rs`, `mutants-pr.yml`, `mutants.yml`):**
   - Added deterministic fuzz tests (running on every `cargo test` and at 200k cases weekly in `fuzz.yml`) for cross-site POST blocking (`fuzz_is_cross_site_post`), Pay Page charge tamper resistance & bounds (`fuzz_resolve_charge_bounds_and_tamper_resistance`), Pay Page HTML XSS escaping (`fuzz_render_link_html_escapes_untrusted_text`), custom domain normalization (`fuzz_own_domain_clean_name_and_helpers`), and IPv4/IPv6 `/64` rate-limiting (`fuzz_client_ip_and_rate_limiter`).
   - Hardened return-URL validation (`validate_return_url` and `valid_return_url`) to also reject port `0` (`example.com:0`), and expanded `cargo-mutants` coverage (`mutants-pr.yml` and `mutants.yml`) to cover `src/routes/pay_links.rs`, `src/own_domain.rs`, and `src/ratelimit.rs`. No database schema change.

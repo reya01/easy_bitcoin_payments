@@ -707,7 +707,7 @@ impl SettlementEngine {
         // stuck showing a phantom renewal now that `barkd 0.9.1+` handles all
         // scheduled and automatic refreshes natively.
         if !self.legacy_renewals_retired.load(Ordering::Relaxed) {
-            if let Err(err) = self.db.call(retire_legacy_requested_renewals).await {
+            if let Err(err) = self.db.call(|c| retire_legacy_requested_renewals(c)).await {
                 tracing::warn!(error = %err, "settlement: could not retire legacy renewal rows");
             } else {
                 self.legacy_renewals_retired.store(true, Ordering::Relaxed);

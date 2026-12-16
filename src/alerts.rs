@@ -1233,10 +1233,10 @@ mod tests {
     #[test]
     fn bark_0_9_1_scheduled_and_active_rounds_suppress_false_expiry_alerts_but_catch_stuck_ones() {
         use crate::wallet::barkd::RoundParticipation;
-        let vtxo = |id: &str, amount_sats, left_secs| crate::wallet::WalletVtxo {
+        let vtxo = |id: &str, amount_sats: i64, left_secs: i64| crate::wallet::WalletVtxo {
             id: id.into(),
             amount_sats,
-            expires_at: 100_000 + left_secs,
+            expires_at: 100_000_i64 + left_secs,
             likely_lightning: false,
         };
         let round = |state: &str, ids: &[&str], scheduled_height: Option<u64>| RoundParticipation {

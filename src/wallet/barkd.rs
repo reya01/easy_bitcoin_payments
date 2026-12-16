@@ -1948,13 +1948,9 @@ impl WalletAdapter for BarkdWallet {
 
     fn bitcoin_tip_height(&self) -> Option<u64> {
         let client = self.client.clone();
-        self.block_on(async move {
-            client
-                .bitcoin_tip()
-                .await
-                .ok()
-                .and_then(|t| u64::try_from(t.height).ok())
-        })
+        self.block_on(async move { client.bitcoin_tip().await })
+            .ok()
+            .and_then(|t| u64::try_from(t.height).ok())
     }
 
     fn lightning_invoice(

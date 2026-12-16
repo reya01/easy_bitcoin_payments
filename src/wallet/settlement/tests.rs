@@ -1917,6 +1917,7 @@ fn refresh_trigger_follows_the_servers_terms() {
             vtxo_lifetime_blocks: life,
             free_refresh_below_blocks: free,
             round_interval_secs: None,
+            ..ArkTerms::default()
         })
     };
     let week = 604_800; // the default lead time: 1_008 blocks
@@ -1962,6 +1963,7 @@ fn slow_rounds_move_the_renewal_point_earlier() {
             vtxo_lifetime_blocks: Some(4_032),
             free_refresh_below_blocks: Some(288),
             round_interval_secs: interval,
+            ..ArkTerms::default()
         })
     };
     // Mainnet terms: renew at 287 blocks (~48 h). Rounds every 5 min,
@@ -1981,6 +1983,7 @@ fn slow_rounds_move_the_renewal_point_earlier() {
             vtxo_lifetime_blocks: Some(144),
             free_refresh_below_blocks: Some(288),
             round_interval_secs: interval,
+            ..ArkTerms::default()
         })
     };
     assert_eq!(refresh_trigger_blocks(week, signet(Some(300))), 48);
@@ -2673,14 +2676,15 @@ fn locked_in_rounds_counts_only_coins_an_active_round_holds() {
         expiry_height: None,
         expires_at: None,
     };
-    let p = |state: &str, ids: &[&str]| RoundParticipation {
+    let p = |state: &str, ids: &[&str], scheduled_height: Option<u64>| RoundParticipation {
         state: state.to_string(),
         inputs: ids.iter().map(|s| s.to_string()).collect(),
+        scheduled_height,
     };
     let coins = [coin("a", 100), coin("b", 200), coin("c", 400)];
     assert_eq!(locked_in_rounds(&coins, &[]), (0, 0));
     assert_eq!(
-        locked_in_rounds(&coins, &[p("pending", &["a", "b"])]),
+        locked_in_rounds(&coins, &[p("pending", &["a", "b"], None)]),
         (300, 2)
     );
     // A failed or canceled round holds nothing; a coin in two rounds counts once.
@@ -2688,24 +2692,41 @@ fn locked_in_rounds_counts_only_coins_an_active_round_holds() {
         locked_in_rounds(
             &coins,
             &[
-                p("failed", &["c"]),
-                p("ongoing", &["a"]),
-                p("pending", &["a"])
+                p("failed", &["c"], None),
+                p("ongoing", &["a"], None),
+                p("pending", &["a"], None)
             ]
         ),
         (100, 1)
     );
-    // An unknown state counts as active.
-    assert_eq!(locked_in_rounds(&coins, &[p("mystery", &["c"])]), (400, 1));
+    // A future scheduled delegated refresh (barkd 0.9.1+) does NOT lock its coins.
+    assert_eq!(
+        locked_in_rounds(
+            &coins,
+            &[p("delegated-pending", &["a", "b", "c"], Some(900_000))]
+        ),
+        (0, 0)
+    );
+    // A next-round delegated refresh (no future scheduled_height) counts as locking.
+    assert_eq!(
+        locked_in_rounds(&coins, &[p("delegated-pending", &["b"], None)]),
+        (200, 1)
+    );
+    // An unknown state counts as locking.
+    assert_eq!(
+        locked_in_rounds(&coins, &[p("mystery", &["c"], None)]),
+        (400, 1)
+    );
 }
 
 #[test]
-fn wallet_started_rounds_skips_recorded_failed_and_unreadable_ones() {
+fn wallet_started_rounds_skips_recorded_failed_scheduled_and_unreadable_ones() {
     use crate::wallet::barkd::RoundParticipation;
     use std::collections::HashMap;
-    let p = |state: &str, ids: &[&str]| RoundParticipation {
+    let p = |state: &str, ids: &[&str], scheduled_height: Option<u64>| RoundParticipation {
         state: state.to_string(),
         inputs: ids.iter().map(|s| s.to_string()).collect(),
+        scheduled_height,
     };
     let amounts: HashMap<String, i64> = [("a", 100), ("b", 200), ("c", 400), ("d", 800)]
         .iter()
@@ -2720,15 +2741,96 @@ fn wallet_started_rounds_skips_recorded_failed_and_unreadable_ones() {
     let found = wallet_started_rounds(
         &recorded,
         &[
-            p("pending", &["a", "b"]), // shares coin a with a recorded renewal
-            p("pending", &["c"]),      // new: counts
-            p("failed", &["d"]),       // failed: not tracked
-            p("pending", &[]),         // no readable coins: nothing to track by
-            p("ongoing", &["c"]),      // same coin again: only once
+            p("pending", &["a", "b"], None), // shares coin a with a recorded renewal
+            p("pending", &["c"], None),      // new: counts
+            p("failed", &["d"], None),       // failed: not tracked
+            p("delegated-pending", &["d"], Some(950_000)), // future scheduled: NOT tracked
+            p("pending", &[], None),         // no readable coins: nothing to track by
+            p("ongoing", &["c"], None),      // same coin again: only once
         ],
         &amounts,
     );
     assert_eq!(found, vec![(vec!["c".to_string()], 400)]);
+}
+
+#[tokio::test]
+async fn bark_0_9_1_scheduled_delegated_refresh_never_blocks_automatic_or_manual_sweeps() {
+    let later = now_unix() + 20 * 86_400;
+    let vtxos_body = coins(&[("c1", 25_000, later)]);
+    let rounds_body = r#"[{"id": 11, "state": "delegated-pending", "scheduled_height": 900100, "status": {"status": "pending"}, "participation": {"inputs": ["c1"], "outputs": []}, "unlock_hash": null, "funding_txid": null}]"#;
+    let (base, rec) = mock::spawn(move |req| {
+        match req.route() {
+        "/api/v1/wallet/vtxos" => (200, vtxos_body.clone()),
+        "/api/v1/wallet/balance" => (
+            200,
+            r#"{"spendable_sat": 25000, "needs_refresh_sat": 0, "pending_in_round_sat": 0, "claimable_lightning_receive_sat": 0, "pending_board_sat": 0}"#
+                .to_string(),
+        ),
+        "/api/v1/wallet/rounds" => (200, rounds_body.to_string()),
+        "/api/v1/wallet/ark-info" => (
+            200,
+            r#"{"vtxo_lifetime":4032,"round_interval":"1h","max_round_participation_inputs":1000,"max_round_amount":10000000,"fees":{"refresh":{"base_fee_sat":0,"ppm_expiry_table":[{"expiry_blocks_threshold":0,"ppm":0},{"expiry_blocks_threshold":288,"ppm":2000}]}}}"#
+                .to_string(),
+        ),
+        "/api/v1/wallet/send" => (200, r#"{"message": "sent"}"#.to_string()),
+        "/api/v1/exits/status/live" => (200, "[]".to_string()),
+        _ => (200, "{}".to_string()),
+    }
+    });
+    let dest = "tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh";
+    let client =
+        crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(&base, "t"))
+            .unwrap();
+    let db = Db::open(":memory:").unwrap();
+    let engine = test_engine(client, db.clone(), Some(dest));
+
+    // Automatic sweep goes straight through with nothing held back and no bogus renew rows.
+    let rep = engine.tick().await.unwrap();
+    assert_eq!(rep.swept_sats, Some(25_000));
+    assert!(rep.held_back.is_empty(), "held_back={:?}", rep.held_back);
+    assert!(renew_rows(&db).await.is_empty());
+    assert!(rec
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.route() == "/api/v1/wallet/send"));
+
+    // Manual "Move my money now" also goes straight through with nothing held back.
+    let manual = engine.sweep_now().await.unwrap();
+    assert_eq!(manual.swept_sats, Some(25_000));
+    assert!(manual.sweep_refused.is_none());
+    assert!(manual.held_back.is_empty());
+}
+
+#[tokio::test]
+async fn server_with_rounds_disabled_skips_refresh_without_recording_failures() {
+    let soon = now_unix() + 3_600;
+    let vtxos_body = coins(&[("c1", 5_000, soon)]);
+    let (base, rec) = mock::spawn(move |req| match req.route() {
+        "/api/v1/wallet/vtxos" => (200, vtxos_body.clone()),
+        "/api/v1/wallet/balance" => (
+            200,
+            r#"{"spendable_sat": 5000, "needs_refresh_sat": 0}"#.to_string(),
+        ),
+        "/api/v1/wallet/rounds" => (200, "[]".to_string()),
+        "/api/v1/wallet/ark-info" => (
+            200,
+            r#"{"vtxo_lifetime":4032,"max_round_amount":0,"max_round_participation_inputs":1000}"#
+                .to_string(),
+        ),
+        "/api/v1/exits/status/live" => (200, "[]".to_string()),
+        _ => (200, "{}".to_string()),
+    });
+    let client =
+        crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(&base, "t"))
+            .unwrap();
+    let db = Db::open(":memory:").unwrap();
+    let engine = test_engine(client, db.clone(), None);
+
+    let rep = engine.tick().await.unwrap();
+    assert_eq!(rep.refreshed_vtxos, 0);
+    assert!(refresh_calls(&rec).is_empty());
+    assert!(renew_rows(&db).await.is_empty());
 }
 
 #[tokio::test]

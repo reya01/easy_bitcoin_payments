@@ -234,6 +234,10 @@ def handle(method, path, query, body):
             "max_vtxo_exit_depth": 100,
             # New required field in the barkd 0.9.0 spec (a refresh takes at most this many coins).
             "max_round_participation_outputs": 1000,
+            # barkd 0.9.1 ArkInfo round/board limits.
+            "max_round_participation_inputs": 1000,
+            "max_round_amount": None,
+            "max_board_amount": None,
             "tos_link": None,
             "max_offboard_inputs": 100,
             "vtxo_expiry_delta": 144,
@@ -329,8 +333,23 @@ def handle(method, path, query, body):
             "fundable": False,
         }
     if path == "/wallet/rounds":
-        # Rounds finish instantly in the fake, so none is ever in progress.
-        return 200, []
+        # barkd 0.9.1 schedules a future delegated refresh for every spendable VTXO.
+        # Emitting it here ensures E2E tests prove EBP never treats scheduled
+        # delegated refreshes as locked coins or blocks sweeps on them.
+        spendable = [v for v in S["vtxos"] if v["state"]["type"] == "spendable"]
+        if not spendable:
+            return 200, []
+        sched = max(S["tip"] + 12, min(v["expiry_height"] for v in spendable) - 24)
+        return 200, [{
+            "id": 100,
+            "state": "delegated-pending",
+            "status": {"status": "pending"},
+            "funding_txid": None,
+            "funding_tx_hex": None,
+            "scheduled_height": sched,
+            "unlock_hash": None,
+            "participation": {"inputs": [v["id"] for v in spendable], "outputs": []},
+        }]
     if path == "/wallet/send":
         amt = body.get("amount_sat") or 0
         S["moves"].append(

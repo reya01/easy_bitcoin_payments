@@ -100,9 +100,9 @@ const PATH_FEES_ONCHAIN: &str = "/fees/onchain";
 const PATH_VTXOS: &str = "/wallet/vtxos";
 /// Cursored wallet history (the watcher's payment source). GET.
 const PATH_HISTORY: &str = "/history";
-/// Long-poll for wallet notifications (a movement created or updated). GET,
-/// optional `since` (the `last_pushed_at` of the previous answer). Used only to
-/// wake the payment watcher early; nothing is credited from it.
+/// Long-poll for wallet notifications (a movement created or updated).
+/// Optional `since` (the `last_pushed_at` of the previous answer). Used only to
+/// wake the payment watcher early; nothing is credited from it. GET.
 const PATH_NOTIFICATIONS_WAIT: &str = "/notifications/wait";
 /// barkd holds a notifications request open until something happens; allow
 /// longer than the usual whole-request timeout for that one call.
@@ -1522,14 +1522,38 @@ pub struct RoundParticipation {
     pub state: String,
     /// Ids of the coins this participation spends.
     pub inputs: Vec<String>,
+    /// Block height a delegated refresh is scheduled for (`None` for
+    /// interactive rounds or next-round delegated refreshes). In barkd 0.9.1+,
+    /// every spendable coin gets a future `delegated-pending` entry with
+    /// `scheduled_height: Some(...)` as an offline safety net; those coins
+    /// stay 100% spendable until the round actually runs.
+    pub scheduled_height: Option<u64>,
 }
 
 impl RoundParticipation {
-    /// Still holding its coins: everything except a failed or canceled
-    /// participation. An unknown state counts as active, so a coin is never
-    /// asked for twice because of a name we have not seen before.
-    pub fn is_active(&self) -> bool {
-        !matches!(self.state.as_str(), "failed" | "canceled" | "cancelled")
+    /// Ended without renewing: failed or canceled.
+    pub fn is_failed_or_canceled(&self) -> bool {
+        matches!(self.state.as_str(), "failed" | "canceled" | "cancelled")
+    }
+
+    /// A future scheduled delegated refresh (`delegated-pending` with a target
+    /// block height). Coins are NOT locked and remain free to spend or sweep.
+    pub fn is_scheduled_delegated(&self) -> bool {
+        self.state == "delegated-pending" && self.scheduled_height.is_some()
+    }
+
+    /// Actively holding its coins in a round right now (`pending`, `ongoing`,
+    /// `awaiting-confirmations`, a next-round `delegated-pending` with no
+    /// future `scheduled_height`, or any unknown non-dead state). Future
+    /// scheduled delegated refreshes are NOT locking.
+    pub fn is_locking(&self) -> bool {
+        !self.is_failed_or_canceled() && !self.is_scheduled_delegated()
+    }
+
+    /// Any non-failed, non-canceled participation (actively locking OR future
+    /// scheduled delegated) covering its inputs against expiry.
+    pub fn is_covering_expiry(&self) -> bool {
+        !self.is_failed_or_canceled()
     }
 }
 
@@ -1551,7 +1575,12 @@ pub fn parse_round_participations(v: &Json) -> Vec<RoundParticipation> {
                         .collect()
                 })
                 .unwrap_or_default();
-            Some(RoundParticipation { state, inputs })
+            let scheduled_height = row.get("scheduled_height").and_then(Json::as_u64);
+            Some(RoundParticipation {
+                state,
+                inputs,
+                scheduled_height,
+            })
         })
         .collect()
 }
@@ -1597,7 +1626,7 @@ pub fn is_mainnet_network(name: &str) -> bool {
 }
 
 /// The parts of `GET /wallet/ark-info` that decide when to refresh coins.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ArkTerms {
     /// How many blocks a freshly made coin lives (`vtxo_lifetime`).
     pub vtxo_lifetime_blocks: Option<i64>,
@@ -1608,6 +1637,19 @@ pub struct ArkTerms {
     /// How often the server runs a round (`round_interval`), in seconds. A
     /// refresh waits for the next round.
     pub round_interval_secs: Option<i64>,
+    /// Server-advertised cap on inputs per round participation (barkd 0.9.1+).
+    pub max_round_participation_inputs: Option<usize>,
+    /// Server-advertised cap on total sats per round participation (barkd
+    /// 0.9.1+). `Some(0)` means the Ark server has disabled round participation.
+    pub max_round_amount: Option<i64>,
+}
+
+impl ArkTerms {
+    /// True when the Ark server explicitly advertises `max_round_amount == 0`,
+    /// meaning round participation is currently disabled server-side.
+    pub fn rounds_disabled(&self) -> bool {
+        self.max_round_amount == Some(0)
+    }
 }
 
 /// Read the terms out of the ark-info answer. Missing or odd fields give
@@ -1646,6 +1688,15 @@ pub fn parse_ark_terms(v: &Json) -> ArkTerms {
                 .collect()
         })
         .unwrap_or_default();
+    let max_round_participation_inputs = v
+        .get("max_round_participation_inputs")
+        .and_then(Json::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0);
+    let max_round_amount = v
+        .get("max_round_amount")
+        .and_then(Json::as_i64)
+        .filter(|n| *n >= 0);
     ArkTerms {
         vtxo_lifetime_blocks: lifetime,
         free_refresh_below_blocks: if base_fee > 0 {
@@ -1658,6 +1709,8 @@ pub fn parse_ark_terms(v: &Json) -> ArkTerms {
             Json::Number(n) => n.as_i64().filter(|n| *n > 0),
             _ => None,
         }),
+        max_round_participation_inputs,
+        max_round_amount,
     }
 }
 
@@ -3019,6 +3072,7 @@ mod ark_terms_tests {
                 vtxo_lifetime_blocks: Some(144),
                 free_refresh_below_blocks: Some(288),
                 round_interval_secs: Some(300),
+                ..ArkTerms::default()
             }
         );
     }
@@ -3038,6 +3092,7 @@ mod ark_terms_tests {
                 vtxo_lifetime_blocks: Some(4032),
                 free_refresh_below_blocks: Some(288),
                 round_interval_secs: Some(3600),
+                ..ArkTerms::default()
             }
         );
         let net = v["network"].as_str().unwrap();
@@ -3045,6 +3100,35 @@ mod ark_terms_tests {
         let signet: Json = serde_json::from_str(SIGNET).unwrap();
         assert!(!is_mainnet_network(signet["network"].as_str().unwrap()));
         assert!(!is_mainnet_network("regtest"));
+    }
+
+    #[test]
+    fn bark_0_9_1_round_limits_and_rounds_disabled_are_parsed() {
+        let v: Json = serde_json::from_str(
+            r#"{"vtxo_lifetime":4032,"max_round_participation_inputs":250,"max_round_amount":5000000}"#,
+        )
+        .unwrap();
+        let t = parse_ark_terms(&v);
+        assert_eq!(t.max_round_participation_inputs, Some(250));
+        assert_eq!(t.max_round_amount, Some(5_000_000));
+        assert!(!t.rounds_disabled());
+
+        let disabled: Json =
+            serde_json::from_str(r#"{"max_round_amount":0,"max_round_participation_inputs":0}"#)
+                .unwrap();
+        let td = parse_ark_terms(&disabled);
+        assert_eq!(td.max_round_participation_inputs, None);
+        assert_eq!(td.max_round_amount, Some(0));
+        assert!(td.rounds_disabled());
+
+        let garbage: Json = serde_json::from_str(
+            r#"{"max_round_amount":-10,"max_round_participation_inputs":"x"}"#,
+        )
+        .unwrap();
+        let tg = parse_ark_terms(&garbage);
+        assert_eq!(tg.max_round_participation_inputs, None);
+        assert_eq!(tg.max_round_amount, None);
+        assert!(!tg.rounds_disabled());
     }
 
     #[test]
@@ -3074,27 +3158,50 @@ mod ark_terms_tests {
     }
 
     #[test]
-    fn round_participations_list_the_coins_they_hold() {
+    fn round_participations_distinguish_locking_from_scheduled_delegated() {
         let v: Json = serde_json::from_str(
             r#"[
               {"id": 7, "status": {"status": "pending"}, "state": "pending",
                "participation": {"inputs": ["a:0", "b:1"], "outputs": []},
-               "unlock_hash": null, "funding_txid": null},
+               "scheduled_height": null, "unlock_hash": null, "funding_txid": null},
               {"id": 6, "status": {"status": "failed", "error": "x"}, "state": "failed",
                "participation": {"inputs": ["c:0"], "outputs": []},
-               "unlock_hash": null, "funding_txid": null},
+               "scheduled_height": null, "unlock_hash": null, "funding_txid": null},
               {"id": 5, "state": "awaiting-confirmations",
                "participation": {"inputs": ["d:0"], "outputs": []}},
+              {"id": 4, "state": "delegated-pending", "scheduled_height": 900123,
+               "participation": {"inputs": ["e:0"], "outputs": []}},
+              {"id": 3, "state": "delegated-pending", "scheduled_height": null,
+               "participation": {"inputs": ["f:0"], "outputs": []}},
               {"no": "state"}
             ]"#,
         )
         .unwrap();
         let r = parse_round_participations(&v);
-        assert_eq!(r.len(), 3);
+        assert_eq!(r.len(), 5);
         assert_eq!(r[0].inputs, vec!["a:0", "b:1"]);
-        assert!(r[0].is_active());
-        assert!(!r[1].is_active());
-        assert!(r[2].is_active());
+        assert!(r[0].is_locking());
+        assert!(!r[0].is_scheduled_delegated());
+        assert!(r[0].is_covering_expiry());
+
+        assert!(r[1].is_failed_or_canceled());
+        assert!(!r[1].is_locking());
+        assert!(!r[1].is_covering_expiry());
+
+        assert!(r[2].is_locking());
+
+        // Future scheduled delegated refresh (barkd 0.9.1+): NOT locking, IS covering expiry.
+        assert_eq!(r[3].scheduled_height, Some(900_123));
+        assert!(r[3].is_scheduled_delegated());
+        assert!(!r[3].is_locking());
+        assert!(r[3].is_covering_expiry());
+
+        // Next-round delegated refresh (scheduled_height == None): treated as locking.
+        assert_eq!(r[4].scheduled_height, None);
+        assert!(!r[4].is_scheduled_delegated());
+        assert!(r[4].is_locking());
+        assert!(r[4].is_covering_expiry());
+
         assert!(parse_round_participations(&serde_json::json!({"x": 1})).is_empty());
     }
 
@@ -3125,14 +3232,7 @@ mod ark_terms_tests {
         assert_eq!(t.free_refresh_below_blocks, None);
 
         let empty: Json = serde_json::from_str("{}").unwrap();
-        assert_eq!(
-            parse_ark_terms(&empty),
-            ArkTerms {
-                vtxo_lifetime_blocks: None,
-                free_refresh_below_blocks: None,
-                round_interval_secs: None,
-            }
-        );
+        assert_eq!(parse_ark_terms(&empty), ArkTerms::default());
         // Garbage values are ignored, not trusted.
         let bad: Json = serde_json::from_str(r#"{"vtxo_lifetime":-5,"fees":"nope"}"#).unwrap();
         assert_eq!(parse_ark_terms(&bad).vtxo_lifetime_blocks, None);

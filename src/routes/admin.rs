@@ -875,7 +875,7 @@ mod status_snapshot_tests {
             .route(
                 "/api/v1/wallet/vtxos",
                 get(make_delayed(
-                    r#"[]"#,
+                    r#"[{"id":"v1","amount_sat":1500,"expiry_height":900500,"state":{"type":"spendable"}}]"#,
                     StatusCode::OK,
                     in_flight.clone(),
                     max_in_flight.clone(),
@@ -884,7 +884,7 @@ mod status_snapshot_tests {
             .route(
                 "/api/v1/wallet/rounds",
                 get(make_delayed(
-                    r#"[]"#,
+                    r#"[{"id":1,"state":"delegated-pending","scheduled_height":900400,"status":{"status":"pending"},"participation":{"inputs":["v1"],"outputs":[]},"unlock_hash":null,"funding_txid":null}]"#,
                     StatusCode::OK,
                     in_flight.clone(),
                     max_in_flight.clone(),

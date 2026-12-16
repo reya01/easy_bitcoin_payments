@@ -82,7 +82,7 @@ pub(crate) fn locked_in_rounds(
 ) -> (i64, usize) {
     let held: std::collections::HashSet<&str> = participations
         .iter()
-        .filter(|p| p.is_active())
+        .filter(|p| p.is_locking())
         .flat_map(|p| p.inputs.iter().map(String::as_str))
         .collect();
     spendable
@@ -91,12 +91,10 @@ pub(crate) fn locked_in_rounds(
         .fold((0, 0), |(sats, n), v| (sats + v.amount_sats, n + 1))
 }
 
-/// Active round participations whose coins no recorded renewal covers: a
-/// renewal the wallet started by itself. Each comes back as its coin ids and
-/// their total, so it can be written down like a renewal this server asked
-/// for. A participation with no readable coins is left out (nothing to
-/// track it by), and so is one that shares any coin with a renewal already
-/// recorded, which keeps a round from being recorded twice.
+/// Actively locking round participations whose coins no recorded renewal
+/// covers: a renewal the wallet started by itself. Future scheduled delegated
+/// refreshes (`delegated-pending` with a `scheduled_height`) are NOT locking
+/// and are skipped so they never churn the `settlements` table or block sweeps.
 pub(crate) fn wallet_started_rounds(
     recorded: &[RequestedRenewal],
     participations: &[crate::wallet::barkd::RoundParticipation],
@@ -108,7 +106,7 @@ pub(crate) fn wallet_started_rounds(
         .collect();
     let mut out = Vec::new();
     for p in participations {
-        if !p.is_active() || p.inputs.is_empty() {
+        if !p.is_locking() || p.inputs.is_empty() {
             continue;
         }
         if p.inputs.iter().any(|i| known.contains(i.as_str())) {
@@ -768,7 +766,7 @@ pub(crate) fn rounds_clear_of(
 ) -> bool {
     participations.is_some_and(|ps| {
         !ps.iter().any(|p| {
-            p.is_active() && (p.inputs.is_empty() || p.inputs.iter().any(|i| coins.contains(i)))
+            p.is_locking() && (p.inputs.is_empty() || p.inputs.iter().any(|i| coins.contains(i)))
         })
     })
 }
@@ -872,8 +870,11 @@ impl SettlementEngine {
         let mut held: HashSet<String> = HashSet::new();
         let mut dead: HashSet<String> = HashSet::new();
         for p in participations.unwrap_or(&[]) {
-            let into = if p.is_active() { &mut held } else { &mut dead };
-            into.extend(p.inputs.iter().cloned());
+            if p.is_locking() {
+                held.extend(p.inputs.iter().cloned());
+            } else if p.is_failed_or_canceled() {
+                dead.extend(p.inputs.iter().cloned());
+            }
         }
         let rounds_known = participations.is_some();
         let (held_c, present_c, dead_c) = (held.clone(), present, dead);
@@ -1275,11 +1276,15 @@ impl SettlementEngine {
             tracing::warn!(error = %err, "settlement: could not save the too-small note");
         }
 
-        // At most MAX_REFRESH_COINS per request, soonest-expiring first; the
-        // rest are still due and go in on the next cycle.
-        if due.len() > MAX_REFRESH_COINS {
+        // At most MAX_REFRESH_COINS (or the server's advertised input cap, if
+        // lower) per request, soonest-expiring first; the rest go on the next cycle.
+        let max_inputs = terms
+            .and_then(|t| t.max_round_participation_inputs)
+            .unwrap_or(MAX_REFRESH_COINS)
+            .min(MAX_REFRESH_COINS);
+        if due.len() > max_inputs {
             due.sort_by_key(|v| vtxo_expiry_unix(v, tip.as_ref()).unwrap_or(i64::MAX));
-            due.truncate(MAX_REFRESH_COINS);
+            due.truncate(max_inputs);
         }
         let due_ids: Vec<String> = due
             .iter()
@@ -1287,7 +1292,12 @@ impl SettlementEngine {
             .filter(|id| !id.is_empty())
             .collect();
         let mut renewal_accepted = false;
-        if !due_ids.is_empty() {
+        if !due_ids.is_empty() && terms.is_some_and(|t| t.rounds_disabled()) {
+            tracing::warn!(
+                coins = due_ids.len(),
+                "settlement: Ark server has disabled round participation (max_round_amount=0); skipping refresh"
+            );
+        } else if !due_ids.is_empty() {
             match self.client.refresh_vtxos(&due_ids).await {
                 Ok(_) => {
                     in_round.extend(due_ids.iter().cloned());

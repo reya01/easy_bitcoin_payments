@@ -33,7 +33,13 @@ jobs:
           done
           exit 1
       - name: Run the smoke checks
-        run: python3 tests/signet/smoke.py
+        run: |
+          rc=0
+          python3 tests/signet/smoke.py || rc=$?
+          if [ -f smoke-report.md ]; then
+            cat smoke-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
       - name: Server log (for failures; the log never contains the words, keys or password)
         if: always()
         run: |

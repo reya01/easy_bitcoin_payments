@@ -459,4 +459,113 @@ mod tests {
             .unwrap();
         assert_eq!(l.client_key(&mapped), "203.0.113.9");
     }
+
+    #[test]
+    fn fuzz_client_ip_and_rate_limiter() {
+        use crate::fuzz::{cases, Rng};
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        for case in 0..cases(500) {
+            let mut rng = Rng::for_case(0x4A7E_11A7, case);
+
+            // 1. Arbitrary X-Forwarded-For strings must never panic in normalize_ip / client_ip.
+            let raw_xff = rng.bytes(80);
+            let mut headers = axum::http::HeaderMap::new();
+            if let Ok(v) = axum::http::HeaderValue::from_bytes(&raw_xff) {
+                headers.insert("x-forwarded-for", v);
+            }
+            let peer = SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, (rng.below(254) + 1) as u8)),
+                40000,
+            );
+            let mut exts = axum::http::Extensions::new();
+            exts.insert(ConnectInfo(peer));
+
+            // With trust_proxy_headers = false, X-Forwarded-For MUST always be ignored.
+            assert_eq!(
+                client_ip(&headers, &exts, false),
+                peer.ip().to_string(),
+                "case {case}: untrusted X-Forwarded-For influenced client_ip"
+            );
+            let _ = client_ip(&headers, &exts, true);
+
+            // 2. Any two IPv6 hosts in the same /64 MUST share one bucket, even behind spoofed leftmost entries.
+            let p0 = rng.below(0x10000) as u16;
+            let p1 = rng.below(0x10000) as u16;
+            let p2 = rng.below(0x10000) as u16;
+            let p3 = rng.below(0x10000) as u16;
+            let v6_a = Ipv6Addr::new(
+                p0,
+                p1,
+                p2,
+                p3,
+                rng.below(0x10000) as u16,
+                rng.below(0x10000) as u16,
+                rng.below(0x10000) as u16,
+                rng.below(0x10000) as u16,
+            );
+            let v6_b = Ipv6Addr::new(
+                p0,
+                p1,
+                p2,
+                p3,
+                rng.below(0x10000) as u16,
+                rng.below(0x10000) as u16,
+                rng.below(0x10000) as u16,
+                rng.below(0x10000) as u16,
+            );
+            // Skip IPv4-mapped prefix ::ffff:0:0/96 which intentionally unwraps to IPv4.
+            if !(p0 == 0 && p1 == 0 && p2 == 0 && p3 == 0) {
+                let mut ha = axum::http::HeaderMap::new();
+                ha.insert(
+                    "x-forwarded-for",
+                    axum::http::HeaderValue::from_str(&format!("1.2.3.4, {v6_a}")).unwrap(),
+                );
+                let mut hb = axum::http::HeaderMap::new();
+                hb.insert(
+                    "x-forwarded-for",
+                    axum::http::HeaderValue::from_str(&format!("9.9.9.9, [{v6_b}]")).unwrap(),
+                );
+                let ka = client_ip(&ha, &exts, true);
+                let kb = client_ip(&hb, &exts, true);
+                assert_eq!(ka, kb, "case {case}: same /64 split into {ka} vs {kb}");
+                assert!(
+                    ka.ends_with("::/64"),
+                    "case {case}: expected /64 key, got {ka}"
+                );
+            }
+
+            // 3. IPv4-mapped IPv6 MUST collapse to the exact same key as plain IPv4.
+            let v4 = Ipv4Addr::new(
+                (rng.below(223) + 1) as u8,
+                rng.below(256) as u8,
+                rng.below(256) as u8,
+                rng.below(256) as u8,
+            );
+            let mut hm = axum::http::HeaderMap::new();
+            hm.insert(
+                "x-forwarded-for",
+                axum::http::HeaderValue::from_str(&format!("8.8.8.8, ::ffff:{v4}")).unwrap(),
+            );
+            assert_eq!(
+                client_ip(&hm, &exts, true),
+                v4.to_string(),
+                "case {case}: IPv4-mapped IPv6 did not unwrap"
+            );
+
+            // 4. RateLimiter must never allow more than `limit` hits inside one window.
+            let limit = (rng.below(8) + 1) as u32;
+            let rl = RateLimiter::new(limit, false);
+            let mut allowed = 0u32;
+            for step in 0..(limit + 5) {
+                if rl.allow("k", 10_000 + i64::from(step)) {
+                    allowed += 1;
+                }
+            }
+            assert_eq!(
+                allowed, limit,
+                "case {case}: allowed {allowed} != limit {limit}"
+            );
+        }
+    }
 }

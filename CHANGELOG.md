@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Fuzz & mutation-testing hardening (`src/pay_links.rs`, `src/routes/pay_links.rs`, `src/routes/invoices.rs`, `src/own_domain.rs`, `src/ratelimit.rs`, `mutants-pr.yml`, `mutants.yml`):**
+  - Added deterministic fuzz tests (running on every `cargo test` and at 200k cases weekly in `fuzz.yml`) for cross-site POST blocking (`fuzz_is_cross_site_post`), Pay Page charge tamper resistance & bounds (`fuzz_resolve_charge_bounds_and_tamper_resistance`), Pay Page HTML XSS escaping (`fuzz_render_link_html_escapes_untrusted_text`), custom domain normalization (`fuzz_own_domain_clean_name_and_helpers`), and IPv4/IPv6 `/64` rate-limiting (`fuzz_client_ip_and_rate_limiter`).
+  - Hardened return-URL validation (`validate_return_url` and `valid_return_url`) to also reject port `0` (`example.com:0`), and expanded `cargo-mutants` coverage (`mutants-pr.yml` and `mutants.yml`) to cover `src/routes/pay_links.rs`, `src/own_domain.rs`, and `src/ratelimit.rs`. No database schema change.
 - **Performance: faster sign-ins, backups, and Home screen loads (zero security impact):**
   - Switched PBKDF2-HMAC-SHA256 (`src/admin_auth.rs::pbkdf2`, used by admin sign-in and encrypted backups) from a hand-written pure-Rust loop to `ring::pbkdf2::derive` (already in the binary), cutting CPU time ~4–5x while keeping the exact same 600,000 iterations and byte-for-byte identical hashes. Verified with RFC vectors and a fuzz equivalence test (`fuzz_pbkdf2_matches_reference`) + added `src/admin_auth.rs` to mutation testing.
   - Parallelized the 6–7 independent `barkd` status calls on Home & Doctor (`src/routes/admin.rs::fetch_wallet_status`) using `tokio::join!` so Home loads in one round trip instead of sequentially. No breaking changes or database schema change.

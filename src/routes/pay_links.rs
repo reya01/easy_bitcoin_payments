@@ -694,4 +694,131 @@ mod cross_site_tests {
         );
         assert!(!is_cross_site_post(&local, "http://localhost:3000"));
     }
+
+    #[test]
+    fn fuzz_is_cross_site_post() {
+        use crate::fuzz::{cases, Rng};
+
+        let sfs_seeds: &[&[u8]] = &[
+            b"same-origin",
+            b"cross-site",
+            b"same-site",
+            b"none",
+            b"SAME-ORIGIN",
+            b"",
+        ];
+        let origin_seeds: &[&[u8]] = &[
+            b"https://pay.example.com",
+            b"http://pay.example.com",
+            b"https://evil.example",
+            b"https://pay.example.com:8443",
+            b"null",
+            b"javascript:alert(1)",
+            b"ftp://pay.example.com",
+            b"http://localhost:3000",
+        ];
+        let host_seeds: &[&[u8]] = &[
+            b"pay.example.com",
+            b"pay.example.com:443",
+            b"evil.example",
+            b"pay.example.com@evil.example",
+            b"pay.example.com/evil",
+            b"localhost:3000",
+        ];
+        let bases = [
+            "https://pay.example.com",
+            "http://localhost:3000",
+            "not-a-url",
+        ];
+
+        for case in 0..cases(600) {
+            let mut rng = Rng::for_case(0xC055_517E, case);
+            let base = bases[rng.below(bases.len() as u64) as usize];
+
+            let mut h = HeaderMap::new();
+            let sfs_bytes = if rng.below(3) == 0 {
+                None
+            } else if rng.below(2) == 0 {
+                Some(rng.mutate(sfs_seeds[rng.below(sfs_seeds.len() as u64) as usize]))
+            } else {
+                Some(rng.bytes(32))
+            };
+            if let Some(ref b) = sfs_bytes {
+                if let Ok(v) = HeaderValue::from_bytes(b) {
+                    h.insert("sec-fetch-site", v);
+                }
+            }
+            if rng.below(3) != 0 {
+                let ob = if rng.below(2) == 0 {
+                    rng.mutate(origin_seeds[rng.below(origin_seeds.len() as u64) as usize])
+                } else {
+                    rng.bytes(64)
+                };
+                if let Ok(v) = HeaderValue::from_bytes(&ob) {
+                    h.insert(header::ORIGIN, v);
+                }
+            }
+            if rng.below(3) != 0 {
+                let hb = if rng.below(2) == 0 {
+                    rng.mutate(host_seeds[rng.below(host_seeds.len() as u64) as usize])
+                } else {
+                    rng.bytes(48)
+                };
+                if let Ok(v) = HeaderValue::from_bytes(&hb) {
+                    h.insert(header::HOST, v);
+                }
+            }
+
+            // Must never panic on arbitrary headers.
+            let blocked = is_cross_site_post(&h, base);
+
+            // Invariant 1: any present non-same-origin Sec-Fetch-Site MUST block.
+            if let Some(v) = h.get("sec-fetch-site") {
+                let is_same = v
+                    .to_str()
+                    .ok()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("same-origin"));
+                if !is_same {
+                    assert!(
+                        blocked,
+                        "case {case}: bad Sec-Fetch-Site {v:?} was not blocked"
+                    );
+                }
+            }
+
+            // Invariant 2: Origin: null without Sec-Fetch-Site: same-origin MUST block.
+            if let Some(orig) = h.get(header::ORIGIN) {
+                if orig
+                    .to_str()
+                    .ok()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("null"))
+                {
+                    let has_sfs_same = h.get("sec-fetch-site").is_some_and(|v| {
+                        v.to_str()
+                            .ok()
+                            .is_some_and(|s| s.trim().eq_ignore_ascii_case("same-origin"))
+                    });
+                    if !has_sfs_same {
+                        assert!(
+                            blocked,
+                            "case {case}: Origin: null without same-origin SFS was not blocked"
+                        );
+                    }
+                }
+            }
+
+            // Invariant 3: HTTP downgrade against an HTTPS public_base_url MUST block
+            // even if Host matches the Origin.
+            let mut downgrade = HeaderMap::new();
+            downgrade.insert(header::HOST, HeaderValue::from_static("pay.example.com"));
+            downgrade.insert(
+                header::ORIGIN,
+                HeaderValue::from_static("http://pay.example.com"),
+            );
+            assert!(
+                is_cross_site_post(&downgrade, "https://pay.example.com"),
+                "case {case}: HTTP downgrade must be blocked"
+            );
+        }
+    }
 }

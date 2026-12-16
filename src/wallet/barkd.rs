@@ -1941,6 +1941,22 @@ impl WalletAdapter for BarkdWallet {
         self.block_on(async move { client.vtxo_queue().await })
     }
 
+    fn round_participations(&self) -> Result<Vec<RoundParticipation>, WalletError> {
+        let client = self.client.clone();
+        self.block_on(async move { client.round_participations().await })
+    }
+
+    fn bitcoin_tip_height(&self) -> Option<u64> {
+        let client = self.client.clone();
+        self.block_on(async move {
+            client
+                .bitcoin_tip()
+                .await
+                .ok()
+                .and_then(|t| u64::try_from(t.height).ok())
+        })
+    }
+
     fn lightning_invoice(
         &self,
         amount_sats: i64,

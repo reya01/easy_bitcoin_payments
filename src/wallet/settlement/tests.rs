@@ -1471,47 +1471,6 @@ async fn coins_locked_in_a_renewal_round_are_never_swept() {
 }
 
 #[tokio::test]
-async fn a_renewal_asks_for_at_most_1000_coins_soonest_expiring_first() {
-    let soon = crate::util::now_unix() + 86_400;
-    // 1,200 coins, all due; coin vN expires N seconds after the first.
-    let coins: Vec<String> = (0..1_200)
-        .map(|i| {
-            format!(
-                r#"{{"id": "v{i}", "amount_sat": 1000, "expires_at": {}, "state": {{"type": "spendable"}}}}"#,
-                soon + i
-            )
-        })
-        .collect();
-    let vtxos = format!("[{}]", coins.join(","));
-    let (base, recorded) = mock::spawn(move |req| match req.route() {
-        "/api/v1/wallet/vtxos" => (200, vtxos.clone()),
-        "/api/v1/wallet/balance" => (500, "{}".to_string()),
-        "/api/v1/wallet/refresh/vtxos" => (200, "{}".to_string()),
-        _ => (404, "{}".to_string()),
-    });
-    let client =
-        crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(&base, "t"))
-            .unwrap();
-    let engine = test_engine(client, Db::open(":memory:").unwrap(), None);
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 1_000);
-    let requests = recorded.lock().unwrap();
-    let refresh = requests
-        .iter()
-        .find(|r| r.route() == "/api/v1/wallet/refresh/vtxos")
-        .expect("refresh recorded");
-    let body: serde_json::Value = serde_json::from_str(&refresh.body).unwrap();
-    let ids: Vec<&str> = body["vtxos"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    assert_eq!(ids.len(), 1_000);
-    assert!(ids.contains(&"v0") && ids.contains(&"v999"));
-    assert!(!ids.contains(&"v1000") && !ids.contains(&"v1199"));
-}
-
-#[tokio::test]
 async fn automatic_onchain_sweep_goes_when_fees_are_low_even_without_a_reserve() {
     let (base, recorded) = fee_mock(50, 150_000); // exactly at the limit
     let db = Db::open(":memory:").unwrap();
@@ -1773,326 +1732,114 @@ async fn ark_sweep_does_not_need_the_exit_reserve() {
     assert!(sent, "the Ark send must be made");
 }
 
-#[tokio::test]
-async fn refreshes_vtxos_inside_the_renewal_window() {
-    let soon = crate::util::now_unix() + 86_400; // expires tomorrow
-    let (base, recorded) = mock::spawn(move |req| match req.route() {
-        "/api/v1/wallet/vtxos" => (
-            200,
-            format!(
-                r#"[{{"id": "v1", "amount_sat": 1000, "expires_at": {soon}, "state": {{"type": "spendable"}}}}]"#
-            ),
-        ),
-        "/api/v1/onchain/balance" => (
-            200,
-            r#"{"total_sat": 15000, "trusted_spendable_sat": 15000}"#.to_string(),
-        ),
-        "/api/v1/wallet/balance" => (200, r#"{"spendable_sat": 1000}"#.to_string()),
-        "/api/v1/wallet/refresh/vtxos" => (200, "{}".to_string()),
-        _ => (404, "{}".to_string()),
-    });
-    let client =
-        crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(&base, "t"))
-            .unwrap();
-    let db = Db::open(":memory:").unwrap();
-    let engine = test_engine(
-        client,
-        db.clone(),
-        Some("tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh"),
-    );
-    let report = engine.tick().await.unwrap();
-    assert_eq!(report.refreshed_vtxos, 1);
-    assert!(report.swept_sats.is_none(), "below the minimum: no sweep");
-
-    let requests = recorded.lock().unwrap();
-    let refresh = requests
+fn coins(list: &[(&str, i64, i64)]) -> String {
+    let items: Vec<String> = list
         .iter()
-        .find(|r| r.route() == "/api/v1/wallet/refresh/vtxos")
-        .expect("refresh recorded");
-    assert_eq!(refresh.method, "POST");
-    let body: serde_json::Value = serde_json::from_str(&refresh.body).unwrap();
-    assert_eq!(body["vtxos"][0], "v1");
+        .map(|(id, sats, exp)| {
+            format!(
+                r#"{{"id": "{id}", "amount_sat": {sats}, "expires_at": {exp}, "state": {{"type": "spendable"}}}}"#
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+async fn renew_rows(db: &Db) -> Vec<(String, i64)> {
+    db.call(|c| {
+        let mut s = c
+            .prepare(
+                "SELECT status, amount_sats FROM settlements WHERE kind = 'renew' ORDER BY rowid",
+            )
+            .unwrap();
+        Ok(s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap())
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
-async fn without_a_destination_renewal_still_runs_and_sweeping_stays_off() {
-    // A missing sweep destination disables SWEEPING, never renewal.
-    let (base, recorded) = mock::spawn(|req| {
-        if req.route().contains("/wallet/vtxos") {
-            (
-                200,
-                format!(
-                    r#"[{{"id": "v1", "amount_sat": 50000, "state": {{"type": "spendable"}}, "expiry_timestamp": {}}}]"#,
-                    crate::util::now_unix() + 3_600
-                ),
-            )
-        } else if req.route().contains("/onchain/balance") {
-            (200, r#"{"confirmed_sat": 30000}"#.to_string())
-        } else if req.route().contains("/wallet/balance") {
-            (
-                200,
-                r#"{"spendable_sat": 0, "pending_incoming_sat": 0, "claimable_lightning_receive_sat": 0}"#
-                    .to_string(),
-            )
-        } else {
-            (200, "{}".to_string()) // refresh
-        }
-    });
-    let client =
-        crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(&base, "t"))
-            .unwrap();
-    let db = Db::open(":memory:").unwrap();
-    let engine = test_engine(client, db, None);
-    let report = engine.tick().await.unwrap();
-    assert_eq!(
-        report.refreshed_vtxos, 1,
-        "renewal must run without a destination"
-    );
-    assert!(report.swept_sats.is_none());
-    assert!(report.sweep_refused.is_none());
-    let all = recorded.lock().unwrap();
-    assert!(
-        all.iter()
-            .all(|r| r.method == "GET" || r.route().contains("refresh")),
-        "no sweep may be sent without a destination"
-    );
-}
-
-/// Spawn a mock barkd whose single VTXO reports a block-HEIGHT expiry
-/// (the real barkd 0.8.0 shape — no `expires_at`) against a tip of 800.
-fn height_expiry_engine(
-    expiry_height: u64,
-) -> (
-    SettlementEngine,
-    Arc<std::sync::Mutex<Vec<crate::wallet::barkd::mock::Recorded>>>,
-) {
+async fn renewals_are_delegated_to_barkd_and_settlement_never_calls_refresh_vtxos() {
+    let soon = now_unix() + 3_600;
+    let vtxos_body = coins(&[("v1", 50_000, soon)]);
     let (base, recorded) = mock::spawn(move |req| match req.route() {
-        "/api/v1/wallet/vtxos" => (
-            200,
-            format!(
-                r#"[{{"id": "v1", "amount_sat": 1000, "expiry_height": {expiry_height}, "state": {{"type": "spendable"}}}}]"#
-            ),
-        ),
-        "/api/v1/bitcoin/tip" => (200, r#"{"tip_height": 800}"#.to_string()),
-        "/api/v1/onchain/balance" => (
-            200,
-            r#"{"total_sat": 15000, "trusted_spendable_sat": 15000, "confirmed_sat": 15000}"#
-                .to_string(),
-        ),
-        "/api/v1/wallet/balance" => (200, r#"{"spendable_sat": 1000}"#.to_string()),
-        "/api/v1/wallet/refresh/vtxos" => (200, "{}".to_string()),
-        _ => (404, "{}".to_string()),
-    });
-    let client =
-        crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(&base, "t"))
-            .unwrap();
-    let engine = test_engine(client, Db::open(":memory:").unwrap(), None);
-    (engine, recorded)
-}
-
-#[tokio::test]
-async fn height_expiry_far_away_is_not_refreshed() {
-    // 800 + 4_000 blocks ≈ 28 days out; lead is 7 days (~1_008 blocks).
-    let (engine, _rec) = height_expiry_engine(4_800);
-    let report = engine.tick().await.unwrap();
-    assert_eq!(
-        report.refreshed_vtxos, 0,
-        "regression: heights were treated as always-due"
-    );
-}
-
-#[tokio::test]
-async fn height_expiry_inside_the_window_is_refreshed() {
-    // 800 + 100 blocks ≈ 17 hours out: inside the 7-day lead.
-    let (engine, _rec) = height_expiry_engine(900);
-    let report = engine.tick().await.unwrap();
-    assert_eq!(report.refreshed_vtxos, 1);
-}
-
-#[test]
-fn refresh_trigger_follows_the_servers_terms() {
-    use crate::wallet::barkd::ArkTerms;
-    let terms = |life, free| {
-        Some(ArkTerms {
-            vtxo_lifetime_blocks: life,
-            free_refresh_below_blocks: free,
-            round_interval_secs: None,
-            ..ArkTerms::default()
-        })
-    };
-    let week = 604_800; // the default lead time: 1_008 blocks
-                        // Unknown terms: exactly the configured lead time (the old rule).
-    assert_eq!(refresh_trigger_blocks(week, None), 1_008);
-    assert_eq!(refresh_trigger_blocks(week, terms(None, None)), 1_008);
-    // The real signet server: coins live 144 blocks, refresh is free
-    // below 288. A third of the lifetime is the limit: 48 blocks.
-    assert_eq!(
-        refresh_trigger_blocks(week, terms(Some(144), Some(288))),
-        48
-    );
-    // A mainnet-like server: long-lived coins, free in the last two
-    // days (288 blocks): wait until inside the free window.
-    assert_eq!(
-        refresh_trigger_blocks(week, terms(Some(4_320), Some(288))),
-        287
-    );
-    // No free window known: the lead time or a third of the life.
-    assert_eq!(
-        refresh_trigger_blocks(week, terms(Some(4_320), None)),
-        1_008
-    );
-    // An operator who asks for a shorter lead time keeps it.
-    assert_eq!(
-        refresh_trigger_blocks(86_400, terms(Some(4_320), Some(288))),
-        144
-    );
-    // Never so late that a failed refresh cannot be retried.
-    assert_eq!(refresh_trigger_blocks(week, terms(Some(18), Some(288))), 12);
-    assert_eq!(
-        refresh_trigger_blocks(60, terms(Some(4_320), Some(288))),
-        12
-    );
-}
-
-#[test]
-fn slow_rounds_move_the_renewal_point_earlier() {
-    use crate::wallet::barkd::ArkTerms;
-    let week = 604_800;
-    let mainnet = |interval| {
-        Some(ArkTerms {
-            vtxo_lifetime_blocks: Some(4_032),
-            free_refresh_below_blocks: Some(288),
-            round_interval_secs: interval,
-            ..ArkTerms::default()
-        })
-    };
-    // Mainnet terms: renew at 287 blocks (~48 h). Rounds every 5 min,
-    // 1 h and 6 h all leave at least 4 rounds: no change.
-    for interval in [Some(300), Some(3_600), Some(21_600), None] {
-        assert_eq!(
-            refresh_trigger_blocks(week, mainnet(interval)),
-            287,
-            "{interval:?}"
-        );
-    }
-    // A round a day leaves under 2: renew 4 days (576 blocks) ahead.
-    assert_eq!(refresh_trigger_blocks(week, mainnet(Some(86_400))), 576);
-    // Never past half a coin's life (signet: 144-block coins).
-    let signet = |interval| {
-        Some(ArkTerms {
-            vtxo_lifetime_blocks: Some(144),
-            free_refresh_below_blocks: Some(288),
-            round_interval_secs: interval,
-            ..ArkTerms::default()
-        })
-    };
-    assert_eq!(refresh_trigger_blocks(week, signet(Some(300))), 48);
-    assert_eq!(refresh_trigger_blocks(week, signet(Some(86_400))), 72);
-}
-
-/// Mock barkd shaped like the signet drill: tip at 800, one 1_000-sat
-/// coin expiring at `expiry_height`, optionally the real ark-info terms
-/// (144-block coins, refresh free below 288 blocks) and a wallet that
-/// reports `needs_refresh` sats.
-fn signet_engine(expiry_height: u64, with_terms: bool, needs_refresh: i64) -> SettlementEngine {
-    let (base, _recorded) = mock::spawn(move |req| match req.route() {
-        "/api/v1/wallet/vtxos" => (
-            200,
-            format!(
-                r#"[{{"id": "v1", "amount_sat": 1000, "expiry_height": {expiry_height}, "state": {{"type": "spendable"}}}}]"#
-            ),
-        ),
-        "/api/v1/wallet/ark-info" if with_terms => (
-            200,
-            r#"{"vtxo_lifetime":144,"fees":{"refresh":{"base_fee_sat":0,"ppm_expiry_table":[
-                {"expiry_blocks_threshold":0,"ppm":0},
-                {"expiry_blocks_threshold":288,"ppm":2000},
-                {"expiry_blocks_threshold":1008,"ppm":4000}]}}}"#
-                .to_string(),
-        ),
-        "/api/v1/bitcoin/tip" => (200, r#"{"tip_height": 800}"#.to_string()),
-        "/api/v1/onchain/balance" => (
-            200,
-            r#"{"total_sat": 15000, "trusted_spendable_sat": 15000, "confirmed_sat": 15000}"#
-                .to_string(),
-        ),
+        "/api/v1/wallet/vtxos" => (200, vtxos_body.clone()),
         "/api/v1/wallet/balance" => (
             200,
-            format!(r#"{{"spendable_sat": 1000, "needs_refresh_sat": {needs_refresh}}}"#),
+            r#"{"spendable_sat": 50000, "needs_refresh_sat": 50000}"#.to_string(),
         ),
-        "/api/v1/wallet/refresh/vtxos" => (200, "{}".to_string()),
-        _ => (404, "{}".to_string()),
+        "/api/v1/wallet/rounds" => (200, "[]".to_string()),
+        "/api/v1/exits/status/live" => (200, "[]".to_string()),
+        _ => (200, "{}".to_string()),
     });
     let client =
         crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(&base, "t"))
             .unwrap();
-    test_engine(client, Db::open(":memory:").unwrap(), None)
+    let db = Db::open(":memory:").unwrap();
+    let engine = test_engine(client, db.clone(), None);
+    let report = engine.tick().await.unwrap();
+    assert!(report.swept_sats.is_none());
+    assert!(report.sweep_refused.is_none());
+    assert!(renew_rows(&db).await.is_empty());
+    let reqs = recorded.lock().unwrap();
+    assert!(
+        !reqs.iter().any(|r| r.route().contains("/refresh/")),
+        "barkd 0.9.1 owns renewals; EBP must never call /refresh/ in settlement ticks"
+    );
 }
 
 #[tokio::test]
-async fn a_fresh_short_lived_coin_is_left_alone_so_money_is_not_stuck_in_refreshes() {
-    // 143 blocks left of 144: brand new. The old 7-day rule refreshed
-    // it every tick, forever (the droplet test, 8 Nov 2026).
-    let engine = signet_engine(800 + 143, true, 0);
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 0);
-}
+async fn legacy_requested_and_waiting_renewals_are_retired_on_upgrade() {
+    let (base, _) = mock::spawn(|req| match req.route() {
+        "/api/v1/wallet/vtxos" => (200, "[]".to_string()),
+        "/api/v1/exits/status/live" => (200, "[]".to_string()),
+        _ => (200, "{}".to_string()),
+    });
+    let client =
+        crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(&base, "t"))
+            .unwrap();
+    let db = Db::open(":memory:").unwrap();
+    db.call(|c| {
+        record(
+            c,
+            "renew",
+            4_000,
+            "",
+            "requested",
+            Some("old pre-0.3.7 row"),
+        )?;
+        record(c, "renew", 2_000, "", "waiting", Some("old waiting row"))?;
+        record(c, "renew", 1_000, "", "failed", Some("historic failure"))?;
+        crate::settings::set(c, LEGACY_REQUESTED_RENEWALS_KEY, "[{\"row\":\"r1\"}]")?;
+        crate::settings::set(c, LEGACY_RENEWAL_TRIGGER_KEY, "172200")?;
+        Ok(())
+    })
+    .await
+    .unwrap();
 
-#[tokio::test]
-async fn a_short_lived_coin_is_refreshed_when_it_gets_near_the_end_of_its_life() {
-    // 40 blocks left: inside the last third (48).
-    let engine = signet_engine(800 + 40, true, 0);
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 1);
-}
+    let engine = test_engine(client, db.clone(), None);
+    engine.tick().await.unwrap();
 
-#[tokio::test]
-async fn a_coin_that_arrives_nearly_expired_is_refreshed_straight_away() {
-    // Coins paid over Ark keep the sender's expiry: 16 blocks left.
-    let engine = signet_engine(800 + 16, true, 0);
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 1);
-}
-
-async fn renew_note(engine: &SettlementEngine) -> String {
-    engine
-        .db
+    assert_eq!(
+        renew_rows(&db).await,
+        vec![
+            ("renewed".to_string(), 4_000),
+            ("renewed".to_string(), 2_000),
+            ("failed".to_string(), 1_000),
+        ]
+    );
+    let (req_key, trig_key) = db
         .call(|c| {
-            Ok(c.query_row(
-                "SELECT detail FROM settlements WHERE kind = 'renew' ORDER BY rowid DESC LIMIT 1",
-                [],
-                |r| r.get::<_, String>(0),
-            )?)
+            Ok((
+                crate::settings::get(c, LEGACY_REQUESTED_RENEWALS_KEY)?,
+                crate::settings::get(c, LEGACY_RENEWAL_TRIGGER_KEY)?,
+            ))
         })
         .await
-        .unwrap()
-}
-
-#[tokio::test]
-async fn the_upkeep_note_says_a_coin_was_renewed_because_it_arrived_near_expiry() {
-    // 16 blocks left on signet (about 2.7 hours): the note says why.
-    let engine = signet_engine(800 + 16, true, 0);
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 1);
-    let note = renew_note(&engine).await;
-    assert!(
-        note.contains("Ark server's next round. Why: 1 coin is close to expiring"),
-        "{note}"
-    );
-    assert!(
-        note.contains("the soonest has about 2 hours left"),
-        "{note}"
-    );
-}
-
-#[tokio::test]
-async fn the_upkeep_note_says_when_the_wallet_flagged_the_coins() {
-    // 143 blocks left: not due by timing, but inside the free window and
-    // the wallet flags it, so it is renewed because the wallet said so.
-    let engine = signet_engine(800 + 143, true, 1_000);
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 1);
-    let note = renew_note(&engine).await;
-    assert!(
-        note.contains("your wallet said 1 more coin must be refreshed before it can be sent"),
-        "{note}"
-    );
-    assert!(!note.contains("close to expiring"), "{note}");
+        .unwrap();
+    assert_eq!((req_key, trig_key), (None, None));
 }
 
 #[tokio::test]
@@ -2131,167 +1878,12 @@ async fn a_new_line_carries_the_saved_dollar_price_and_stays_blank_without_one()
             now_unix() - crate::rates::MAX_AGE_SECS - 10
         );
         crate::settings::set(conn, "btc_price", &old)?;
-        let c = record_id(conn, "renew", 1_000, "", "requested", None)?;
+        let c = record_id(conn, "sweep_ark", 1_000, "", "broadcast", None)?;
         assert_eq!(fiat(&c)?, vec![None, None, None, None]);
         Ok(())
     })
     .await
     .unwrap();
-}
-
-#[test]
-fn renewal_reasons_are_plain_and_joined() {
-    assert_eq!(
-        renew_reason(2, Some(3 * 86_400 + 5), 0, 0),
-        "2 coins are close to expiring (the soonest has about 3 days left)"
-    );
-    assert_eq!(
-        renew_reason(1, Some(1_200), 3, 2),
-        "1 coin is close to expiring (the soonest has less than an hour left); your wallet said 3 more coins must be refreshed before they can be sent; 2 small coins were added so the total reaches the 330-sat minimum"
-    );
-    assert_eq!(
-        renew_reason(1, None, 0, 0),
-        "1 coin is due and the expiry could not be read"
-    );
-    assert_eq!(renew_reason(0, None, 0, 0), "the wallet asked for them");
-    assert_eq!(time_left_words(-5), "less than an hour");
-    assert_eq!(time_left_words(3_600), "about 1 hour");
-    assert_eq!(time_left_words(47 * 3_600), "about 47 hours");
-    assert_eq!(time_left_words(2 * 86_400), "about 2 days");
-}
-
-#[tokio::test]
-async fn without_the_servers_terms_the_old_lead_time_still_applies() {
-    // ark-info unreadable: 143 blocks left is inside the 7-day lead, so
-    // it is refreshed (cautious, never misses a renewal).
-    let engine = signet_engine(800 + 143, false, 0);
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 1);
-}
-
-#[tokio::test]
-async fn coins_the_wallet_says_need_refreshing_are_refreshed_even_if_our_timing_says_wait() {
-    let engine = signet_engine(800 + 143, true, 1_000);
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 1);
-}
-
-#[tokio::test]
-async fn flagged_coins_are_only_topped_up_inside_the_free_window() {
-    // 500 blocks left: outside the free window (below 288). The wallet
-    // flags sats, but refreshing this coin now would cost a fee.
-    let engine = signet_engine(800 + 500, true, 1_000);
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 0);
-}
-
-/// A mock barkd with one coin due for renewal (expires in a day), a
-/// balance well above the minimum, and a refresh answer chosen by the test.
-fn due_and_rich_engine(
-    refresh_status: u16,
-) -> (
-    SettlementEngine,
-    Db,
-    std::sync::Arc<std::sync::Mutex<Vec<crate::wallet::barkd::mock::Recorded>>>,
-) {
-    let soon = crate::util::now_unix() + 86_400;
-    let (base, recorded) = mock::spawn(move |req| match req.route() {
-        "/api/v1/wallet/vtxos" => (
-            200,
-            format!(
-                r#"[{{"id": "v1", "amount_sat": 150000, "expires_at": {soon}, "state": {{"type": "spendable"}}}}]"#
-            ),
-        ),
-        "/api/v1/wallet/balance" => (200, r#"{"spendable_sat": 150000}"#.to_string()),
-        "/api/v1/wallet/refresh/vtxos" => {
-            (refresh_status, r#"{"message": "round failed"}"#.to_string())
-        }
-        "/api/v1/wallet/send" => (200, r#"{"sent": true}"#.to_string()),
-        _ => (404, "{}".to_string()),
-    });
-    let client =
-        crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(&base, "t"))
-            .unwrap();
-    let db = Db::open(":memory:").unwrap();
-    let engine = test_engine(
-        client,
-        db.clone(),
-        Some("tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh"),
-    );
-    (engine, db, recorded)
-}
-
-#[tokio::test]
-async fn a_failed_renewal_is_recorded_so_home_can_warn() {
-    let (engine, db, recorded) = due_and_rich_engine(500);
-    let report = engine.tick().await.unwrap();
-    // A failing renewal must never hold withdrawals back: that is when
-    // the owner most needs the money to keep moving out.
-    assert_eq!(report.swept_sats, Some(150_000));
-    assert!(recorded
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|r| r.route() == "/api/v1/wallet/send"));
-    // ... and "move my money now" works too (whole till).
-    assert_eq!(engine.sweep_now().await.unwrap().swept_sats, Some(150_000));
-    let failed: i64 = db
-        .call(|c| {
-            Ok(c.query_row(
-                "SELECT COUNT(*) FROM settlements WHERE kind = 'renew' AND status = 'failed'",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        failed, 2,
-        "one per round that tried (the tick and the button)"
-    );
-}
-
-#[tokio::test]
-async fn no_sweep_in_a_cycle_that_started_a_renewal() {
-    let (engine, db, recorded) = due_and_rich_engine(200);
-    let report = engine.tick().await.unwrap();
-    assert_eq!(report.refreshed_vtxos, 1);
-    assert!(
-        report.swept_sats.is_none(),
-        "the balance read may count locked coins"
-    );
-    assert!(!recorded
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|r| r.route() == "/api/v1/wallet/send"));
-    // The renewal point is saved for the coin-expiry phone alert.
-    let saved = db
-        .call(|c| crate::settings::get(c, crate::alerts::RENEWAL_TRIGGER_KEY))
-        .await
-        .unwrap();
-    assert_eq!(saved.as_deref(), Some("604800"));
-    // The owner's button reads the wallet again after the renewal. The only
-    // coin is now waiting in the round (the mock still lists it as
-    // spendable, as barkd 0.8.0 does), so nothing is sent and it says why.
-    let report = engine.sweep_now().await.unwrap();
-    assert_eq!(report.swept_sats, None);
-    assert!(report
-        .sweep_refused
-        .as_deref()
-        .unwrap_or("")
-        .contains("renewing your coins"));
-    // ...and the amount that is locked is reported too, for the button's message.
-    assert_eq!(
-        report.held_back,
-        vec![HeldBack {
-            kind: "renewing",
-            sats: report.held_back[0].sats
-        }],
-    );
-    assert!(report.held_back[0].sats > 0);
-    assert!(!recorded
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|r| r.route() == "/api/v1/wallet/send"));
 }
 
 #[test]
@@ -2341,188 +1933,23 @@ fn held_back_parts_lists_each_reason_once_and_skips_zeros() {
 }
 
 #[tokio::test]
-async fn renewal_runs_even_when_the_balance_cannot_be_read() {
-    let soon = crate::util::now_unix() + 86_400;
-    let (base, recorded) = mock::spawn(move |req| match req.route() {
-        "/api/v1/wallet/vtxos" => (
-            200,
-            format!(
-                r#"[{{"id": "v1", "amount_sat": 1000, "expires_at": {soon}, "state": {{"type": "spendable"}}}}]"#
-            ),
-        ),
-        "/api/v1/wallet/balance" => (500, "{}".to_string()),
-        "/api/v1/wallet/refresh/vtxos" => (200, "{}".to_string()),
-        _ => (404, "{}".to_string()),
-    });
-    let client =
-        crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(&base, "t"))
-            .unwrap();
-    let engine = test_engine(client, Db::open(":memory:").unwrap(), None);
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 1);
-    assert!(recorded
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|r| r.route() == "/api/v1/wallet/refresh/vtxos"));
-}
-
-// -- Renewal on mainnet (archived mainnet plan, PR D) ------------------------------
-
-#[test]
-fn a_requested_renewal_is_judged_from_the_coin_and_round_lists() {
-    use std::collections::HashSet;
-    let now = 10_000;
-    let r = RequestedRenewal {
-        row: "stl_1".into(),
-        inputs: vec!["a".into(), "b".into()],
-        at: now - 600,
-        by_wallet: false,
-    };
-    let set = |ids: &[&'static str]| ids.iter().copied().collect::<HashSet<&str>>();
-    let none = set(&[]);
-    // Still in an active participation: waiting, whatever else is true.
-    assert_eq!(
-        judge_requested(&r, &set(&["a"]), &set(&["a"]), &none, true, now),
-        RenewalOutcome::Waiting
-    );
-    // The round failed or was canceled.
-    assert!(matches!(
-        judge_requested(&r, &set(&["a"]), &none, &set(&["b"]), true, now),
-        RenewalOutcome::Failed(_)
-    ));
-    // The old coins are gone: renewed.
-    assert_eq!(
-        judge_requested(&r, &set(&["z"]), &none, &none, true, now),
-        RenewalOutcome::Renewed
-    );
-    // Coins still there and no round holds them: wait (a round list we
-    // misread must never raise a false alarm), then give up after a while.
-    assert_eq!(
-        judge_requested(&r, &set(&["b"]), &none, &none, true, now),
-        RenewalOutcome::Waiting
-    );
-    let late = RequestedRenewal {
-        at: now - REQUESTED_GIVE_UP_SECS,
-        ..r.clone()
-    };
-    assert!(matches!(
-        judge_requested(&late, &set(&["b"]), &none, &none, true, now),
-        RenewalOutcome::Failed(_)
-    ));
-    // Round list unreadable: wait, then give up after a while.
-    assert_eq!(
-        judge_requested(&r, &set(&["b"]), &none, &none, false, now),
-        RenewalOutcome::Waiting
-    );
-    let old = RequestedRenewal {
-        at: now - REQUESTED_GIVE_UP_SECS,
-        ..r
-    };
-    assert!(matches!(
-        judge_requested(&old, &set(&["b"]), &none, &none, false, now),
-        RenewalOutcome::Failed(_)
-    ));
-}
-
-#[test]
-fn coins_already_in_a_round_are_not_a_failure() {
-    for msg in [
-        "barkd rejected the request (HTTP 400 Bad Request: {\"message\": \"inputs already held by a round attempt\"})",
-        "delegated round participation would replace one a round attempt holds",
-        "vtxo is locked",
-    ] {
-        assert!(is_already_in_round(msg), "{msg}");
-    }
-    for msg in [
-        "barkd returned HTTP 500: {\"message\": \"round failed\"}",
-        "wallet unavailable: connection refused",
-        "the wallet is locked", // not about coins or rounds
-        "",
-    ] {
-        assert!(!is_already_in_round(msg), "{msg}");
-    }
-}
-
-/// A mock wallet for renewal tests whose coin list and round list can be
-/// changed between cycles. No payout address, so nothing is swept.
-fn renewal_engine(
-    vtxos: Arc<std::sync::Mutex<String>>,
-    rounds: Arc<std::sync::Mutex<(u16, String)>>,
-    refresh: (u16, &'static str),
-) -> (
-    SettlementEngine,
-    Db,
-    Arc<std::sync::Mutex<Vec<crate::wallet::barkd::mock::Recorded>>>,
-) {
-    let (base, recorded) = mock::spawn(move |req| match req.route() {
-        "/api/v1/wallet/vtxos" => (200, vtxos.lock().unwrap().clone()),
-        "/api/v1/wallet/rounds" => rounds.lock().unwrap().clone(),
-        "/api/v1/wallet/balance" => (200, r#"{"spendable_sat": 0}"#.to_string()),
-        "/api/v1/wallet/refresh/vtxos" => (refresh.0, refresh.1.to_string()),
-        _ => (404, "{}".to_string()),
+async fn coins_too_small_to_renew_are_noted_quietly_and_cleared_when_above_dust() {
+    let soon = now_unix() + 86_400;
+    let vtxos = Arc::new(std::sync::Mutex::new(coins(&[("tiny", 136, soon)])));
+    let v2 = vtxos.clone();
+    let (base, _) = mock::spawn(move |req| match req.route() {
+        "/api/v1/wallet/vtxos" => (200, v2.lock().unwrap().clone()),
+        "/api/v1/exits/status/live" => (200, "[]".to_string()),
+        _ => (200, "{}".to_string()),
     });
     let client =
         crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(&base, "t"))
             .unwrap();
     let db = Db::open(":memory:").unwrap();
     let engine = test_engine(client, db.clone(), None);
-    (engine, db, recorded)
-}
 
-fn coins(list: &[(&str, i64, i64)]) -> String {
-    let items: Vec<String> = list
-        .iter()
-        .map(|(id, sats, expires_at)| {
-            format!(
-                r#"{{"id": "{id}", "amount_sat": {sats}, "expires_at": {expires_at}, "state": {{"type": "spendable"}}}}"#
-            )
-        })
-        .collect();
-    format!("[{}]", items.join(","))
-}
-
-async fn renew_rows(db: &Db) -> Vec<(String, i64)> {
-    db.call(|c| {
-        let mut st = c.prepare(
-            "SELECT status, amount_sats FROM settlements WHERE kind = 'renew' ORDER BY rowid",
-        )?;
-        let rows = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    })
-    .await
-    .unwrap()
-}
-
-fn refresh_calls(
-    rec: &Arc<std::sync::Mutex<Vec<crate::wallet::barkd::mock::Recorded>>>,
-) -> Vec<String> {
-    rec.lock()
-        .unwrap()
-        .iter()
-        .filter(|r| r.route() == "/api/v1/wallet/refresh/vtxos")
-        .map(|r| r.body.clone())
-        .collect()
-}
-
-#[tokio::test]
-async fn coins_too_small_to_renew_are_skipped_quietly_and_shown_on_home() {
-    let soon = now_unix() + 86_400;
-    let vtxos = Arc::new(std::sync::Mutex::new(coins(&[("tiny", 136, soon)])));
-    let rounds = Arc::new(std::sync::Mutex::new((200, "[]".to_string())));
-    let (engine, db, rec) = renewal_engine(vtxos, rounds, (200, "{}"));
-    for _ in 0..3 {
-        assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 0);
-    }
-    assert!(
-        refresh_calls(&rec).is_empty(),
-        "never asks for under 330 sats"
-    );
-    assert!(
-        renew_rows(&db).await.is_empty(),
-        "nothing recorded, so no warning"
-    );
+    engine.tick().await.unwrap();
+    assert!(renew_rows(&db).await.is_empty());
     let (sats, lapse) = db
         .call(|c| {
             Ok((
@@ -2534,137 +1961,20 @@ async fn coins_too_small_to_renew_are_skipped_quietly_and_shown_on_home() {
         .unwrap();
     assert_eq!(sats.as_deref(), Some("136"));
     assert_eq!(lapse, Some(soon.to_string()));
-}
 
-#[tokio::test]
-async fn a_small_due_coin_is_renewed_together_with_the_others() {
-    let soon = now_unix() + 86_400;
-    let later = now_unix() + 20 * 86_400;
-    let vtxos = Arc::new(std::sync::Mutex::new(coins(&[
-        ("tiny", 136, soon),
-        ("big", 1_000, later),
-    ])));
-    let rounds = Arc::new(std::sync::Mutex::new((200, "[]".to_string())));
-    let (engine, db, rec) = renewal_engine(vtxos, rounds, (200, "{}"));
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 2);
-    let calls = refresh_calls(&rec);
-    assert_eq!(calls.len(), 1);
-    assert!(
-        calls[0].contains("tiny") && calls[0].contains("big"),
-        "{}",
-        calls[0]
-    );
-    assert_eq!(
-        renew_rows(&db).await,
-        vec![("requested".to_string(), 1_136)]
-    );
-    let sats = db
-        .call(|c| crate::settings::get(c, TOO_SMALL_SATS_KEY))
-        .await
-        .unwrap();
-    assert_eq!(sats, None);
-}
-
-#[tokio::test]
-async fn a_renewal_says_requested_until_the_old_coins_are_replaced() {
-    let soon = now_unix() + 86_400;
-    let vtxos = Arc::new(std::sync::Mutex::new(coins(&[("c1", 5_000, soon)])));
-    let rounds = Arc::new(std::sync::Mutex::new((200, "[]".to_string())));
-    let (engine, db, rec) = renewal_engine(vtxos.clone(), rounds.clone(), (200, "{}"));
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 1);
-    assert_eq!(
-        renew_rows(&db).await,
-        vec![("requested".to_string(), 5_000)]
-    );
-
-    // Next cycle: barkd still lists the coin as spendable while it waits
-    // for the round (0.8.0), and the round list holds it. Not asked again.
-    *rounds.lock().unwrap() = (
-        200,
-        r#"[{"id": 3, "state": "pending", "status": {"status": "pending"},
-             "participation": {"inputs": ["c1"], "outputs": []},
-             "unlock_hash": null, "funding_txid": null}]"#
-            .to_string(),
-    );
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 0);
-    assert_eq!(refresh_calls(&rec).len(), 1, "never asks twice for c1");
-    assert_eq!(
-        renew_rows(&db).await,
-        vec![("requested".to_string(), 5_000)]
-    );
-
-    // The round is done: c1 is replaced by a fresh 28-day coin.
-    let fresh = now_unix() + 28 * 86_400;
-    *vtxos.lock().unwrap() = coins(&[("c2", 5_000, fresh)]);
-    *rounds.lock().unwrap() = (200, "[]".to_string());
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 0);
-    assert_eq!(renew_rows(&db).await, vec![("renewed".to_string(), 5_000)]);
-}
-
-#[tokio::test]
-async fn coins_held_by_a_round_attempt_are_never_requested_again() {
-    // Due (inside the 7-day lead) but not yet close to expiry.
-    let soon = now_unix() + 4 * 86_400;
-    let vtxos = Arc::new(std::sync::Mutex::new(coins(&[("c1", 5_000, soon)])));
-    // Requested earlier (another process, or before a restart).
-    let rounds = Arc::new(std::sync::Mutex::new((
-        200,
-        r#"[{"id": 9, "state": "ongoing", "participation": {"inputs": ["c1"], "outputs": []}}]"#
-            .to_string(),
-    )));
-    let (engine, db, rec) = renewal_engine(vtxos, rounds, (200, "{}"));
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 0);
-    assert!(refresh_calls(&rec).is_empty());
-    // A round nobody here asked for is written down once, as waiting.
-    assert_eq!(
-        renew_rows(&db).await,
-        vec![("requested".to_string(), 5_000)]
-    );
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 0);
-    assert_eq!(
-        renew_rows(&db).await.len(),
-        1,
-        "recorded once, not per cycle"
-    );
-}
-
-#[tokio::test]
-async fn a_round_the_wallet_started_is_listed_and_then_marked_renewed() {
-    // Not due, and nobody here asked: the wallet put its coins in a round.
-    let later = now_unix() + 25 * 86_400;
-    let vtxos = Arc::new(std::sync::Mutex::new(coins(&[
-        ("w1", 3_000, later),
-        ("w2", 2_000, later),
-        ("free", 1_871, later),
-    ])));
-    let rounds = Arc::new(std::sync::Mutex::new((
-        200,
-        r#"[{"id": 15, "state": "pending", "participation": {"inputs": ["w1", "w2"], "outputs": []}}]"#
-            .to_string(),
-    )));
-    let (engine, db, rec) = renewal_engine(vtxos.clone(), rounds.clone(), (200, "{}"));
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 0);
-    assert!(refresh_calls(&rec).is_empty());
-    assert_eq!(
-        renew_rows(&db).await,
-        vec![("requested".to_string(), 5_000)]
-    );
-    let waiting = db
+    // Once total reaches MIN_RENEW_SATS (330), the quiet note clears.
+    *vtxos.lock().unwrap() = coins(&[("tiny", 136, soon), ("more", 500, soon + 10_000)]);
+    engine.tick().await.unwrap();
+    let (sats, lapse) = db
         .call(|c| {
-            Ok(c.query_row(
-                "SELECT COUNT(*) FROM settlements WHERE kind = 'renew' AND status IN ('requested', 'waiting')",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?)
+            Ok((
+                crate::settings::get(c, TOO_SMALL_SATS_KEY)?,
+                crate::settings::get(c, TOO_SMALL_LAPSE_AT_KEY)?,
+            ))
         })
         .await
         .unwrap();
-    assert_eq!(waiting, 1, "Home's waiting count sees it");
-    // The round finishes: the two coins are replaced by one.
-    *vtxos.lock().unwrap() = coins(&[("n1", 4_810, later), ("free", 1_871, later)]);
-    *rounds.lock().unwrap() = (200, "[]".to_string());
-    engine.tick().await.unwrap();
-    assert_eq!(renew_rows(&db).await, vec![("renewed".to_string(), 5_000)]);
+    assert_eq!((sats, lapse), (None, None));
 }
 
 #[test]
@@ -2719,40 +2029,6 @@ fn locked_in_rounds_counts_only_coins_an_active_round_holds() {
     );
 }
 
-#[test]
-fn wallet_started_rounds_skips_recorded_failed_scheduled_and_unreadable_ones() {
-    use crate::wallet::barkd::RoundParticipation;
-    use std::collections::HashMap;
-    let p = |state: &str, ids: &[&str], scheduled_height: Option<u64>| RoundParticipation {
-        state: state.to_string(),
-        inputs: ids.iter().map(|s| s.to_string()).collect(),
-        scheduled_height,
-    };
-    let amounts: HashMap<String, i64> = [("a", 100), ("b", 200), ("c", 400), ("d", 800)]
-        .iter()
-        .map(|(k, v)| (k.to_string(), *v))
-        .collect();
-    let recorded = vec![RequestedRenewal {
-        row: "stl_1".into(),
-        inputs: vec!["a".into()],
-        at: 1,
-        by_wallet: false,
-    }];
-    let found = wallet_started_rounds(
-        &recorded,
-        &[
-            p("pending", &["a", "b"], None), // shares coin a with a recorded renewal
-            p("pending", &["c"], None),      // new: counts
-            p("failed", &["d"], None),       // failed: not tracked
-            p("delegated-pending", &["d"], Some(950_000)), // future scheduled: NOT tracked
-            p("pending", &[], None),         // no readable coins: nothing to track by
-            p("ongoing", &["c"], None),      // same coin again: only once
-        ],
-        &amounts,
-    );
-    assert_eq!(found, vec![(vec!["c".to_string()], 400)]);
-}
-
 #[tokio::test]
 async fn bark_0_9_1_scheduled_delegated_refresh_never_blocks_automatic_or_manual_sweeps() {
     let later = now_unix() + 20 * 86_400;
@@ -2767,11 +2043,6 @@ async fn bark_0_9_1_scheduled_delegated_refresh_never_blocks_automatic_or_manual
                 .to_string(),
         ),
         "/api/v1/wallet/rounds" => (200, rounds_body.to_string()),
-        "/api/v1/wallet/ark-info" => (
-            200,
-            r#"{"vtxo_lifetime":4032,"round_interval":"1h","max_round_participation_inputs":1000,"max_round_amount":10000000,"fees":{"refresh":{"base_fee_sat":0,"ppm_expiry_table":[{"expiry_blocks_threshold":0,"ppm":0},{"expiry_blocks_threshold":288,"ppm":2000}]}}}"#
-                .to_string(),
-        ),
         "/api/v1/wallet/send" => (200, r#"{"message": "sent"}"#.to_string()),
         "/api/v1/exits/status/live" => (200, "[]".to_string()),
         _ => (200, "{}".to_string()),
@@ -2803,185 +2074,61 @@ async fn bark_0_9_1_scheduled_delegated_refresh_never_blocks_automatic_or_manual
 }
 
 #[tokio::test]
-async fn server_with_rounds_disabled_skips_refresh_without_recording_failures() {
-    let soon = now_unix() + 3_600;
-    let vtxos_body = coins(&[("c1", 5_000, soon)]);
-    let (base, rec) = mock::spawn(move |req| match req.route() {
+async fn actively_locking_round_still_holds_automatic_sweep_and_reports_held_back_on_manual() {
+    let later = now_unix() + 20 * 86_400;
+    let vtxos_body = coins(&[("locked", 20_000, later), ("free", 5_000, later)]);
+    let rounds_body = r#"[{"id": 12, "state": "ongoing", "scheduled_height": null, "status": {"status": "pending"}, "participation": {"inputs": ["locked"], "outputs": []}, "unlock_hash": null, "funding_txid": null}]"#;
+    let (base, rec) = mock::spawn(move |req| {
+        match req.route() {
         "/api/v1/wallet/vtxos" => (200, vtxos_body.clone()),
         "/api/v1/wallet/balance" => (
             200,
-            r#"{"spendable_sat": 5000, "needs_refresh_sat": 0}"#.to_string(),
-        ),
-        "/api/v1/wallet/rounds" => (200, "[]".to_string()),
-        "/api/v1/wallet/ark-info" => (
-            200,
-            r#"{"vtxo_lifetime":4032,"max_round_amount":0,"max_round_participation_inputs":1000}"#
+            r#"{"spendable_sat": 25000, "needs_refresh_sat": 0, "pending_in_round_sat": 0, "claimable_lightning_receive_sat": 0, "pending_board_sat": 0}"#
                 .to_string(),
         ),
+        "/api/v1/wallet/rounds" => (200, rounds_body.to_string()),
+        "/api/v1/wallet/send" => (200, r#"{"message": "sent"}"#.to_string()),
         "/api/v1/exits/status/live" => (200, "[]".to_string()),
         _ => (200, "{}".to_string()),
+    }
     });
+    let dest = "tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh";
     let client =
         crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(&base, "t"))
             .unwrap();
     let db = Db::open(":memory:").unwrap();
-    let engine = test_engine(client, db.clone(), None);
+    let engine = test_engine(client, db.clone(), Some(dest));
 
-    let rep = engine.tick().await.unwrap();
-    assert_eq!(rep.refreshed_vtxos, 0);
-    assert!(refresh_calls(&rec).is_empty());
-    assert!(renew_rows(&db).await.is_empty());
-}
-
-#[tokio::test]
-async fn a_coin_close_to_expiry_is_asked_for_again_even_if_a_round_holds_it() {
-    // A round participation that never finishes must not let a coin
-    // expire: inside the last quarter of the lead time it is asked for
-    // again, at most hourly.
-    let soon = now_unix() + 86_400; // lead is 7 days, so this is critical
-    let vtxos = Arc::new(std::sync::Mutex::new(coins(&[("c1", 5_000, soon)])));
-    let rounds = Arc::new(std::sync::Mutex::new((
-        200,
-        r#"[{"id": 9, "state": "pending", "participation": {"inputs": ["c1"], "outputs": []}}]"#
-            .to_string(),
-    )));
-    let (engine, db, rec) = renewal_engine(vtxos, rounds, (200, "{}"));
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 1);
-    // Asked within the last hour: not again on the next cycles.
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 0);
-    assert_eq!(refresh_calls(&rec).len(), 1);
-    // An hour later it is asked for once more.
-    db.call(|c| {
-        let mut list = load_requested(c)?;
-        for r in &mut list {
-            r.at -= LAST_RESORT_RETRY_SECS + 1;
-        }
-        save_requested(c, &list)
-    })
-    .await
-    .unwrap();
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 1);
-    assert_eq!(refresh_calls(&rec).len(), 2);
-}
-
-#[tokio::test]
-async fn a_large_coin_is_not_renewed_at_a_fee_to_rescue_a_tiny_one() {
-    // On-chain payout: the server may hold one large coin. Renewing it
-    // outside the free window costs far more than the 136 sats rescued.
-    let soon = now_unix() + 86_400;
-    let later = now_unix() + 20 * 86_400;
-    let vtxos = Arc::new(std::sync::Mutex::new(coins(&[
-        ("tiny", 136, soon),
-        ("big", 900_000, later),
-    ])));
-    let rounds = Arc::new(std::sync::Mutex::new((200, "[]".to_string())));
-    let (engine, db, rec) = renewal_engine(vtxos, rounds, (200, "{}"));
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 0);
-    assert!(refresh_calls(&rec).is_empty());
-    assert!(renew_rows(&db).await.is_empty());
-    let sats = db
-        .call(|c| crate::settings::get(c, TOO_SMALL_SATS_KEY))
-        .await
-        .unwrap();
-    assert_eq!(sats.as_deref(), Some("136"));
-}
-
-#[tokio::test]
-async fn during_an_emergency_withdrawal_other_coins_are_still_renewed_but_nothing_is_sent() {
-    // A payment that arrives while a withdrawal runs must not expire.
-    let soon = now_unix() + 86_400;
-    let (base, recorded) = mock::spawn(move |req| match req.route() {
-        "/api/v1/exits/status/live" => (
-            200,
-            r#"[{"vtxo_id": "exiting", "state": {"type": "awaiting-delta"}}]"#.to_string(),
-        ),
-        "/api/v1/wallet/vtxos" => (
-            200,
-            coins(&[("exiting", 150_000, soon), ("fresh", 5_000, soon)]),
-        ),
-        "/api/v1/wallet/balance" => (200, r#"{"spendable_sat": 155000}"#.to_string()),
-        "/api/v1/wallet/rounds" => (200, "[]".to_string()),
-        "/api/v1/wallet/refresh/vtxos" => (200, "{}".to_string()),
-        _ => (404, "{}".to_string()),
-    });
-    let client =
-        crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(&base, "t"))
-            .unwrap();
-    let db = Db::open(":memory:").unwrap();
-    let engine = test_engine(
-        client,
-        db.clone(),
-        Some("tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh"),
+    // Automatic sweep waits while a locking round runs.
+    let auto = engine.tick().await.unwrap();
+    assert!(auto.swept_sats.is_none());
+    assert_eq!(
+        auto.held_back,
+        vec![HeldBack {
+            kind: "renewing",
+            sats: 20_000
+        }]
     );
-    let report = engine.sweep_now().await.unwrap();
-    assert_eq!(report.refreshed_vtxos, 1);
-    assert!(report.swept_sats.is_none());
-    assert!(report
-        .sweep_refused
-        .unwrap()
-        .contains("emergency withdrawal"));
-    let calls = refresh_calls(&recorded);
-    assert_eq!(calls.len(), 1);
-    assert!(
-        calls[0].contains("fresh") && !calls[0].contains("exiting"),
-        "{}",
-        calls[0]
-    );
-    assert!(!recorded
+    assert!(!rec
         .lock()
         .unwrap()
         .iter()
         .any(|r| r.route() == "/api/v1/wallet/send"));
-}
 
-#[tokio::test]
-async fn an_already_in_a_round_refusal_is_recorded_once_and_is_not_a_failure() {
-    let soon = now_unix() + 86_400;
-    let vtxos = Arc::new(std::sync::Mutex::new(coins(&[("c1", 5_000, soon)])));
-    // Round list unreadable, and the server says a round attempt holds
-    // the inputs.
-    let rounds = Arc::new(std::sync::Mutex::new((404, "{}".to_string())));
-    let (engine, db, _rec) = renewal_engine(
-        vtxos,
-        rounds,
-        (
-            400,
-            r#"{"message": "inputs are already held by a round attempt"}"#,
-        ),
-    );
-    for _ in 0..3 {
-        engine.tick().await.unwrap();
-    }
-    assert_eq!(renew_rows(&db).await, vec![("waiting".to_string(), 5_000)]);
-}
-
-#[tokio::test]
-async fn a_failed_round_counts_as_a_failed_renewal_and_is_retried() {
-    let soon = now_unix() + 86_400;
-    let vtxos = Arc::new(std::sync::Mutex::new(coins(&[("c1", 5_000, soon)])));
-    let rounds = Arc::new(std::sync::Mutex::new((200, "[]".to_string())));
-    let (engine, db, rec) = renewal_engine(vtxos, rounds.clone(), (200, "{}"));
-    engine.tick().await.unwrap();
-    *rounds.lock().unwrap() = (
-        200,
-        r#"[{"id": 3, "state": "failed", "participation": {"inputs": ["c1"], "outputs": []}}]"#
-            .to_string(),
-    );
-    // The failed round is noticed; the coin is free again and asked for
-    // once more in the same cycle.
-    assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 1);
-    assert_eq!(refresh_calls(&rec).len(), 2);
+    // Manual "Move my money now" sends the 5,000 free sats and names the 20,000 held back.
+    let manual = engine.sweep_now().await.unwrap();
+    assert_eq!(manual.swept_sats, Some(5_000));
     assert_eq!(
-        renew_rows(&db).await,
-        vec![
-            ("failed".to_string(), 5_000),
-            ("requested".to_string(), 5_000)
-        ]
+        manual.held_back,
+        vec![HeldBack {
+            kind: "renewing",
+            sats: 20_000
+        }]
     );
 }
 
 #[tokio::test]
-async fn an_emergency_withdrawal_pauses_renewals_and_sweeps() {
+async fn an_emergency_withdrawal_pauses_sweeps() {
     let soon = now_unix() + 86_400;
     let (base, recorded) = mock::spawn(move |req| match req.route() {
         "/api/v1/exits/status/live" => (
@@ -3007,7 +2154,6 @@ async fn an_emergency_withdrawal_pauses_renewals_and_sweeps() {
         Some("tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh"),
     );
     let report = engine.tick().await.unwrap();
-    assert_eq!(report.refreshed_vtxos, 0);
     assert!(report.swept_sats.is_none());
     let report = engine.sweep_now().await.unwrap();
     assert!(report.swept_sats.is_none());

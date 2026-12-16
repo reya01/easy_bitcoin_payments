@@ -17,7 +17,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::BuildHasher;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -48,9 +48,7 @@ pub const PASSWORD_TRIES_PER_HOUR: u32 = 30;
 pub const PASSWORD_TRIES_ALL_CLIENTS_PER_MINUTE: u32 = 20;
 
 fn overflow_shard_key(state: &RandomState, key: &str) -> String {
-    let mut hasher = state.build_hasher();
-    key.hash(&mut hasher);
-    let shard = (hasher.finish() as usize) % OVERFLOW_SHARDS;
+    let shard = (state.hash_one(key) as usize) % OVERFLOW_SHARDS;
     format!("overflow:{shard}")
 }
 
@@ -339,9 +337,9 @@ mod tests {
         let l = RateLimiter::new(2, false);
         // Good tries are given back: any number of them in a row is fine.
         for i in 0..10 {
-            let (ok, start) = l.take("a", 1000 + i);
+            let (ok, bucket, start) = l.take("a", 1000 + i);
             assert!(ok, "good try {i} must not be held up");
-            l.refund("a", start);
+            l.refund(&bucket, start);
         }
         // Wrong tries stay counted: the third in the window is refused.
         assert!(l.take("a", 1020).0);
@@ -349,9 +347,9 @@ mod tests {
         assert!(!l.take("a", 1022).0, "third wrong try is refused");
         // A refused try is never given back by the caller, and a refund cannot
         // reach into a newer window.
-        let (_, old_start) = l.take("a", 1023);
+        let (_, bucket, old_start) = l.take("a", 1023);
         assert!(l.allow("a", 1000 + WINDOW_SECS + 30), "new window");
-        l.refund("a", old_start);
+        l.refund(&bucket, old_start);
         assert!(l.allow("a", 1000 + WINDOW_SECS + 31));
         assert!(
             !l.allow("a", 1000 + WINDOW_SECS + 32),

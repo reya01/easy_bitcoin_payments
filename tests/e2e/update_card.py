@@ -34,9 +34,9 @@ def ready(req="ab" * 8):
             "digest": DIGEST, "commit": COMMIT, "run_url": RUN, "at": 1}
 
 
-def run_case(pw, name, handler_for, checks, twofa=False, shot=""):
-    b = pw.chromium.launch()
-    p = b.new_context(viewport={"width": 390, "height": 1400}).new_page()
+def run_case(b, name, handler_for, checks, twofa=False, shot=""):
+    ctx = b.new_context(viewport={"width": 390, "height": 1400})
+    p = ctx.new_page()
     errs, calls = [], []
     p.on("pageerror", lambda e: errs.append(str(e)))
     watch_csp(p, errs)
@@ -72,7 +72,7 @@ def run_case(pw, name, handler_for, checks, twofa=False, shot=""):
         p.locator("#update").screenshot(path=os.path.join(SHOTS, shot + ".png"))
     if errs:
         problems.append(f"script errors: {errs}")
-    b.close()
+    ctx.close()
     print(("FAIL  " if problems else "PASS  ") + name + ("  -> " + "; ".join(problems) if problems else ""))
     return not problems
 
@@ -89,7 +89,7 @@ def body_of(calls, path):
 
 def main():
     ok = True
-    with sync_playwright() as pw:
+    with sync_playwright() as _pw, _pw.chromium.launch() as pw:
         # 1. Helper missing: the install line, and today's two commands as the fallback.
         def missing(path, req, calls):
             return (200, version(helper=None)) if path == "/api/v1/admin/version" else None

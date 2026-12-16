@@ -38,9 +38,9 @@ def status(**kw):
     return d
 
 
-def run_case(pw, name, page_path, html, handler_for, checks):
-    b = pw.chromium.launch()
-    p = b.new_context(viewport={"width": 390, "height": 844}).new_page()
+def run_case(b, name, page_path, html, handler_for, checks):
+    ctx = b.new_context(viewport={"width": 390, "height": 844})
+    p = ctx.new_page()
     errs, calls = [], []
     p.on("pageerror", lambda e: errs.append(str(e)))
     watch_csp(p, errs)
@@ -73,7 +73,7 @@ def run_case(pw, name, page_path, html, handler_for, checks):
     if SHOTS:
         os.makedirs(SHOTS, exist_ok=True)
         p.screenshot(path=os.path.join(SHOTS, name.split(":")[0].replace(" ", "_") + ".png"), full_page=True)
-    b.close()
+    ctx.close()
     print(("FAIL  " if problems else "PASS  ") + name + ("  -> " + "; ".join(problems) if problems else ""))
     return not problems
 
@@ -94,7 +94,7 @@ def posts_to(calls, path):
 
 def main():
     ok = True
-    with sync_playwright() as pw:
+    with sync_playwright() as _pw, _pw.chromium.launch() as pw:
         # 1. Choosing real money on a server that started as play money.
         def h_wallet(path, req, calls):
             if path == "/setup/status":

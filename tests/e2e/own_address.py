@@ -32,8 +32,7 @@ def base_state():
     }
 
 
-def run(pw, name, steps, start=None):
-    b = pw.chromium.launch()
+def run(b, name, steps, start=None):
     ctx = b.new_context(viewport={"width": 390, "height": 1600})
     ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin=ORIGIN)
     p = ctx.new_page()
@@ -106,7 +105,7 @@ def run(pw, name, steps, start=None):
         problems.append(f"script or policy errors: {errs}")
     if p.evaluate("document.documentElement.scrollWidth - window.innerWidth") > 0:
         problems.append("the page scrolls sideways")
-    b.close()
+    ctx.close()
     print(("FAIL  " if problems else "PASS  ") + name + ("  -> " + "; ".join(problems) if problems else ""))
     return not problems
 
@@ -117,7 +116,7 @@ def text(p):
 
 def main():
     ok = True
-    with sync_playwright() as pw:
+    with sync_playwright() as _pw, _pw.chromium.launch() as pw:
         def s_off(p, pr, box, posts):
             t = text(p)
             if "Turn this on" not in t or "get your shop running first" not in t:

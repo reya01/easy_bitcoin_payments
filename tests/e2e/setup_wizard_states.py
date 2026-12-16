@@ -25,8 +25,7 @@ def status(**kw):
     return d
 
 
-def run_case(pw, name, handler_for, checks):
-    b = pw.chromium.launch()
+def run_case(b, name, handler_for, checks):
     ctx = b.new_context(viewport={"width": 390, "height": 844})
     p = ctx.new_page()
     errs, posts = [], []
@@ -56,7 +55,7 @@ def run_case(pw, name, handler_for, checks):
         problems.append(f"check crashed: {e}")
     if errs:
         problems.append(f"script errors: {errs}")
-    b.close()
+    ctx.close()
     print(("FAIL  " if problems else "PASS  ") + name + ("  -> " + "; ".join(problems) if problems else ""))
     return not problems
 
@@ -68,7 +67,7 @@ def want(problems, what, got, text):
 
 def main():
     ok = True
-    with sync_playwright() as pw:
+    with sync_playwright() as _pw, _pw.chromium.launch() as pw:
         # --- restore: question, counter, block until 12 words
         def h_restore(path, req, posts):
             if path == "/setup/status":

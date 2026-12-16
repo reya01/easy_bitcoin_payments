@@ -26,9 +26,9 @@ def inv(n, status="paid", ago=5, sats=21000):
             "created_at": iso(ago + 60), "fiat_amount": None}
 
 
-def run(pw, name, steps, picture=True):
-    b = pw.chromium.launch()
-    p = b.new_context(viewport={"width": 390, "height": 1200}).new_page()
+def run(b, name, steps, picture=True):
+    ctx = b.new_context(viewport={"width": 390, "height": 1200})
+    p = ctx.new_page()
     errs = []
     state = {"list": [inv(1, ago=5)], "fail": False, "status_calls": 0}
     p.on("pageerror", lambda e: errs.append(str(e)))
@@ -79,14 +79,14 @@ def run(pw, name, steps, picture=True):
         os.makedirs(SHOTS, exist_ok=True)
     if errs:
         problems.append(f"script errors: {errs}")
-    b.close()
+    ctx.close()
     print(("FAIL  " if problems else "PASS  ") + name + ("  -> " + "; ".join(problems) if problems else ""))
     return not problems
 
 
 def main():
     ok = True
-    with sync_playwright() as pw:
+    with sync_playwright() as _pw, _pw.chromium.launch() as pw:
         def s_main(p, pr, st, check, shown):
             check()  # a payment already there when Home opened (recent, even) is not news
             if shown(): pr.append("an already-paid payment must not cheer on the first look")

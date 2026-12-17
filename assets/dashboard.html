@@ -269,7 +269,7 @@
         <h3>The emergency withdrawal is turned off</h3>
         <p class="muted">It is your choice, and it is off until you turn it on. Turning it on makes the server keep at least <span id="exo-floor">5,000</span> sats of regular Bitcoin on it, to pay the network fees of a withdrawal. That money is never sent out. Your Ark money keeps going to your payout address as usual, and an emergency withdrawal always takes out everything that is on the server.</p>
         <p class="muted">You can turn this off again at any time.</p>
-        <p class="msg muted" id="exo-twostep">To turn it on you need two-step sign-in (above): it asks for your password and a code from your authenticator app.</p>
+        <p class="msg muted" id="exo-twostep">To turn it on you need two-step sign-in (under Safety below): it asks for your password and a code from your authenticator app.</p>
         <label for="exo-pw">Admin password</label><input type="password" id="exo-pw" autocomplete="current-password">
         <label for="exo-code">Code from your authenticator app</label><input type="text" id="exo-code" inputmode="numeric" autocomplete="off" placeholder="6 digits">
         <div class="btns"><button id="exo-on" type="button">Turn on the emergency withdrawal</button></div>
@@ -296,7 +296,7 @@
       <div id="ex-running" class="exsec hidden">
         <h3>In progress</h3>
         <div id="ex-list"></div>
-        <p class="muted">Leave the server on. Download a fresh backup now (above): the backup carries this withdrawal, the 12 words do not.</p>
+        <p class="muted">Leave the server on. Download a fresh backup now (under Backups below): the backup carries this withdrawal, the 12 words do not.</p>
         <div class="btns"><button id="ex-claim" type="button" class="hidden">Send to my address</button><button id="ex-stop" type="button">Stop</button></div>
       </div>
       <details class="fold hidden" id="ex-left-box"><summary><span class="fx"><span class="ft">Take back extra fee money</span><span class="fs" id="ex-left-sub">Sends fee money above the 5,000-sat floor to your own address.</span></span></summary>

@@ -144,12 +144,16 @@ function apiCall(method, path, body) {
   if (body !== undefined) h["content-type"] = "application/json";
   if (method !== "GET") h["x-ebp-csrf"] = csrf;
   return fetch(path, { method: method, headers: h, credentials: "same-origin", body: body === undefined ? undefined : JSON.stringify(body) })
-    .catch(function () { throw new Error("Can't reach your server right now. Check your internet connection and that the server is running, then try again."); })
+    .catch(function () { var err = new Error("Can't reach your server right now. Check your internet connection and that the server is running, then try again."); err.network = true; throw err; })
     .then(function (r) {
       return r.text().then(function (t) {
         var j = null; try { j = t ? JSON.parse(t) : null; } catch (e) {}
-        if (r.status === 401 && path.indexOf("/admin/login") !== 0) { signedOut(); throw new Error("Please sign in again."); }
-        if (!r.ok) throw new Error((j && ((j.error && j.error.message) || j.message)) || (r.status === 429 ? "Too many wrong tries in a short time. Wait a few minutes, then try again." : r.status >= 500 ? "The server had a problem. Try again in a minute; if it keeps happening, see Known issues in the docs." : "The server did not accept that (error " + r.status + ")."));
+        if (r.status === 401 && path.indexOf("/admin/login") !== 0) { signedOut(); var e401 = new Error("Please sign in again."); e401.status = 401; throw e401; }
+        if (!r.ok) {
+          var err = new Error((j && ((j.error && j.error.message) || j.message)) || (r.status === 429 ? "Too many wrong tries in a short time. Wait a few minutes, then try again." : r.status >= 500 ? "The server had a problem. Try again in a minute; if it keeps happening, see Known issues in the docs." : "The server did not accept that (error " + r.status + ")."));
+          err.status = r.status;
+          throw err;
+        }
         return j;
       });
     });
@@ -413,7 +417,8 @@ $("login-form").addEventListener("submit", function (e) {
   })
     .catch(function (e) {
       var m = $("login-err");
-      m.textContent = /code/i.test(e.message) ? e.message : "That password didn't work.";
+      var keep = e && (e.network || e.status === 429 || (e.status && e.status >= 500) || /code/i.test(e.message || ""));
+      m.textContent = keep ? e.message : "That password didn't work.";
       m.classList.remove("hidden");
     })
     .then(function () { $("login-btn").disabled = false; });
@@ -756,7 +761,8 @@ function pollApply() {
           updStop(); UPD.busy = false;
           var u3 = $("update"); clear(u3);
           u3.appendChild(el("strong", "This is taking longer than expected", "bad"));
-          u3.appendChild(el("p", "Reload this page in a minute. If Home does not show the new version, in your server's Console look at: cat updates/status/last-run.log", "muted"));
+          u3.appendChild(el("p", "Check again in a minute. If Home still does not show the new version, in your server's Console look at: cat updates/status/last-run.log", "muted"));
+          u3.appendChild(button("Check again", function () { loadVersion(); }, "small"));
           return;
         }
         pollApply();
@@ -936,7 +942,7 @@ function loadRecon() {
     p3.appendChild(document.createTextNode(" before you do anything else. Never type your recovery words anywhere while fixing this."));
     d.appendChild(p3);
     box.appendChild(d);
-  }).catch(function () { retryCard($("recon"), "We couldn't check your backup.", loadRecon); });
+  }).catch(function () { retryCard($("recon"), "We couldn't load your weekly wallet check.", loadRecon); });
 }
 
 // ---- Phone alerts (optional, via the free ntfy app) ----
@@ -972,7 +978,7 @@ function renderPhone(box, a, onHome) {
     var btns = el("div", "", "btns");
     // Home only asks the question. The steps (topic name, test alert) live in
     // Settings, so after "Set up" we take the owner there instead of letting the card vanish.
-    var hmsg = el("p", "", "msg hidden"); hmsg.id = "phone-home-msg";
+    var hmsg = el("p", "", "msg hidden"); hmsg.id = onHome ? "phone-home-msg" : "phone-set-msg";
     var both = [];
     function hfail(e) {
       both.forEach(function (x) { x.disabled = false; });
@@ -998,9 +1004,22 @@ function renderPhone(box, a, onHome) {
   if (onHome) return;
   if (a.state === "off") {
     box.appendChild(el("p", "Phone alerts are off. You will only see problems when you open this dashboard.", "muted"));
+    var offMsg = el("p", "", "msg hidden"); offMsg.id = "phone-off-msg";
     var b2 = el("div", "", "btns");
-    b2.appendChild(phoneBtn("Turn phone alerts on", function () { phoneAct("/admin/alerts/enable", {}, function () { loadPhone(); }); }));
+    b2.appendChild(phoneBtn("Turn phone alerts on", function (btn) {
+      offMsg.className = "msg hidden";
+      phoneAct("/admin/alerts/enable", {}, function (e) {
+        if (e) {
+          btn.disabled = false;
+          offMsg.className = "msg bad";
+          offMsg.textContent = e.message || "That didn't work. Please try again.";
+          return;
+        }
+        loadPhone();
+      });
+    }));
     box.appendChild(b2);
+    box.appendChild(offMsg);
     return;
   }
   box.classList.remove("card");
@@ -1581,7 +1600,11 @@ function loadSettlementList(group, key, boxId) {
       box.appendChild(pw);
     }
     list.slice(0, PAGE_SIZE[key]).forEach(function (x) { box.appendChild(settleLine(x)); });
-    if (!list.length && !(group === "transfers" && SWEEP_WAITS)) box.appendChild(el("span", "None yet.", "muted"));
+    if (!list.length && !(group === "transfers" && SWEEP_WAITS)) {
+      box.appendChild(el("span", group === "upkeep"
+        ? "Your wallet renews coins automatically in the background before they expire. Nothing needs your attention here."
+        : "None yet.", "muted"));
+    }
     pagerFor(box, key, list.length, again);
   }).catch(function (e) { $(boxId).textContent = e.message; });
 }
@@ -1787,7 +1810,9 @@ function loadAlerts() {
   renderSoundCard();
   api("GET", "/api/v1/unmatched-payments").then(function (list) {
     var u = $("unmatched"); clear(u);
+    var openCount = 0;
     list.forEach(function (p) {
+      if (!p.resolved_at) openCount++;
       var c = el("div", "", "card");
       c.appendChild(row(fmtSats(p.amount_sats) + " · " + ({ ark: "Ark", onchain: "regular Bitcoin", lightning: "Lightning" }[p.rail] || p.rail), p.resolved_at ? "handled" : "open", p.resolved_at ? "ok" : "bad"));
       if (p.source === "none") {
@@ -1800,12 +1825,21 @@ function loadAlerts() {
         c.appendChild(el("div", "Why: " + (ALERT_WHY[p.reason] || String(p.reason).replace(/_/g, " ")) + " · " + when(p.detected_at) + (p.order_id ? " · order " + p.order_id : ""), "muted"));
       }
       if (!p.resolved_at) {
+        var err = el("p", "", "msg bad hidden");
         var b = el("button", "Mark as handled", "small"); b.type = "button"; b.style.marginTop = "8px";
-        b.addEventListener("click", function () { b.disabled = true; api("POST", "/api/v1/unmatched-payments/" + encodeURIComponent(p.id) + "/resolve", {}).then(loadAlerts).catch(function (e) { b.textContent = e.message; }); });
+        b.addEventListener("click", function () {
+          b.disabled = true; err.classList.add("hidden");
+          api("POST", "/api/v1/unmatched-payments/" + encodeURIComponent(p.id) + "/resolve", {})
+            .then(loadAlerts)
+            .catch(function (e) { b.disabled = false; err.textContent = e.message || "Could not mark handled. Try again."; err.classList.remove("hidden"); });
+        });
         c.appendChild(b);
+        c.appendChild(err);
       }
       u.appendChild(c);
     });
+    var badge = $("alert-badge");
+    if (badge) { badge.textContent = String(openCount); badge.classList.toggle("hidden", !openCount); }
     if (!list.length) u.appendChild(el("div", "Nothing here — good.", "card muted"));
   }).catch(function (e) { $("unmatched").textContent = e.message; });
 }
@@ -1881,12 +1915,14 @@ $("rotate").addEventListener("click", function () {
 });
 
 $("pw-save").addEventListener("click", function () {
+  var btn = $("pw-save"); btn.disabled = true;
   api("POST", "/admin/password", { current: $("pw-cur").value, "new": $("pw-new").value, code: $("pw-code").value }).then(function () {
     $("pw-cur").value = ""; $("pw-new").value = ""; pwChanged = true; signedOut();
-  }).catch(function (e) { say("pw-msg", e.message, true); });
+  }).catch(function (e) { say("pw-msg", e.message, true); }).then(function () { btn.disabled = false; });
 });
 
 $("bk-go").addEventListener("click", function () {
+  if (!$("bk-admin").value) { say("bk-msg", "Type your admin password first.", true); return; }
   var btn = $("bk-go"); btn.disabled = true; say("bk-msg", "Preparing your backup… this can take a few seconds.");
   var included = false;
   fetch("/admin/backup", { method: "POST", credentials: "same-origin",
@@ -2049,7 +2085,7 @@ $("po-go").addEventListener("click", function () {
   var b = $("po-go"); b.disabled = true;
   api("POST", "/admin/payout", { address: $("po-addr").value, admin_password: $("po-pw").value, code: $("po-code").value }).then(function (r) {
     $("po-addr").value = ""; $("po-pw").value = ""; $("po-code").value = ""; $("po-switched").className = "msg hidden";
-    say("po-msg", r.applied_now ? "Saved. Payouts now go to the new address." : "Saved. For safety it takes effect in about " + r.change_delay_hours + " hours; you can cancel until then. If you are having any issues, you can also use \"Pause new payments\" above.");
+    say("po-msg", r.applied_now ? "Saved. Payouts now go to the new address." : "Saved. For safety it takes effect in about " + r.change_delay_hours + " hours; you can cancel until then. If you are having any issues, you can also use \"Pause new payments\" under Safety below.");
     loadPayout();
   }).catch(function (e) { say("po-msg", e.message, true); }).then(function () { b.disabled = false; });
 });
@@ -2664,7 +2700,7 @@ function loadExit() {
     var live = s.live || [];
     var running = !!s.in_progress_since || live.length > 0;
     var r = $("ex-refusal");
-    if (!running && !s.two_step_on) { r.textContent = "Turn on two-step sign-in (above) first: an emergency withdrawal needs your password and a code from your authenticator app."; r.className = "msg bad"; }
+    if (!running && !s.two_step_on) { r.textContent = "Turn on two-step sign-in (under Safety below) first: an emergency withdrawal needs your password and a code from your authenticator app."; r.className = "msg bad"; }
     else if (!running && s.refusal) { r.textContent = s.refusal; r.className = s.unpriceable ? "msg warn" : "msg bad"; }
     else { r.className = "msg hidden"; }
     r.title = s.unpriceable ? "Coins that arrived over Lightning cannot be priced for an emergency withdrawal until a refresh turns them into standard coins. A refresh costs at most a few hundred sats and nothing leaves your server." : "";
@@ -2743,8 +2779,8 @@ function loadExit() {
       why.className = "msg warn";
     } else { why.className = "msg warn hidden"; }
     var nx = $("ex-next"), cfm = s.onchain_confirmed_sats, pnd = s.onchain_pending_sats || 0;
-    if (running) { nx.textContent = "Next step: a withdrawal is running. Leave the server on and download a fresh backup (above). Open \u201CStart an emergency withdrawal\u201D below to follow it."; nx.className = "msg warn"; }
-    else if (!s.two_step_on) { nx.textContent = "Next step: turn on two-step sign-in (above). An emergency withdrawal needs your password and a code."; nx.className = "msg warn"; }
+    if (running) { nx.textContent = "Next step: a withdrawal is running. Leave the server on and download a fresh backup (under Backups below). Open \u201CStart an emergency withdrawal\u201D below to follow it."; nx.className = "msg warn"; }
+    else if (!s.two_step_on) { nx.textContent = "Next step: turn on two-step sign-in (under Safety below). An emergency withdrawal needs your password and a code."; nx.className = "msg warn"; }
     else if (cfm != null && cfm < reserveFloor && cfm + pnd >= reserveFloor) { nx.textContent = "Next step: wait. Your fee money was sent and is waiting for 1 confirmation. Nothing else to do."; nx.className = "msg warn"; }
     else if (cfm != null && cfm < reserveFloor) { nx.textContent = "Next step: send at least " + plainSats(reserveFloor - cfm) + " of fee money to the address below."; nx.className = "msg warn"; }
     else { nx.textContent = "You are set. Nothing more to do now. If you ever need it, open \u201CStart an emergency withdrawal\u201D at the bottom."; nx.className = "msg ok"; }
@@ -2874,17 +2910,64 @@ function renderInvSettings() {
 
 var PL = { enabled: false, base: "", links: [], creating: false, tpl: null, msg: "", msgErr: false };
 var PL_TEMPLATES = [
-  { id: "coffee", name: "Tip / Coffee", desc: "Quick buttons (3, 5, 10) + custom amount & note", title: "Buy me a coffee", slug: "coffee", fixed: "", presets: "3, 5, 10", custom: true, note: true },
-  { id: "donate", name: "Donation", desc: "Quick buttons (5, 15, 50) + custom amount & note", title: "Support my work", slug: "donate", fixed: "", presets: "5, 15, 50", custom: true, note: true },
-  { id: "fixed", name: "Fixed price", desc: "One set price for a product, service, or ticket", title: "", slug: "", fixed: "25", presets: "", custom: false, note: false }
+  { id: "coffee", name: "Tip / Coffee", desc: "Quick buttons + custom amount & note", title: "Buy me a coffee", slug: "coffee", custom: true, note: true },
+  { id: "donate", name: "Donation", desc: "Quick buttons + custom amount & note", title: "Support my work", slug: "donate", custom: true, note: true },
+  { id: "fixed", name: "Fixed price", desc: "One set price for a product, service, or ticket", title: "", slug: "", custom: false, note: false }
 ];
+function plTemplateAmounts(tplId, currency) {
+  var c = String(currency || "USD").toUpperCase();
+  if (c === "SATS") {
+    if (tplId === "coffee") return { presets: "5000, 10000, 25000", fixed: "" };
+    if (tplId === "donate") return { presets: "10000, 25000, 100000", fixed: "" };
+    if (tplId === "fixed") return { presets: "", fixed: "25000" };
+  } else if (c === "JPY") {
+    if (tplId === "coffee") return { presets: "500, 1000, 2000", fixed: "" };
+    if (tplId === "donate") return { presets: "1000, 3000, 10000", fixed: "" };
+    if (tplId === "fixed") return { presets: "", fixed: "3000" };
+  } else {
+    if (tplId === "coffee") return { presets: "3, 5, 10", fixed: "" };
+    if (tplId === "donate") return { presets: "5, 15, 50", fixed: "" };
+    if (tplId === "fixed") return { presets: "", fixed: "25" };
+  }
+  return { presets: "", fixed: "" };
+}
+function plPresetsPlaceholder(currency) {
+  var c = String(currency || "USD").toUpperCase();
+  if (c === "SATS") return "5000, 10000, 25000";
+  if (c === "JPY") return "500, 1000, 2000";
+  return "3, 5, 10";
+}
+function plFormatAmt(currency, amt) {
+  var c = String(currency || "").toUpperCase();
+  var t = String(amt == null ? "" : amt).trim();
+  if (!t) return t;
+  if (c === "SATS") return /^\d+$/.test(t) ? Number(t).toLocaleString("en-US") : t;
+  if (c === "JPY") return t;
+  var m = /^(\d+)(?:\.(\d{1,2}))?$/.exec(t);
+  if (!m) return t;
+  var whole = m[1].replace(/^0+/, "") || "0";
+  var frac = m[2] == null ? "00" : (m[2].length === 1 ? m[2] + "0" : m[2]);
+  return whole + "." + frac;
+}
+function plCopyUrl(url) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(url).then(
+      function () { say("pl-msg", "Link copied."); },
+      function () { say("pl-msg", "Your browser would not copy. Copy this address manually: " + url, true); }
+    );
+  } else {
+    say("pl-msg", "Your browser cannot copy here. Copy this address manually: " + url, true);
+  }
+}
 function plSlugify(text) {
   return String(text || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
 }
 function plPriceSummary(l) {
-  if (l.fixed_amount) return l.currency + " " + l.fixed_amount;
+  if (l.fixed_amount) return l.currency + " " + plFormatAmt(l.currency, l.fixed_amount);
   var parts = [];
-  if (l.presets && l.presets.length) parts.push(l.presets.join(", "));
+  if (l.presets && l.presets.length) {
+    parts.push(l.presets.map(function (p) { return plFormatAmt(l.currency, p); }).join(", "));
+  }
   if (l.allow_custom) parts.push("custom amount");
   return l.currency + " · " + (parts.length ? parts.join(" + ") : "flexible");
 }
@@ -2944,9 +3027,7 @@ function renderPayLinksList() {
       item.appendChild(el("div", "/pay/" + l.slug + " · " + plPriceSummary(l), "muted"));
       if (l.return_url) item.appendChild(el("div", "Returns to " + l.return_url, "muted"));
       var acts = el("div", "", "btns");
-      acts.appendChild(button("Copy link", function () {
-        if (navigator.clipboard) navigator.clipboard.writeText(url).then(function () { say("pl-msg", "Link copied."); });
-      }, "small"));
+      acts.appendChild(button("Copy link", function () { plCopyUrl(url); }, "small"));
       if (l.active) {
         var openBtn = plOpenLink(url, "Open");
         if (openBtn) acts.appendChild(openBtn);
@@ -3023,9 +3104,7 @@ function renderPayLinks() {
   }, PL.creating ? "" : "primary"));
   var dirOpen = plOpenLink(dirUrl, "Open");
   if (dirOpen) dirRow.appendChild(dirOpen);
-  dirRow.appendChild(button("Copy main link", function () {
-    if (navigator.clipboard) navigator.clipboard.writeText(dirUrl).then(function () { say("pl-msg", "Link copied."); });
-  }, "small"));
+  dirRow.appendChild(button("Copy main link", function () { plCopyUrl(dirUrl); }, "small"));
   intro.appendChild(dirRow);
   var msg = el("p", PL.msg || "", "msg" + (PL.msg ? (PL.msgErr ? " bad" : " ok") : " hidden"));
   msg.id = "pl-msg";
@@ -3046,7 +3125,7 @@ function renderPayLinks() {
     var curList = ["USD", "EUR", "GBP", "CAD", "AUD", "CHF", "JPY", "SATS"];
     curList.forEach(function (c) { var o = el("option", c); o.value = c; fCur.appendChild(o); });
     if (FIAT && curList.indexOf(FIAT.code) >= 0) fCur.value = FIAT.code;
-    var fPresets = el("input"); fPresets.type = "text"; fPresets.id = "pl-presets"; fPresets.autocomplete = "off"; fPresets.placeholder = "3, 5, 10";
+    var fPresets = el("input"); fPresets.type = "text"; fPresets.id = "pl-presets"; fPresets.autocomplete = "off"; fPresets.placeholder = plPresetsPlaceholder(fCur.value);
     var fFixed = el("input"); fFixed.type = "text"; fFixed.id = "pl-fixed"; fFixed.inputMode = "decimal"; fFixed.autocomplete = "off"; fFixed.placeholder = "Leave blank for tips & donations";
     var fCustomWrap = el("label", "", "ack"); var fCustom = el("input"); fCustom.type = "checkbox"; fCustom.id = "pl-custom"; fCustom.checked = true;
     fCustomWrap.appendChild(fCustom); fCustomWrap.appendChild(el("span", "Allow visitors to enter a custom amount"));
@@ -3067,17 +3146,31 @@ function renderPayLinks() {
       fSlug.dataset.edited = fSlug.value ? "1" : "";
       updateSlugPreview();
     });
+    fPresets.addEventListener("input", function () { fPresets.dataset.edited = "1"; });
+    fFixed.addEventListener("input", function () { fFixed.dataset.edited = "1"; });
+    fCur.addEventListener("change", function () {
+      fPresets.placeholder = plPresetsPlaceholder(fCur.value);
+      if (PL.tpl && !fPresets.dataset.edited && !fFixed.dataset.edited) {
+        var amts = plTemplateAmounts(PL.tpl, fCur.value);
+        fPresets.value = amts.presets;
+        fFixed.value = amts.fixed;
+      }
+    });
 
     var tplGrid = el("div", "", "pl-tpls");
     var tplBtns = {};
     function applyTemplate(tpl) {
       PL.tpl = tpl.id;
       Object.keys(tplBtns).forEach(function (k) { tplBtns[k].classList.toggle("on", k === tpl.id); });
+      var amts = plTemplateAmounts(tpl.id, fCur.value);
       fTitle.value = tpl.title;
       fSlug.value = tpl.slug;
       fSlug.dataset.edited = tpl.slug ? "1" : "";
-      fFixed.value = tpl.fixed;
-      fPresets.value = tpl.presets;
+      fFixed.value = amts.fixed;
+      fPresets.value = amts.presets;
+      fPresets.placeholder = plPresetsPlaceholder(fCur.value);
+      fFixed.dataset.edited = "";
+      fPresets.dataset.edited = "";
       fCustom.checked = tpl.custom;
       fNote.checked = tpl.note;
       updateSlugPreview();
@@ -3255,6 +3348,15 @@ function odHelpBox() {
   });
   return d;
 }
+function odDnsRecordName(raw) {
+  var v = String(raw || "").trim().toLowerCase();
+  v = v.replace(/^https?:\/\//, "").replace(/[/?#].*$/, "").replace(/\.+$/, "");
+  if (!v) return "pay";
+  var parts = v.split(".").filter(Boolean);
+  if (parts.length === 1) return parts[0];
+  if (parts.length === 2) return "@";
+  return parts.slice(0, -2).join(".");
+}
 function odStart(box, st, msgId) {
   box.appendChild(el("h3", "1. Choose the name"));
   box.appendChild(el("p", "Use a name under a domain you own. Easiest: pay. in front of your shop's domain.", "muted"));
@@ -3264,7 +3366,7 @@ function odStart(box, st, msgId) {
   box.appendChild(inp);
   box.appendChild(el("h3", "2. Add one record where your domain's DNS is"));
   var rec = el("div", "", "odrec");
-  var label = function () { var v = (inp.value || "").trim().toLowerCase(); return v.split(".")[0] || "pay"; };
+  var label = function () { return odDnsRecordName(inp.value); };
   odCopyRow(rec, "Type", "A");
   var nameRow = el("div"); rec.appendChild(nameRow);
   var drawName = function () { clear(nameRow); odCopyRow(nameRow, "Name", label()); };
@@ -3295,7 +3397,20 @@ function odStart(box, st, msgId) {
   box.appendChild(b);
 }
 function odServing(box, st, msgId) {
-  box.appendChild(el("p", "Both addresses work now. Try it: open https://" + st.name + "/admin in a new tab.", "msg ok"));
+  var tryP = el("p", "", "msg ok");
+  tryP.appendChild(document.createTextNode("Both addresses work now. Try it: open "));
+  var adminUrl = "https://" + st.name + "/admin";
+  if (/^[a-z0-9.-]+$/i.test(String(st.name || ""))) {
+    var tryLink = el("a", adminUrl);
+    tryLink.href = adminUrl;
+    tryLink.target = "_blank";
+    tryLink.rel = "noopener noreferrer";
+    tryP.appendChild(tryLink);
+  } else {
+    tryP.appendChild(document.createTextNode(adminUrl));
+  }
+  tryP.appendChild(document.createTextNode(" in a new tab."));
+  box.appendChild(tryP);
   box.appendChild(el("h3", "4. Make it your main address"));
   box.appendChild(el("p", "New payment links and QR codes will use https://" + st.name + ". Links you already sent keep working.", "muted"));
   box.appendChild(el("p", "Passkeys you made on the old address only work there — they will stop working on https://" + st.name + ". You will need your 6-digit authenticator app code (or a backup code) to sign in on the new address. Check that you still have your authenticator app or backup codes before switching, then add a new passkey after signing in at https://" + st.name + ".", "msg warn"));

@@ -239,20 +239,52 @@ pub fn validate_currency(raw: &str) -> Result<String, AppError> {
     }
 }
 
+/// Strip US/UK thousands commas (`"5,000"` → `"5000"`, `"1,250"` → `"1250"`).
+/// Refuses ambiguous European decimal commas like `"10,50"` (every group after
+/// the first comma must be exactly 3 digits) so a visitor can never accidentally
+/// pay 100x what they meant.
+fn strip_thousands_commas(whole: &str) -> Option<String> {
+    if whole.is_empty() {
+        return None;
+    }
+    if !whole.contains(',') {
+        return whole
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| whole.to_string());
+    }
+    let mut groups = whole.split(',');
+    let first = groups.next()?;
+    if first.is_empty() || first.len() > 3 || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut out = String::with_capacity(whole.len());
+    out.push_str(first);
+    for g in groups {
+        if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        out.push_str(g);
+    }
+    Some(out)
+}
+
 /// Validate a positive decimal (fiat) or integer (sats) amount string.
-/// Rejects `NaN`, `Inf`, scientific notation (`1e5`), negative, or zero.
+/// Accepts beginner-friendly formatting (`$5`, `€10.50`, `5,000`, `.50`), while
+/// rejecting `NaN`, `Inf`, scientific notation (`1e5`), ambiguous decimal commas
+/// (`10,50`), negative, or zero.
 pub fn validate_amount_str(raw: &str, is_sats: bool) -> Result<(String, f64), AppError> {
     let t = raw.trim();
     if t.is_empty() || t.len() > 24 {
         return Err(AppError::BadRequest("Enter a valid amount.".into()));
     }
     if is_sats {
-        if !t.bytes().all(|b| b.is_ascii_digit()) {
+        let Some(clean) = strip_thousands_commas(t) else {
             return Err(AppError::BadRequest(
                 "Enter a whole number of sats (for example 5000).".into(),
             ));
-        }
-        let n: i64 = t
+        };
+        let n: i64 = clean
             .parse()
             .map_err(|_| AppError::BadRequest("That amount in sats is too large.".into()))?;
         if n <= 0 {
@@ -262,13 +294,31 @@ pub fn validate_amount_str(raw: &str, is_sats: bool) -> Result<(String, f64), Ap
         }
         return Ok((n.to_string(), n as f64));
     }
-    // Fiat: digits with at most one decimal point and at most 2 decimal places.
+    // Fiat: allow a single optional leading currency symbol (`$5`, `€10.50`, `£25`, `¥1000`).
+    let t = t
+        .strip_prefix(['$', '€', '£', '¥'])
+        .map(str::trim_start)
+        .unwrap_or(t);
+    if t.is_empty() {
+        return Err(AppError::BadRequest(
+            "Enter the amount as a number, like 10 or 10.50.".into(),
+        ));
+    }
+    // Normalize leading decimal like `.50` -> `0.50`.
+    let owned;
+    let t = if t.starts_with('.') {
+        owned = format!("0{t}");
+        owned.as_str()
+    } else {
+        t
+    };
+    // Digits (with optional valid thousands commas), at most one decimal point and 1–2 decimals.
     let mut parts = t.split('.');
-    let whole = parts.next().unwrap_or("");
+    let whole_raw = parts.next().unwrap_or("");
     let frac = parts.next();
+    let clean_whole = strip_thousands_commas(whole_raw);
     if parts.next().is_some()
-        || whole.is_empty()
-        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || clean_whole.is_none()
         || frac
             .is_some_and(|f| f.is_empty() || f.len() > 2 || !f.bytes().all(|b| b.is_ascii_digit()))
     {
@@ -276,7 +326,12 @@ pub fn validate_amount_str(raw: &str, is_sats: bool) -> Result<(String, f64), Ap
             "Enter the amount as a number, like 10 or 10.50.".into(),
         ));
     }
-    let parsed: f64 = t
+    let clean_whole = clean_whole.unwrap();
+    let normalized = match frac {
+        Some(f) => format!("{clean_whole}.{f}"),
+        None => clean_whole,
+    };
+    let parsed: f64 = normalized
         .parse()
         .map_err(|_| AppError::BadRequest("Enter a valid amount.".into()))?;
     if !(parsed.is_finite() && parsed > 0.0) {
@@ -284,7 +339,19 @@ pub fn validate_amount_str(raw: &str, is_sats: bool) -> Result<(String, f64), Ap
             "Enter an amount greater than zero.".into(),
         ));
     }
-    Ok((t.to_string(), parsed))
+    Ok((normalized, parsed))
+}
+
+/// Validate an amount string for a specific currency (enforcing whole numbers on `JPY`).
+pub fn validate_amount_for_currency(raw: &str, currency: &str) -> Result<(String, f64), AppError> {
+    let is_sats = currency.eq_ignore_ascii_case("SATS");
+    let (clean, parsed) = validate_amount_str(raw, is_sats)?;
+    if currency.eq_ignore_ascii_case("JPY") && clean.contains('.') {
+        return Err(AppError::BadRequest(
+            "Enter a whole number for JPY (for example 1000).".into(),
+        ));
+    }
+    Ok((clean, parsed))
 }
 
 /// Resolve the exact charge in sats for a public submission.
@@ -323,7 +390,7 @@ pub fn resolve_charge(
         ));
     };
 
-    let (clean_str, parsed) = validate_amount_str(&chosen_raw, is_sats)?;
+    let (clean_str, parsed) = validate_amount_for_currency(&chosen_raw, &link.currency)?;
     let (amount_sats, fiat_currency, fiat_amount, rate, rate_source, rate_locked_at) = if is_sats {
         let sats: i64 = clean_str
             .parse()
@@ -491,7 +558,7 @@ pub fn create(
     let is_sats = currency == "SATS";
 
     let fixed_amount = match input.fixed_amount.as_deref().map(str::trim) {
-        Some(s) if !s.is_empty() => Some(validate_amount_str(s, is_sats)?.0),
+        Some(s) if !s.is_empty() => Some(validate_amount_for_currency(s, &currency)?.0),
         _ => None,
     };
 
@@ -502,7 +569,7 @@ pub fn create(
             if trimmed.is_empty() {
                 continue;
             }
-            let (clean, _) = validate_amount_str(trimmed, is_sats)?;
+            let (clean, _) = validate_amount_for_currency(trimmed, &currency)?;
             if !presets.contains(&clean) {
                 presets.push(clean);
             }
@@ -955,6 +1022,62 @@ pub fn render_link_html(
 {err_html}\
 {form_html}\n\
 <footer><span>Bitcoin payments cannot be reversed. No account or tracking.</span><span>Easy Bitcoin Payments</span></footer>\n\
+</article>\n\
+</main>\n\
+</body>\n\
+</html>"
+    )
+}
+
+/// Server-side rendered friendly HTML notice for paused, removed, or unavailable
+/// Pay Pages (so visitors never hit raw JSON errors). Zero JS, strict CSP.
+pub fn render_notice_html(
+    store_name: Option<&str>,
+    logo_url: Option<&str>,
+    heading: &str,
+    message: &str,
+    action_href: Option<&str>,
+    action_label: Option<&str>,
+    is_test_mode: bool,
+) -> String {
+    let safe_store = escape_html(store_name.unwrap_or("Easy Bitcoin Payments"));
+    let safe_heading = escape_html(heading);
+    let safe_message = escape_html(message);
+    let logo = logo_markup(logo_url);
+    let test_banner = if is_test_mode {
+        "<div class=\"banner\">TEST MODE: play money (signet)</div>\n"
+    } else {
+        ""
+    };
+    let action_html = match (action_href, action_label) {
+        (Some(href), Some(label)) if href.starts_with('/') && !href.starts_with("//") => {
+            format!(
+                "<p><a class=\"btn\" href=\"{}\">{}</a></p>\n",
+                escape_html(href),
+                escape_html(label)
+            )
+        }
+        _ => String::new(),
+    };
+    format!(
+        "<!doctype html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+<meta charset=\"utf-8\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+<meta name=\"robots\" content=\"noindex, nofollow\">\n\
+<title>{safe_heading} — {safe_store}</title>\n\
+<link rel=\"stylesheet\" href=\"/assets/pay.css\">\n\
+</head>\n\
+<body>\n\
+<main>\n\
+{test_banner}\
+<article class=\"sheet\">\n\
+<header><div class=\"brand\">{logo}<div><h1>{safe_store}</h1><div class=\"sub\">Bitcoin payments (Lightning or Ark)</div></div></div></header>\n\
+<h2 class=\"title\">{safe_heading}</h2>\n\
+<p class=\"desc\">{safe_message}</p>\n\
+{action_html}\
+<footer><span>No account or tracking.</span><span>Easy Bitcoin Payments</span></footer>\n\
 </article>\n\
 </main>\n\
 </body>\n\
@@ -1608,6 +1731,127 @@ mod tests {
                     "case {case}: unexpected img tag: {tag}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn forgiving_amount_parsing_accepts_symbols_and_thousands_commas_safely() {
+        // Currency symbols, leading decimals, and US/UK thousands commas are accepted cleanly.
+        assert_eq!(validate_amount_str("$5", false).unwrap().0, "5");
+        assert_eq!(validate_amount_str("$ 5.00", false).unwrap().0, "5.00");
+        assert_eq!(validate_amount_str("€10.50", false).unwrap().0, "10.50");
+        assert_eq!(validate_amount_str("£25", false).unwrap().0, "25");
+        assert_eq!(validate_amount_str("¥1,000", false).unwrap().0, "1000");
+        assert_eq!(validate_amount_str("5,000", false).unwrap().0, "5000");
+        assert_eq!(validate_amount_str("1,250.50", false).unwrap().0, "1250.50");
+        assert_eq!(
+            validate_amount_str("1,000,000", false).unwrap().0,
+            "1000000"
+        );
+        assert_eq!(validate_amount_str(".50", false).unwrap().0, "0.50");
+        assert_eq!(validate_amount_str("$.5", false).unwrap().0, "0.5");
+
+        // European decimal commas and malformed grouping MUST be rejected (never 100x overcharge).
+        for bad in [
+            "10,50", "1,5", "0,99", ",500", "500,", "1,,000", "12,34", "1,2345", "$$5", "€$10",
+            "$", ".,", "5.1,0",
+        ] {
+            assert!(
+                validate_amount_str(bad, false).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+
+        // JPY must be a whole number (no fractional yen).
+        assert_eq!(
+            validate_amount_for_currency("¥1,500", "JPY").unwrap().0,
+            "1500"
+        );
+        assert!(validate_amount_for_currency("10.50", "JPY").is_err());
+        assert!(validate_amount_for_currency("10.0", "JPY").is_err());
+
+        // SATS accepts thousands commas like 5,000 and rejects decimals.
+        assert_eq!(
+            validate_amount_for_currency("5,000", "SATS").unwrap().0,
+            "5000"
+        );
+        assert!(validate_amount_for_currency("5000.5", "SATS").is_err());
+
+        // resolve_charge handles "$5.50" and "$1,000" cleanly for a custom USD Pay Page.
+        let link = PayLink {
+            id: "pl_sym".into(),
+            store_id: "st_1".into(),
+            slug: "tips".into(),
+            title: "Tips".into(),
+            description: String::new(),
+            currency: "USD".into(),
+            fixed_amount: None,
+            presets: vec!["5".into()],
+            allow_custom: true,
+            min_sats: MIN_AMOUNT_SATS,
+            max_sats: None,
+            allow_note: false,
+            return_url: None,
+            active: true,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let r = resolve_charge(&link, None, Some("$5.50"), Some(&usd_quote()), 10_000_000).unwrap();
+        assert_eq!(r.amount_sats, 5_500);
+        assert_eq!(r.fiat_amount.as_deref(), Some("5.50"));
+
+        let r2 =
+            resolve_charge(&link, None, Some("$1,000"), Some(&usd_quote()), 10_000_000).unwrap();
+        assert_eq!(r2.amount_sats, 1_000_000);
+        assert_eq!(r2.fiat_amount.as_deref(), Some("1000.00"));
+
+        assert!(
+            resolve_charge(&link, None, Some("10,50"), Some(&usd_quote()), 10_000_000).is_err()
+        );
+    }
+
+    #[test]
+    fn render_notice_html_is_escaped_strict_csp_and_only_allows_relative_actions() {
+        let html = render_notice_html(
+            Some("Joe's <Shop>"),
+            Some("/brand/logo?v=1"),
+            "Pay page paused",
+            "Check <script>alert(1)</script> later.",
+            Some("/pay"),
+            Some("See other pay pages"),
+            true,
+        );
+        assert!(html.contains("/assets/pay.css"));
+        assert!(html.contains("Joe&#39;s &lt;Shop&gt;"));
+        assert!(html.contains("Pay page paused"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("href=\"/pay\""));
+        assert!(html.contains("See other pay pages"));
+        assert!(html.contains("TEST MODE: play money"));
+        assert!(!html.to_ascii_lowercase().contains("<script"));
+        assert!(!html.to_ascii_lowercase().contains("style="));
+
+        // Unsafe action hrefs are omitted instead of rendered.
+        for bad_href in [
+            "https://evil.example",
+            "//evil.example",
+            "javascript:alert(1)",
+        ] {
+            let h = render_notice_html(
+                None,
+                None,
+                "Unavailable",
+                "Try again.",
+                Some(bad_href),
+                Some("Click"),
+                false,
+            );
+            assert!(h.contains("Easy Bitcoin Payments"));
+            assert!(
+                !h.contains("href="),
+                "unsafe action_href {bad_href:?} must not render an anchor"
+            );
+            assert!(!h.contains("TEST MODE"));
         }
     }
 }

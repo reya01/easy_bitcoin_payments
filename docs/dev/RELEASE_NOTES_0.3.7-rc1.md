@@ -20,10 +20,11 @@ This is a release candidate. Try it with play money first, and with small amount
   - Renamed **Invoice Links** to **Pay Pages** (*"Shareable pages for tips, donations, or fixed prices on your own web address"*) with one-tap **Copy link**, **Open**, **Pause**, and **Delete**, 3 starter templates (**Tip / Coffee**, **Donation**, **Fixed price**), auto-filled page addresses, and two-decimal fiat display (`USD 1.00`, `USD 2.50`, etc.). All existing `/pay/...` links keep working unchanged.
   - Typing a plain return address like `yoursite.com/thanks` now adds `https://` automatically.
   - The bottom tab adapts automatically to what you turned on in Settings (**Pay Pages**, **Invoices**, or **Get Paid** when both are on).
-- **Cleaner checkout & Home polish:**
-  - Shop logos on customer checkout now display larger (`112px`) in a crisp framed card centered above your shop name and amount.
-  - **Weekly wallet check** stays hidden on Home until a check is actually due.
-  - Own-domain WooCommerce reminder now also tells you to run **Connect → Send a test notification**.
+- **Cleaner checkout, Pay Pages & dashboard sad-path polish:**
+  - Shop logos on customer checkout now display larger (`112px`) in a crisp framed card centered above your shop name and amount; overpaid checkouts now also gently auto-return after 10 seconds (with a **Stay on this page** button), and 404/offline checkouts hide the empty QR card cleanly.
+  - Paused, missing, or disabled Pay Pages now show a friendly branded notice page instead of raw JSON; Pay Page amount boxes accept `$5`, `€10.50`, `5,000`, and `.50` (safely refusing ambiguous `10,50` and fractional `JPY`); starter templates adapt automatically for `SATS` and `JPY`; and the dashboard list shows two decimal places for fiat amounts.
+  - Fixed upgrade-safety and error recovery across the dashboard: legacy pre-`0.3.7` failed renewal rows never cause a permanent Home alarm, sign-in rate-limit/server errors keep their real message instead of blaming your password, **Use your own address** calculates `@` for root domains and strips `https://`, and Alerts / Phone alerts / Backups / Update recover cleanly from errors.
+  - **Weekly wallet check** stays hidden on Home until a check is actually due; own-domain WooCommerce reminder also tells you to run **Connect → Send a test notification**.
 - **Faster & stronger under the hood:**
   - Switched admin/backup PBKDF2 hashing to `ring::pbkdf2::derive` (~4–5× faster sign-ins and backups with the same 600,000 iterations and identical hashes) and parallelized Home/Doctor wallet status calls via `tokio::join!`.
   - Red-team hardening: refused id-less payment events in `record_payment`/`record_unmatched`, pinned `X-Forwarded-For {remote_host}` in Caddy, sharded rate-limiter overflow across 1,024 per-process hash buckets, rejected port `0` return URLs, and added new deterministic fuzz and mutation tests.

@@ -441,11 +441,18 @@ async fn the_doctor_report_shows_the_facts_and_leaves_out_addresses_and_secrets(
         "39622 sats failed",
         "barkd refused sending to <address> from <server address>",
         "Payment check every:",
+        "Pay Pages turned on: no",
+        "Coin renewals: automatic (handled by barkd)",
         "Payments recorded: 0",
     ] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
-    for never in [ark, "pay.myshop.example", "adm1n-s3cret-token"] {
+    for never in [
+        ark,
+        "pay.myshop.example",
+        "adm1n-s3cret-token",
+        "Renew coins this early",
+    ] {
         assert!(!text.contains(never), "{never:?} leaked:\n{text}");
     }
     let r = client
@@ -7158,4 +7165,211 @@ async fn checkout_server_renders_html_and_rust_qr_svg() {
         t0.elapsed() < std::time::Duration::from_secs(3),
         "terminal status long-poll must not hold a waiter slot"
     );
+}
+
+#[tokio::test]
+async fn legacy_failed_renewals_do_not_trigger_permanent_home_alarm() {
+    let client = reqwest::Client::new();
+    let (base, state, _store, _key) = serve_with(Config {
+        admin_token: Some("adm1n".to_string()),
+        ..Config::default()
+    })
+    .await;
+
+    // Simulate a server upgrading from pre-0.3.7 with 4 consecutive failed
+    // kind='renew' rows in settlements. Since 0.3.7+ delegates renewals to
+    // barkd 0.9.1 and never writes new 'renew' rows, these legacy rows must
+    // never produce a permanent un-clearable 'renewals' health check alarm.
+    state
+        .db
+        .call(|c| {
+            for i in 1..=4 {
+                c.execute(
+                    "INSERT INTO settlements (id, kind, amount_sats, destination, status, detail, created_at)
+                     VALUES (?1, 'renew', 5000, '', 'failed', 'legacy pre-0.3.7 failure', ?2)",
+                    rusqlite::params![format!("legacy_r{i}"), 1_700_000_000 + i],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let st: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/status"))
+        .header("host", "localhost")
+        .bearer_auth("adm1n")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let checks = st["checks"].as_array().expect("checks array");
+    assert!(
+        !checks.iter().any(|c| c["id"] == "renewals"),
+        "legacy failed renew rows must not trigger a permanent renewals alarm: {checks:?}"
+    );
+}
+
+#[tokio::test]
+async fn pay_pages_sad_paths_render_branded_html_and_forgiving_amounts() {
+    let (base, state, _store_id, _key) = serve().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+
+    // 1. Disabled /pay and /pay/{slug} return branded HTML 404 (never raw JSON).
+    for path in ["/pay", "/pay/coffee"] {
+        let r = client
+            .get(format!("{base}{path}"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404, "{path} should return 404 when disabled");
+        let ct = r.headers()["content-type"].to_str().unwrap().to_string();
+        let body = r.text().await.unwrap();
+        assert!(
+            ct.starts_with("text/html"),
+            "{path} must return text/html, got {ct}"
+        );
+        assert!(body.contains("/assets/pay.css"), "{path} must use pay.css");
+        assert!(body.contains("Payment pages are not enabled"));
+    }
+
+    // 2. Enable Pay Pages and create two links: one stays active, one gets paused.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/enabled"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "enabled": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let active_link: serde_json::Value = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "slug": "tips",
+            "title": "Tip Jar",
+            "currency": "SATS",
+            "presets": ["5,000"],
+            "allow_custom": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(active_link["slug"], "tips");
+
+    let paused_link: serde_json::Value = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "slug": "coffee",
+            "title": "Buy me a coffee",
+            "currency": "SATS",
+            "fixed_amount": "3000",
+            "allow_custom": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let paused_id = paused_link["id"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/{paused_id}/toggle"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "active": false }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 3. Unknown slug returns branded HTML 404 linking back to active /pay pages.
+    let missing = client
+        .get(format!("{base}/pay/does-not-exist"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    assert!(missing.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+    let missing_body = missing.text().await.unwrap();
+    assert!(missing_body.contains("Payment page not found"));
+    assert!(missing_body.contains("href=\"/pay\""));
+
+    // 4. Paused slug returns branded HTML 404 saying it is paused + link to /pay.
+    let paused_page = client
+        .get(format!("{base}/pay/coffee"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(paused_page.status(), 404);
+    assert!(paused_page.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+    let paused_body = paused_page.text().await.unwrap();
+    assert!(paused_body.contains("Buy me a coffee is paused"));
+    assert!(paused_body.contains("href=\"/pay\""));
+
+    // 5. Forgiving amount parsing: "5,000" sats succeeds; ambiguous "10,50" returns friendly HTML 400.
+    let ok_sub = client
+        .post(format!("{base}/pay/tips"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("amount", "5,000")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_sub.status(), 303);
+    assert!(ok_sub.headers()["location"]
+        .to_str()
+        .unwrap()
+        .starts_with("/i/inv_"));
+
+    let bad_sub = client
+        .post(format!("{base}/pay/tips"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("amount", "10,50")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sub.status(), 400);
+    assert!(bad_sub.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+    let bad_body = bad_sub.text().await.unwrap();
+    assert!(bad_body.contains("whole number of sats"));
 }

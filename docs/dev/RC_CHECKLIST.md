@@ -8,7 +8,7 @@ what is not, read [MAINNET_RELEASE_STATUS.md](MAINNET_RELEASE_STATUS.md) and
 Goal of every tag so far: a **release candidate** that testers can install (play
 money by default, real money experimental) and that has a documented, short list
 of things it does not do. **Not** a "ready for real money" release. The first one
-was `v0.1.0-rc1`; the latest is `v0.3.6-rc5` (13 December 2026). Sections 3 and 4 below apply to each.
+was `v0.1.0-rc1`; the latest is `v0.3.6-rc6` (13 December 2026). Sections 3 and 4 below apply to each.
 
 Nothing here is published until the owner publishes a release (the tag is made by it). Tags on a public
 repository cannot be taken back cleanly, so check first.
@@ -23,7 +23,7 @@ repository cannot be taken back cleanly, so check first.
 | Upgrade and restore | Previous build upgraded in place keeps data; encrypted backup, verify (wrong password refused) and restore |
 | DigitalOcean rehearsal | The paste-in setup run on a clean Ubuntu 24.04 machine, minus the real internet certificate |
 | Scripts and blueprints | shellcheck, cloud-init validity, Render blueprint safety rules |
-| barkd API drift | Our client matches barkd 0.9.0's published API |
+| barkd API drift | Our client matches barkd 0.9.1's published API |
 | Dependency audit | Known-vulnerability scan |
 | Docker image | Builds for amd64 (x86-64 only for now; arm64 is planned for 0.8, see the [roadmap](../ROADMAP.md)) |
 | Release dry run (manual) | Builds the binary, packages the plugin, checksums, smoke-tests the binary; publishes and signs nothing |

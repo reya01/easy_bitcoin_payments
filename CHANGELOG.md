@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.3.7-rc1 — Bark 0.9.1 with native scheduled delegated refreshes, Pay Pages & speed/security hardening (16 December 2026)
+
+**Take a fresh encrypted backup before updating:** `barkd 0.9.1` runs one-way SQLite migrations on its wallet database (EBP's own database stays at schema `19` with no breaking changes). The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too: the zip is attached to the release (in the plugin, only the version number changed: `0.3.6-rc6` → `0.3.7-rc1`).
+
+- **Wallet upgraded to `barkd 0.9.1` with native scheduled delegated refreshes (`Dockerfile`, `docker/barkd.Dockerfile`, `docs/barkd-openapi.json`, `docs/barkd-contract.json`, `src/wallet/barkd.rs`, `src/wallet/settlement.rs`, `src/alerts.rs`):**
+  - Pinned `barkd 0.9.1` (bringing Bark's built-in scheduled delegated refreshes as an offline safety net alongside automatic trustless self-signed refreshes while online, plus upstream security and Lightning reliability fixes `#2774`, `#2811`, `#2821`, `#2845`, `#2877`).
+  - Distinguished future scheduled delegated refreshes (`delegated-pending` with a future `scheduled_height`) from actively locking rounds (`pending`, `ongoing`, `awaiting-confirmations`, or next-round delegated) so spendable coins sweep freely without ever being falsely held back or shown as renewing on Home.
+  - Retired ~1,390 net lines of EBP's hand-rolled coin-renewal scheduler and state machine (`src/wallet/settlement.rs`), cleanly retiring any pre-`0.3.7` `requested`/`waiting` renewal rows on first tick while keeping locking-round sweep guards, emergency-exit pause, and quiet sub-330-sat remainder handling.
+  - Simplified `coins_expiring` phone alerts (`src/alerts.rs`) to a schedule-aware two-tier safety net: quiet for sub-330-sat remainders and covered coins; alerts under 12 hours when no active or upcoming scheduled round covers a coin (or if a scheduled height passed without running), and alerts under 4 hours unless an actively locking round is running.
 - **Security & resilience hardening (`src/invoice.rs`, `src/ratelimit.rs`, `docker/Caddyfile`):**
   - Refused payment events lacking both `vtxo_id` and `txid` (or containing blank ids) directly inside `record_payment` and `record_unmatched` as defense-in-depth against SQLite `UNIQUE`-index NULL re-crediting.
   - Explicitly pinned `header_up X-Forwarded-For {remote_host}` on `reverse_proxy ebp:8080` in `docker/Caddyfile` so client-supplied `X-Forwarded-For` headers are always overwritten with the real TCP peer address.

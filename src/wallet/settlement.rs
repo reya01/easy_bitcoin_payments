@@ -1,20 +1,24 @@
 //! Settlement engine (Phase 1, Custody Level 0).
 //!
-//! Two jobs, in priority order:
+//! Coin renewals are managed automatically by `barkd 0.9.1+` (scheduled
+//! delegated refreshes as an offline safety net, plus automatic self-signed
+//! refreshes while online). This engine's job is **sweeping** the till:
 //!
-//! 1. **Renewal** — refresh spendable VTXOs inside the renewal window,
-//!    before their per-VTXO expiry (learn_lifetime.md). Renewal never moves
-//!    funds.
-//! 2. **Sweep** — once the till holds the send minimum (`payout::sweep_min`), move
-//!    all of it to the merchant's own wallet: an Ark send when the destination is on the
-//!    same ASP (e.g. their Arké wallet), or a cooperative offboard of the
-//!    whole till when it is an on-chain address (learn_offboard.md).
-//!    Emergency exits are never automated: the owner starts one from
-//!    Settings (`routes::exit`), and while it runs this engine pauses.
+//! * Once the till holds the send minimum (`payout::sweep_min`), move all free
+//!   funds to the merchant's own wallet: an Ark send when the destination is on
+//!   the same ASP (e.g. their Arké wallet), or a cooperative offboard when it
+//!   is an on-chain address.
+//! * Hold automatic sweeps back while `barkd` is actively running a locking
+//!   refresh round (`pending`, `ongoing`, `awaiting-confirmations`, or a
+//!   next-round delegated refresh), without ever blocking on future scheduled
+//!   delegated refreshes (`delegated-pending` with a `scheduled_height`).
+//! * Pause all sweeps while an emergency exit runs (`routes::exit`), and keep
+//!   the quiet sub-330-sat remainder note up to date for Home.
 //!
 //! An automatic ON-CHAIN sweep also waits until the network fee rate is at or
 //! below `onchain_sweep_max_fee_sat_vb`; the merchant can always sweep by hand.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,7 +33,6 @@ use crate::wallet::barkd::{vtxo_expiry_unix, BarkdClient};
 /// What one settlement tick did, for logs and tests.
 #[derive(Debug, Default)]
 pub struct TickReport {
-    pub refreshed_vtxos: usize,
     pub swept_sats: Option<i64>,
     pub sweep_refused: Option<String>,
     /// Money that is the shop's but could not be part of this send, and why.
@@ -70,12 +73,10 @@ pub(crate) fn held_back_parts(
     out
 }
 
-/// How many sats (and coins) the wallet's own round list holds right now:
-/// spendable coins named as inputs of an active round participation. The
-/// wallet may still count these as spendable, and its "in a round" figure can
-/// say 0 while a round holds them, so Home and "Move my money now" read the
-/// round list itself. Whoever started the round (this server or the wallet)
-/// makes no difference.
+/// How many sats (and coins) the wallet's own round list actively locks right
+/// now: spendable coins named as inputs of a locking round participation
+/// (`is_locking()`). Future scheduled delegated refreshes (`delegated-pending`
+/// with `scheduled_height: Some(_)`) are NOT locking and stay 100% spendable.
 pub(crate) fn locked_in_rounds(
     spendable: &[crate::wallet::barkd::Vtxo],
     participations: &[crate::wallet::barkd::RoundParticipation],
@@ -91,51 +92,11 @@ pub(crate) fn locked_in_rounds(
         .fold((0, 0), |(sats, n), v| (sats + v.amount_sats, n + 1))
 }
 
-/// Actively locking round participations whose coins no recorded renewal
-/// covers: a renewal the wallet started by itself. Future scheduled delegated
-/// refreshes (`delegated-pending` with a `scheduled_height`) are NOT locking
-/// and are skipped so they never churn the `settlements` table or block sweeps.
-pub(crate) fn wallet_started_rounds(
-    recorded: &[RequestedRenewal],
-    participations: &[crate::wallet::barkd::RoundParticipation],
-    amounts: &std::collections::HashMap<String, i64>,
-) -> Vec<(Vec<String>, i64)> {
-    let mut known: std::collections::HashSet<&str> = recorded
-        .iter()
-        .flat_map(|r| r.inputs.iter().map(String::as_str))
-        .collect();
-    let mut out = Vec::new();
-    for p in participations {
-        if !p.is_locking() || p.inputs.is_empty() {
-            continue;
-        }
-        if p.inputs.iter().any(|i| known.contains(i.as_str())) {
-            continue;
-        }
-        known.extend(p.inputs.iter().map(String::as_str));
-        let sats: i64 = p
-            .inputs
-            .iter()
-            .map(|i| amounts.get(i).copied().unwrap_or(0))
-            .sum();
-        out.push((p.inputs.clone(), sats));
-    }
-    out
-}
-
-/// Bitcoin's target block time, used to turn blocks into seconds.
-const SECS_PER_BLOCK: i64 = 600;
-
 // The sweep minimums and the smallest Ark payment live in `payout_rule`, the file the
 // Kani proofs read; these names stay so every other path keeps working.
 pub use crate::payout_rule::{
     ARK_MIN_SEND_SATS, MIN_ONCHAIN_SWEEP_EXCESS_SATS, MIN_SWEEP_EXCESS_SATS,
 };
-
-/// Most coins in one refresh request. Bark 0.9 takes the 1,000 soonest-expiring
-/// coins and its server refuses larger refreshes from older wallets, so a
-/// request never asks for more; the rest follow on the next cycle.
-pub const MAX_REFRESH_COINS: usize = 1_000;
 
 /// Bark 0.9's changelog: a payment that spends a coin under "about 1,300 sats"
 /// can fail with an upgrade error when the wallet is Bark 0.8.1 or older and
@@ -247,118 +208,6 @@ fn mark_update_needed(conn: &Connection, now: i64) -> Result<(), AppError> {
     Ok(())
 }
 
-const MIN_TRIGGER_BLOCKS: i64 = 12;
-
-/// How many blocks before expiry a coin is refreshed.
-///
-/// Refreshing is cheaper the closer a coin is to expiry (on mainnet it is
-/// free in the last two days and 0.2% before that), so we wait as long as is
-/// safe: until the coin is inside the server's free window, and no earlier
-/// than the configured lead time asks. A third of the coin lifetime is the
-/// outer limit so a short-lived coin is never refreshed the moment it is
-/// made (a new coin on a server whose coins live a day would otherwise be
-/// "due" at once, forever). If the server's terms are unknown this is just
-/// the configured lead time, the older and more cautious rule.
-pub fn refresh_trigger_blocks(
-    lead_secs: u64,
-    terms: Option<crate::wallet::barkd::ArkTerms>,
-) -> i64 {
-    let mut blocks = ((lead_secs as i64) / SECS_PER_BLOCK).max(1);
-    let Some(terms) = terms else {
-        return blocks;
-    };
-    if let Some(free_below) = terms.free_refresh_below_blocks {
-        blocks = blocks.min(free_below - 1);
-    }
-    if let Some(lifetime) = terms.vtxo_lifetime_blocks {
-        blocks = blocks.min(lifetime / 3);
-    }
-    let mut blocks = blocks.max(MIN_TRIGGER_BLOCKS);
-    // A refresh waits for the server's next round. If rounds are so slow
-    // that fewer than MIN_ROUNDS_BEFORE_EXPIRY fit between the renewal point
-    // and expiry, renew earlier, even if that costs a fee: not expiring
-    // matters more. Never past half a coin's life, so a fresh coin is not
-    // due again the moment it is made.
-    if let Some(interval) = terms.round_interval_secs.filter(|s| *s > 0) {
-        let mut needed =
-            (MIN_ROUNDS_BEFORE_EXPIRY * interval + SECS_PER_BLOCK - 1) / SECS_PER_BLOCK;
-        if let Some(lifetime) = terms.vtxo_lifetime_blocks {
-            needed = needed.min(lifetime / 2);
-        }
-        blocks = blocks.max(needed);
-    }
-    blocks
-}
-
-/// Plain words for how long a coin has left.
-fn time_left_words(secs: i64) -> String {
-    if secs < 3_600 {
-        "less than an hour".to_string()
-    } else if secs < 2 * 86_400 {
-        let h = secs / 3_600;
-        format!("about {h} {}", if h == 1 { "hour" } else { "hours" })
-    } else {
-        format!("about {} days", secs / 86_400)
-    }
-}
-
-/// Why a renewal was asked for, in plain words, for the note on the upkeep
-/// line. Coins paid over Ark keep the payer's expiry, so a coin can arrive
-/// already close to expiring; the wallet can also say coins must be
-/// refreshed before they can be sent; and small coins can be added so the
-/// request reaches the wallet's minimum.
-pub(crate) fn renew_reason(
-    timed: usize,
-    soonest_secs: Option<i64>,
-    flagged: usize,
-    merged: usize,
-) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if timed > 0 {
-        parts.push(match soonest_secs {
-            Some(s) => format!(
-                "{timed} {} close to expiring (the soonest has {} left)",
-                if timed == 1 { "coin is" } else { "coins are" },
-                time_left_words(s.max(0))
-            ),
-            None => format!(
-                "{timed} {} due and the expiry could not be read",
-                if timed == 1 { "coin is" } else { "coins are" }
-            ),
-        });
-    }
-    if flagged > 0 {
-        parts.push(format!(
-            "your wallet said {flagged} more {} be refreshed before {} can be sent",
-            if flagged == 1 {
-                "coin must"
-            } else {
-                "coins must"
-            },
-            if flagged == 1 { "it" } else { "they" }
-        ));
-    }
-    if merged > 0 {
-        parts.push(format!(
-            "{merged} small {} added so the total reaches the {MIN_RENEW_SATS}-sat minimum",
-            if merged == 1 {
-                "coin was"
-            } else {
-                "coins were"
-            }
-        ));
-    }
-    if parts.is_empty() {
-        "the wallet asked for them".to_string()
-    } else {
-        parts.join("; ")
-    }
-}
-
-/// At least this many rounds must fit between the renewal point and expiry
-/// (room for a failed round to be retried).
-const MIN_ROUNDS_BEFORE_EXPIRY: i64 = 4;
-
 /// The smallest amount the wallet can renew: coins being refreshed must add
 /// up to at least Bitcoin's taproot dust limit (pinned OpenAPI, refresh and
 /// offboard requests: "must be >= P2TR_DUST"). The owner's signet test saw a
@@ -368,109 +217,60 @@ pub const MIN_RENEW_SATS: i64 = 330;
 /// Settings keys for coins too small to renew (Home shows one plain line).
 pub const TOO_SMALL_SATS_KEY: &str = "renewal_too_small_sats";
 pub const TOO_SMALL_LAPSE_AT_KEY: &str = "renewal_too_small_lapse_at";
-/// Settings key: renewals requested but not yet seen finished (JSON).
-const REQUESTED_RENEWALS_KEY: &str = "renewals_requested";
-/// A requested renewal whose coins are still there, with no round holding
-/// them, is counted as failed after this long (and its coins become eligible
-/// again). Long enough for an hourly mainnet round plus its confirmations, so
-/// a round list we misread can never turn a working renewal into a false
-/// "renewing is not working" warning.
-const REQUESTED_GIVE_UP_SECS: i64 = 2 * 3600;
 
-/// A coin this close to expiry (a quarter of the renewal lead time) is asked
-/// for again even if a round is supposed to hold it, at most this often. A
-/// round participation that never finishes must not be the reason a coin
-/// expires: asking again costs nothing, expiring costs the coin.
-const LAST_RESORT_RETRY_SECS: i64 = 3600;
-/// A coin outside the server's free renewal window is only pulled into a
-/// renewal to rescue a too-small coin if it is at most this many times the
-/// rescued amount (its renewal fee, at most about 0.5%, then stays below
-/// what is rescued). Matters with an on-chain payout, where the server may
-/// hold one large coin.
-const MERGE_MAX_PAID_MULTIPLE: i64 = 100;
+/// Show the quiet sub-330-sat note on Home when a tiny unrenewable remainder
+/// is within this many seconds of expiring (48 hours).
+const TOO_SMALL_WARN_SECS: i64 = 48 * 3600;
+
+/// Legacy settings keys left over from pre-0.3.7 hand-rolled renewal tracking;
+/// cleaned up once on startup/first tick so upgraded servers carry no stale state.
+const LEGACY_REQUESTED_RENEWALS_KEY: &str = "renewals_requested";
+const LEGACY_RENEWAL_TRIGGER_KEY: &str = "renewal_trigger_secs";
+
+/// Quiet note for Home when the entire spendable balance is below
+/// [`MIN_RENEW_SATS`] (330 sats) and approaching expiry. Pure.
+pub(crate) fn too_small_note(
+    spendable: &[crate::wallet::barkd::Vtxo],
+    tip: Option<&crate::wallet::barkd::Tip>,
+    now: i64,
+) -> Option<(i64, Option<i64>)> {
+    let total: i64 = spendable.iter().map(|v| v.amount_sats).sum();
+    if total <= 0 || total >= MIN_RENEW_SATS {
+        return None;
+    }
+    let soonest = spendable
+        .iter()
+        .filter_map(|v| vtxo_expiry_unix(v, tip))
+        .min();
+    let near = soonest.is_none_or(|t| t - now <= TOO_SMALL_WARN_SECS);
+    near.then_some((total, soonest))
+}
+
+/// Close out any leftover `requested`/`waiting` renewal rows and obsolete
+/// settings keys written by pre-0.3.7 versions before `barkd 0.9.1` took over
+/// automatic renewals, so upgraded servers never stay stuck showing a phantom
+/// pending renewal on Home.
+pub(crate) fn retire_legacy_requested_renewals(conn: &Connection) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE settlements
+         SET status = 'renewed',
+             detail = 'renewals are now managed automatically by the wallet'
+         WHERE kind = 'renew' AND status IN ('requested', 'waiting')",
+        [],
+    )?;
+    delete_setting(conn, LEGACY_REQUESTED_RENEWALS_KEY)?;
+    delete_setting(conn, LEGACY_RENEWAL_TRIGGER_KEY)?;
+    Ok(())
+}
 
 /// An emergency withdrawal is running (see `exit_pause`).
 struct ExitPause {
     reason: String,
-    /// Coins being withdrawn; `None` when barkd could not say.
-    exiting: Option<std::collections::HashSet<String>>,
-}
-
-/// A renewal the wallet accepted, waiting for its round.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct RequestedRenewal {
-    /// The `settlements` row that says "requested".
-    pub row: String,
-    /// The coins sent to the round.
-    pub inputs: Vec<String>,
-    /// When it was requested (unix seconds).
-    pub at: i64,
-    /// The wallet started this round itself; this server only wrote it down.
-    /// Such a round never counts as "just asked for", so a coin close to
-    /// expiry is still asked for again as before (see the last-resort rule).
-    #[serde(default)]
-    pub by_wallet: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RenewalOutcome {
-    Waiting,
-    Renewed,
-    Failed(&'static str),
-}
-
-/// What happened to a requested renewal, from the coin list and the round
-/// list. `present`: coin ids still in the wallet (spendable or locked).
-/// `held` / `dead`: inputs of active / failed-or-canceled participations.
-/// `rounds_known`: the round list could be read this cycle.
-pub(crate) fn judge_requested(
-    r: &RequestedRenewal,
-    present: &std::collections::HashSet<&str>,
-    held: &std::collections::HashSet<&str>,
-    dead: &std::collections::HashSet<&str>,
-    rounds_known: bool,
-    now: i64,
-) -> RenewalOutcome {
-    let any =
-        |set: &std::collections::HashSet<&str>| r.inputs.iter().any(|i| set.contains(i.as_str()));
-    if any(held) {
-        return RenewalOutcome::Waiting;
-    }
-    if any(dead) {
-        return RenewalOutcome::Failed(
-            "the Ark server's round did not complete; the coins will be renewed again",
-        );
-    }
-    if !any(present) {
-        // The old coins are gone: the round replaced them with fresh ones.
-        return RenewalOutcome::Renewed;
-    }
-    if now - r.at >= REQUESTED_GIVE_UP_SECS {
-        return RenewalOutcome::Failed(if rounds_known {
-            "the coins were not taken into a round; they will be renewed again"
-        } else {
-            "no sign of the round finishing; the coins will be renewed again"
-        });
-    }
-    RenewalOutcome::Waiting
-}
-
-/// barkd (or Second's server) refused because the coins are already in a
-/// round: that is renewal in progress, not a failure. Matches the wording
-/// loosely on purpose; anything else is still counted as a failure.
-pub(crate) fn is_already_in_round(reason: &str) -> bool {
-    let r = reason.to_lowercase();
-    let about_coins = r.contains("round") || r.contains("participat") || r.contains("vtxo");
-    about_coins
-        && (r.contains("already")
-            || r.contains("held")
-            || r.contains("replace")
-            || r.contains("locked"))
 }
 
 /// One settlement cycle at a time, whoever starts it (the timer or the
-/// owner's "move my money now" button), so two cycles never renew or send
-/// the same coins at once.
+/// owner's "move my money now" button), so two cycles never send the same
+/// coins at once.
 static CYCLE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -479,10 +279,6 @@ static CYCLE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 pub(crate) async fn lock_cycle() -> tokio::sync::MutexGuard<'static, ()> {
     CYCLE_LOCK.lock().await
 }
-
-/// Minimum gap between refresh attempts for VTXOs whose expiry we cannot
-/// determine (no timestamp and no resolvable height).
-const UNKNOWN_EXPIRY_RETRY_SECS: i64 = 3600;
 
 /// Pick VTXOs (largest first) until they cover `target` sats. Returns the
 /// chosen ids and their total. Offboarding is per whole VTXO, so the total
@@ -775,8 +571,9 @@ pub struct SettlementEngine {
     client: BarkdClient,
     db: Db,
     config: Arc<Config>,
-    /// Last time we refreshed unknown-expiry VTXOs (in-memory throttle).
-    last_unknown_refresh: std::sync::Mutex<Option<i64>>,
+    /// Whether one-time cleanup of pre-0.3.7 legacy `requested`/`waiting`
+    /// renewal rows has already run on this engine instance.
+    legacy_renewals_retired: AtomicBool,
     /// Last refused-sweep reason recorded, so a persistent refusal writes
     /// ONE `settlements` row instead of one per tick (was unbounded growth).
     last_refusal: std::sync::Mutex<Option<String>>,
@@ -788,7 +585,7 @@ impl SettlementEngine {
             client,
             db,
             config,
-            last_unknown_refresh: std::sync::Mutex::new(None),
+            legacy_renewals_retired: AtomicBool::new(false),
             last_refusal: std::sync::Mutex::new(None),
         }
     }
@@ -804,21 +601,15 @@ impl SettlementEngine {
         ));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        // SUPERVISION (beta hardening): one spawned task per tick so a panic
-        // is logged and the engine keeps running (renewal is what keeps
-        // funds alive; it must not die silently).
+        // SUPERVISION: one spawned task per tick so a panic is logged and the
+        // engine keeps running.
         let this = Arc::new(self);
         loop {
             ticker.tick().await;
             let worker = Arc::clone(&this);
             match tokio::spawn(async move { worker.tick().await }).await {
-                Ok(Ok(report))
-                    if report.refreshed_vtxos > 0
-                        || report.swept_sats.is_some()
-                        || report.sweep_refused.is_some() =>
-                {
+                Ok(Ok(report)) if report.swept_sats.is_some() || report.sweep_refused.is_some() => {
                     tracing::info!(
-                        refreshed = report.refreshed_vtxos,
                         swept_sats = ?report.swept_sats,
                         "settlement tick acted"
                     );
@@ -844,121 +635,10 @@ impl SettlementEngine {
         self.cycle(true).await
     }
 
-    /// Bring "requested" renewals up to date (renewed, failed or still
-    /// waiting) and return the coin ids that must not be asked for again
-    /// this cycle: inputs of active round participations and of renewals
-    /// still waiting.
-    async fn settle_requested_renewals(
-        &self,
-        vtxos: &crate::wallet::barkd::VtxoSet,
-        participations: Option<&[crate::wallet::barkd::RoundParticipation]>,
-        now: i64,
-    ) -> Result<
-        (
-            std::collections::HashSet<String>,
-            std::collections::HashSet<String>,
-        ),
-        AppError,
-    > {
-        use std::collections::HashSet;
-        let present: HashSet<String> = vtxos
-            .spendable
-            .iter()
-            .chain(vtxos.pending.iter())
-            .map(|v| v.id.clone())
-            .collect();
-        let mut held: HashSet<String> = HashSet::new();
-        let mut dead: HashSet<String> = HashSet::new();
-        for p in participations.unwrap_or(&[]) {
-            if p.is_locking() {
-                held.extend(p.inputs.iter().cloned());
-            } else if p.is_failed_or_canceled() {
-                dead.extend(p.inputs.iter().cloned());
-            }
-        }
-        let rounds_known = participations.is_some();
-        let (held_c, present_c, dead_c) = (held.clone(), present, dead);
-        // A round the wallet started by itself is written down like one this
-        // server asked for, so Home lists it, says when it starts, and the
-        // sweep waits for it the same way.
-        let parts_c: Vec<crate::wallet::barkd::RoundParticipation> =
-            participations.unwrap_or(&[]).to_vec();
-        let amounts_c: std::collections::HashMap<String, i64> = vtxos
-            .spendable
-            .iter()
-            .chain(vtxos.pending.iter())
-            .map(|v| (v.id.clone(), v.amount_sats))
-            .collect();
-        let (waiting, recent): (HashSet<String>, HashSet<String>) = self
-            .db
-            .call(move |conn| {
-                let mut list = load_requested(conn)?;
-                for (inputs, sats) in wallet_started_rounds(&list, &parts_c, &amounts_c) {
-                    let row = record_id(
-                        conn,
-                        "renew",
-                        sats,
-                        "",
-                        "requested",
-                        Some(&format!(
-                            "started by the wallet itself: {} coins in an Ark round",
-                            inputs.len()
-                        )),
-                    )?;
-                    list.push(RequestedRenewal {
-                        row,
-                        inputs,
-                        at: now,
-                        by_wallet: true,
-                    });
-                }
-                if list.is_empty() {
-                    return Ok((HashSet::new(), HashSet::new()));
-                }
-                let p: HashSet<&str> = present_c.iter().map(String::as_str).collect();
-                let h: HashSet<&str> = held_c.iter().map(String::as_str).collect();
-                let d: HashSet<&str> = dead_c.iter().map(String::as_str).collect();
-                let mut keep = Vec::new();
-                let mut waiting = HashSet::new();
-                let mut recent = HashSet::new();
-                for r in list {
-                    match judge_requested(&r, &p, &h, &d, rounds_known, now) {
-                        RenewalOutcome::Waiting => {
-                            waiting.extend(r.inputs.iter().cloned());
-                            if !r.by_wallet && now - r.at < LAST_RESORT_RETRY_SECS {
-                                recent.extend(r.inputs.iter().cloned());
-                            }
-                            keep.push(r);
-                        }
-                        RenewalOutcome::Renewed => {
-                            conn.execute(
-                                "UPDATE settlements SET status = 'renewed', detail = ?2 WHERE id = ?1",
-                                params![r.row, "renewed in an Ark round"],
-                            )?;
-                        }
-                        RenewalOutcome::Failed(why) => {
-                            conn.execute(
-                                "UPDATE settlements SET status = 'failed', detail = ?2 WHERE id = ?1",
-                                params![r.row, why],
-                            )?;
-                        }
-                    }
-                }
-                save_requested(conn, &keep)?;
-                Ok((waiting, recent))
-            })
-            .await?;
-        held.extend(waiting);
-        Ok((held, recent))
-    }
-
-    /// While an emergency withdrawal runs, renewals and sweeps would fight
-    /// it over the same coins, so the whole cycle pauses. Also keeps the
-    /// "ready to claim" flag (Home, phone alert) up to date, and notices when
-    /// the withdrawal is over. `Some` = paused: `exiting` lists the coins
-    /// being withdrawn when barkd could say (other coins are still renewed,
-    /// so a payment that arrives meanwhile cannot expire); `None` there means
-    /// barkd could not say, and nothing at all is touched.
+    /// While an emergency withdrawal runs, sweeps would fight it over the
+    /// same coins, so the whole cycle pauses. Also keeps the "ready to claim"
+    /// flag (Home, phone alert) up to date, and notices when the withdrawal is
+    /// over.
     async fn exit_pause(&self) -> Result<Option<ExitPause>, AppError> {
         use crate::emergency_exit as ee;
         let started: Option<i64> = self
@@ -984,7 +664,7 @@ impl SettlementEngine {
         let running = live.as_ref().is_some_and(|l| !l.is_empty());
         // barkd runs an exit nobody started from Settings (for example one
         // carried over in a restored wallet folder): adopt it, so Home shows
-        // the red line while renewals and sweeps are paused.
+        // the red line while sweeps are paused.
         let adopt = running && started.is_none();
         self.db
             .call(move |c| {
@@ -1009,248 +689,51 @@ impl SettlementEngine {
         Ok(paused.then(|| ExitPause {
             reason: "An emergency withdrawal is in progress, so normal transfers are paused."
                 .to_string(),
-            exiting: live.map(|l| l.into_iter().map(|e| e.vtxo_id).collect()),
         }))
     }
 
     async fn cycle(&self, manual: bool) -> Result<TickReport, AppError> {
         let _one_at_a_time = CYCLE_LOCK.lock().await;
         let mut report = TickReport::default();
-        let exit = self.exit_pause().await?;
-        if let Some(ExitPause {
-            reason,
-            exiting: None,
-        }) = &exit
-        {
-            // barkd cannot say which coins are being withdrawn: touch none.
+        if let Some(e) = self.exit_pause().await? {
             if manual {
-                report.sweep_refused = Some(reason.clone());
+                report.sweep_refused = Some(e.reason);
             }
             return Ok(report);
         }
-        let exiting: std::collections::HashSet<String> = exit
-            .as_ref()
-            .and_then(|e| e.exiting.clone())
-            .unwrap_or_default();
 
-        // NOTE: the sweep destination guard lives right before the sweep
-        // section, NOT here. A missing destination disables SWEEPING, never
-        // renewal — renewal is what keeps boarded/received funds alive, and
-        // it must run regardless of where sweeps would go.
-
-        let mut vtxos = self.client.vtxos().await.map_err(AppError::from)?;
-        // Renewal only needs the coin list. A balance that cannot be read
-        // right now must not stop it; the sweep further down needs it and
-        // reports the error then.
-        let mut balances = self.client.balances().await.map_err(AppError::from);
-        if let Err(err) = &balances {
-            tracing::warn!(error = %err, "settlement: balance unavailable; renewing anyway");
-        }
-
-        let now = now_unix();
-        // How long before expiry a coin is refreshed. The Ark server's own
-        // terms (coin lifetime, free refresh window) shape this; if they
-        // cannot be read we keep the configured lead time unchanged.
-        let terms = match self.client.ark_terms().await {
-            Ok(t) => Some(t),
-            Err(err) => {
-                tracing::warn!(error = %err, "settlement: Ark server terms unavailable; using the configured renewal lead time");
-                None
+        // One-time clean upgrade from pre-0.3.7 servers: close out any
+        // leftover `requested`/`waiting` renewal rows so Home never stays
+        // stuck showing a phantom renewal now that `barkd 0.9.1+` handles all
+        // scheduled and automatic refreshes natively.
+        if !self.legacy_renewals_retired.load(Ordering::Relaxed) {
+            if let Err(err) = self.db.call(|c| retire_legacy_requested_renewals(c)).await {
+                tracing::warn!(error = %err, "settlement: could not retire legacy renewal rows");
+            } else {
+                self.legacy_renewals_retired.store(true, Ordering::Relaxed);
             }
-        };
-        // Extra renewals for coins the wallet flags (below) stay inside the
-        // server's free window when one is known, so they never cost a fee.
-        let topup_horizon_secs = terms
-            .and_then(|t| t.free_refresh_below_blocks)
-            .map(|b| (b - 1).max(0) * SECS_PER_BLOCK);
-        let lead =
-            refresh_trigger_blocks(self.config.renewal_lead_time_secs, terms) * SECS_PER_BLOCK;
-        // The phone alert for coins near expiry is measured against this.
-        // When Ark server terms are temporarily unavailable (e.g. right after
-        // an update/restart), keep any previously saved server-based value
-        // rather than overwriting it with the 7-day config fallback.
-        // Best effort: nothing here may stop a renewal.
-        let have_terms = terms.is_some();
-        let lead_text = lead.to_string();
-        if let Err(err) = self
-            .db
-            .call(move |conn| {
-                if have_terms
-                    || crate::settings::get(conn, crate::alerts::RENEWAL_TRIGGER_KEY)?.is_none()
-                {
-                    crate::settings::set(conn, crate::alerts::RENEWAL_TRIGGER_KEY, &lead_text)?;
-                }
-                Ok(())
-            })
-            .await
-        {
-            tracing::warn!(error = %err, "settlement: could not save the renewal point");
         }
 
-        // 1. Renewal: refresh spendable VTXOs inside the renewal window,
-        //    before their per-VTXO expiry. A VTXO barkd already refreshed
-        //    drops out of the window by itself, so this stays quiet when
-        //    renewal is already handled.
-        //
-        // BETA-HARDENING FIX (P0): barkd reports expiry as a block HEIGHT
-        // (`expiry_height`), usually with no `expires_at`. The old filter
-        // treated "no timestamp" as due, so (a) real VTXOs were refreshed on
-        // EVERY tick regardless of expiry, and (b) never honoured the lead
-        // time. We now convert heights with the chain tip. Genuinely unknown
-        // expiry is still refreshed (fail safe) but at most once per
-        // UNKNOWN_EXPIRY_RETRY_SECS, not every tick.
+        let vtxos = self.client.vtxos().await.map_err(AppError::from)?;
+        let now = now_unix();
+
+        // Keep Home's quiet sub-330-sat remainder note up to date (coins below
+        // taproot dust cannot be renewed on Ark; best-effort, never blocks sweeps).
         let needs_tip = vtxos
             .spendable
             .iter()
             .any(|v| v.expires_at.is_none() && v.expiry_height.is_some());
-        let tip = if needs_tip {
-            match self.client.bitcoin_tip().await {
-                Ok(tip) => Some(tip),
-                Err(err) => {
-                    tracing::warn!(error = %err, "settlement: chain tip unavailable; heights unresolved");
-                    None
-                }
+        let tip = if needs_tip && !vtxos.spendable.is_empty() {
+            let total_spendable: i64 = vtxos.spendable.iter().map(|v| v.amount_sats).sum();
+            if total_spendable > 0 && total_spendable < MIN_RENEW_SATS {
+                self.client.bitcoin_tip().await.ok()
+            } else {
+                None
             }
         } else {
             None
         };
-        // Coins already waiting for a round are never asked for twice:
-        // barkd 0.8.0 can still list them as spendable until the round
-        // starts (up to an hour on mainnet), and Second's newer server
-        // refuses a second request for them.
-        let participations = match self.client.round_participations().await {
-            Ok(p) => Some(p),
-            Err(err) => {
-                tracing::debug!(error = %err, "settlement: round list unavailable");
-                None
-            }
-        };
-        let (mut excluded, recently_requested) = self
-            .settle_requested_renewals(&vtxos, participations.as_deref(), now)
-            .await?;
-        // Coins already in a round (or a renewal still waiting): the sweep below
-        // must not try to send them, because the wallet would refuse.
-        let mut in_round = excluded.clone();
-        // Last resort: a coin close to expiry is asked for again (at most
-        // hourly) even when a round is supposed to hold it. Coins in an
-        // emergency withdrawal are never touched.
-        let critical = lead / 4;
-        excluded.retain(|id| {
-            let near_expiry = vtxos
-                .spendable
-                .iter()
-                .find(|v| &v.id == id)
-                .and_then(|v| vtxo_expiry_unix(v, tip.as_ref()))
-                .is_some_and(|t| t - now <= critical);
-            !(near_expiry && !recently_requested.contains(id))
-        });
-        excluded.extend(exiting.iter().cloned());
-
-        let mut unknown_expiry = false;
-        let mut due: Vec<_> = Vec::new();
-        for v in vtxos.spendable.iter().filter(|v| !excluded.contains(&v.id)) {
-            match vtxo_expiry_unix(v, tip.as_ref()) {
-                Some(t) if t - now <= lead => due.push(v),
-                Some(_) => {}
-                None => {
-                    unknown_expiry = true;
-                    due.push(v);
-                }
-            }
-        }
-        if unknown_expiry {
-            // Throttle: only retry unknown-expiry refreshes hourly.
-            let mut last = self
-                .last_unknown_refresh
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let throttled = matches!(*last, Some(t) if now - t < UNKNOWN_EXPIRY_RETRY_SECS);
-            if throttled {
-                // Keep only VTXOs whose expiry IS known and due.
-                due.retain(|v| vtxo_expiry_unix(v, tip.as_ref()).is_some());
-            } else {
-                *last = Some(now);
-            }
-        }
-        // What made these coins due (kept for the note on the upkeep line).
-        let timed_n = due.len();
-        let timed_soonest_secs = due
-            .iter()
-            .filter_map(|v| vtxo_expiry_unix(v, tip.as_ref()))
-            .min()
-            .map(|t| t - now);
-        // The wallet's own flag wins: coins it says "have to be refreshed
-        // before they can be sent again" (needs_refresh_sat) are refreshed
-        // now, soonest-to-expire first, even if our timing has not reached
-        // them yet. Otherwise they could not be swept.
-        let flagged = balances.as_ref().map(|b| b.needs_refresh_sats).unwrap_or(0);
-        let mut covered: i64 = due.iter().map(|v| v.amount_sats).sum();
-        if flagged > covered {
-            let mut rest: Vec<(&crate::wallet::barkd::Vtxo, i64)> = vtxos
-                .spendable
-                .iter()
-                .filter(|v| !due.iter().any(|d| d.id == v.id))
-                .filter(|v| !excluded.contains(&v.id))
-                .filter_map(|v| vtxo_expiry_unix(v, tip.as_ref()).map(|t| (v, t)))
-                .filter(|(_, t)| topup_horizon_secs.is_none_or(|h| t - now <= h))
-                .collect();
-            rest.sort_by_key(|(_, t)| *t);
-            for (v, _) in rest {
-                if covered >= flagged {
-                    break;
-                }
-                covered += v.amount_sats;
-                due.push(v);
-            }
-        }
-        let flagged_n = due.len().saturating_sub(timed_n);
-        // Less than the wallet can renew: add the server's other coins (they
-        // are merged into one fresh coin) if that reaches the minimum;
-        // otherwise skip quietly. Nothing is recorded as failed and no alert
-        // is raised for an amount that cannot be renewed at all; Home says
-        // so in one plain line.
-        let mut too_small: Option<(i64, Option<i64>)> = None;
-        let due_total: i64 = due.iter().map(|v| v.amount_sats).sum();
-        if due_total > 0 && due_total < MIN_RENEW_SATS {
-            let mut extra: Vec<&crate::wallet::barkd::Vtxo> = vtxos
-                .spendable
-                .iter()
-                .filter(|v| !v.id.is_empty())
-                .filter(|v| !due.iter().any(|d| d.id == v.id))
-                .filter(|v| !excluded.contains(&v.id))
-                .collect();
-            // Coins inside the server's free renewal window first (they cost
-            // nothing), then the smallest. A coin that would pay a renewal
-            // fee is only added while that fee stays below what is rescued.
-            let free = |v: &crate::wallet::barkd::Vtxo| {
-                topup_horizon_secs.is_some_and(|h| {
-                    vtxo_expiry_unix(v, tip.as_ref()).is_some_and(|t| t - now <= h)
-                })
-            };
-            extra.sort_by_key(|v| (!free(v), v.amount_sats));
-            let mut total = due_total;
-            for v in extra {
-                if total >= MIN_RENEW_SATS {
-                    break;
-                }
-                if !free(v) && v.amount_sats > MERGE_MAX_PAID_MULTIPLE * due_total {
-                    continue;
-                }
-                total += v.amount_sats;
-                due.push(v);
-            }
-            if total < MIN_RENEW_SATS {
-                let lapse = due
-                    .iter()
-                    .filter_map(|v| vtxo_expiry_unix(v, tip.as_ref()))
-                    .min();
-                too_small = Some((total, lapse));
-                due.clear();
-            }
-        }
-        let merged_n = due.len().saturating_sub(timed_n + flagged_n);
-        let renew_why = renew_reason(timed_n, timed_soonest_secs, flagged_n, merged_n);
-        // Best effort: a note for Home must never stop a renewal.
+        let too_small = too_small_note(&vtxos.spendable, tip.as_ref(), now);
         if let Err(err) = self
             .db
             .call(move |conn| {
@@ -1276,134 +759,8 @@ impl SettlementEngine {
             tracing::warn!(error = %err, "settlement: could not save the too-small note");
         }
 
-        // At most MAX_REFRESH_COINS (or the server's advertised input cap, if
-        // lower) per request, soonest-expiring first; the rest go on the next cycle.
-        let max_inputs = terms
-            .and_then(|t| t.max_round_participation_inputs)
-            .unwrap_or(MAX_REFRESH_COINS)
-            .min(MAX_REFRESH_COINS);
-        if due.len() > max_inputs {
-            due.sort_by_key(|v| vtxo_expiry_unix(v, tip.as_ref()).unwrap_or(i64::MAX));
-            due.truncate(max_inputs);
-        }
-        let due_ids: Vec<String> = due
-            .iter()
-            .map(|v| v.id.clone())
-            .filter(|id| !id.is_empty())
-            .collect();
-        let mut renewal_accepted = false;
-        if !due_ids.is_empty() && terms.is_some_and(|t| t.rounds_disabled()) {
-            tracing::warn!(
-                coins = due_ids.len(),
-                "settlement: Ark server has disabled round participation (max_round_amount=0); skipping refresh"
-            );
-        } else if !due_ids.is_empty() {
-            match self.client.refresh_vtxos(&due_ids).await {
-                Ok(_) => {
-                    in_round.extend(due_ids.iter().cloned());
-                    // Accepted means registered for the next round, not done
-                    // yet: "requested" until the old coins are replaced
-                    // (checked on the following cycles).
-                    let amount: i64 = due.iter().map(|v| v.amount_sats).sum();
-                    let count = due_ids.len();
-                    let inputs = due_ids.clone();
-                    self.db
-                        .call(move |conn| {
-                            let row = record_id(
-                                conn,
-                                "renew",
-                                amount,
-                                "", // renewal does not send anywhere; no destination to record
-                                "requested",
-                                Some(&format!(
-                                    "asked to renew {count} coins in the Ark server's next round. Why: {renew_why}"
-                                )),
-                            )?;
-                            let mut list = load_requested(conn)?;
-                            list.push(RequestedRenewal {
-                                row,
-                                inputs,
-                                at: now_unix(),
-                                by_wallet: false,
-                            });
-                            save_requested(conn, &list)
-                        })
-                        .await?;
-                    report.refreshed_vtxos = count;
-                    renewal_accepted = true;
-                }
-                Err(err) if is_already_in_round(&err.to_string()) => {
-                    // Already being renewed: not a failure, no alert. One
-                    // row while it lasts, not one per cycle.
-                    let reason = err.to_string();
-                    tracing::info!(error = %reason, "vtxo refresh: coins already in a round");
-                    let amount: i64 = due.iter().map(|v| v.amount_sats).sum();
-                    self.db
-                        .call(move |conn| {
-                            let newest: Option<String> = conn
-                                .query_row(
-                                    "SELECT status FROM settlements WHERE kind = 'renew'
-                                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                                    [],
-                                    |r| r.get(0),
-                                )
-                                .ok();
-                            if newest.as_deref() != Some("waiting") {
-                                record(
-                                    conn,
-                                    "renew",
-                                    amount,
-                                    "",
-                                    "waiting",
-                                    Some("already being renewed in an Ark round"),
-                                )?;
-                            }
-                            Ok(())
-                        })
-                        .await?;
-                }
-                Err(err) => {
-                    // Recorded (not only logged): Home warns after a few
-                    // failures in a row, and that count is read from here.
-                    let reason = err.to_string();
-                    tracing::warn!(error = %reason, "vtxo refresh failed");
-                    let amount: i64 = due.iter().map(|v| v.amount_sats).sum();
-                    self.db
-                        .call(move |conn| {
-                            record(conn, "renew", amount, "", "failed", Some(&reason))
-                        })
-                        .await?;
-                }
-            }
-        }
-        if let Some(e) = exit {
-            // An emergency withdrawal is running: coins outside it were
-            // renewed above; nothing is sent anywhere until it is over.
-            if manual {
-                report.sweep_refused = Some(e.reason);
-            }
-            return Ok(report);
-        }
-        if renewal_accepted {
-            // The wallet accepted a renewal: the balance read above may still
-            // count the coins it locked. The timed round sweeps on the next
-            // cycle instead of sending from a stale balance (which would
-            // fail and alarm). The owner's button reads everything again and
-            // goes ahead with what is spendable now. A renewal that FAILED
-            // never holds a sweep back: that is exactly when the owner needs
-            // "move my money now" to work.
-            if !manual {
-                return Ok(report);
-            }
-            vtxos = self.client.vtxos().await.map_err(AppError::from)?;
-            balances = self.client.balances().await.map_err(AppError::from);
-        }
-        let balances = balances?;
-
-        // 2. Sweep: move the free balance to the
-        //    merchant's own wallet. Requires a configured destination; an
-        //    unset/blank one means sweeping stays off (renewal above is
-        //    unaffected).
+        // Sweep: move the free balance to the merchant's own wallet. Requires
+        // a configured destination; an unset/blank one means sweeping stays off.
         let cfg_destination = self.config.settlement_destination.clone();
         let mode = self.config.mode.clone();
         let Some(destination) = self
@@ -1414,6 +771,23 @@ impl SettlementEngine {
         else {
             return Ok(report);
         };
+
+        let balances = self.client.balances().await.map_err(AppError::from)?;
+        let participations = match self.client.round_participations().await {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::debug!(error = %err, "settlement: round list unavailable");
+                Vec::new()
+            }
+        };
+        // Only actively locking rounds hold coins back from sweeping; future
+        // scheduled delegated refreshes (`delegated-pending` with
+        // `scheduled_height: Some(_)`) stay 100% spendable.
+        let in_round: std::collections::HashSet<String> = participations
+            .iter()
+            .filter(|p| p.is_locking())
+            .flat_map(|p| p.inputs.iter().cloned())
+            .collect();
 
         // Coins locked in a renewal round are not sendable yet. The wallet may
         // still count them as spendable for a while (up to about an hour), and
@@ -1969,28 +1343,6 @@ fn record_id(
 fn delete_setting(conn: &Connection, key: &str) -> Result<(), AppError> {
     conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
     Ok(())
-}
-
-fn load_requested(conn: &Connection) -> Result<Vec<RequestedRenewal>, AppError> {
-    let Some(text) = crate::settings::get(conn, REQUESTED_RENEWALS_KEY)? else {
-        return Ok(Vec::new());
-    };
-    // Unreadable: start over with an empty list (the wallet's own round list
-    // and locked balance still keep coins in a round from being swept), but
-    // say so in the log instead of silently.
-    Ok(serde_json::from_str(&text).unwrap_or_else(|err| {
-        tracing::error!(error = %err, "saved renewal requests could not be read; starting a fresh list");
-        Vec::new()
-    }))
-}
-
-fn save_requested(conn: &Connection, list: &[RequestedRenewal]) -> Result<(), AppError> {
-    if list.is_empty() {
-        return delete_setting(conn, REQUESTED_RENEWALS_KEY);
-    }
-    let text = serde_json::to_string(list)
-        .map_err(|e| AppError::Internal(format!("could not save requested renewals: {e}")))?;
-    crate::settings::set(conn, REQUESTED_RENEWALS_KEY, &text)
 }
 
 #[cfg(test)]

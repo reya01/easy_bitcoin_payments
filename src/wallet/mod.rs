@@ -120,6 +120,19 @@ pub trait WalletAdapter: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Active and scheduled round participations (`GET /wallet/rounds`).
+    /// Used by phone alerts to check whether `barkd 0.9.1+` already has a
+    /// near-expiry coin covered by an active or scheduled refresh.
+    fn round_participations(&self) -> Result<Vec<barkd::RoundParticipation>, WalletError> {
+        Ok(Vec::new())
+    }
+
+    /// Current Bitcoin block height, when known (`GET /bitcoin/tip`). Used to
+    /// verify that a scheduled delegated refresh height is still in the future.
+    fn bitcoin_tip_height(&self) -> Option<u64> {
+        None
+    }
+
     /// Best-effort Lightning invoice via the ASP's gateway. Callers must
     /// degrade gracefully when this fails: checkout stays functional with
     /// Ark alone.

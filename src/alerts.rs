@@ -37,32 +37,20 @@ use crate::wallet::WalletAdapter;
 pub const DEFAULT_SERVER: &str = "https://ntfy.sh";
 /// Wallet must be unreachable this long before we bother anyone.
 pub const WALLET_DOWN_GRACE_SECS: i64 = 5 * 60;
-/// Where the settlement engine saves how long before expiry it renews a
-/// coin (seconds). The coin-expiry alert is measured against it.
-pub const RENEWAL_TRIGGER_KEY: &str = "renewal_trigger_secs";
-/// The smallest warning window: a coin with less than this left is always
-/// worth a warning (renewal rounds take minutes, not hours).
-pub const COIN_EXPIRY_FLOOR_SECS: i64 = 3600;
-/// The largest warning window: cap at 12 hours so a brand-new Lightning VTXO
-/// (which starts with a ~24h–72h lifetime) never begins inside the warning
-/// zone, while still giving half a day's notice if renewal is genuinely stuck.
-pub const COIN_EXPIRY_CEILING_SECS: i64 = 12 * 3600;
-/// Before the settlement engine has run once: warn under two hours.
-const COIN_EXPIRY_DEFAULT_SECS: i64 = 2 * 3600;
+/// Coins within this window of expiry trigger an alert if `barkd` has NO
+/// active or valid future scheduled round covering them.
+pub const COIN_EXPIRY_UNSCHEDULED_WARN_SECS: i64 = 12 * 3600;
+/// Coins within this window of expiry trigger an alert unless an ACTIVELY
+/// locking round (`pending`, `ongoing`, `awaiting-confirmations`, or
+/// next-round delegated) is running right now — even if a future delegated
+/// refresh was previously scheduled, because by 4 hours before expiry a
+/// healthy refresh should already have run.
+pub const COIN_EXPIRY_CRITICAL_SECS: i64 = 4 * 3600;
 /// Coins must stay inside the warning window for this long (4 five-minute
 /// settlement cycles) before the phone is alerted, so a freshly received
 /// Lightning coin or a coin waiting for the next sweep/renewal round never
 /// triggers a false alarm.
 pub const COINS_EXPIRING_GRACE_SECS: i64 = 20 * 60;
-
-/// How close to expiry a coin must be before the alert says renewal is
-/// stuck: half the renewal window, clamped between 1 hour and 12 hours.
-pub fn coin_expiry_warn_secs(renewal_trigger_secs: Option<i64>) -> i64 {
-    match renewal_trigger_secs {
-        Some(t) if t > 0 => (t / 2).clamp(COIN_EXPIRY_FLOOR_SECS, COIN_EXPIRY_CEILING_SECS),
-        _ => COIN_EXPIRY_DEFAULT_SECS,
-    }
-}
 
 /// Apply [`COINS_EXPIRING_GRACE_SECS`] to a raw near-expiry count.
 /// Returns `None` during the grace window so a newly seen coin neither fires
@@ -86,21 +74,65 @@ fn apply_expiring_grace(raw: Option<usize>, since: &mut Option<i64>, now: i64) -
 }
 
 /// How many spendable coins are close enough to expiry to warrant a phone alert.
-/// When the server's entire spendable balance is under [`crate::wallet::settlement::MIN_RENEW_SATS`]
-/// (330 sats), the Ark server cannot renew it at all, so we stay quiet instead of
-/// sending an alarming alert for a tiny unrenewable remainder.
-fn count_renewable_near_expiry(
+///
+/// With `barkd 0.9.1+`, the wallet schedules a delegated refresh for every
+/// spendable coin as soon as it arrives and self-signs refreshes automatically
+/// while online. EBP only raises a phone alert when:
+/// - Total spendable balance is at least [`crate::wallet::settlement::MIN_RENEW_SATS`]
+///   (330 sats; smaller remainders cannot be renewed on Ark and stay quiet), AND
+/// - A coin has less than [`COIN_EXPIRY_CRITICAL_SECS`] (4 h) left and is NOT
+///   in an actively locking round right now, OR
+/// - A coin has less than [`COIN_EXPIRY_UNSCHEDULED_WARN_SECS`] (12 h) left and
+///   is NOT covered by any active or still-future scheduled round in
+///   `GET /wallet/rounds`.
+pub(crate) fn count_unprotected_near_expiry(
     vtxos: &[crate::wallet::WalletVtxo],
+    rounds: &[crate::wallet::barkd::RoundParticipation],
+    tip_height: Option<u64>,
     now: i64,
-    warn_secs: i64,
 ) -> usize {
+    use std::collections::HashSet;
     let total_sats: i64 = vtxos.iter().map(|x| x.amount_sats).sum();
     if total_sats < crate::wallet::settlement::MIN_RENEW_SATS {
         return 0;
     }
+    let mut actively_locking: HashSet<&str> = HashSet::new();
+    let mut covered_by_schedule: HashSet<&str> = HashSet::new();
+    for r in rounds {
+        if r.is_locking() {
+            for id in &r.inputs {
+                actively_locking.insert(id.as_str());
+                covered_by_schedule.insert(id.as_str());
+            }
+        } else if r.is_scheduled_delegated() {
+            // A scheduled delegated refresh whose height already passed without
+            // running no longer counts as covering the coin.
+            let still_upcoming = match (r.scheduled_height, tip_height) {
+                (Some(h), Some(tip)) => h > tip,
+                _ => true,
+            };
+            if still_upcoming {
+                for id in &r.inputs {
+                    covered_by_schedule.insert(id.as_str());
+                }
+            }
+        }
+    }
     vtxos
         .iter()
-        .filter(|x| x.expires_at > 0 && x.expires_at - now < warn_secs)
+        .filter(|x| {
+            if x.expires_at <= 0 {
+                return false;
+            }
+            let left = x.expires_at - now;
+            if left < COIN_EXPIRY_CRITICAL_SECS {
+                !actively_locking.contains(x.id.as_str())
+            } else if left < COIN_EXPIRY_UNSCHEDULED_WARN_SECS {
+                !covered_by_schedule.contains(x.id.as_str())
+            } else {
+                false
+            }
+        })
         .count()
 }
 
@@ -842,18 +874,19 @@ async fn tick(
         return Ok(());
     }
 
-    let warn_secs = coin_expiry_warn_secs(
-        db.call(|c| settings::get(c, RENEWAL_TRIGGER_KEY))
-            .await?
-            .and_then(|v| v.parse::<i64>().ok()),
-    );
     let raw_near = if health.reachable {
         let w = wallet.clone();
-        tokio::task::spawn_blocking(move || w.vtxos())
-            .await
-            .map_err(|_| AppError::Internal("wallet check failed".into()))?
-            .map(|v| count_renewable_near_expiry(&v, now, warn_secs))
-            .ok()
+        tokio::task::spawn_blocking(move || {
+            let vtxos = w.vtxos()?;
+            let rounds = w.round_participations().unwrap_or_default();
+            let tip = w.bitcoin_tip_height();
+            Ok::<_, crate::wallet::WalletError>(count_unprotected_near_expiry(
+                &vtxos, &rounds, tip, now,
+            ))
+        })
+        .await
+        .map_err(|_| AppError::Internal("wallet check failed".into()))?
+        .ok()
     } else {
         None
     };
@@ -1137,26 +1170,6 @@ mod tests {
     }
 
     #[test]
-    fn the_coin_expiry_warning_follows_the_renewal_point() {
-        // Signet: coins renewed 48 blocks (8 h) before expiry -> warn under 4 h.
-        assert_eq!(coin_expiry_warn_secs(Some(48 * 600)), 4 * 3600);
-        // Mainnet (~2 days) and 7-day fallback are capped at 12 hours so
-        // brand-new Lightning VTXOs (~24h–72h) never start inside the warning zone.
-        assert_eq!(
-            coin_expiry_warn_secs(Some(287 * 600)),
-            COIN_EXPIRY_CEILING_SECS
-        );
-        assert_eq!(
-            coin_expiry_warn_secs(Some(7 * 86_400)),
-            COIN_EXPIRY_CEILING_SECS
-        );
-        // Never below an hour; a sensible default before the first renewal round.
-        assert_eq!(coin_expiry_warn_secs(Some(600)), COIN_EXPIRY_FLOOR_SECS);
-        assert_eq!(coin_expiry_warn_secs(None), 2 * 3600);
-        assert_eq!(coin_expiry_warn_secs(Some(0)), 2 * 3600);
-    }
-
-    #[test]
     fn coins_expiring_grace_waits_before_alerting_and_never_false_recovers() {
         let mut since = None;
         // First sight starts the timer and stays quiet (None).
@@ -1183,32 +1196,101 @@ mod tests {
 
     #[test]
     fn sub_dust_coins_never_trigger_the_expiry_phone_alert() {
-        let vtxo = |amount_sats, expires_at| crate::wallet::WalletVtxo {
-            id: "v1".into(),
+        let vtxo = |id: &str, amount_sats, expires_at| crate::wallet::WalletVtxo {
+            id: id.into(),
             amount_sats,
             expires_at,
             likely_lightning: false,
         };
         let now = 10_000;
-        let warn = 3_600;
         // 226 sats expiring soon: under MIN_RENEW_SATS (330), so stay quiet.
         assert_eq!(
-            count_renewable_near_expiry(&[vtxo(226, now + 600)], now, warn),
+            count_unprotected_near_expiry(&[vtxo("v1", 226, now + 600)], &[], None, now),
             0
         );
         // Exactly 329 sats across two coins: still under 330, stay quiet.
         assert_eq!(
-            count_renewable_near_expiry(&[vtxo(200, now + 600), vtxo(129, now + 600)], now, warn),
+            count_unprotected_near_expiry(
+                &[vtxo("v1", 200, now + 600), vtxo("v2", 129, now + 600)],
+                &[],
+                None,
+                now
+            ),
             0
         );
-        // At 330 sats total, an expiring coin IS counted so real money still alerts.
+        // At 330 sats total, an unprotected expiring coin IS counted.
         assert_eq!(
-            count_renewable_near_expiry(
-                &[vtxo(200, now + 600), vtxo(130, now + 10_000)],
-                now,
-                warn
+            count_unprotected_near_expiry(
+                &[vtxo("v1", 200, now + 600), vtxo("v2", 130, now + 100_000)],
+                &[],
+                None,
+                now
             ),
             1
+        );
+    }
+
+    #[test]
+    fn bark_0_9_1_scheduled_and_active_rounds_suppress_false_expiry_alerts_but_catch_stuck_ones() {
+        use crate::wallet::barkd::RoundParticipation;
+        let vtxo = |id: &str, amount_sats: i64, left_secs: i64| crate::wallet::WalletVtxo {
+            id: id.into(),
+            amount_sats,
+            expires_at: 100_000_i64 + left_secs,
+            likely_lightning: false,
+        };
+        let round = |state: &str, ids: &[&str], scheduled_height: Option<u64>| RoundParticipation {
+            state: state.into(),
+            inputs: ids.iter().map(|s| s.to_string()).collect(),
+            scheduled_height,
+        };
+        let now = 100_000;
+
+        // 1. Coin 8h from expiry WITH a future scheduled delegated refresh: quiet.
+        let c_8h = [vtxo("c1", 5_000, 8 * 3600)];
+        let future_sched = [round("delegated-pending", &["c1"], Some(900_050))];
+        assert_eq!(
+            count_unprotected_near_expiry(&c_8h, &future_sched, Some(900_000), now),
+            0
+        );
+
+        // 2. Same 8h coin, but scheduled_height ALREADY PASSED (<= tip): ALERTS!
+        assert_eq!(
+            count_unprotected_near_expiry(&c_8h, &future_sched, Some(900_050), now),
+            1
+        );
+
+        // 3. Same 8h coin with NO round covering it (or only a failed round): ALERTS!
+        assert_eq!(
+            count_unprotected_near_expiry(&c_8h, &[], Some(900_000), now),
+            1
+        );
+        let failed = [round("failed", &["c1"], None)];
+        assert_eq!(
+            count_unprotected_near_expiry(&c_8h, &failed, Some(900_000), now),
+            1
+        );
+
+        // 4. Coin 2h from expiry (< 4h critical): ALERTS even if a scheduled delegated
+        //    refresh is still listed (by 4h before expiry a healthy refresh should be running).
+        let c_2h = [vtxo("c1", 5_000, 2 * 3600)];
+        assert_eq!(
+            count_unprotected_near_expiry(&c_2h, &future_sched, Some(900_000), now),
+            1
+        );
+
+        // 5. Coin 2h from expiry WITH an actively locking round running right now: quiet.
+        let active = [round("ongoing", &["c1"], None)];
+        assert_eq!(
+            count_unprotected_near_expiry(&c_2h, &active, Some(900_000), now),
+            0
+        );
+
+        // 6. Coin 24h from expiry with no round: outside the 12h warning window, quiet.
+        let c_24h = [vtxo("c1", 5_000, 24 * 3600)];
+        assert_eq!(
+            count_unprotected_near_expiry(&c_24h, &[], Some(900_000), now),
+            0
         );
     }
 

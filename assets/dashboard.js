@@ -3402,9 +3402,7 @@ function odServing(box, st, msgId) {
   var adminUrl = "https://" + st.name + "/admin";
   if (/^[a-z0-9.-]+$/i.test(String(st.name || ""))) {
     var tryLink = el("a", adminUrl);
-    tryLink.href = adminUrl;
-    tryLink.target = "_blank";
-    tryLink.rel = "noopener noreferrer";
+    tryLink.href = adminUrl; tryLink.target = "_blank"; tryLink.rel = "noopener noreferrer";
     tryP.appendChild(tryLink);
   } else {
     tryP.appendChild(document.createTextNode(adminUrl));

@@ -1848,7 +1848,7 @@ mod tests {
             );
             assert!(h.contains("Easy Bitcoin Payments"));
             assert!(
-                !h.contains("href="),
+                !h.contains("<a ") && !h.contains(bad_href),
                 "unsafe action_href {bad_href:?} must not render an anchor"
             );
             assert!(!h.contains("TEST MODE"));

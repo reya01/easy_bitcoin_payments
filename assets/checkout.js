@@ -141,15 +141,15 @@ function goBackLabel(text) {
   s.backText = text;
   if (s.back) { els.backLink.textContent = text; els.back.classList.remove("hidden"); }
 }
-// After a paid order, gently count down 6 seconds before returning to the shop,
+// After a paid (or overpaid) order, gently count down before returning to the shop,
 // with a Stay button so the customer is always in control.
-function startAutoReturn(shop) {
+function startAutoReturn(shop, delaySecs) {
   var box = $("auto-return");
   if (!box || s.autoRetStarted) return;
   var href = s.back && els.backLink ? els.backLink.getAttribute("href") : "";
   if (!href || !/^https?:\/\//i.test(href)) return;
   s.autoRetStarted = true;
-  var secs = 6;
+  var secs = typeof delaySecs === "number" && delaySecs > 0 ? delaySecs : 6;
   var msg = document.createElement("span");
   var stay = document.createElement("button"); stay.type = "button"; stay.id = "stay-here"; stay.textContent = "Stay on this page";
   function draw() { msg.textContent = "Returning to " + shop + " in " + secs + " second" + (secs === 1 ? "" : "s") + "\u2026"; }
@@ -206,7 +206,13 @@ function applyBrand(b) {
 fetch("/i/" + encodeURIComponent(id) + "/json", { headers: { "accept": "application/json" } })
   .then(function (r) { return r.ok ? r.json() : null; })
   .then(function (d) {
-    if (!d) { setStatus("We could not find this payment. Please go back to the shop and try again.", "err"); return; }
+    if (!d) {
+      closeCard(); stop();
+      els.store.textContent = "Payment not found";
+      els.amount.textContent = ""; els.sats.textContent = "";
+      setStatus("We could not find this payment. Please go back to the shop and try again.", "err");
+      return;
+    }
     s.data = d;
     var open = d.status === "pending" || d.status === "underpaid";
     if (!s.done && open) {
@@ -230,9 +236,9 @@ fetch("/i/" + encodeURIComponent(id) + "/json", { headers: { "accept": "applicat
       s.back = d.return_url;
       els.backLink.href = d.return_url;
       var shop = d.store_name || "the shop";
-      if (s.done && s.last && s.last.status === "paid") {
+      if (s.done && s.last && (s.last.status === "paid" || s.last.status === "overpaid")) {
         goBackLabel("Done: return to " + shop);
-        startAutoReturn(shop);
+        startAutoReturn(shop, s.last.status === "overpaid" ? 10 : 6);
       } else {
         // If a status answer already chose the wording (it can beat this one), keep it.
         goBackLabel(s.backText || "Back to " + shop);
@@ -248,7 +254,12 @@ fetch("/i/" + encodeURIComponent(id) + "/json", { headers: { "accept": "applicat
       closeCard();
     }
   })
-  .catch(function () { setStatus("We could not load this payment. Please check your connection, or go back to the shop and try again.", "err"); });
+  .catch(function () {
+    closeCard(); stop();
+    els.store.textContent = "Could not load payment";
+    els.amount.textContent = ""; els.sats.textContent = "";
+    setStatus("We could not load this payment. Please check your connection, or go back to the shop and try again.", "err");
+  });
 var EXPIRED_TEXT = "This payment request expired. Don't send money to it: anything sent now won't pay this order. The store can make a new one if you still want your items.";
 function expiredOffline() {
   s.offExp = true;
@@ -396,7 +407,7 @@ function poll() {
         els.backLink.classList.add("done"); goBackLabel("Done: return to " + shop);
         closeCard();
         showMascot();
-        if (b.status === "paid") startAutoReturn(shop);
+        startAutoReturn(shop, b.status === "overpaid" ? 10 : 6);
         return stop();
       }
       if (b.status === "underpaid") {

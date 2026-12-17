@@ -168,9 +168,17 @@ def main():
 
         def c_nf(a, pr):
             has(a, pr, "not found message", "could not find")
+            if a["card"](): pr.append("broken QR card must be hidden when invoice is 404")
+            st = a["page"].inner_text("#store-name")
+            if "Payment not found" not in st or "Loading" in st:
+                pr.append(f"404 header should say Payment not found, got {st!r}")
 
         def c_net(a, pr):
             has(a, pr, "connection message", "check your connection")
+            if a["card"](): pr.append("broken QR card must be hidden when /json fails")
+            st = a["page"].inner_text("#store-name")
+            if "Could not load payment" not in st or "Loading" in st:
+                pr.append(f"network-error header should say Could not load payment, got {st!r}")
 
         def c_recover(a, pr):
             a["page"].wait_for_timeout(4500)
@@ -448,11 +456,15 @@ def main():
             if pg.is_visible("#auto-return"): pr.append("clicking Stay on this page cancels the countdown")
         ok &= run_case(pw, "paid: gentle auto-return countdown can be cancelled with Stay",
                        invoice(), [{"status": "paid"}], c_auto_ret)
-        def c_no_auto_ret_overpaid(a, pr):
+        def c_auto_ret_overpaid(a, pr):
             pg = a["page"]; pg.wait_for_timeout(400)
-            if pg.is_visible("#auto-return"): pr.append("overpaid must not auto-return before the customer reads the note")
-        ok &= run_case(pw, "overpaid: no auto-return countdown",
-                       invoice(), [{"status": "overpaid"}], c_no_auto_ret_overpaid)
+            has(a, pr, "overpaid message", "little extra")
+            if not pg.is_visible("#auto-return") or "Returning to" not in pg.inner_text("#auto-return"):
+                pr.append("overpaid checkout with return_url should show a gentle 10-second return countdown")
+            pg.click("#stay-here"); pg.wait_for_timeout(150)
+            if pg.is_visible("#auto-return"): pr.append("clicking Stay on this page cancels the overpaid countdown")
+        ok &= run_case(pw, "overpaid: gentle 10s auto-return countdown can be cancelled with Stay",
+                       invoice(), [{"status": "overpaid"}], c_auto_ret_overpaid)
         ok &= run_case(pw, "brand: a logo from another site is never loaded",
                        invoice(brand={"accent": None, "logo": "https://evil.example/brand/logo"}), [{"status": "pending"}], c_brand_bad)
         def c_nobrand(a, pr):

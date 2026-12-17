@@ -557,13 +557,12 @@ pub async fn status(
         webhooks_failed: snap.counters["webhooks_failed"].as_i64().unwrap_or(0),
         webhook_configured: snap.webhook_configured,
         last_settlement_failed: last_withdrawal_failed(&snap.newest_withdrawal),
-        // Consecutive failed renewals, newest first (other kinds are skipped).
-        renewals_failing: snap
-            .recent_settlements
-            .iter()
-            .filter(|s| s["kind"] == "renew")
-            .take_while(|s| s["status"] == "failed")
-            .count() as u32,
+        // Pre-0.3.7 servers wrote kind='renew' rows into settlements; 0.3.7+
+        // delegates renewals to barkd 0.9.1 and no longer writes those rows.
+        // Never feed legacy failed rows into the alarm (they could never clear
+        // on upgrade); renewal health is tracked via needs_refresh_sats and
+        // alerts::count_unprotected_near_expiry instead.
+        renewals_failing: 0,
         ..Default::default()
     };
     facts.wallet_reachable = wallet.get("offchain_sats").is_some();

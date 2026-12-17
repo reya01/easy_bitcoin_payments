@@ -79,8 +79,21 @@ pub struct AdminListResponse {
     pub links: Vec<PayLink>,
 }
 
+fn html_response(status: StatusCode, html: String) -> Response {
+    (
+        status,
+        [
+            (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (REFERRER_POLICY, HeaderValue::from_static("same-origin")),
+        ],
+        Html(html),
+    )
+        .into_response()
+}
+
 /// `GET /pay` — public directory of active payment links for this server's store.
 pub async fn public_directory(State(state): State<AppState>) -> Result<Response, AppError> {
+    let is_test = state.config.mode == "test";
     let (enabled, store_opt, links, brand) = state
         .db
         .call(|conn| {
@@ -98,25 +111,35 @@ pub async fn public_directory(State(state): State<AppState>) -> Result<Response,
         .await?;
 
     if !enabled {
-        return Err(AppError::NotFound);
+        return Ok(html_response(
+            StatusCode::NOT_FOUND,
+            pay_links::render_notice_html(
+                None,
+                None,
+                "Payment pages are not enabled",
+                "This server is not accepting payments through public pay pages right now.",
+                None,
+                None,
+                is_test,
+            ),
+        ));
     }
     let Some(s) = store_opt else {
-        return Err(AppError::NotFound);
+        return Ok(html_response(
+            StatusCode::NOT_FOUND,
+            pay_links::render_notice_html(
+                None,
+                None,
+                "Payment pages are not ready yet",
+                "Please check back shortly.",
+                None,
+                None,
+                is_test,
+            ),
+        ));
     };
-    let html = pay_links::render_directory_html(
-        &s.name,
-        brand["logo"].as_str(),
-        &links,
-        state.config.mode == "test",
-    );
-    Ok((
-        [
-            (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-            (REFERRER_POLICY, HeaderValue::from_static("same-origin")),
-        ],
-        Html(html),
-    )
-        .into_response())
+    let html = pay_links::render_directory_html(&s.name, brand["logo"].as_str(), &links, is_test);
+    Ok(html_response(StatusCode::OK, html))
 }
 
 /// `GET /pay/{slug}` — public payment link form (zero JS, strict CSP).
@@ -124,46 +147,100 @@ pub async fn public_link(
     State(state): State<AppState>,
     Path(slug): Path<String>,
 ) -> Result<Response, AppError> {
-    let (enabled, store_opt, link_opt, brand, paused) = state
+    let is_test = state.config.mode == "test";
+    let (enabled, store_opt, link_opt, brand, paused, has_other_active) = state
         .db
         .call(move |conn| {
             let enabled = pay_links::is_enabled(conn)?;
             if !enabled {
-                return Ok((false, None, None, serde_json::Value::Null, false));
+                return Ok((false, None, None, serde_json::Value::Null, false, false));
             }
             let link = pay_links::get_by_slug(conn, &slug)?;
-            let Some(link) = link.filter(|l| l.active) else {
-                return Ok((true, None, None, serde_json::Value::Null, false));
+            let s = match &link {
+                Some(l) => store::get(conn, &l.store_id)?,
+                None => store::first(conn)?,
             };
-            let s = store::get(conn, &link.store_id)?;
             let brand = crate::brand::view(conn)?;
             let paused = crate::shopkey::is_paused(conn)?;
-            Ok((true, s, Some(link), brand, paused))
+            let has_other_active = match &s {
+                Some(st) => !pay_links::list_active_public(conn, &st.id)?.is_empty(),
+                None => false,
+            };
+            Ok((true, s, link, brand, paused, has_other_active))
         })
         .await?;
 
     if !enabled {
-        return Err(AppError::NotFound);
+        return Ok(html_response(
+            StatusCode::NOT_FOUND,
+            pay_links::render_notice_html(
+                None,
+                None,
+                "Payment pages are not enabled",
+                "This server is not accepting payments through public pay pages right now.",
+                None,
+                None,
+                is_test,
+            ),
+        ));
     }
-    let (Some(s), Some(link)) = (store_opt, link_opt) else {
-        return Err(AppError::NotFound);
+    let (action_href, action_label) = if has_other_active {
+        (Some("/pay"), Some("View active payment pages"))
+    } else {
+        (None, None)
+    };
+    let store_name = store_opt.as_ref().map(|s| s.name.as_str());
+    let Some(link) = link_opt else {
+        return Ok(html_response(
+            StatusCode::NOT_FOUND,
+            pay_links::render_notice_html(
+                store_name,
+                brand["logo"].as_str(),
+                "Payment page not found",
+                "We couldn't find that payment page. It may have been removed or the link may have a typo.",
+                action_href,
+                action_label,
+                is_test,
+            ),
+        ));
+    };
+    if !link.active {
+        return Ok(html_response(
+            StatusCode::NOT_FOUND,
+            pay_links::render_notice_html(
+                store_name,
+                brand["logo"].as_str(),
+                &format!("{} is paused", link.title),
+                "This payment page is paused right now. Please check back later.",
+                action_href,
+                action_label,
+                is_test,
+            ),
+        ));
+    }
+    let Some(s) = store_opt else {
+        return Ok(html_response(
+            StatusCode::NOT_FOUND,
+            pay_links::render_notice_html(
+                None,
+                None,
+                "Payment page not found",
+                "We couldn't find that payment page.",
+                None,
+                None,
+                is_test,
+            ),
+        ));
     };
     let html = pay_links::render_link_html(
         &s.name,
         brand["logo"].as_str(),
         &link,
-        state.config.mode == "test",
+        is_test,
         paused,
         None,
     );
-    Ok((
-        [
-            (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-            (REFERRER_POLICY, HeaderValue::from_static("same-origin")),
-        ],
-        Html(html),
-    )
-        .into_response())
+    Ok(html_response(StatusCode::OK, html))
 }
 
 /// Block drive-by cross-site POSTs (e.g. a hidden form on an attacker's page
@@ -285,33 +362,93 @@ pub async fn public_submit(
         )
             .into_response());
     }
+    let is_test = state.config.mode == "test";
     let now = now_unix();
-    let (enabled, store_opt, link_opt, brand, paused, open_count) = state
+    let (enabled, store_opt, link_opt, brand, paused, open_count, has_other_active) = state
         .db
         .call(move |conn| {
             let enabled = pay_links::is_enabled(conn)?;
             if !enabled {
-                return Ok((false, None, None, serde_json::Value::Null, false, 0));
+                return Ok((false, None, None, serde_json::Value::Null, false, 0, false));
             }
             let link = pay_links::get_by_slug(conn, &slug)?;
-            let Some(link) = link.filter(|l| l.active) else {
-                return Ok((true, None, None, serde_json::Value::Null, false, 0));
+            let s = match &link {
+                Some(l) => store::get(conn, &l.store_id)?,
+                None => store::first(conn)?,
             };
-            let s = store::get(conn, &link.store_id)?;
             let brand = crate::brand::view(conn)?;
             let paused = crate::shopkey::is_paused(conn)?;
             let open = pay_links::count_open_invoices(conn, now)?;
-            Ok((true, s, Some(link), brand, paused, open))
+            let has_other_active = match &s {
+                Some(st) => !pay_links::list_active_public(conn, &st.id)?.is_empty(),
+                None => false,
+            };
+            Ok((true, s, link, brand, paused, open, has_other_active))
         })
         .await?;
 
     if !enabled {
-        return Err(AppError::NotFound);
+        return Ok(html_response(
+            StatusCode::NOT_FOUND,
+            pay_links::render_notice_html(
+                None,
+                None,
+                "Payment pages are not enabled",
+                "This server is not accepting payments through public pay pages right now.",
+                None,
+                None,
+                is_test,
+            ),
+        ));
     }
-    let (Some(s), Some(link)) = (store_opt, link_opt) else {
-        return Err(AppError::NotFound);
+    let (action_href, action_label) = if has_other_active {
+        (Some("/pay"), Some("View active payment pages"))
+    } else {
+        (None, None)
     };
-    let is_test = state.config.mode == "test";
+    let store_name = store_opt.as_ref().map(|s| s.name.as_str());
+    let Some(link) = link_opt else {
+        return Ok(html_response(
+            StatusCode::NOT_FOUND,
+            pay_links::render_notice_html(
+                store_name,
+                brand["logo"].as_str(),
+                "Payment page not found",
+                "We couldn't find that payment page. It may have been removed or the link may have a typo.",
+                action_href,
+                action_label,
+                is_test,
+            ),
+        ));
+    };
+    if !link.active {
+        return Ok(html_response(
+            StatusCode::NOT_FOUND,
+            pay_links::render_notice_html(
+                store_name,
+                brand["logo"].as_str(),
+                &format!("{} is paused", link.title),
+                "This payment page is paused right now. Please check back later.",
+                action_href,
+                action_label,
+                is_test,
+            ),
+        ));
+    }
+    let Some(s) = store_opt else {
+        return Ok(html_response(
+            StatusCode::NOT_FOUND,
+            pay_links::render_notice_html(
+                None,
+                None,
+                "Payment page not found",
+                "We couldn't find that payment page.",
+                None,
+                None,
+                is_test,
+            ),
+        ));
+    };
 
     let render_err = |status: StatusCode, msg: &str| {
         let html = pay_links::render_link_html(
@@ -322,15 +459,7 @@ pub async fn public_submit(
             paused,
             Some(msg),
         );
-        (
-            status,
-            [
-                (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-                (REFERRER_POLICY, HeaderValue::from_static("same-origin")),
-            ],
-            Html(html),
-        )
-            .into_response()
+        html_response(status, html)
     };
 
     if paused {
@@ -435,7 +564,16 @@ pub async fn public_submit(
     // address collides concurrently.
     let mut created_ok = false;
     for attempt in 0..2 {
-        let addresses = fresh_address().await?;
+        let addresses = match fresh_address().await {
+            Ok(a) => a,
+            Err(err) => {
+                tracing::warn!(error = %err, "pay_links: wallet unavailable while creating invoice");
+                return Ok(render_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The wallet is temporarily unavailable. Please try again in a moment.",
+                ));
+            }
+        };
         let new_invoice = NewInvoice {
             id: invoice_id.clone(),
             store_id: s.id.clone(),
@@ -498,7 +636,13 @@ pub async fn public_submit(
                     "The wallet could not give a new payment address just now. Please try again in a moment.",
                 ));
             }
-            Err(e) => return Err(e),
+            Err(err) => {
+                tracing::warn!(error = %err, "pay_links: failed to save invoice");
+                return Ok(render_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Could not start this payment just now. Please try again in a moment.",
+                ));
+            }
         }
     }
     if !created_ok {

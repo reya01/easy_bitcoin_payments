@@ -1029,7 +1029,7 @@ def main():
             return signed_in(path, req, calls)
 
         def c_retry(p, pr, calls):
-            for sel, text in (("#update", "We couldn't check for updates."), ("#recon", "We couldn't check your backup."), ("#phone-home", "We couldn't check your alert settings.")):
+            for sel, text in (("#update", "We couldn't check for updates."), ("#recon", "We couldn't load your weekly wallet check."), ("#phone-home", "We couldn't check your alert settings.")):
                 want(pr, sel + " message", p.inner_text(sel), text)
                 if not p.is_visible(sel + " button"): pr.append(sel + " needs a Try again button")
             p.click("#update button"); p.click("#recon button"); p.click("#phone-home button"); p.wait_for_timeout(400)
@@ -2028,6 +2028,13 @@ def main():
             if p.input_value("#pl-title") != "Buy me a coffee": pr.append("Tip / Coffee template pre-fills title")
             if p.input_value("#pl-slug") != "coffee": pr.append("Tip / Coffee template pre-fills slug")
             if p.input_value("#pl-presets") != "3, 5, 10": pr.append("Tip / Coffee template pre-fills presets")
+            # Switching currency updates untouched starter amounts so SATS and JPY are never dust.
+            p.select_option("#pl-cur", "SATS"); p.wait_for_timeout(100)
+            if p.input_value("#pl-presets") != "5000, 10000, 25000": pr.append("SATS currency should switch Tip / Coffee presets to 5000, 10000, 25000")
+            p.select_option("#pl-cur", "JPY"); p.wait_for_timeout(100)
+            if p.input_value("#pl-presets") != "500, 1000, 2000": pr.append("JPY currency should switch Tip / Coffee presets to 500, 1000, 2000")
+            p.select_option("#pl-cur", "USD"); p.wait_for_timeout(100)
+            if p.input_value("#pl-presets") != "3, 5, 10": pr.append("switching back to USD should restore 3, 5, 10")
             if p.evaluate("document.getElementById('pl-more').open"): pr.append("More options must start collapsed")
             p.click("#pl-more summary"); p.wait_for_timeout(150)
             want(pr, "return helper visible", p.inner_text("#pl-more"), "Leave blank to return them to this pay page.")
@@ -2048,6 +2055,7 @@ def main():
             if p.locator("#pl-create-card").count(): pr.append("creation form closes after creating a pay page")
             want(pr, "page listed", p.inner_text("#inv-links-body"), "Buy me a coffee")
             want(pr, "slug listed", p.inner_text("#inv-links-body"), "/pay/coffee")
+            want(pr, "fiat presets formatted with 2 decimals", p.inner_text("#inv-links-body"), "USD · 3.00, 5.00, 10.00 + custom amount")
             want(pr, "return url listed", p.inner_text("#inv-links-body"), "Returns to https://example.org/thanks")
             if not p.locator('#pl-list-wrap a:text-is("Open")').count(): pr.append("active pay page shows Open link")
             p.click('#inv-links-body button:text-is("Pause")'); p.wait_for_timeout(400)
@@ -2078,6 +2086,98 @@ def main():
 
         ok &= run_case(pw, "Get Paid & Pay Pages: adaptive tab, starter templates, live list first, pause, and confirm-delete",
                        pl_handler, c_pay_links)
+
+        # ---- Pre-0.3.7 sad-path regression coverage ----
+        login_step = {"n": 0}
+        def login_err_handler(path, req, calls):
+            if path == "/admin/session":
+                return 200, {"authenticated": False, "password_set": True}
+            if path == "/admin/login" and req.method == "POST":
+                login_step["n"] += 1
+                if login_step["n"] == 1:
+                    return 429, {"error": {"message": "Too many sign-in attempts. Wait 5 minutes and try again."}}
+                if login_step["n"] == 2:
+                    return 500, {"error": {"message": "Server busy, please try again shortly."}}
+                return 401, {"error": {"message": "invalid password"}}
+            return None
+
+        def c_login_errors(p, pr, calls):
+            p.fill("#pw", "secret123"); p.click("#login-btn"); p.wait_for_timeout(300)
+            t1 = p.inner_text("#login-err")
+            want(pr, "429 preserves rate-limit reason", t1, "Too many sign-in attempts")
+            if "didn't work" in t1.lower(): pr.append("429 must not falsely say password didn't work")
+            p.fill("#pw", "secret123"); p.click("#login-btn"); p.wait_for_timeout(300)
+            t2 = p.inner_text("#login-err")
+            want(pr, "500 preserves server error", t2, "Server busy")
+            if "didn't work" in t2.lower(): pr.append("500 must not falsely say password didn't work")
+            p.fill("#pw", "wrong"); p.click("#login-btn"); p.wait_for_timeout(300)
+            want(pr, "401 still says password didn't work", p.inner_text("#login-err"), "That password didn't work.")
+
+        ok &= run_case(pw, "sign-in errors: 429 rate-limit and 500 preserve real message, 401 keeps friendly message",
+                       login_err_handler, c_login_errors)
+
+        sad_state = {"resolve_tries": 0, "resolved": False}
+        def sad_paths_handler(path, req, calls):
+            if path == "/api/v1/admin/settlements":
+                return 200, []
+            if path == "/admin/alerts/status":
+                return 200, {"state": "off"}
+            if path == "/admin/alerts/enable" and req.method == "POST":
+                return 500, {"error": {"message": "Alert service temporarily unavailable."}}
+            if path == "/api/v1/unmatched-payments":
+                return 200, [{
+                    "id": "um_1", "amount_sats": 5000, "rail": "ark", "reason": "late_after_expiry",
+                    "source": "shop", "order_id": "42", "detected_at": "2026-12-16T00:00:00Z",
+                    "resolved_at": "2026-12-16T01:00:00Z" if sad_state["resolved"] else None,
+                }]
+            if path == "/api/v1/unmatched-payments/um_1/resolve" and req.method == "POST":
+                sad_state["resolve_tries"] += 1
+                if sad_state["resolve_tries"] == 1:
+                    return 500, {"error": {"message": "Temporary DB error."}}
+                sad_state["resolved"] = True
+                return 200, {"resolved": True}
+            if path == "/api/v1/admin/status":
+                return 200, {
+                    "checks": [], "counters": {"unmatched_payments_open": 0 if sad_state["resolved"] else 1},
+                    "wallet": {}, "mode": "test", "usd_per_btc": 67000,
+                }
+            return signed_in(path, req, calls)
+
+        def c_sad_paths(p, pr, calls):
+            # 1. Home: Routine upkeep empty state reassures owner about automatic barkd renewals.
+            p.evaluate("document.getElementById('fold-upkeep').open = true"); p.wait_for_timeout(300)
+            want(pr, "upkeep empty state explains automatic barkd renewal", p.inner_text("#upkeep"), "renews coins automatically in the background")
+            # 2. No duplicate phone-home-msg DOM IDs.
+            if p.evaluate("document.querySelectorAll('#phone-home-msg').length") > 1:
+                pr.append("must not have duplicate #phone-home-msg IDs")
+            # 3. Alerts tab: phone alerts enable failure re-enables button and shows error.
+            p.click('#tabs button[data-v="alerts"]'); p.wait_for_timeout(400)
+            p.click('#phone-set button:text-is("Turn phone alerts on")'); p.wait_for_timeout(350)
+            want(pr, "phone enable error shown", p.inner_text("#phone-off-msg"), "Alert service temporarily unavailable")
+            if p.is_disabled('#phone-set button:text-is("Turn phone alerts on")'):
+                pr.append("Turn phone alerts on button must re-enable after error")
+            # 4. Alerts tab: Mark as handled recovers from error, then clears #alert-badge on success.
+            want(pr, "alert badge starts at 1", p.inner_text("#alert-badge"), "1")
+            btn = p.locator('#unmatched button:text-is("Mark as handled")')
+            btn.click(); p.wait_for_timeout(350)
+            want(pr, "resolve error shown inside alert card", p.inner_text("#unmatched"), "Temporary DB error")
+            if btn.is_disabled():
+                pr.append("Mark as handled button must re-enable after error")
+            btn.click(); p.wait_for_timeout(400)
+            want(pr, "alert becomes handled", p.inner_text("#unmatched"), "handled")
+            if p.is_visible("#alert-badge"):
+                pr.append("alert badge must hide immediately after resolving the last open alert")
+            # 5. Settings: Download a backup with empty password validates client-side without POSTing.
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(300)
+            p.evaluate("document.getElementById('fold-backup').open = true"); p.wait_for_timeout(150)
+            p.fill("#bk-admin", "")
+            p.click("#bk-go"); p.wait_for_timeout(200)
+            want(pr, "empty backup password validated client-side", p.inner_text("#bk-msg"), "Type your admin password first.")
+            if count(calls, "POST", "/admin/backup") != 0:
+                pr.append("empty backup password must not POST /admin/backup")
+
+        ok &= run_case(pw, "sad paths: upkeep empty state, alerts & phone error recovery, live badge, empty backup password",
+                       sad_paths_handler, c_sad_paths)
     print(f"SHARD_SUMMARY shard={_SHARD['k']}/{_SHARD['n']} ran={_SHARD['ran']} total={_SHARD['i']}")
     sys.exit(0 if ok else 1)
 

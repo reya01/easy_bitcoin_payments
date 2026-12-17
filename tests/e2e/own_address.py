@@ -136,8 +136,14 @@ def main():
                          "Main address: " + SSLIP):
                 if want not in t:
                     pr.append(f"the record shows {want!r}")
+            p.fill("#od-name", "myshop.com"); p.wait_for_timeout(100)
+            if p.locator(".odrow", has_text="Name").locator("code").inner_text().strip() != "@":
+                pr.append("bare root domain myshop.com must show @ as DNS Name")
+            p.fill("#od-name", "https://pay.myshop.com/admin"); p.wait_for_timeout(100)
+            if p.locator(".odrow", has_text="Name").locator("code").inner_text().strip() != "pay":
+                pr.append("pasting https://pay.myshop.com/admin must strip scheme/path and show pay as DNS Name")
             p.fill("#od-name", "shop.example.com"); p.wait_for_timeout(100)
-            if "shop" not in p.inner_text(".odrec"):
+            if p.locator(".odrow", has_text="Name").locator("code").inner_text().strip() != "shop":
                 pr.append("the record's name follows what is typed")
             p.click("#od-set summary:has-text('Cloudflare')"); p.wait_for_timeout(100)
             if "orange cloud OFF" not in text(p):
@@ -168,6 +174,9 @@ def main():
             serve.click(); p.wait_for_timeout(500)
             if "Both addresses work now" not in text(p):
                 pr.append("then both addresses work")
+            try_a = p.locator('#od-set a[href="https://shop.example.com/admin"]')
+            if not try_a.count() or try_a.get_attribute("target") != "_blank":
+                pr.append("Step 4 must render a clickable https://.../admin link opening in a new tab")
             # Further help needed starts collapsed, expands to show FAQ, and collapses on tab switch.
             if p.evaluate("document.getElementById('od-help').open"):
                 pr.append("Further help needed must start collapsed")

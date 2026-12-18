@@ -198,6 +198,19 @@
   <div class="card" id="deliveries"></div>
 </section>
 
+<section id="v-help" class="hidden">
+  <h2>Help</h2>
+  <p class="muted" id="help-intro">Plain answers from this server's own guide. Everything stays on your server.</p>
+  <div class="card">
+    <label for="help-q">Search help</label>
+    <input type="text" id="help-q" autocomplete="off" spellcheck="false" placeholder="For example: backup, domain, update, payout">
+    <p class="muted" id="help-version"></p>
+  </div>
+  <p class="msg hidden" id="help-msg" role="status"></p>
+  <div id="help-list"></div>
+  <div class="card hidden" id="help-article" aria-live="polite"></div>
+</section>
+
 <section id="v-set" class="hidden">
   <h2>Settings</h2>
   <h3 class="sgroup">Your money</h3>
@@ -396,6 +409,7 @@
   <button data-v="alerts" type="button">Alerts<span class="badge hidden" id="alert-badge"></span></button>
   <button data-v="hooks" type="button">Connect</button>
   <button data-v="inv" type="button" id="tab-inv" class="hidden">Invoices</button>
+  <button data-v="help" type="button">Help</button>
   <button data-v="set" type="button">Settings</button>
 </nav>
 

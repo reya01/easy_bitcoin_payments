@@ -8,6 +8,13 @@ problem.
 **Test version:** with play money none of this costs anything, which makes it a
 good time to practise once.
 
+**Built-in Help:** on Home, every yellow or red line in the **Is everything
+OK?** checklist now has a **What does this mean?** link that opens the built-in
+**Help** tab with the plain-English cause and the exact next steps (and names
+the existing button to use when there is one). The Help tab also has a search
+box with answers built into your server, so it works without internet and
+nothing is sent anywhere.
+
 ## 1. You think payments are being stolen or redirected
 
 Signs: your own wallet received less than your shop says was paid, the

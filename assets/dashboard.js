@@ -3348,14 +3348,26 @@ function odHelpBox() {
   });
   return d;
 }
+// Keep in step with `TWO_LABEL_SUFFIXES` in src/own_domain.rs so the screen's
+// Name hint matches the server for domains like pay.myshop.co.uk.
+var OD_TWO_LABEL_SUFFIXES = {
+  "co.uk": 1, "org.uk": 1, "ac.uk": 1, "gov.uk": 1, "me.uk": 1, "net.uk": 1,
+  "com.au": 1, "net.au": 1, "org.au": 1, "co.nz": 1, "co.jp": 1, "ne.jp": 1,
+  "or.jp": 1, "com.br": 1, "com.mx": 1, "co.za": 1, "co.in": 1, "com.sg": 1,
+  "com.hk": 1, "co.kr": 1, "com.tw": 1, "com.tr": 1, "com.ar": 1, "co.il": 1,
+  "com.pl": 1, "com.ua": 1, "com.cn": 1, "co.id": 1, "com.my": 1, "com.ph": 1,
+  "com.vn": 1, "com.co": 1, "com.pe": 1, "com.ng": 1, "co.ke": 1
+};
 function odDnsRecordName(raw) {
   var v = String(raw || "").trim().toLowerCase();
   v = v.replace(/^https?:\/\//, "").replace(/[/?#].*$/, "").replace(/\.+$/, "");
   if (!v) return "pay";
   var parts = v.split(".").filter(Boolean);
   if (parts.length === 1) return parts[0];
-  if (parts.length === 2) return "@";
-  return parts.slice(0, -2).join(".");
+  var zone = parts.slice(-2).join(".");
+  var zoneLen = OD_TWO_LABEL_SUFFIXES[zone] ? 3 : 2;
+  if (parts.length <= zoneLen) return "@";
+  return parts.slice(0, -zoneLen).join(".");
 }
 function odStart(box, st, msgId) {
   box.appendChild(el("h3", "1. Choose the name"));

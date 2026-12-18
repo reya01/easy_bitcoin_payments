@@ -972,3 +972,51 @@ async fn idless_payment_is_refused_in_record_payment_and_record_unmatched() {
     assert_eq!(st, InvoiceStatus::Paid);
     assert_eq!(inv.paid_sats, 10_000);
 }
+
+#[tokio::test]
+async fn blank_dedupe_ids_are_ignored_so_later_real_payments_still_credit() {
+    let (db, store_id) = setup().await;
+    let sid = store_id.clone();
+    db.call(move |conn| {
+        insert(conn, &new_invoice(&sid, "inv_blank", 10_000))?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // A payment whose vtxo_id is a blank string must not occupy the unique
+    // vtxo index with ''. Trimmed away, it is stored as NULL and only txid is used.
+    let mut first = obs("inv_blank", "ark", 4_000, Some(""));
+    first.txid = Some("tx_first".to_string());
+    let res = db
+        .call(move |conn| record_payment(conn, &first))
+        .await
+        .unwrap();
+    assert!(res.is_some(), "first payment with a real txid must credit");
+
+    // A second payment with the same blank vtxo_id shape but a different txid
+    // must also credit; before this fix it hit the blank vtxo unique key and was
+    // mistakenly treated as a duplicate.
+    let mut second = obs("inv_blank", "ark", 6_000, Some(""));
+    second.txid = Some("tx_second".to_string());
+    let res = db
+        .call(move |conn| record_payment(conn, &second))
+        .await
+        .unwrap();
+    assert!(
+        res.is_some(),
+        "second payment with a blank vtxo_id must not be dropped"
+    );
+
+    let paid: i64 = db
+        .call(|conn| {
+            Ok(conn.query_row(
+                "SELECT paid_sats FROM invoices WHERE id = 'inv_blank'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(paid, 10_000);
+}

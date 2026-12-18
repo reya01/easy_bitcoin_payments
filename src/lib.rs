@@ -26,6 +26,7 @@ pub mod error;
 #[cfg(test)]
 pub(crate) mod fuzz;
 pub mod health_checks;
+pub mod help;
 pub mod host_helper;
 pub mod invoice;
 pub mod invoice_ident;

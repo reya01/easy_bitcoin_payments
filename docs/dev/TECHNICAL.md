@@ -56,7 +56,7 @@ For developers (this folder):
 - **Signed webhooks** — `X-EBP-Signature: t=<unix>,v1=<HMAC_SHA256>` with a replay window, a durable delivery queue with a Resend button, and an hourly shop-side check that finishes orders whose notice was lost.
 - **Payouts** — the whole balance goes to the owner's own wallet once it reaches a minimum (hard floor per kind of address); a payout-address change waits a day; "Move my money now" by hand; coins that are renewing are never sent.
 - **Emergency withdrawal** — opt-in, started by hand, with protected fee money (see "What stays on the server" below).
-- **Admin page** at `/admin` (also `/dashboard`) — mobile-first: Home, payments, shop connection, alerts, settings. Sign-in is the admin password plus two-step sign-in (authenticator app, recovery codes) and passkeys (beta); protected actions need the password plus a code or a passkey approval.
+- **Admin page** at `/admin` (also `/dashboard`) — mobile-first: Home, payments, shop connection, alerts, settings, and a built-in **Help** tab (searchable answer book and deterministic warning explanations; `src/help.rs`, `GET /api/v1/admin/help`). Sign-in is the admin password plus two-step sign-in (authenticator app, recovery codes) and passkeys (beta); protected actions need the password plus a code or a passkey approval.
 - **Backup and restore** — one encrypted backup file plus the 12 recovery words; restore on a new server at setup.
 - **Phone alerts** (ntfy) and a daily summary that never carries amounts or addresses.
 - **Updates from the Home tab** — a root helper outside EBP checks the signature and image and updates only after the owner confirms; `scripts/update.sh` does the same from the Console.
@@ -201,7 +201,8 @@ All `/api/v1/*` routes except `/health` require `Authorization: Bearer <api key>
 | `GET` | `/api/v1/admin/version` | Current version, whether a newer release exists, open-order count |
 | `POST` | `/api/v1/stores/webhook/test` | (**admin session only**) Send a harmless `webhook.test` notification to the store's webhook |
 | `POST` | `/api/v1/stores/rotate-key` | (**admin session only**) Revoke all API keys for the store and issue a new one (shown once) |
-| `GET` | `/api/v1/admin/status` | Operator view: counters, settlements, till (needs `EBP_ADMIN_TOKEN` bearer; 404 if unset) |
+| `GET` | `/api/v1/admin/status` | Operator view: counters, settlements, till (owner session or `EBP_ADMIN_TOKEN` bearer; 404 if no admin token and no session). Each `checks` row adds `help_topic` (the `src/help.rs` answer-book topic id) so Home can link a warning to its explanation; additive |
+| `GET` | `/api/v1/admin/help` | **Built-in Help answer book** (owner session or admin token, read-only): static Rust data from `src/help.rs`, no database/network/log access and no telemetry. `?q=` searches titles/questions/keywords/cause/steps deterministically in Rust (empty/stop-word query returns all in curated order; `?topic=<id>` or `?warning=<id>` opens one article). Returns `version`, `query`, `count`, `total`, `topics`, `warnings` (every `home_check` / `phone_alert` / `phone_notice` id → topic and any existing UI action location), and `index` (`id`, `title` for related labels). Existing actions are named by their current screen/button, never duplicated |
 | `GET` | `/api/v1/admin/settlements` | Recent transfers to the owner's wallet (**admin session only**) |
 | `GET` | `/api/v1/payout` | The saved payout address and any pending change (**admin session only**) |
 | `GET` | `/api/v1/health` | Server, database, wallet, ASP reachability |
@@ -224,6 +225,10 @@ All `POST`, all need a signed-in session and the CSRF header. Anything that move
 | Shop | `/admin/pause`, `/admin/keylock/status`, `/admin/keylock/save` |
 | Alerts and reconcile | `/admin/alerts/status`, `/enable`, `/disable`, `/test`, `/activity`, `/new-topic`; `/admin/reconcile/status`, `/admin/reconcile/done` |
 | Backup and update | `/admin/backup`, `/admin/update/check`, `/admin/update/apply` |
+
+### Built-in Help answer book (`src/help.rs`)
+
+The Help tab is static curated content bundled in Rust and versioned with the release (`version` in the API answer is `crate::VERSION`). `TOPICS` holds complete articles with a plain-English `cause`, ordered `steps` whose `place` always names the device or website, an optional `existing_action` naming an existing control's location, optional technical `details`, `related` ids and a `source` guide. `WARNINGS` maps every emitted warning class to a topic: Home check ids scanned from `src/health_checks.rs`, phone-alert rule keys and one-off notices from `src/alerts.rs`. Tests scan those sources so adding a warning without an explanation fails; a fixed sheet of real beginner questions pins search quality. The browser only renders and searches through `GET /api/v1/admin/help` (never decides money or explains warnings itself), and Home warning links use the additive `help_topic` field on `/api/v1/admin/status`. There is no model, no new dependency, no new outside connection and no extra RAM; the later local-AI helper is not built here.
 
 ### Invoice states
 

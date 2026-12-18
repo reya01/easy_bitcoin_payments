@@ -1,6 +1,28 @@
 use super::*;
 use crate::wallet::barkd::mock;
 
+/// Most tests only mock the calls their scenario needs; an unmocked
+/// `/wallet/rounds` answers 200 `[]` (the old "no repeating rounds" shape),
+/// while any test that mocks it explicitly (including an error) is untouched.
+fn spawn_settlement<F>(
+    respond: F,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<mock::Recorded>>>,
+)
+where
+    F: Fn(&mock::Recorded) -> (u16, String) + Send + Sync + 'static,
+{
+    mock::spawn(move |req| {
+        let answer = respond(req);
+        if req.route() == "/api/v1/wallet/rounds" && answer.0 == 404 {
+            (200, "[]".to_string())
+        } else {
+            answer
+        }
+    })
+}
+
 fn test_config(destination: Option<&str>) -> Arc<Config> {
     Arc::new(Config {
         settlement_destination: destination.map(str::to_string),
@@ -20,7 +42,7 @@ fn test_engine(
 
 #[tokio::test]
 async fn sweeps_to_the_payout_address_saved_in_settings() {
-    let (base, recorded) = mock::spawn(|req| {
+    let (base, recorded) = spawn_settlement(|req| {
         match req.route() {
         "/api/v1/wallet/vtxos" => (
             200,
@@ -66,7 +88,7 @@ async fn sweeps_to_the_payout_address_saved_in_settings() {
 
 #[tokio::test]
 async fn sweeps_the_whole_till_via_ark_send() {
-    let (base, recorded) = mock::spawn(|req| {
+    let (base, recorded) = spawn_settlement(|req| {
         match req.route() {
         "/api/v1/wallet/vtxos" => (
             200,
@@ -130,7 +152,7 @@ async fn sweeps_the_whole_till_via_ark_send() {
 
 #[tokio::test]
 async fn an_address_for_the_wrong_network_is_refused_and_nothing_is_sent() {
-    let (base, recorded) = mock::spawn(|req| {
+    let (base, recorded) = spawn_settlement(|req| {
         match req.route() {
         "/api/v1/wallet/vtxos" => (
             200,
@@ -205,7 +227,7 @@ async fn a_refusal_that_comes_back_after_a_quiet_spell_is_recorded_again() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let high = Arc::new(AtomicBool::new(true));
     let high_in_mock = high.clone();
-    let (base, _recorded) = mock::spawn(move |req| {
+    let (base, _recorded) = spawn_settlement(move |req| {
         match req.route() {
         "/api/v1/wallet/vtxos" => (
             200,
@@ -264,7 +286,7 @@ async fn a_send_that_keeps_failing_is_one_line_that_stays_fresh() {
     // 0 = error A, 1 = error B, 2 = the send works.
     let mode = Arc::new(AtomicUsize::new(0));
     let mode_in_mock = mode.clone();
-    let (base, _recorded) = mock::spawn(move |req| {
+    let (base, _recorded) = spawn_settlement(move |req| {
         match req.route() {
         "/api/v1/wallet/vtxos" => (
             200,
@@ -350,7 +372,7 @@ async fn a_send_that_keeps_failing_is_one_line_that_stays_fresh() {
 
 #[tokio::test]
 async fn onchain_destinations_offboard_only_the_excess_vtxos() {
-    let (base, recorded) = mock::spawn(|req| {
+    let (base, recorded) = spawn_settlement(|req| {
         match req.route() {
         "/api/v1/wallet/vtxos" => (
             200,
@@ -403,7 +425,7 @@ async fn money_on_the_server_for_emergency_fees_is_never_moved_by_a_sweep() {
     // 20,000 sats of regular Bitcoin sit on the server (the money an
     // emergency withdrawal would pay its fees from). A sweep, manual or
     // automatic, may only offboard Ark coins: nothing may touch that balance.
-    let (base, recorded) = mock::spawn(|req| {
+    let (base, recorded) = spawn_settlement(|req| {
         match req.route() {
         "/api/v1/wallet/vtxos" => (
             200,
@@ -470,7 +492,7 @@ fn journal_mock(
     Arc<std::sync::Mutex<Vec<crate::wallet::barkd::mock::Recorded>>>,
 ) {
     use std::sync::atomic::Ordering;
-    mock::spawn(move |req| {
+    spawn_settlement(move |req| {
         match req.route() {
         "/api/v1/wallet/vtxos" => (
             200,
@@ -749,7 +771,7 @@ async fn old_onchain_attempt_settles_to(
     rounds: (u16, &'static str),
     history: &'static str,
 ) -> String {
-    let (base, _rec) = mock::spawn(move |req| {
+    let (base, _rec) = spawn_settlement(move |req| {
         match req.route() {
         "/api/v1/wallet/vtxos" => (
             200,
@@ -1058,7 +1080,7 @@ async fn did_not_arrive_is_checked_against_the_wallet_history() {
         Some(true)
     );
     // History that cannot be read is an error, never "not shown".
-    let (broken, _r) = mock::spawn(|_| (500, "{}".to_string()));
+    let (broken, _r) = spawn_settlement(|_| (500, "{}".to_string()));
     let broken_client = crate::wallet::barkd::BarkdClient::new(
         crate::wallet::barkd::BarkdConfig::new(&broken, "t"),
     )
@@ -1173,7 +1195,7 @@ fn coins_mock(
         .collect::<Vec<_>>()
         .join(",");
     let total: i64 = coins.iter().map(|(_, a)| a).sum();
-    mock::spawn(move |req| match req.route() {
+    spawn_settlement(move |req| match req.route() {
         "/api/v1/wallet/vtxos" => (200, format!("[{list}]")),
         "/api/v1/onchain/balance" => (
             200,
@@ -1230,7 +1252,7 @@ fn fee_mock(
     String,
     Arc<std::sync::Mutex<Vec<crate::wallet::barkd::mock::Recorded>>>,
 ) {
-    mock::spawn(move |req| match req.route() {
+    spawn_settlement(move |req| match req.route() {
         "/api/v1/wallet/vtxos" => (
             200,
             format!(
@@ -1263,7 +1285,7 @@ async fn an_automatic_sweep_waits_for_a_minimum_excess_but_the_button_does_not()
     // With 1,499 held the automatic sweep waits (under the 1,500 minimum).
     // With 1,500 held it sends. "Move my money now" always sends.
     let engine_holding = |held: i64| async move {
-        let (base, _recorded) = mock::spawn(move |req| match req.route() {
+        let (base, _recorded) = spawn_settlement(move |req| match req.route() {
             "/api/v1/wallet/vtxos" => (
                 200,
                 format!(
@@ -1370,7 +1392,7 @@ async fn the_owners_onchain_minimum_replaces_the_default() {
 /// address.
 async fn ark_engine_holding(held: i64) -> (SettlementEngine, Db) {
     const ARK: &str = "tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh";
-    let (base, _recorded) = mock::spawn(move |req| match req.route() {
+    let (base, _recorded) = spawn_settlement(move |req| match req.route() {
         "/api/v1/wallet/vtxos" => (
             200,
             format!(
@@ -1424,7 +1446,7 @@ async fn coins_locked_in_a_renewal_round_are_never_swept() {
         r#"[{{"id": "held", "amount_sat": 5000, "expires_at": {later}, "state": {{"type": "spendable"}}}},
             {{"id": "free", "amount_sat": 3000, "expires_at": {later}, "state": {{"type": "spendable"}}}}]"#
     );
-    let (base, recorded) = mock::spawn(move |req| {
+    let (base, recorded) = spawn_settlement(move |req| {
         match req.route() {
         "/api/v1/wallet/vtxos" => (200, vtxos.clone()),
         "/api/v1/wallet/rounds" => (
@@ -1562,7 +1584,7 @@ async fn the_button_holds_back_an_onchain_send_the_fee_would_eat() {
 #[tokio::test]
 async fn the_button_holds_back_an_ark_send_under_330_sats() {
     const ARK: &str = "tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh";
-    let (base, recorded) = mock::spawn(|req| {
+    let (base, recorded) = spawn_settlement(|req| {
         match req.route() {
         "/api/v1/wallet/vtxos" => (
             200,
@@ -1605,7 +1627,7 @@ fn upgrade_errors_are_recognised_and_ordinary_ones_are_not() {
 #[tokio::test]
 async fn a_refusal_for_old_wallet_software_pauses_the_automatic_transfer_with_one_alert() {
     const ARK: &str = "tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh";
-    let (base, recorded) = mock::spawn(|req| {
+    let (base, recorded) = spawn_settlement(|req| {
         match req.route() {
         "/api/v1/wallet/vtxos" => (
             200,
@@ -1679,7 +1701,7 @@ async fn a_refusal_for_old_wallet_software_pauses_the_automatic_transfer_with_on
 
 #[tokio::test]
 async fn unreadable_fee_rates_postpone_an_automatic_onchain_sweep() {
-    let (base, _recorded) = mock::spawn(|req| {
+    let (base, _recorded) = spawn_settlement(|req| {
         match req.route() {
         "/api/v1/wallet/vtxos" => (
             200,
@@ -1700,7 +1722,7 @@ async fn unreadable_fee_rates_postpone_an_automatic_onchain_sweep() {
 async fn ark_sweep_does_not_need_the_exit_reserve() {
     // Same shape as the refused on-chain case (two VTXOs, 0 on-chain
     // sats) but the payout is an Ark address: it must go through.
-    let (base, recorded) = mock::spawn(|req| {
+    let (base, recorded) = spawn_settlement(|req| {
         match req.route() {
         "/api/v1/wallet/vtxos" => (
             200,
@@ -1764,7 +1786,7 @@ async fn renew_rows(db: &Db) -> Vec<(String, i64)> {
 async fn renewals_are_delegated_to_barkd_and_settlement_never_calls_refresh_vtxos() {
     let soon = now_unix() + 3_600;
     let vtxos_body = coins(&[("v1", 50_000, soon)]);
-    let (base, recorded) = mock::spawn(move |req| match req.route() {
+    let (base, recorded) = spawn_settlement(move |req| match req.route() {
         "/api/v1/wallet/vtxos" => (200, vtxos_body.clone()),
         "/api/v1/wallet/balance" => (
             200,
@@ -1792,7 +1814,7 @@ async fn renewals_are_delegated_to_barkd_and_settlement_never_calls_refresh_vtxo
 
 #[tokio::test]
 async fn legacy_requested_and_waiting_renewals_are_retired_on_upgrade() {
-    let (base, _) = mock::spawn(|req| match req.route() {
+    let (base, _) = spawn_settlement(|req| match req.route() {
         "/api/v1/wallet/vtxos" => (200, "[]".to_string()),
         "/api/v1/exits/status/live" => (200, "[]".to_string()),
         _ => (200, "{}".to_string()),
@@ -1937,7 +1959,7 @@ async fn coins_too_small_to_renew_are_noted_quietly_and_cleared_when_above_dust(
     let soon = now_unix() + 86_400;
     let vtxos = Arc::new(std::sync::Mutex::new(coins(&[("tiny", 136, soon)])));
     let v2 = vtxos.clone();
-    let (base, _) = mock::spawn(move |req| match req.route() {
+    let (base, _) = spawn_settlement(move |req| match req.route() {
         "/api/v1/wallet/vtxos" => (200, v2.lock().unwrap().clone()),
         "/api/v1/exits/status/live" => (200, "[]".to_string()),
         _ => (200, "{}".to_string()),
@@ -2034,7 +2056,7 @@ async fn bark_0_9_1_scheduled_delegated_refresh_never_blocks_automatic_or_manual
     let later = now_unix() + 20 * 86_400;
     let vtxos_body = coins(&[("c1", 25_000, later)]);
     let rounds_body = r#"[{"id": 11, "state": "delegated-pending", "scheduled_height": 900100, "status": {"status": "pending"}, "participation": {"inputs": ["c1"], "outputs": []}, "unlock_hash": null, "funding_txid": null}]"#;
-    let (base, rec) = mock::spawn(move |req| {
+    let (base, rec) = spawn_settlement(move |req| {
         match req.route() {
         "/api/v1/wallet/vtxos" => (200, vtxos_body.clone()),
         "/api/v1/wallet/balance" => (
@@ -2078,7 +2100,7 @@ async fn actively_locking_round_still_holds_automatic_sweep_and_reports_held_bac
     let later = now_unix() + 20 * 86_400;
     let vtxos_body = coins(&[("locked", 20_000, later), ("free", 5_000, later)]);
     let rounds_body = r#"[{"id": 12, "state": "ongoing", "scheduled_height": null, "status": {"status": "pending"}, "participation": {"inputs": ["locked"], "outputs": []}, "unlock_hash": null, "funding_txid": null}]"#;
-    let (base, rec) = mock::spawn(move |req| {
+    let (base, rec) = spawn_settlement(move |req| {
         match req.route() {
         "/api/v1/wallet/vtxos" => (200, vtxos_body.clone()),
         "/api/v1/wallet/balance" => (
@@ -2128,9 +2150,56 @@ async fn actively_locking_round_still_holds_automatic_sweep_and_reports_held_bac
 }
 
 #[tokio::test]
+async fn rounds_list_error_fails_closed_and_sends_nothing() {
+    let later = now_unix() + 20 * 86_400;
+    let vtxos_body = coins(&[("c1", 25_000, later)]);
+    let (base, rec) = spawn_settlement(move |req| {
+        match req.route() {
+        "/api/v1/wallet/vtxos" => (200, vtxos_body.clone()),
+        "/api/v1/wallet/balance" => (
+            200,
+            r#"{"spendable_sat": 25000, "needs_refresh_sat": 0, "pending_in_round_sat": 0, "claimable_lightning_receive_sat": 0, "pending_board_sat": 0}"#
+                .to_string(),
+        ),
+        "/api/v1/wallet/rounds" => (500, "{}".to_string()),
+        "/api/v1/wallet/send" => (200, r#"{"message": "sent"}"#.to_string()),
+        "/api/v1/exits/status/live" => (200, "[]".to_string()),
+        _ => (200, "{}".to_string()),
+    }
+    });
+    let dest = "tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh";
+    let client =
+        crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(&base, "t"))
+            .unwrap();
+    let db = Db::open(":memory:").unwrap();
+    let engine = test_engine(client, db.clone(), Some(dest));
+
+    let auto = engine.tick().await.unwrap();
+    assert!(auto.swept_sats.is_none());
+    assert!(auto
+        .sweep_refused
+        .as_deref()
+        .is_some_and(|m| m.contains("Could not check whether your coins are being renewed")));
+
+    let manual = engine.sweep_now().await.unwrap();
+    assert!(manual.swept_sats.is_none());
+    assert!(manual
+        .sweep_refused
+        .as_deref()
+        .is_some_and(|m| m.contains("Could not check whether your coins are being renewed")));
+    assert!(
+        !rec.lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.route() == "/api/v1/wallet/send"),
+        "no send may be attempted when the round list could not be read"
+    );
+}
+
+#[tokio::test]
 async fn an_emergency_withdrawal_pauses_sweeps() {
     let soon = now_unix() + 86_400;
-    let (base, recorded) = mock::spawn(move |req| match req.route() {
+    let (base, recorded) = spawn_settlement(move |req| match req.route() {
         "/api/v1/exits/status/live" => (
             200,
             r#"[{"vtxo_id": "v1", "state": {"type": "processing"}}]"#.to_string(),
@@ -2170,7 +2239,7 @@ async fn an_emergency_withdrawal_pauses_sweeps() {
 async fn a_started_withdrawal_stays_paused_when_barkd_cannot_say_and_flags_claimable() {
     let state = Arc::new(std::sync::Mutex::new((404u16, "{}".to_string())));
     let s2 = state.clone();
-    let (base, recorded) = mock::spawn(move |req| match req.route() {
+    let (base, recorded) = spawn_settlement(move |req| match req.route() {
         "/api/v1/exits/status/live" => s2.lock().unwrap().clone(),
         "/api/v1/wallet/vtxos" => (200, "[]".to_string()),
         "/api/v1/wallet/balance" => (200, r#"{"spendable_sat": 0}"#.to_string()),

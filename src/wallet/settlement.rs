@@ -776,8 +776,15 @@ impl SettlementEngine {
         let participations = match self.client.round_participations().await {
             Ok(p) => p,
             Err(err) => {
-                tracing::debug!(error = %err, "settlement: round list unavailable");
-                Vec::new()
+                // Fail closed: without the round list we cannot tell whether
+                // coins are locked in a renewal. Treating "unknown" as "none"
+                // could try to send coins that are still in a round (and at
+                // worst turn a transient read error into an unclear transfer).
+                tracing::warn!(error = %err, "settlement: round list unavailable; not sending this cycle");
+                report.sweep_refused = Some(
+                    "Could not check whether your coins are being renewed right now, so nothing was sent. Try again in a minute.".to_string(),
+                );
+                return Ok(report);
             }
         };
         // Only actively locking rounds hold coins back from sweeping; future

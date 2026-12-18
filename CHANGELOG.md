@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Docs and CI after `v0.3.7-rc1`:** updated `docs/dev/HANDOFF.md`, `docs/ROADMAP.md`, `docs/dev/TECHNICAL.md` and `docs/KNOWN_ISSUES.md` to match the 0.3.7-rc1 release (barkd 0.9.1, native renewals, Pay Pages), and moved the upgrade job's `last release` baseline to `v0.3.7-rc1`. Docs and CI only.
+
 ## 0.3.7-rc1 — Bark 0.9.1 with native scheduled delegated refreshes, Pay Pages & speed/security hardening (16 December 2026)
 
 **Take a fresh encrypted backup before updating:** `barkd 0.9.1` runs one-way SQLite migrations on its wallet database (EBP's own database stays at schema `19` with no breaking changes). The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too: the zip is attached to the release (in the plugin, only the version number changed: `0.3.6-rc6` → `0.3.7-rc1`).

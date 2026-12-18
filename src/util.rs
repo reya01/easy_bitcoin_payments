@@ -8,10 +8,11 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// Cryptographically random lowercase hex string of `bytes` bytes.
+/// Cryptographically random lowercase hex string of `bytes` bytes, from the
+/// OS CSPRNG (used for tokens and IDs).
 pub fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::rngs::OsRng.fill_bytes(&mut buf);
     hex::encode(buf)
 }
 

@@ -293,6 +293,146 @@ def main():
             if count(calls, "POST", "/api/v1/admin/doctor"): pr.append("the report must only be read, never sent")
 
         ok &= run_case(pw, "Settings: get help makes the doctor report on request, shows it with copy and download, and sends nothing", doctor_handler, c_doctor)
+        # Help tab: built-in searchable answer book and deterministic warning explanations.
+        HELP_TOPICS = [
+            {
+                "id": "backup",
+                "title": "Is my backup current? How do I save and check one?",
+                "questions": ["Is my backup current?"],
+                "keywords": ["backup", "backups"],
+                "cause": "Your downloaded backup file is a snapshot from the moment you saved it.",
+                "steps": [
+                    {"place": "On your payment server", "text": "Open Settings → Download a backup, type your admin password and press Download encrypted backup."},
+                    {"place": "On your computer", "text": "Save the .ebpbackup file somewhere that is not this server."},
+                ],
+                "existing_action": "On your payment server: Settings → Download a backup → Download encrypted backup.",
+                "details": "The file contains your order history, settings and encryption key; two-step sign-in is not in it.",
+                "related": ["own-domain"],
+                "source": "EBP guide: docs/RECIPE_BACKUP.md",
+            },
+            {
+                "id": "own-domain",
+                "title": "My own domain is not working",
+                "questions": ["My domain isn't working"],
+                "keywords": ["domain", "cloudflare", "dns"],
+                "cause": "Using your own domain only works when the domain's DNS points at this server.",
+                "steps": [
+                    {"place": "On your payment server", "text": "Open Settings → Use your own address (in testing)."},
+                    {"place": "At your domain company's website", "text": "Add an A record with DNS only, then press Check on your payment server."},
+                ],
+                "existing_action": "On your payment server: Settings → Use your own address (in testing) → Check.",
+                "details": "Cloudflare's orange proxy must be off for the padlock certificate to work.",
+                "related": ["backup"],
+                "source": "EBP guide: docs/OWN_DOMAIN.md",
+            },
+        ]
+        HELP_INDEX = [{"id": t["id"], "title": t["title"]} for t in HELP_TOPICS]
+        HELP_WARNINGS = [
+            {"id": "backup", "kind": "home_check", "topic": "backup", "existing_action": "On your payment server: Settings → Download a backup → Download encrypted backup."},
+            {"id": "own_address_problem", "kind": "phone_notice", "topic": "own-domain"},
+        ]
+
+        def help_handler(path, req, calls):
+            if path == "/api/v1/admin/status":
+                return 200, {
+                    "checks": [
+                        {"id": "backup", "level": "warn", "title": "Your last backup is 23 days old",
+                         "detail": "Payments, invoices and settings since then are not in it. Download a fresh one.",
+                         "steps": ["Tap this line, or open Settings, Download a backup."],
+                         "help_topic": "backup"},
+                    ],
+                    "counters": {}, "wallet": {}, "mode": "live", "usd_per_btc": 67000,
+                }
+            if path == "/api/v1/admin/help":
+                from urllib.parse import urlparse, parse_qs
+                qs = parse_qs(urlparse(req.url).query)
+                q = (qs.get("q") or [""])[0]
+                topic = (qs.get("topic") or [""])[0]
+                warning = (qs.get("warning") or [""])[0]
+                if warning:
+                    wid = {"own_address_problem": "own-domain"}.get(warning, "")
+                    topics = [t for t in HELP_TOPICS if t["id"] == wid]
+                elif topic:
+                    topics = [t for t in HELP_TOPICS if t["id"] == topic]
+                elif not q:
+                    topics = list(HELP_TOPICS)
+                elif "zzzz" in q:
+                    topics = []
+                elif "domain" in q:
+                    topics = [HELP_TOPICS[1]]
+                else:
+                    topics = list(HELP_TOPICS)
+                return 200, {
+                    "version": "0.3.7-test", "query": q, "count": len(topics), "total": len(HELP_TOPICS),
+                    "topics": topics, "warnings": HELP_WARNINGS, "index": HELP_INDEX,
+                }
+            return signed_in(path, req, calls)
+
+        def c_help(p, pr, calls):
+            p.wait_for_timeout(500)
+            ws = []
+            p.on("request", lambda r: ws.append(r.url))
+            # Home warning links to its deterministic explanation (help, not a new action button).
+            btn = p.locator('.check button:has-text("What does this mean?")')
+            if btn.count() != 1: pr.append(f"one warning explanation link expected, saw {btn.count()}"); return
+            if btn.first.get_attribute("data-help-topic") != "backup":
+                pr.append("the warning link carries the Rust-mapped topic id (backup)")
+            before = len(calls)
+            btn.first.click(); p.wait_for_timeout(450)
+            if not p.is_visible("#v-help"): pr.append("What does this mean? opens the Help tab"); return
+            art = p.inner_text("#help-article")
+            want(pr, "answer title", art, "Is my backup current?")
+            want(pr, "plain cause", art, "snapshot from the moment you saved it")
+            want(pr, "step says where it happens", art, "On your payment server:")
+            want(pr, "step says the device too", art, "On your computer:")
+            want(pr, "existing button location named", art, "Download encrypted backup")
+            want(pr, "source guide named", art, "docs/RECIPE_BACKUP.md")
+            if p.locator("#help-article button:has-text('Download encrypted backup')").count():
+                pr.append("the Help answer must not add another Download button; it points at the existing one")
+            if p.is_visible("#help-more"):
+                pr.append("More details starts folded")
+            p.click("#help-more summary"); p.wait_for_timeout(100)
+            if not p.is_visible("#help-more p"): pr.append("More details opens to show the technical wording")
+            want(pr, "details wording", p.inner_text("#help-more"), "two-step sign-in is not in it")
+            # Back from a warning-opened answer loads the full answer list.
+            p.click("#help-back"); p.wait_for_timeout(450)
+            if not p.is_visible("#help-list"): pr.append("Back to answers shows the list")
+            want(pr, "answer book versioned", p.inner_text("#help-version"), "0.3.7-test")
+            want(pr, "all answers listed", p.inner_text("#help-list"), "My own domain is not working")
+            # Search goes through the Rust endpoint and clicking a result opens it.
+            p.fill("#help-q", "domain"); p.wait_for_timeout(450)
+            hits = p.inner_text("#help-list")
+            want(pr, "search result", hits, "My own domain is not working")
+            if "Is my backup current" in hits: pr.append("search should narrow to the matching answer")
+            p.locator("#help-list button.help-hit").first.click(); p.wait_for_timeout(250)
+            art2 = p.inner_text("#help-article")
+            want(pr, "matched article", art2, "Using your own domain only works")
+            want(pr, "domain step place", art2, "At your domain company's website:")
+            # A related answer button opens another article through the cached index label.
+            p.locator("#help-article .help-related button").first.click(); p.wait_for_timeout(250)
+            want(pr, "related answer", p.inner_text("#help-article"), "Is my backup current?")
+            # Unknown words produce a hard "no answer", never a guess.
+            p.fill("#help-q", "zzzz"); p.wait_for_timeout(450)
+            want(pr, "no answer message", p.inner_text("#help-list"), "No answer found in this built-in help")
+            # Back/clear returns all answers, and no extra network destination was used.
+            p.fill("#help-q", ""); p.wait_for_timeout(450)
+            want(pr, "cleared search lists all", p.inner_text("#help-list"), "Is my backup current?")
+            new_calls = calls[before:]
+            bad_calls = [(m, path) for m, path, _ in new_calls if m != "GET" or path != "/api/v1/admin/help"]
+            if bad_calls:
+                pr.append(f"Help interactions must only GET the answer book, saw {bad_calls}")
+            if not any(path == "/api/v1/admin/help" for _, path, _ in new_calls):
+                pr.append("Help must fetch answers from the Rust endpoint")
+            p.click("#tabs button[data-v='home']"); p.wait_for_timeout(250)
+            p.click("#tabs button[data-v='help']"); p.wait_for_timeout(250)
+            if not p.is_visible("#help-list"): pr.append("opening Help again starts on the answer list")
+            outside = [u for u in ws if not u.startswith(ORIGIN)]
+            if outside: pr.append(f"Help made an outside request: {outside}")
+            if p.evaluate("document.documentElement.scrollWidth - window.innerWidth") > 1:
+                pr.append("the Help tab scrolls sideways at phone width")
+
+        ok &= run_case(pw, "Help: searchable answer book, folded details, warning links, no extra buttons or outside calls", help_handler, c_help)
+
 
         def sent_later_handler(path, req, calls):
             if path == "/api/v1/admin/settlements":

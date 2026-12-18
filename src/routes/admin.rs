@@ -635,7 +635,19 @@ pub async fn status(
         > 0
         || snap.counters["renewals_waiting"].as_i64().unwrap_or(0) > 0;
     facts.sweep_upcoming = payment_recent || renewing;
-    let checks = crate::health_checks::build(&facts);
+    // Add each check's Help-tab topic id (additive) so Home can open the
+    // matching plain-English explanation without a second lookup. The warning
+    // mapping itself lives in `crate::help`.
+    let checks: Vec<Value> = crate::health_checks::build(&facts)
+        .into_iter()
+        .map(|c| {
+            let mut v = serde_json::to_value(&c).unwrap_or(Value::Null);
+            if let Some(topic) = crate::help::topic_for_warning(c.id) {
+                v["help_topic"] = json!(topic);
+            }
+            v
+        })
+        .collect();
 
     Ok(Json(json!({
         "checks": checks,

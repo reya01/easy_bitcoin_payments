@@ -18,7 +18,7 @@ pwHelper("pw-new", "pw-new-show", "pw-new-count");
 var csrf = "";
 var twofaOn = false, twofaDeclined = false, paused = false, passkeysOn = false, loginPasskey = null;
 var $ = function (id) { return document.getElementById(id); };
-var views = ["login", "home", "orders", "inv", "alerts", "hooks", "set"];
+var views = ["login", "home", "orders", "inv", "alerts", "hooks", "help", "set"];
 
 function el(tag, text, cls) { var e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; }
 function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
@@ -372,6 +372,7 @@ function show(name) {
   var tabs = document.querySelectorAll("#tabs button");
   for (var i = 0; i < tabs.length; i++) tabs[i].classList.toggle("on", tabs[i].getAttribute("data-v") === name);
   if (name === "home") { PAGE.sweeps = 0; PAGE.upkeep = 0; loadHome(); cheerCheck(); } else { if ($("fold-upkeep")) $("fold-upkeep").open = false; if ($("health-details") && !$("health-details").dataset.hasWarn) $("health-details").open = false; }
+  if (name === "help") helpOnShow();
   if (name === "orders") { PAGE.orders = 0; loadOrders(); }
   if (name === "inv") { PAGE.inv = 0; loadInvSettings(); loadPayLinks(); loadInvList(); } else { PL.creating = false; PL.tpl = null; PL.msg = ""; PL.msgErr = false; invStopWatch(); if (INV.enabled && PL.enabled) { if ($("fold-manual-inv")) $("fold-manual-inv").open = false; if ($("fold-inv-links")) $("fold-inv-links").open = false; } }
   if (name === "alerts") loadAlerts();
@@ -1447,6 +1448,18 @@ function loadHome() {
           ol.appendChild(li);
         });
         d.appendChild(ol);
+      }
+      if (k.level !== "ok" && k.help_topic) {
+        // Deterministic explanation from the Rust answer book: open the matching
+        // Help article. This is a link to help, not another action button.
+        var helpBtn = el("button", "What does this mean?", "small help-link");
+        helpBtn.type = "button";
+        helpBtn.setAttribute("data-help-topic", k.help_topic);
+        helpBtn.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          openHelpTopic(k.help_topic);
+        });
+        d.appendChild(helpBtn);
       }
       if (go[k.id] && k.level !== "ok") {
         d.style.cursor = "pointer";
@@ -3958,6 +3971,159 @@ function invCreate(body) {
     try { $("inv-out").scrollIntoView({ behavior: "smooth" }); } catch (e) {}
   }).catch(function (e) { say("inv-msg", e.message, true); }).then(function () { b.disabled = false; });
 }
+
+
+// ---- Help tab: built-in answer book (search and wording live in Rust) ----
+// The page only renders what /api/v1/admin/help returns. No model, no outside
+// connection, no storage of what was read.
+var HELP = {
+  loaded: false, byId: {}, index: {}, warnings: [], last: null, current: null,
+  seq: 0, timer: null, pendingTopic: null
+};
+function helpSetMsg(text, bad) {
+  var m = $("help-msg"); if (!m) return;
+  m.textContent = text || "";
+  m.className = "msg " + (bad ? "bad" : "ok") + (text ? "" : " hidden");
+  m.setAttribute("role", bad ? "alert" : "status");
+}
+function helpRemember(r) {
+  if (!r) return;
+  (r.index || []).forEach(function (e) { if (e && e.id) HELP.index[e.id] = e.title; });
+  (r.topics || []).forEach(function (t) { if (t && t.id) HELP.byId[t.id] = t; });
+  if (r.warnings) HELP.warnings = r.warnings;
+  var v = $("help-version");
+  if (v && r.version) v.textContent = "Built into version " + r.version + " · " + (r.total || 0) + " answers · nothing is sent anywhere.";
+}
+function helpOnShow() {
+  var pending = HELP.pendingTopic; HELP.pendingTopic = null;
+  if (pending) { openHelpTopic(pending); return; }
+  $("help-article").classList.add("hidden");
+  $("help-list").classList.remove("hidden");
+  HELP.current = null;
+  var q = ($("help-q") && $("help-q").value ? $("help-q").value.trim() : "");
+  if (!HELP.last && !$("help-list").firstChild) {
+    clear($("help-list"));
+    $("help-list").appendChild(el("p", "Loading help…", "muted"));
+  }
+  loadHelpSearch(q, false);
+}
+function loadHelpSearch(q, force) {
+  clearTimeout(HELP.timer); HELP.timer = null;
+  if (!force && HELP.loaded && HELP.last && HELP.last.q === q) { renderHelpResults(HELP.last); return; }
+  var seq = ++HELP.seq;
+  helpSetMsg("");
+  var path = "/api/v1/admin/help" + (q ? "?q=" + encodeURIComponent(q) : "");
+  api("GET", path).then(function (r) {
+    if (seq !== HELP.seq) return;
+    HELP.loaded = true; helpRemember(r);
+    HELP.last = { q: q, topics: (r && r.topics) || [], total: (r && r.total) || 0 };
+    renderHelpResults(HELP.last);
+  }).catch(function (e) { if (seq !== HELP.seq) return; helpSetMsg(e.message, true); });
+}
+function helpShowList() {
+  $("help-article").classList.add("hidden");
+  $("help-list").classList.remove("hidden");
+  HELP.current = null;
+  if (HELP.last) renderHelpResults(HELP.last);
+  else loadHelpSearch(($("help-q") && $("help-q").value ? $("help-q").value.trim() : ""), true);
+}
+function openHelpTopic(id) {
+  if (!id) return;
+  if ($("v-help").classList.contains("hidden")) { HELP.pendingTopic = id; show("help"); return; }
+  if (HELP.byId[id]) { helpSetMsg(""); renderHelpArticle(HELP.byId[id]); return; }
+  clearTimeout(HELP.timer); HELP.timer = null;
+  var seq = ++HELP.seq;
+  helpSetMsg("Loading this answer…");
+  api("GET", "/api/v1/admin/help?topic=" + encodeURIComponent(id)).then(function (r) {
+    if (seq !== HELP.seq) return;
+    helpRemember(r);
+    if (r && r.topics && r.topics.length) { helpSetMsg(""); renderHelpArticle(r.topics[0]); }
+    else { helpSetMsg("No answer found for that topic. Try a search below.", true); helpShowList(); }
+  }).catch(function (e) { if (seq !== HELP.seq) return; helpSetMsg(e.message, true); });
+}
+function renderHelpResults(data) {
+  var list = $("help-list"); clear(list);
+  $("help-article").classList.add("hidden"); list.classList.remove("hidden");
+  HELP.current = null;
+  var topics = data.topics || [];
+  if (!topics.length) {
+    var empty = el("div", "", "card"); empty.id = "help-none";
+    empty.appendChild(el("strong", "No answer found in this built-in help."));
+    empty.appendChild(el("p", "Try fewer or different words. If something is wrong, open Settings → Get help: a report for whoever helps you, make the report and send it to your helper. Never share passwords, keys, recovery words or API keys.", "muted"));
+    list.appendChild(empty);
+    return;
+  }
+  var count = el("p", data.q ? ("Answers for \"" + data.q + "\" · " + topics.length + " found") : ("All answers · " + topics.length + " in this answer book"), "muted help-count");
+  count.id = "help-count";
+  list.appendChild(count);
+  topics.forEach(function (t) {
+    var b = el("button", "", "help-hit"); b.type = "button"; b.setAttribute("data-help-id", t.id);
+    b.appendChild(el("strong", t.title));
+    if (t.cause) b.appendChild(el("span", t.cause, "help-preview"));
+    b.addEventListener("click", function () { openHelpTopic(t.id); });
+    list.appendChild(b);
+  });
+}
+function renderHelpArticle(t) {
+  var box = $("help-article"); clear(box);
+  HELP.current = t;
+  $("help-list").classList.add("hidden"); box.classList.remove("hidden");
+  var back = el("button", "\u2190 Back to answers", "small"); back.type = "button"; back.id = "help-back";
+  back.addEventListener("click", helpShowList);
+  box.appendChild(back);
+  var h = el("h3", t.title, "help-title"); box.appendChild(h);
+  box.appendChild(el("p", "What this means", "help-label"));
+  box.appendChild(el("p", t.cause, "help-cause"));
+  if (t.steps && t.steps.length) {
+    box.appendChild(el("p", "What to do", "help-label"));
+    var ol = document.createElement("ol"); ol.className = "help-steps";
+    t.steps.forEach(function (s) {
+      var li = document.createElement("li");
+      li.appendChild(el("strong", String(s.place || "") + ": ", "help-place"));
+      li.appendChild(document.createTextNode(String(s.text || "")));
+      ol.appendChild(li);
+    });
+    box.appendChild(ol);
+  }
+  if (t.existing_action) {
+    var act = el("div", "", "help-action");
+    act.appendChild(el("strong", "Use the button already in EBP"));
+    act.appendChild(el("span", t.existing_action));
+    box.appendChild(act);
+  }
+  if (t.details) {
+    var more = document.createElement("details"); more.className = "more"; more.id = "help-more";
+    more.appendChild(el("summary", "More details"));
+    more.appendChild(el("p", t.details, "muted"));
+    box.appendChild(more);
+  }
+  if (t.source) box.appendChild(el("p", "Based on " + t.source + ".", "muted help-source"));
+  if (t.related && t.related.length) {
+    var rel = el("div", "", "help-related");
+    rel.appendChild(el("p", "Related answers", "help-label"));
+    var rb = el("div", "", "btns");
+    t.related.forEach(function (id) {
+      var title = HELP.index[id] || (HELP.byId[id] && HELP.byId[id].title) || id;
+      var b = el("button", title, "small"); b.type = "button";
+      b.addEventListener("click", function () { openHelpTopic(id); });
+      rb.appendChild(b);
+    });
+    rel.appendChild(rb); box.appendChild(rel);
+  }
+  try { box.scrollIntoView({ block: "start" }); } catch (e) {}
+}
+(function () {
+  var q = $("help-q"); if (!q) return;
+  q.addEventListener("input", function () {
+    clearTimeout(HELP.timer);
+    HELP.seq++;
+    var v = q.value.trim();
+    $("help-article").classList.add("hidden");
+    $("help-list").classList.remove("hidden");
+    HELP.current = null;
+    HELP.timer = setTimeout(function () { loadHelpSearch(v, true); }, 180);
+  });
+})();
 
 boot();
 })();

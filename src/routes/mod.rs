@@ -12,6 +12,7 @@ pub mod doctor;
 pub mod exit;
 pub mod exports;
 pub mod health;
+pub mod help;
 pub mod invoices;
 pub mod manual_invoices;
 pub mod own_domain;
@@ -291,6 +292,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/admin/settlements", get(admin::settlements))
         .route("/api/v1/admin/settlements.csv", get(admin::settlements_csv))
         .route("/api/v1/admin/doctor", get(doctor::report))
+        .route("/api/v1/admin/help", get(help::get))
         .route("/api/v1/admin/exports/summary", get(exports::summary))
         .route("/api/v1/admin/exports/{kind}", get(exports::file))
         .route(

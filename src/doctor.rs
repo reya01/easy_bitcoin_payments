@@ -68,10 +68,23 @@ fn scrub_token(run: &str) -> String {
     let trimmed = run.trim_end_matches(['.', ':', ',', '-', '/']);
     let tail = &run[trimmed.len()..];
     let t = trimmed;
+    // A bare `host:port` or `ip:port` is still an address; strip a numeric port
+    // for the host/IP checks so it cannot slip through scrubbing.
+    let host_candidate = t
+        .rsplit_once(':')
+        .filter(|(host, port)| {
+            !host.is_empty()
+                && !port.is_empty()
+                && port.len() <= 5
+                && port.bytes().all(|b| b.is_ascii_digit())
+        })
+        .map(|(host, _)| host)
+        .unwrap_or(t);
     let lower = t.to_ascii_lowercase();
     let replaced = if t.contains('@') && t.contains('.') {
         Some("<e-mail>")
     } else if is_ipv4(t)
+        || is_ipv4(host_candidate)
         || (t.matches(':').count() >= 2 && t.chars().all(|c| c.is_ascii_hexdigit() || c == ':'))
     {
         Some("<IP address>")
@@ -87,14 +100,16 @@ fn scrub_token(run: &str) -> String {
         && t.chars().any(|c| c.is_ascii_alphabetic())
     {
         Some("<long value>")
-    } else if t.contains('.')
-        && t.split('.').count() >= 2
-        && t.split('.')
+    } else if host_candidate.contains('.')
+        && host_candidate.split('.').count() >= 2
+        && host_candidate
+            .split('.')
             .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-        && t.split('.')
+        && host_candidate
+            .split('.')
             .next_back()
             .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
-        && !is_version(t)
+        && !is_version(host_candidate)
     {
         // A host name like pay.myshop.com (but not a version like 0.3.4).
         Some("<host name>")
@@ -335,6 +350,14 @@ mod tests {
             (
                 "other shop.example.org too".to_string(),
                 "other <host name> too",
+            ),
+            (
+                "host shop.example.org:8443 answered".to_string(),
+                "host <host name> answered",
+            ),
+            (
+                "from 203.0.113.7:8443 and owner@example.com".to_string(),
+                "from <IP address> and <e-mail>",
             ),
             (
                 "from 203.0.113.7 and owner@example.com".to_string(),

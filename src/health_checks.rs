@@ -299,7 +299,7 @@ pub fn build(f: &Facts) -> Vec<Check> {
             "payout",
             Level::Ok,
             "Payout address is set",
-            "Money above the safety cap is sent to your own wallet.",
+            "Once the balance reaches the amount set in Settings, Where your money goes, all of it is sent to your own wallet.",
         ),
         Payout::Invalid => push(
             "payout",

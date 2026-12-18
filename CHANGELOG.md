@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Pay Pages: fiat amount boxes no longer accept comma thousands separators, and a currency symbol must match the Pay Page currency (`src/pay_links.rs`).** On a EUR Pay Page, `1,500` was read as 1,500 instead of 1.50, so a visitor could be charged far more than they meant. Fiat amounts now accept digits and one dot only (for example `10.50`); sats still accept commas (`5,000`). `$5` on a EUR page and `€5` on a USD page are refused. No database change.
+
 ## 0.3.7-rc1 — Bark 0.9.1 with native scheduled delegated refreshes, Pay Pages & speed/security hardening (16 December 2026)
 
 **Take a fresh encrypted backup before updating:** `barkd 0.9.1` runs one-way SQLite migrations on its wallet database (EBP's own database stays at schema `19` with no breaking changes). The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too: the zip is attached to the release (in the plugin, only the version number changed: `0.3.6-rc6` → `0.3.7-rc1`).

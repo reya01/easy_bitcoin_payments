@@ -270,9 +270,10 @@ fn strip_thousands_commas(whole: &str) -> Option<String> {
 }
 
 /// Validate a positive decimal (fiat) or integer (sats) amount string.
-/// Accepts beginner-friendly formatting (`$5`, `€10.50`, `5,000`, `.50`), while
-/// rejecting `NaN`, `Inf`, scientific notation (`1e5`), ambiguous decimal commas
-/// (`10,50`), negative, or zero.
+/// Accepts beginner-friendly formatting (`$5`, `€10.50`, `.50`), leading
+/// decimals (`.50`), and thousands commas on sats (`5,000`); fiat commas are
+/// refused because `1,500` means 1.50 in many countries and 1,500 in others.
+/// Rejects `NaN`, `Inf`, scientific notation (`1e5`), negative, or zero.
 pub fn validate_amount_str(raw: &str, is_sats: bool) -> Result<(String, f64), AppError> {
     let t = raw.trim();
     if t.is_empty() || t.len() > 24 {
@@ -312,13 +313,20 @@ pub fn validate_amount_str(raw: &str, is_sats: bool) -> Result<(String, f64), Ap
     } else {
         t
     };
-    // Digits (with optional valid thousands commas), at most one decimal point and 1–2 decimals.
+    // Fiat: digits, at most one dot, and 1–2 decimals. Commas are refused for
+    // fiat on purpose: `1,500` is read as 1.50 by a European visitor and as
+    // 1,500 by a US visitor, so accepting it can charge 1,000x too much.
+    if t.contains(',') {
+        return Err(AppError::BadRequest(
+            "Enter the amount with a dot for cents and no commas, like 10.50.".into(),
+        ));
+    }
     let mut parts = t.split('.');
-    let whole_raw = parts.next().unwrap_or("");
+    let whole = parts.next().unwrap_or("");
     let frac = parts.next();
-    let clean_whole = strip_thousands_commas(whole_raw);
     if parts.next().is_some()
-        || clean_whole.is_none()
+        || whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
         || frac
             .is_some_and(|f| f.is_empty() || f.len() > 2 || !f.bytes().all(|b| b.is_ascii_digit()))
     {
@@ -326,7 +334,7 @@ pub fn validate_amount_str(raw: &str, is_sats: bool) -> Result<(String, f64), Ap
             "Enter the amount as a number, like 10 or 10.50.".into(),
         ));
     }
-    let clean_whole = clean_whole.unwrap();
+    let clean_whole = whole.to_string();
     let normalized = match frac {
         Some(f) => format!("{clean_whole}.{f}"),
         None => clean_whole,
@@ -342,9 +350,35 @@ pub fn validate_amount_str(raw: &str, is_sats: bool) -> Result<(String, f64), Ap
     Ok((normalized, parsed))
 }
 
-/// Validate an amount string for a specific currency (enforcing whole numbers on `JPY`).
+/// Does a leading currency symbol belong to `currency`?
+fn symbol_matches_currency(symbol: char, currency: &str) -> bool {
+    match symbol {
+        '$' => matches!(currency, "USD" | "CAD" | "AUD"),
+        '€' => currency == "EUR",
+        '£' => currency == "GBP",
+        '¥' => currency == "JPY",
+        _ => false,
+    }
+}
+
+/// Validate an amount string for a specific currency (enforcing whole numbers
+/// on `JPY` and refusing a leading symbol that belongs to a different currency).
 pub fn validate_amount_for_currency(raw: &str, currency: &str) -> Result<(String, f64), AppError> {
     let is_sats = currency.eq_ignore_ascii_case("SATS");
+    if !is_sats {
+        if let Some(symbol) = raw
+            .trim()
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '$' | '€' | '£' | '¥'))
+        {
+            if !symbol_matches_currency(symbol, currency) {
+                return Err(AppError::BadRequest(format!(
+                    "Enter the amount in {currency} without a different currency symbol (for example 10.50)."
+                )));
+            }
+        }
+    }
     let (clean, parsed) = validate_amount_str(raw, is_sats)?;
     if currency.eq_ignore_ascii_case("JPY") && clean.contains('.') {
         return Err(AppError::BadRequest(
@@ -1736,25 +1770,37 @@ mod tests {
 
     #[test]
     fn forgiving_amount_parsing_accepts_symbols_and_thousands_commas_safely() {
-        // Currency symbols, leading decimals, and US/UK thousands commas are accepted cleanly.
+        // Currency symbols and leading decimals are accepted cleanly for fiat.
         assert_eq!(validate_amount_str("$5", false).unwrap().0, "5");
         assert_eq!(validate_amount_str("$ 5.00", false).unwrap().0, "5.00");
         assert_eq!(validate_amount_str("€10.50", false).unwrap().0, "10.50");
         assert_eq!(validate_amount_str("£25", false).unwrap().0, "25");
-        assert_eq!(validate_amount_str("¥1,000", false).unwrap().0, "1000");
-        assert_eq!(validate_amount_str("5,000", false).unwrap().0, "5000");
-        assert_eq!(validate_amount_str("1,250.50", false).unwrap().0, "1250.50");
-        assert_eq!(
-            validate_amount_str("1,000,000", false).unwrap().0,
-            "1000000"
-        );
+        assert_eq!(validate_amount_str("¥1000", false).unwrap().0, "1000");
         assert_eq!(validate_amount_str(".50", false).unwrap().0, "0.50");
         assert_eq!(validate_amount_str("$.5", false).unwrap().0, "0.5");
 
-        // European decimal commas and malformed grouping MUST be rejected (never 100x overcharge).
+        // Fiat commas are ambiguous (`1,500` is 1.50 in much of Europe and 1,500
+        // in the US), so every comma form is refused for fiat.
         for bad in [
-            "10,50", "1,5", "0,99", ",500", "500,", "1,,000", "12,34", "1,2345", "$$5", "€$10",
-            "$", ".,", "5.1,0",
+            "10,50",
+            "1,5",
+            "0,99",
+            ",500",
+            "500,",
+            "1,,000",
+            "12,34",
+            "1,2345",
+            "1,500",
+            "10,000",
+            "0,500",
+            "1,250.50",
+            "1,000,000",
+            "5,000",
+            "$$5",
+            "€$10",
+            "$",
+            ".,",
+            "5.1,0",
         ] {
             assert!(
                 validate_amount_str(bad, false).is_err(),
@@ -1762,11 +1808,25 @@ mod tests {
             );
         }
 
-        // JPY must be a whole number (no fractional yen).
+        // A symbol must match the Pay Page currency.
         assert_eq!(
-            validate_amount_for_currency("¥1,500", "JPY").unwrap().0,
+            validate_amount_for_currency("€10.50", "EUR").unwrap().0,
+            "10.50"
+        );
+        assert_eq!(
+            validate_amount_for_currency("$5.00", "USD").unwrap().0,
+            "5.00"
+        );
+        assert!(validate_amount_for_currency("$5", "EUR").is_err());
+        assert!(validate_amount_for_currency("€5", "USD").is_err());
+        assert!(validate_amount_for_currency("£5", "JPY").is_err());
+
+        // JPY must be a whole number (no fractional yen), with no commas.
+        assert_eq!(
+            validate_amount_for_currency("¥1500", "JPY").unwrap().0,
             "1500"
         );
+        assert!(validate_amount_for_currency("1,500", "JPY").is_err());
         assert!(validate_amount_for_currency("10.50", "JPY").is_err());
         assert!(validate_amount_for_currency("10.0", "JPY").is_err());
 
@@ -1777,7 +1837,8 @@ mod tests {
         );
         assert!(validate_amount_for_currency("5000.5", "SATS").is_err());
 
-        // resolve_charge handles "$5.50" and "$1,000" cleanly for a custom USD Pay Page.
+        // resolve_charge handles "$5.50" cleanly for a custom USD Pay Page and
+        // refuses the ambiguous "$1,000" form.
         let link = PayLink {
             id: "pl_sym".into(),
             store_id: "st_1".into(),
@@ -1801,13 +1862,16 @@ mod tests {
         assert_eq!(r.fiat_amount.as_deref(), Some("5.50"));
 
         let r2 =
-            resolve_charge(&link, None, Some("$1,000"), Some(&usd_quote()), 10_000_000).unwrap();
+            resolve_charge(&link, None, Some("$1000"), Some(&usd_quote()), 10_000_000).unwrap();
         assert_eq!(r2.amount_sats, 1_000_000);
         assert_eq!(r2.fiat_amount.as_deref(), Some("1000.00"));
 
-        assert!(
-            resolve_charge(&link, None, Some("10,50"), Some(&usd_quote()), 10_000_000).is_err()
-        );
+        for bad in ["$1,000", "10,50", "1,500", "€5"] {
+            assert!(
+                resolve_charge(&link, None, Some(bad), Some(&usd_quote()), 10_000_000).is_err(),
+                "{bad:?} must be refused for a USD pay page"
+            );
+        }
     }
 
     #[test]

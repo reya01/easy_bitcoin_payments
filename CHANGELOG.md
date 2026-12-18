@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Home wording and Doctor privacy cleanup (`src/health_checks.rs`, `src/doctor.rs`).** The healthy payout line no longer mentions a "safety cap" (the server sends the whole balance once its minimum is reached) and says what actually happens. The Doctor report scrubber now also replaces bare `host:port` and `ip:port` values, which could otherwise slip through and show a host name. No database change.
+
 ## 0.3.7-rc1 — Bark 0.9.1 with native scheduled delegated refreshes, Pay Pages & speed/security hardening (16 December 2026)
 
 **Take a fresh encrypted backup before updating:** `barkd 0.9.1` runs one-way SQLite migrations on its wallet database (EBP's own database stays at schema `19` with no breaking changes). The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too: the zip is attached to the release (in the plugin, only the version number changed: `0.3.6-rc6` → `0.3.7-rc1`).

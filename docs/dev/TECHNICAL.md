@@ -6,7 +6,7 @@ Easy Bitcoin Payments (EBP) is a single Rust binary plus SQLite that sits betwee
 your store and Bitcoin. No custodian, no middleman, no software fees. Your keys,
 your coins, your server.
 
-This repository is at **v0.3.0-rc3** (a release candidate, 21 November 2026) and remains
+This repository is at **v0.3.7-rc1** (a release candidate, 17 December 2026) and remains
 **EXPERIMENTAL**: signet (play money) by default; mainnet is opt-in (`EBP_MODE=live`) for
 small test amounts only. It has been tried end to end with small real-money amounts (see
 [MAINNET_RELEASE_STATUS.md](MAINNET_RELEASE_STATUS.md)) but is not for production. CI is the
@@ -15,7 +15,7 @@ browser tests in `tests/e2e/`, see [E2E_TESTING.md](E2E_TESTING.md)); test count
 written down here because they go stale at once.
 
 The wallet layer talks to a [barkd](https://second.tech/docs/barkd_index.md) sidecar
-(Second's reference Bark wallet daemon, **pinned to barkd 0.9.0**; what the move from 0.8 involved is in
+(Second's reference Bark wallet daemon, **pinned to barkd 0.9.1**; the earlier 0.9.0 move is in
 [BARKD_0_9_0_UPGRADE.md](BARKD_0_9_0_UPGRADE.md) and [archive/BARK_0_9_REVIEW.md](archive/BARK_0_9_REVIEW.md)) over its local REST API:
 Ark and Lightning receive, a polling payment watcher with a persisted cursor, a per-coin
 expiry queue, and a settlement engine that sends the whole balance to your own wallet once

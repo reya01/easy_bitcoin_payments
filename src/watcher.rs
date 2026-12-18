@@ -164,7 +164,9 @@ pub struct PollingWatcher {
 /// confirmed or not) get different keys, so a changed entry is looked at again.
 /// An entry with neither a VTXO id nor a txid is never skipped.
 fn handled_key(p: &WalletPayment) -> Option<String> {
-    if p.vtxo_id.is_none() && p.txid.is_none() {
+    let vtxo_id = crate::invoice::clean_dedupe_id(p.vtxo_id.as_deref()).unwrap_or("");
+    let txid = crate::invoice::clean_dedupe_id(p.txid.as_deref()).unwrap_or("");
+    if vtxo_id.is_empty() && txid.is_empty() {
         return None;
     }
     Some(format!(
@@ -172,8 +174,8 @@ fn handled_key(p: &WalletPayment) -> Option<String> {
         p.rail.as_str(),
         p.address,
         p.amount_sats,
-        p.vtxo_id.as_deref().unwrap_or(""),
-        p.txid.as_deref().unwrap_or(""),
+        vtxo_id,
+        txid,
         p.confirmed_at.is_some()
     ))
 }

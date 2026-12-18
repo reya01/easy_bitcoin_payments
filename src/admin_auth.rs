@@ -83,7 +83,7 @@ pub fn validate_password(password: &str) -> Result<(), AppError> {
 pub fn hash_password(password: &str, iterations: u32) -> String {
     let iterations = iterations.max(MIN_ITERATIONS);
     let mut salt = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut salt);
+    rand::rngs::OsRng.fill_bytes(&mut salt);
     let h = pbkdf2(password.as_bytes(), &salt, iterations);
     format!(
         "pbkdf2-sha256${iterations}${}${}",

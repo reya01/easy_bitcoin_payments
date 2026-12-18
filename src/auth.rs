@@ -16,18 +16,14 @@ pub fn hash_secret(secret: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Constant-time string comparison for secrets.
+/// Constant-time string comparison for secrets, through `ring`'s audited HMAC
+/// verification (AGENTS.md: no hand-rolled cryptography). Hashing both sides to
+/// a fixed-size tag and verifying it in constant time avoids both a hand-written
+/// comparison loop and comparing raw strings of different lengths.
 pub fn ct_eq(a: &str, b: &str) -> bool {
-    let a = a.as_bytes();
-    let b = b.as_bytes();
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"ebp-ct-eq-v1");
+    let tag = ring::hmac::sign(&key, a.as_bytes());
+    ring::hmac::verify(&key, b.as_bytes(), tag.as_ref()).is_ok()
 }
 
 /// Generate a new store API key. Shown to the merchant exactly once.

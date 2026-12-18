@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Settlement: do not sweep when the wallet's round list cannot be read (`src/wallet/settlement.rs`).** A failed `GET /wallet/rounds` used to look like "no coins are renewing", so a sweep could try to send coins locked in a round. Now both the automatic check and **Move my money now** send nothing and say why, to be tried again in a minute. No database change.
+
 ## 0.3.7-rc1 — Bark 0.9.1 with native scheduled delegated refreshes, Pay Pages & speed/security hardening (16 December 2026)
 
 **Take a fresh encrypted backup before updating:** `barkd 0.9.1` runs one-way SQLite migrations on its wallet database (EBP's own database stays at schema `19` with no breaking changes). The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too: the zip is attached to the release (in the plugin, only the version number changed: `0.3.6-rc6` → `0.3.7-rc1`).

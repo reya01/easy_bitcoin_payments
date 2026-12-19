@@ -79,8 +79,8 @@ Every click is spelled out in **[docs/START_HERE.md](docs/START_HERE.md)**.
 
 ## Other ways to run it
 
-Another hosting company, Render, or your own computer: [docs/OTHER_HOSTS.md](docs/OTHER_HOSTS.md). On a VPS from the command line: [docs/START_HERE_ADVANCED.md](docs/START_HERE_ADVANCED.md).
-WooCommerce is the supported, first-class shop. Invoices for customers outside your shop (send them as text or a picture, paid by Lightning or Ark) are in testing on the Invoices tab, off until you turn them on. Shopify comes after version 1.0 ([roadmap](docs/ROADMAP.md), [Shopify notes](docs/dev/SHOPIFY.md)). Also later: optional payment-address verification with Branta ([notes](docs/dev/BRANTA.md)).
+Another hosting company, or your own computer: [docs/OTHER_HOSTS.md](docs/OTHER_HOSTS.md). On a VPS from the command line: [docs/START_HERE_ADVANCED.md](docs/START_HERE_ADVANCED.md).
+WooCommerce is the supported, first-class shop. Invoices for customers outside your shop (send them as text or a picture, paid by Lightning or Ark) are in testing on the Get Paid tab, off until you turn them on. Shopify comes after version 1.0 ([roadmap](docs/ROADMAP.md), [Shopify notes](docs/dev/SHOPIFY.md)). Also later: optional payment-address verification with Branta ([notes](docs/dev/BRANTA.md)).
 
 ## How it compares to BTCPay Server
 
@@ -98,7 +98,7 @@ the keys, no middleman) but aims at a different merchant.
 | Money on the server | Lightning keys and channel funds | A small "till", sent whole to your wallet automatically |
 | Setup | Sysadmin-grade | Paste one block of text, no terminal |
 | Lightning trust | No third party on the payment path | Depends on the Ark server |
-| Features | POS, crowdfunding, pay buttons, plugins | Invoice API, checkout page, WooCommerce plugin, Invoices tab (in testing) |
+| Features | POS, crowdfunding, pay buttons, plugins | Invoice API, checkout page, WooCommerce plugin, Get Paid tab (invoices and pay pages, in testing) |
 | Maturity | Thousands of merchants in production | Pre-release, unaudited |
 | Managed from | Desktop first | Phone friendly |
 
@@ -107,7 +107,7 @@ path, years of production use, and a much broader ecosystem. If you want maximum
 trust-minimization, or you already run a node, use BTCPay.
 
 **Where EBP wins:** no node, no channels and no liquidity to manage; setup a
-beginner can finish; and a smaller loss if the server is ever compromised.
+beginner can finish; and little or no loss if the server is ever compromised.
 
 We do **not** claim EBP is more secure than BTCPay Server. It is **lower risk, on
 purpose**: the server only ever holds a small amount of money, so less is in harm's

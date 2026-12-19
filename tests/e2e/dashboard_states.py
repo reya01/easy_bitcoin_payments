@@ -1993,8 +1993,9 @@ def main():
         ok &= run_case(pw, "Home: an older WooCommerce plugin is a yellow line with numbered steps and a link to the releases",
                        plugin_handler, c_plugin)
 
-        # Settings: Pay Pages (in testing) — off by default, adaptive tab label (Pay Pages / Get Paid),
-        # starter templates, live-list-first layout, More options drawer, pause, and confirm-delete.
+        # Get Paid tab: visible by default, always labeled Get Paid, with the Pay Pages and Invoices
+        # switches on that tab; starter templates, live-list-first layout, More options drawer, pause,
+        # and confirm-delete.
         pl_state = {"enabled": False, "inv_enabled": False, "links": []}
         def pl_handler(path, req, calls):
             if path == "/api/v1/admin/invoices/settings":
@@ -2031,15 +2032,24 @@ def main():
             return signed_in(path, req, calls)
 
         def c_pay_links(p, pr, calls):
-            if p.is_visible("#tab-inv"): pr.append("Get Paid tab must stay hidden while both Invoices and Pay Pages are off")
-            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(400)
-            p.evaluate("document.getElementById('fold-pay-links').open = true"); p.wait_for_timeout(200)
+            if not p.is_visible("#tab-inv"): pr.append("Get Paid tab must be visible by default while both Invoices and Pay Pages are off")
+            if p.inner_text("#tab-inv").strip() != "Get Paid": pr.append(f"tab must always say Get Paid: {p.inner_text('#tab-inv')!r}")
+            p.click("#tab-inv"); p.wait_for_timeout(400)
+            want(pr, "Pay Pages switch is on the Get Paid tab", p.inner_text("#pay-links-card"), "Turn Pay Pages on")
+            want(pr, "Invoices switch is on the Get Paid tab", p.inner_text("#inv-set"), "Turn invoices on")
+            if p.is_visible("#fold-inv-links") or p.is_visible("#fold-manual-inv"): pr.append("feature content must stay hidden while both are off")
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(300)
+            if p.is_visible("#inv-set") or p.is_visible("#pay-links-card"): pr.append("feature switches must not be in Settings")
+            if p.query_selector("#fold-inv") or p.query_selector("#fold-pay-links"): pr.append("Settings must not keep Invoices or Pay Pages folds")
+            p.click("#tab-inv"); p.wait_for_timeout(300)
             want(pr, "off by default", p.inner_text("#pay-links-card"), "Turn Pay Pages on")
             p.click('#pay-links-card button:text-is("Turn Pay Pages on")'); p.wait_for_timeout(400)
-            if not p.is_visible("#tab-inv"): pr.append("Pay Pages tab must appear once turned on")
-            want(pr, "adaptive tab says Pay Pages", p.inner_text("#tab-inv"), "Pay Pages")
+            if not p.is_visible("#tab-inv"): pr.append("Get Paid tab must stay visible once turned on")
+            want(pr, "tab still says Get Paid when Pay Pages is on", p.inner_text("#tab-inv"), "Get Paid")
+            if p.inner_text("#tab-inv").strip() != "Get Paid": pr.append(f"tab must say Get Paid, not an adaptive label: {p.inner_text('#tab-inv')!r}")
             p.click("#tab-inv"); p.wait_for_timeout(400)
             if p.is_visible("#fold-manual-inv"): pr.append("Invoices fold must stay hidden while Invoices is off")
+            if not p.is_visible("#fold-inv-links"): pr.append("Pay Pages section must show once turned on")
             want(pr, "directory shown straight away (single-view)", p.inner_text("#inv-links-body"), "https://pay.example.com/pay")
             want(pr, "empty state shows starter templates", p.inner_text("#pl-empty"), "Tip / Coffee")
             # Click Fixed price starter, test auto-slug from title, then switch to Tip / Coffee starter.
@@ -2091,15 +2101,16 @@ def main():
             p.click('#inv-links-body button:text-is("Delete")'); p.wait_for_timeout(200)
             p.click('#dlg-back button:text-is("Delete pay page")'); p.wait_for_timeout(400)
             if "Buy me a coffee" in p.inner_text("#inv-links-body"): pr.append("deleted pay page should disappear")
-            # Now also turn Invoices on -> tab adapts to "Get Paid" with both folds starting collapsed.
-            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(300)
-            p.evaluate("document.getElementById('fold-inv').open = true"); p.wait_for_timeout(150)
+            # Now also turn Invoices on from the Get Paid tab -> both folds start collapsed.
+            p.click("#tab-inv"); p.wait_for_timeout(300)
+            want(pr, "Invoices switch stays on the Get Paid tab", p.inner_text("#inv-set"), "Turn invoices on")
             p.click('#inv-set button:text-is("Turn invoices on")'); p.wait_for_timeout(400)
-            want(pr, "adaptive tab says Get Paid when both on", p.inner_text("#tab-inv"), "Get Paid")
-            p.click("#tab-inv"); p.wait_for_timeout(400)
+            if p.inner_text("#tab-inv").strip() != "Get Paid": pr.append(f"tab must still say Get Paid when both are on: {p.inner_text('#tab-inv')!r}")
             want(pr, "Get Paid heading shown", p.inner_text("#inv-page-title"), "Get Paid")
             if p.evaluate("document.getElementById('fold-inv-links').open"): pr.append("Pay Pages fold must start closed when both are on")
             if p.evaluate("document.getElementById('fold-manual-inv').open"): pr.append("Invoices fold must start closed when both are on")
+            want(pr, "Pay Pages can still be turned off from Get Paid tab", p.inner_text("#pay-links-card"), "Turn Pay Pages off")
+            want(pr, "Invoices can still be turned off from Get Paid tab", p.inner_text("#inv-set"), "Turn invoices off")
             # Open Pay Pages fold, leave tab, come back -> auto-collapsed again.
             p.click("#fold-inv-links summary"); p.wait_for_timeout(150)
             if not p.evaluate("document.getElementById('fold-inv-links').open"): pr.append("Pay Pages fold opens on click")
@@ -2107,7 +2118,7 @@ def main():
             p.click("#tab-inv"); p.wait_for_timeout(300)
             if p.evaluate("document.getElementById('fold-inv-links').open"): pr.append("Pay Pages fold must auto-collapse when leaving Get Paid tab")
 
-        ok &= run_case(pw, "Get Paid & Pay Pages: adaptive tab, starter templates, live list first, pause, and confirm-delete",
+        ok &= run_case(pw, "Get Paid & Pay Pages: tab on by default, switches on the tab, starter templates, live list first, pause, and confirm-delete",
                        pl_handler, c_pay_links)
 
         # ---- Pre-0.3.7 sad-path regression coverage ----

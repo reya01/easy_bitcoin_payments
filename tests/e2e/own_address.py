@@ -142,6 +142,15 @@ def main():
             p.fill("#od-name", "https://pay.myshop.com/admin"); p.wait_for_timeout(100)
             if p.locator(".odrow", has_text="Name").locator("code").inner_text().strip() != "pay":
                 pr.append("pasting https://pay.myshop.com/admin must strip scheme/path and show pay as DNS Name")
+            p.fill("#od-name", "pay.myshop.co.uk"); p.wait_for_timeout(100)
+            if p.locator(".odrow", has_text="Name").locator("code").inner_text().strip() != "pay":
+                pr.append("pay.myshop.co.uk must show pay as DNS Name (two-part suffix)")
+            p.fill("#od-name", "eu.pay.myshop.co.uk"); p.wait_for_timeout(100)
+            if p.locator(".odrow", has_text="Name").locator("code").inner_text().strip() != "eu.pay":
+                pr.append("eu.pay.myshop.co.uk must show eu.pay as DNS Name")
+            p.fill("#od-name", "myshop.co.uk"); p.wait_for_timeout(100)
+            if p.locator(".odrow", has_text="Name").locator("code").inner_text().strip() != "@":
+                pr.append("bare root domain myshop.co.uk must show @ as DNS Name")
             p.fill("#od-name", "shop.example.com"); p.wait_for_timeout(100)
             if p.locator(".odrow", has_text="Name").locator("code").inner_text().strip() != "shop":
                 pr.append("the record's name follows what is typed")

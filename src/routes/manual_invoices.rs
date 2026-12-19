@@ -153,7 +153,7 @@ async fn require_enabled(state: &AppState) -> Result<(), AppError> {
         Ok(())
     } else {
         Err(AppError::Conflict(
-            "Invoices are turned off. Turn them on in Settings, Invoices (in testing).".into(),
+            "Invoices are turned off. Turn them on in the Get Paid tab.".into(),
         ))
     }
 }

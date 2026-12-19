@@ -10,7 +10,7 @@
 //! arrives after it stopped taking payments is written to the late-payment list
 //! (Alerts) with the invoice's id, and is shown on the invoice too.
 //!
-//! The feature is in testing and off until the owner turns it on in Settings.
+//! The feature is in testing and off until the owner turns it on in the Get Paid tab.
 //! The note and customer name are never logged and never put in phone alerts.
 
 use rusqlite::{params, Connection, OptionalExtension};

@@ -15,7 +15,7 @@ up at your payout address, less network and Ark fees. Use small amounts only.
 
 **What you need**
 - [ ] A server on the release being tested (Home shows the version), with Invoices turned on
-      (Settings, **Invoices (in testing)**, **Turn invoices on**; the tab appears at the bottom).
+      (open the **Get Paid** tab and press **Turn invoices on**).
 - [ ] **An Ark wallet** (Noah on Android, Arké on iPhone) set to `ark.second.tech`, holding a few
       thousand sats, to pay with.
 - [ ] **A Lightning wallet** with a few thousand sats, and a second phone or a computer to scan QR codes on.
@@ -101,7 +101,7 @@ up at your payout address, less network and Ark fees. Use small amounts only.
 | 7.1 | Make an invoice in dollars (or your currency): **1.50** | The page says it turns the amount into sats at today's price when you press the button. The invoice shows both amounts. Check the sats against a price you look up yourself (a percent or two is fine). Pay it by Ark or Lightning: **Paid** |
 | 7.2 | Type **250,000** sats (or more than 10 times your largest invoice, if you made bigger ones earlier) and press **Make the invoice**. Choose **Go back and check** | The page asks "Make an invoice for 250,000 sats?" (the amount you typed) and says why (a large amount, or more than 10 times your largest). **Nothing is made** |
 | 7.3 | Settings, **Pause new payments**: press it. Then try to make an invoice | Refused: "New payments are paused…". Turn payments back on and make one: works |
-| 7.4 | Make `Drill I` (2,000) and press **Copy text**. Settings, turn **invoices off**; pay it | The tab disappears. The payment still arrives and counts (Payments tab). Turn invoices on again |
+| 7.4 | Make `Drill I` (2,000) and press **Copy text**. On the **Get Paid** tab, turn **invoices off**; pay it | The Invoices section disappears (the Get Paid tab stays). The payment still arrives and counts (Payments tab). Turn invoices on again |
 
 ## 8. The spreadsheet
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""The Invoices tab (in testing), with the server mocked, at phone width.
+"""The Get Paid tab (in testing), with the server mocked, at phone width.
 
-It must: stay hidden until turned on in Settings; make an invoice with the next
+It must: stay visible by default as the Get Paid tab with the Invoices and Pay Pages
+switches on that tab (not in Settings); make an invoice with the next
 number filled in; show the payment request text (amount, business, note, number,
 Lightning with its exact end time, Ark) WITHOUT the customer name; draw the
 picture (only the facts, QR codes that decode when OpenCV is available); always
@@ -144,14 +145,21 @@ def main():
     ok = True
     with sync_playwright() as _pw, _pw.chromium.launch() as pw:
         def s_turn_on(p, pr, st, posts):
-            if p.is_visible("#tab-inv"): pr.append("the tab must be hidden while invoices are off")
-            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(300)
-            p.click("#fold-inv summary"); p.wait_for_timeout(200)
-            p.click("#inv-set button"); p.wait_for_timeout(400)
+            if not p.is_visible("#tab-inv"): pr.append("the Get Paid tab must be visible by default")
+            if p.inner_text("#tab-inv").strip() != "Get Paid": pr.append(f"the tab must say Get Paid: {p.inner_text('#tab-inv')!r}")
+            p.click("#tab-inv"); p.wait_for_timeout(300)
+            if "Turn invoices on" not in p.inner_text("#inv-set"): pr.append("the Get Paid tab must offer to turn invoices on")
+            if p.is_visible("#fold-manual-inv"): pr.append("the invoices form must stay hidden while invoices are off")
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(250)
+            if p.is_visible("#inv-set") or p.is_visible("#pay-links-card"): pr.append("the Invoices and Pay Pages switches must not be in Settings")
+            p.click("#tab-inv"); p.wait_for_timeout(300)
+            p.click("#inv-set button:text-is('Turn invoices on')"); p.wait_for_timeout(400)
             if not posts or posts[-1][0] != "enabled" or posts[-1][1] != {"enabled": True}: pr.append(f"turning on must post enabled=true: {posts}")
             elif posts[-1][2] != "tok": pr.append("the change must carry the CSRF token")
-            if not p.is_visible("#tab-inv"): pr.append("the tab must appear once turned on")
-        ok &= run(pw, "hidden until turned on in Settings", s_turn_on)
+            if not p.is_visible("#tab-inv"): pr.append("the Get Paid tab must stay visible once turned on")
+            if p.inner_text("#tab-inv").strip() != "Get Paid": pr.append("the tab must still say Get Paid once turned on")
+            if not p.is_visible("#fold-manual-inv"): pr.append("the invoices section must appear once turned on")
+        ok &= run(pw, "Get Paid tab visible by default; turn invoices on from that tab", s_turn_on)
 
         def s_make(p, pr, st, posts):
             st["enabled"] = True

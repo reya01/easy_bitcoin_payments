@@ -7373,3 +7373,84 @@ async fn pay_pages_sad_paths_render_branded_html_and_forgiving_amounts() {
     let bad_body = bad_sub.text().await.unwrap();
     assert!(bad_body.contains("whole number of sats"));
 }
+
+#[tokio::test]
+async fn owner_can_rename_store_in_brand_settings() {
+    let (base, state, _store_id, key) = serve().await;
+    let client = reqwest::Client::new();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+
+    // Unauthenticated call is rejected.
+    let unauth = client
+        .post(format!("{base}/admin/brand/name"))
+        .header("host", "localhost")
+        .json(&serde_json::json!({ "name": "Hacked" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // Blank and overlong names are rejected with 400.
+    for bad in ["   ", &"x".repeat(81)] {
+        let r = client
+            .post(format!("{base}/admin/brand/name"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "name": bad }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "name {bad:?} should be rejected");
+    }
+
+    // Valid rename updates brand status, Home status, and new checkouts immediately.
+    let ok = client
+        .post(format!("{base}/admin/brand/name"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "name": "  Joe's\nRoastery  " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+    let body: serde_json::Value = ok.json().await.unwrap();
+    assert_eq!(body["store_name"], "Joe's Roastery");
+
+    let st: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/status"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["brand"]["store_name"], "Joe's Roastery");
+
+    // Public checkout reflects the renamed shop right away.
+    let inv: serde_json::Value = client
+        .post(format!("{base}/api/v1/invoices"))
+        .header("host", "localhost")
+        .bearer_auth(&key)
+        .json(&serde_json::json!({ "amount_sats": 1500 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = inv["id"].as_str().unwrap();
+    let ck: serde_json::Value = client
+        .get(format!("{base}/i/{id}/json"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ck["store_name"], "Joe's Roastery");
+}

@@ -432,11 +432,15 @@ def main():
         PNG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "assets", "mascot", "lifter.png")
         PNG_BYTES = open(PNG_PATH, "rb").read()
         def brand_handler():
-            st = {"accent": None, "logo": None, "bodies": []}
-            def view(): return {"accent": st["accent"], "logo": st["logo"]}
+            st = {"accent": None, "logo": None, "store_name": "Original Shop", "bodies": []}
+            def view(): return {"accent": st["accent"], "logo": st["logo"], "store_name": st["store_name"]}
             def h(path, req, calls):
                 if path == "/brand/logo": return (200, PNG_BYTES) if st["logo"] else (404, {})
                 if path == "/admin/brand/status": return 200, view()
+                if path == "/admin/brand/name":
+                    nm = (json.loads(req.post_data or "{}").get("name") or "").strip()
+                    if not nm: return 400, {"error": {"message": "Enter a name for your shop."}}
+                    st["store_name"] = nm; return 200, view()
                 if path == "/admin/brand/logo":
                     body = req.post_data_buffer or b""
                     st["bodies"].append((req.headers.get("content-type"), body[:12], len(body)))
@@ -459,6 +463,16 @@ def main():
             p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(600)
             p.evaluate("document.getElementById('fold-brand').open = true"); p.wait_for_timeout(200)
             if not p.is_visible("#brand-logo-file"): pr.append("Settings has a row for the checkout's look"); return
+            # Shop name editor: live preview + save updates dashboard header title + subtitle.
+            if p.input_value("#brand-name") != "Original Shop": pr.append("Settings pre-fills current shop name")
+            p.fill("#brand-name", "   "); p.click("#brand-name-save"); p.wait_for_timeout(200)
+            if "Enter a name for your shop" not in p.inner_text("#brand-msg"): pr.append("blank shop name is refused client-side")
+            p.fill("#brand-name", "Joe's Coffee")
+            if "Joe's Coffee" not in p.inner_text("#brand-preview"): pr.append("typing shop name updates live checkout preview immediately")
+            p.click("#brand-name-save"); p.wait_for_timeout(400)
+            if bh.st["store_name"] != "Joe's Coffee": pr.append(f"shop name is saved: {bh.st['store_name']!r}")
+            if p.inner_text("#dash-title").strip() != "Joe's Coffee" or not p.is_visible("#dash-sub"):
+                pr.append("saving shop name updates dashboard header title and reveals Easy Bitcoin Payments subtitle")
             bad = os.path.join(os.path.dirname(PNG_PATH), "..", "..", "README.md")
             p.set_input_files("#brand-logo-file", os.path.abspath(bad)); p.click("#brand-logo-save"); p.wait_for_timeout(400)
             if "PNG, JPEG or WebP" not in p.inner_text("#brand-card"): pr.append("a file that is not a picture is refused, in plain words")
@@ -470,6 +484,13 @@ def main():
             if "Saved. Your logo is on the payment page" not in p.inner_text("#brand-card"): pr.append("it says the logo was saved")
             if not p.locator("#dash-logo").count() or not p.evaluate("() => document.querySelector('header .dot').classList.contains('hidden')"):
                 pr.append("saving a logo shows it in the payment server header")
+            logo_dims = p.evaluate("""() => ({
+                dash: Math.round(document.getElementById('dash-logo').getBoundingClientRect().height),
+                thumb: Math.round(document.getElementById('brand-logo-preview').getBoundingClientRect().height),
+                pv: Math.round(document.querySelector('.brand-pv-logo').getBoundingClientRect().height)
+            })""")
+            if logo_dims["dash"] < 72 or logo_dims["thumb"] < 84 or logo_dims["pv"] < 76:
+                pr.append(f"framed logos should render prominently (got {logo_dims})")
             # A picture larger than 500 KB is shrunk in the browser before upload.
             big_png = p.evaluate("""() => {
                 var c = document.createElement('canvas'); c.width = 900; c.height = 900;
@@ -526,9 +547,11 @@ def main():
         def c_brand_home(p, pr, calls):
             p.wait_for_timeout(500)
             if not p.locator("#dash-logo").count(): pr.append("Home shows the saved logo in the header")
+            if p.inner_text("#dash-title").strip() != "Sunrise Roasters" or not p.is_visible("#dash-sub"):
+                pr.append("Home shows the shop's name in the header with Easy Bitcoin Payments subtitle")
             if p.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()") != "#1a3f8f":
                 pr.append("Home applies the saved button colour")
-        ok &= run_case(pw, "Home: shows the shop's saved logo and button colour on load", brand_home_handler({"accent": "#1a3f8f", "logo": "/brand/logo?v=abc123"}), c_brand_home)
+        ok &= run_case(pw, "Home: shows the shop's saved logo and button colour on load", brand_home_handler({"accent": "#1a3f8f", "logo": "/brand/logo?v=abc123", "store_name": "Sunrise Roasters"}), c_brand_home)
         def c_brand_home_bad(p, pr, calls):
             p.wait_for_timeout(500)
             if p.locator("#dash-logo").count(): pr.append("external logo URL is ignored on Home")

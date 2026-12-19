@@ -52,16 +52,32 @@ header {
   border-bottom: 1.5px solid var(--soft);
   margin-bottom: 18px;
 }
+header:has(.logo) {
+  justify-content: center;
+  padding-bottom: 18px;
+}
 .brand {
   display: flex;
   align-items: center;
   gap: 12px;
 }
+header:has(.logo) .brand {
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  width: 100%;
+}
 .logo {
-  height: 48px;
-  max-width: 160px;
+  display: block;
+  height: 96px;
+  width: auto;
+  max-width: min(260px, 100%);
   object-fit: contain;
-  border-radius: 12px;
+  border-radius: 18px;
+  border: 2px solid var(--line);
+  background: var(--card);
+  box-shadow: 0 4px 0 var(--line);
 }
 .dot {
   width: 24px;

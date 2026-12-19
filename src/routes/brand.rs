@@ -97,3 +97,25 @@ pub async fn set_accent(
             .await?,
     ))
 }
+
+#[derive(Deserialize)]
+pub struct NameRequest {
+    pub name: String,
+}
+
+pub async fn set_name(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<NameRequest>,
+) -> Result<Json<Value>, AppError> {
+    require_session(&state, &headers).await?;
+    Ok(Json(
+        state
+            .db
+            .call(move |c| {
+                brand::set_store_name(c, &req.name)?;
+                brand::admin_view(c)
+            })
+            .await?,
+    ))
+}

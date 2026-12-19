@@ -82,6 +82,12 @@ def wait_for(fn, what, timeout=60, every=1):
     raise AssertionError(f"timed out waiting for: {what} (last: {last})")
 
 
+def annotate_error(title, msg):
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        clean = str(msg).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")[:1500]
+        print(f"::error title={title}::{clean}", flush=True)
+
+
 def step(name):
     def deco(fn):
         t0 = time.time()
@@ -91,7 +97,9 @@ def step(name):
             print(f"PASS  {name}  ({time.time() - t0:.1f}s)", flush=True)
         except Exception as e:  # noqa: BLE001
             results.append((name, False))
-            print(f"FAIL  {name}: {repr(e)[:900]}", flush=True)
+            msg = repr(e)[:900]
+            print(f"FAIL  {name}: {msg}", flush=True)
+            annotate_error(f"WooCommerce E2E: {name}", msg)
         return fn
 
     return deco
@@ -609,7 +617,9 @@ def main():
 try:
     main()
 except Exception as e:  # noqa: BLE001
-    print(f"FAIL  setup: {e!r}"[:1500], flush=True)
+    msg = f"{e!r}"[:1500]
+    print(f"FAIL  setup: {msg}", flush=True)
+    annotate_error("WooCommerce E2E: setup", msg)
     results.append(("setup", False))
 finally:
     for n in ("ebp", "fake"):

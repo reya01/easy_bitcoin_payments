@@ -7431,17 +7431,8 @@ async fn owner_can_rename_store_in_brand_settings() {
     assert_eq!(st["brand"]["store_name"], "Joe's Roastery");
 
     // Public checkout reflects the renamed shop right away.
-    let inv: serde_json::Value = client
-        .post(format!("{base}/api/v1/invoices"))
-        .header("host", "localhost")
-        .bearer_auth(&key)
-        .json(&serde_json::json!({ "amount_sats": 1500 }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let (status, inv) = create(&client, &base, &key, "rename-1", 1_500).await;
+    assert_eq!(status, 201);
     let id = inv["id"].as_str().unwrap();
     let ck: serde_json::Value = client
         .get(format!("{base}/i/{id}/json"))

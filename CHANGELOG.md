@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Brand & logos: larger framed logos across Dashboard, Pay Pages & Settings, plus editable Shop name (`src/brand.rs`, `src/routes/brand.rs`, `src/routes/admin.rs`, `assets/dashboard.html`, `assets/dashboard.css`, `assets/dashboard.js`, `assets/pay.css`):**
+  - Upgraded the Dashboard header to a framed `76px` logo badge matching EBP's card outline/shadow style, showing your shop name with an *"Easy Bitcoin Payments"* subtitle underneath (falling back to *"Easy Bitcoin Payments"* if unset).
+  - Upgraded public Pay Pages (`/pay` & `/pay/{slug}`) to center a `96px` framed logo above your shop name, matching Customer Checkout seamlessly.
+  - Added a **Shop name** editor at the top of **Settings → Your checkout's look** (`POST /admin/brand/name`, updating Dashboard, Checkout, Pay Pages, and receipts immediately) and updated the live preview (`80px` centered framed logo) and logo thumbnail (`88px` framed). No breaking changes or database schema change.
+
 ## 0.3.7-rc1 — Bark 0.9.1 with native scheduled delegated refreshes, Pay Pages & speed/security hardening (16 December 2026)
 
 **Take a fresh encrypted backup before updating:** `barkd 0.9.1` runs one-way SQLite migrations on its wallet database (EBP's own database stays at schema `19` with no breaking changes). The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too: the zip is attached to the release (in the plugin, only the version number changed: `0.3.6-rc6` → `0.3.7-rc1`).

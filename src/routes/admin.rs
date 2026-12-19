@@ -378,7 +378,8 @@ fn read_status_snapshot(
             "choices": crate::rates::CURRENCIES,
         })
     });
-    let brand = crate::brand::view(conn).unwrap_or_else(|_| json!({"accent": null, "logo": null}));
+    let brand = crate::brand::admin_view(conn)
+        .unwrap_or_else(|_| json!({"accent": null, "logo": null, "store_name": null}));
     // How old the last downloaded backup is (Settings, Download a backup writes it to the log).
     let backup_downloaded_at = conn.query_row(
         "SELECT MAX(created_at) FROM audit_log WHERE action = 'admin.backup_downloaded'",

@@ -6,7 +6,7 @@
 //! served from this server (`/brand/logo`), so the checkout page loads nothing from anywhere else.
 //! Nothing here touches money.
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -17,6 +17,8 @@ const LOGO_KEY: &str = "brand_logo_hex";
 const ACCENT_KEY: &str = "brand_accent";
 /// The largest logo accepted, in bytes.
 pub const MAX_LOGO_BYTES: usize = 500 * 1024;
+/// The longest store name accepted from Settings (characters).
+pub const MAX_STORE_NAME_LEN: usize = 80;
 
 /// What a picture really is, from its first bytes. Only PNG, JPEG and WebP.
 pub fn logo_type(bytes: &[u8]) -> Option<&'static str> {
@@ -514,6 +516,41 @@ pub fn view(conn: &Connection) -> Result<Value, AppError> {
     Ok(json!({ "accent": accent(conn)?, "logo": logo }))
 }
 
+/// Validate and normalise a shop name edited from Settings.
+/// Rejects blank names and names longer than `MAX_STORE_NAME_LEN` characters,
+/// and strips control characters (collapsing whitespace runs to single spaces).
+pub fn clean_store_name(raw: &str) -> Result<String, AppError> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        return Err(AppError::BadRequest("Enter a name for your shop.".into()));
+    }
+    if cleaned.chars().count() > MAX_STORE_NAME_LEN {
+        return Err(AppError::BadRequest(format!(
+            "Keep your shop name under {MAX_STORE_NAME_LEN} characters."
+        )));
+    }
+    Ok(cleaned)
+}
+
+/// Rename the oldest store (single-store admin model).
+pub fn set_store_name(conn: &Connection, raw: &str) -> Result<String, AppError> {
+    let cleaned = clean_store_name(raw)?;
+    let Some(store) = crate::store::first(conn)? else {
+        return Err(AppError::NotFound);
+    };
+    conn.execute(
+        "UPDATE stores SET name = ?1 WHERE id = ?2",
+        params![cleaned, store.id],
+    )?;
+    Ok(cleaned)
+}
+
 /// What the Settings tab is told (adds contrast info and the shop's name for the live preview).
 pub fn admin_view(conn: &Connection) -> Result<Value, AppError> {
     let acc = accent(conn)?;
@@ -988,5 +1025,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn store_name_validation_and_rename() {
+        assert_eq!(
+            clean_store_name("  Joe's\tCoffee \n ").unwrap(),
+            "Joe's Coffee"
+        );
+        assert_eq!(
+            clean_store_name(&"a".repeat(MAX_STORE_NAME_LEN))
+                .unwrap()
+                .len(),
+            MAX_STORE_NAME_LEN
+        );
+        assert!(clean_store_name("").is_err());
+        assert!(clean_store_name("   \n\t  ").is_err());
+        assert!(clean_store_name(&"a".repeat(MAX_STORE_NAME_LEN + 1)).is_err());
+
+        let db = crate::db::Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            assert!(matches!(
+                set_store_name(conn, "No Store Yet"),
+                Err(AppError::NotFound)
+            ));
+            let (store, _, _) = crate::store::create(conn, "Old Shop", None)?;
+            assert_eq!(set_store_name(conn, "  New\nShop  ")?, "New Shop");
+            assert_eq!(
+                crate::store::get(conn, &store.id)?.unwrap().name,
+                "New Shop"
+            );
+            assert_eq!(admin_view(conn)?["store_name"], "New Shop");
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

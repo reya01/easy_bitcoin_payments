@@ -242,6 +242,17 @@ function applyDashBrand(b) {
       if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
       if (dot) dot.classList.remove("hidden");
     }
+    var titleEl = $("dash-title"), subEl = $("dash-sub");
+    if (titleEl && subEl) {
+      var sn = b && typeof b.store_name === "string" ? b.store_name.trim() : "";
+      if (sn && sn.toLowerCase() !== "easy bitcoin payments") {
+        titleEl.textContent = sn;
+        subEl.classList.remove("hidden");
+      } else {
+        titleEl.textContent = "Easy Bitcoin Payments";
+        subEl.classList.add("hidden");
+      }
+    }
   } catch (e) { /* the standard look stays */ }
 }
 function loadBrand() {
@@ -255,17 +266,34 @@ function renderBrand(b) {
   var box = $("brand-card"); clear(box);
   var msg = el("p", "", "msg hidden"); msg.id = "brand-msg";
   function say(t, bad) { msg.textContent = t; msg.className = "msg " + (bad ? "bad" : "ok"); }
-  box.appendChild(el("p", "Shown at the top of the payment page (next to your shop's name) and on your payment server pages. Leave it empty for the standard look.", "muted"));
+  box.appendChild(el("p", "Shown at the top of the payment page, pay pages, receipts, and your payment server screens.", "muted"));
+  // Shop name
+  box.appendChild(el("h3", "Shop name", ""));
+  var nameInp = el("input"); nameInp.type = "text"; nameInp.id = "brand-name"; nameInp.maxLength = 80; nameInp.autocomplete = "organization";
+  nameInp.placeholder = "My Coffee Shop"; nameInp.value = b.store_name || "";
+  box.appendChild(nameInp);
+  box.appendChild(el("p", "Shown on your dashboard, customer checkout, pay pages, and receipts.", "muted"));
+  var nameRow = el("div", "", "btns");
+  var nameSave = el("button", "Save shop name", ""); nameSave.type = "button"; nameSave.id = "brand-name-save";
+  nameSave.addEventListener("click", function () {
+    var v = nameInp.value.trim();
+    if (!v) { say("Enter a name for your shop.", true); return; }
+    nameSave.disabled = true;
+    api("POST", "/admin/brand/name", { name: v })
+      .then(function (j) { renderBrand(j || {}); say2("Saved. Your shop name is updated everywhere."); })
+      .catch(function (e) { nameSave.disabled = false; say(e.message, true); });
+  });
+  nameRow.appendChild(nameSave);
+  box.appendChild(nameRow);
   // Logo
   box.appendChild(el("h3", "Logo", ""));
   if (b.logo) {
-    var pv = document.createElement("img"); pv.src = b.logo; pv.alt = "Your logo"; pv.id = "brand-logo-preview";
-    pv.style.height = "48px"; pv.style.maxWidth = "200px"; pv.style.objectFit = "contain"; pv.style.display = "block"; pv.style.margin = "6px 0";
+    var pv = document.createElement("img"); pv.src = b.logo; pv.alt = "Your logo"; pv.id = "brand-logo-preview"; pv.className = "brand-logo-thumb";
     box.appendChild(pv);
   }
   var file = document.createElement("input"); file.type = "file"; file.id = "brand-logo-file"; file.accept = "image/png,image/jpeg,image/webp";
   box.appendChild(file);
-  box.appendChild(el("p", "A PNG, JPEG or WebP picture (larger ones are shrunk automatically, up to 500 KB). A wide logo on a clear background looks best.", "muted"));
+  box.appendChild(el("p", "A PNG, JPEG or WebP picture (larger ones are shrunk automatically, up to 500 KB). Square emblems and wide logos both look great.", "muted"));
   var row = el("div", "", "btns");
   var up = el("button", b.logo ? "Use this picture instead" : "Use this picture", "primary"); up.type = "button"; up.id = "brand-logo-save";
   up.addEventListener("click", function () {
@@ -304,7 +332,7 @@ function renderBrand(b) {
   box.appendChild(col);
   var cnote = el("p", "", "msg warn hidden"); cnote.id = "brand-contrast-note";
   box.appendChild(cnote);
-  // Live checkout preview (updates as you drag the colour picker)
+  // Live checkout preview (updates as you edit the shop name or drag the colour picker)
   var pvBox = el("div", "", "brand-pv"); pvBox.id = "brand-preview";
   var pvHead = el("div", "", "brand-pv-head");
   var pvDot = null;
@@ -315,7 +343,9 @@ function renderBrand(b) {
     pvDot = el("span", "", "brand-pv-dot");
     pvHead.appendChild(pvDot);
   }
-  pvHead.appendChild(el("span", b.store_name || "Your shop"));
+  var pvName = el("span", b.store_name || "Your shop");
+  pvHead.appendChild(pvName);
+  nameInp.addEventListener("input", function () { pvName.textContent = nameInp.value.trim() || "Your shop"; });
   pvBox.appendChild(pvHead);
   pvBox.appendChild(el("div", "USD 10.00", "brand-pv-amt"));
   pvBox.appendChild(el("div", "about 15,000 sats", "muted"));

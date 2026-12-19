@@ -337,6 +337,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/alerts/activity", post(alerts::activity))
         .route("/admin/alerts/weekly", post(alerts::weekly))
         .route("/admin/brand/status", post(brand::get))
+        .route("/admin/brand/name", post(brand::set_name))
         .route("/admin/brand/accent", post(brand::set_accent))
         .route("/admin/display-currency", post(display_currency::set))
         .route("/admin/price-sources", post(admin::set_price_sources))

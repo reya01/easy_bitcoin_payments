@@ -118,8 +118,15 @@ def diag(label, body):
           f"text[:500]={text.strip()[:500]!r}", flush=True)
 
 
+PHP_INI = os.path.join(tmp, "zz-memory.ini")
+with open(PHP_INI, "w") as _f:
+    _f.write("memory_limit = 512M\n")
+os.chmod(PHP_INI, 0o644)
+
+
 def wpcli(*args):
     return sh("docker", "run", "--rm", "--network", NET, "--add-host=host.docker.internal:host-gateway", "--volumes-from", "woo-wp", "--user", "33:33",
+              "-v", f"{PHP_INI}:/usr/local/etc/php/conf.d/zz-memory.ini:ro",
               "-e", "WORDPRESS_DB_HOST=woo-db", "-e", "WORDPRESS_DB_USER=wp", "-e", "WORDPRESS_DB_PASSWORD=wp",
               "-e", "WORDPRESS_DB_NAME=wp", "wordpress:cli", "wp", *args)
 
@@ -145,6 +152,7 @@ def main():
        "-p", f"127.0.0.1:{WP_PORT}:80",
        "-e", "WORDPRESS_DB_HOST=woo-db", "-e", "WORDPRESS_DB_USER=wp", "-e", "WORDPRESS_DB_PASSWORD=wp",
        "-e", "WORDPRESS_DB_NAME=wp",
+       "-v", f"{PHP_INI}:/usr/local/etc/php/conf.d/zz-memory.ini:ro",
        "-v", f"{PLUGIN_DIR}:/var/www/html/wp-content/plugins/ebp-bitcoin:ro",
        WP_IMAGE)
 

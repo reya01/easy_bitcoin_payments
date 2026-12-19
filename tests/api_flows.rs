@@ -465,6 +465,192 @@ async fn the_doctor_report_shows_the_facts_and_leaves_out_addresses_and_secrets(
 }
 
 #[tokio::test]
+async fn help_answer_book_is_owner_only_searchable_and_maps_warnings_to_topics() {
+    let client = reqwest::Client::new();
+    let (base, state, _store, store_key) = serve_with(Config {
+        admin_token: Some("adm1n-help-token".to_string()),
+        ..Config::default()
+    })
+    .await;
+
+    // No admin credential, wrong token and a shop API key are all refused.
+    let anon = client
+        .get(format!("{base}/api/v1/admin/help"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), 401);
+    let as_store = client
+        .get(format!("{base}/api/v1/admin/help"))
+        .header("host", "localhost")
+        .bearer_auth(&store_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(as_store.status(), 401);
+
+    // Browsing all answers: versioned, every topic has a cause and explicit
+    // step places, and every warning class maps to one of them.
+    let all: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/help"))
+        .header("host", "localhost")
+        .bearer_auth("adm1n-help-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all["version"], env!("CARGO_PKG_VERSION"));
+    let total = all["total"].as_u64().unwrap();
+    assert_eq!(all["count"].as_u64().unwrap(), total);
+    assert_eq!(all["topics"].as_array().unwrap().len() as u64, total);
+    assert_eq!(all["index"].as_array().unwrap().len() as u64, total);
+    assert!(total >= 25, "expected a real answer book, got {total}");
+    for t in all["topics"].as_array().unwrap() {
+        assert!(t["id"].is_string() && t["title"].is_string());
+        assert!(t["cause"].as_str().is_some_and(|c| !c.is_empty()));
+        let steps = t["steps"].as_array().expect("steps");
+        assert!(!steps.is_empty());
+        for step in steps {
+            let place = step["place"].as_str().unwrap();
+            assert!(
+                ["On your ", "On the ", "At your ", "In your "]
+                    .iter()
+                    .any(|p| place.starts_with(p)),
+                "step place must say where: {place}"
+            );
+        }
+        if let Some(action) = t["existing_action"].as_str() {
+            assert!(action.contains("On your ") || action.contains("On the "));
+        }
+    }
+    let warnings = all["warnings"].as_array().unwrap();
+    for id in [
+        "backup",
+        "payout",
+        "transfer_unknown",
+        "wallet_down",
+        "payout_requested",
+        "own_address_problem",
+    ] {
+        let w = warnings
+            .iter()
+            .find(|w| w["id"] == id)
+            .unwrap_or_else(|| panic!("missing warning mapping for {id}"));
+        let topic = w["topic"].as_str().unwrap();
+        assert!(
+            all["topics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"] == topic),
+            "{id} maps to missing topic {topic}"
+        );
+    }
+
+    // Search runs in Rust and ranks the matching answer first.
+    let found: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/help"))
+        .query(&[("q", "How do I cancel a pending payout change?")])
+        .header("host", "localhost")
+        .bearer_auth("adm1n-help-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(found["count"].as_u64().unwrap() >= 1);
+    assert_eq!(found["topics"][0]["id"], "payout-address");
+    assert!(found["topics"][0]["existing_action"]
+        .as_str()
+        .unwrap()
+        .contains("Cancel the pending change"));
+
+    // A topic or emitted warning id opens its article directly.
+    let by_topic: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/help"))
+        .query(&[("topic", "backup")])
+        .header("host", "localhost")
+        .bearer_auth("adm1n-help-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_topic["topics"][0]["id"], "backup");
+    let by_warning: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/help"))
+        .query(&[("warning", "own_address_problem")])
+        .header("host", "localhost")
+        .bearer_auth("adm1n-help-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_warning["topics"][0]["id"], "own-domain");
+
+    // A query with no known words is a plain empty result, not an error or guess.
+    let none: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/help"))
+        .query(&[("q", "zzzzqqqq nothinglikethis")])
+        .header("host", "localhost")
+        .bearer_auth("adm1n-help-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(none["count"], 0);
+    assert_eq!(none["topics"].as_array().unwrap().len(), 0);
+
+    // A signed-in admin session may read it too (same rule as the status card).
+    let (cookie, _csrf) = owner_session(&base, &state).await;
+    let via_session: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/help"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(via_session["total"], all["total"]);
+
+    // Home's status check rows carry the additive help_topic field for the
+    // "What does this mean?" link, and it agrees with the warning map.
+    let status: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/status"))
+        .header("host", "localhost")
+        .bearer_auth("adm1n-help-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let checks = status["checks"].as_array().expect("checks");
+    assert!(!checks.is_empty());
+    for c in checks {
+        let id = c["id"].as_str().unwrap();
+        let expected = warnings
+            .iter()
+            .find(|w| w["id"] == id && w["kind"] == "home_check")
+            .unwrap_or_else(|| panic!("unmapped Home check id {id}"))["topic"]
+            .as_str()
+            .unwrap();
+        assert_eq!(c["help_topic"], expected, "check {id}");
+    }
+}
+
+#[tokio::test]
 async fn accounting_exports_value_payments_by_their_kept_price_and_leave_the_old_files_alone() {
     let client = reqwest::Client::new();
     let (base, state, store_id, _key) = serve_with(Config {

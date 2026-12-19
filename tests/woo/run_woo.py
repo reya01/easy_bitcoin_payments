@@ -82,6 +82,12 @@ def wait_for(fn, what, timeout=60, every=1):
     raise AssertionError(f"timed out waiting for: {what} (last: {last})")
 
 
+def annotate_error(title, msg):
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        clean = str(msg).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")[:1500]
+        print(f"::error title={title}::{clean}", flush=True)
+
+
 def step(name):
     def deco(fn):
         t0 = time.time()
@@ -91,7 +97,9 @@ def step(name):
             print(f"PASS  {name}  ({time.time() - t0:.1f}s)", flush=True)
         except Exception as e:  # noqa: BLE001
             results.append((name, False))
-            print(f"FAIL  {name}: {repr(e)[:900]}", flush=True)
+            msg = repr(e)[:900]
+            print(f"FAIL  {name}: {msg}", flush=True)
+            annotate_error(f"WooCommerce E2E: {name}", msg)
         return fn
 
     return deco
@@ -110,8 +118,15 @@ def diag(label, body):
           f"text[:500]={text.strip()[:500]!r}", flush=True)
 
 
+PHP_INI = os.path.join(tmp, "zz-memory.ini")
+with open(PHP_INI, "w") as _f:
+    _f.write("memory_limit = 512M\n")
+os.chmod(PHP_INI, 0o644)
+
+
 def wpcli(*args):
     return sh("docker", "run", "--rm", "--network", NET, "--add-host=host.docker.internal:host-gateway", "--volumes-from", "woo-wp", "--user", "33:33",
+              "-v", f"{PHP_INI}:/usr/local/etc/php/conf.d/zz-memory.ini:ro",
               "-e", "WORDPRESS_DB_HOST=woo-db", "-e", "WORDPRESS_DB_USER=wp", "-e", "WORDPRESS_DB_PASSWORD=wp",
               "-e", "WORDPRESS_DB_NAME=wp", "wordpress:cli", "wp", *args)
 
@@ -137,6 +152,7 @@ def main():
        "-p", f"127.0.0.1:{WP_PORT}:80",
        "-e", "WORDPRESS_DB_HOST=woo-db", "-e", "WORDPRESS_DB_USER=wp", "-e", "WORDPRESS_DB_PASSWORD=wp",
        "-e", "WORDPRESS_DB_NAME=wp",
+       "-v", f"{PHP_INI}:/usr/local/etc/php/conf.d/zz-memory.ini:ro",
        "-v", f"{PLUGIN_DIR}:/var/www/html/wp-content/plugins/ebp-bitcoin:ro",
        WP_IMAGE)
 
@@ -609,7 +625,9 @@ def main():
 try:
     main()
 except Exception as e:  # noqa: BLE001
-    print(f"FAIL  setup: {e!r}"[:1500], flush=True)
+    msg = f"{e!r}"[:1500]
+    print(f"FAIL  setup: {msg}", flush=True)
+    annotate_error("WooCommerce E2E: setup", msg)
     results.append(("setup", False))
 finally:
     for n in ("ebp", "fake"):

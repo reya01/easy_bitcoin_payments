@@ -542,11 +542,18 @@ pub struct UnmatchedInput<'a> {
     pub reason_override: Option<&'a str>,
 }
 
+/// Trim a wallet-supplied dedupe id and turn a blank one into `None`.
+/// SQLite unique indexes ignore NULL but not `''`, so a blank string left in a
+/// key column would let the first row block every later blank-id payment.
+pub(crate) fn clean_dedupe_id(id: Option<&str>) -> Option<&str> {
+    id.map(str::trim).filter(|s| !s.is_empty())
+}
+
 /// True when at least one non-blank dedupe key (`vtxo_id` or `txid`) is present.
 /// SQLite unique indexes ignore NULL, so id-less events cannot be safely deduplicated
 /// and must never be inserted into `payments` or `unmatched_payments`.
 fn has_dedupe_id(vtxo_id: Option<&str>, txid: Option<&str>) -> bool {
-    vtxo_id.is_some_and(|s| !s.trim().is_empty()) || txid.is_some_and(|s| !s.trim().is_empty())
+    clean_dedupe_id(vtxo_id).is_some() || clean_dedupe_id(txid).is_some()
 }
 
 /// Record a wallet payment that reached one of OUR invoice addresses but
@@ -574,6 +581,8 @@ pub fn record_unmatched(conn: &Connection, input: &UnmatchedInput) -> Result<boo
         detected_at,
         reason_override,
     } = *input;
+    let vtxo_id = clean_dedupe_id(vtxo_id);
+    let txid = clean_dedupe_id(txid);
     if !has_dedupe_id(vtxo_id, txid) {
         tracing::warn!(
             rail = %rail,
@@ -644,7 +653,9 @@ pub fn record_unmatched(conn: &Connection, input: &UnmatchedInput) -> Result<boo
 
 /// Money at an address that belongs to no payment request.
 fn record_unexplained(conn: &Connection, input: &UnmatchedInput) -> Result<bool, AppError> {
-    if input.vtxo_id.is_none() && input.txid.is_none() {
+    let vtxo_id = clean_dedupe_id(input.vtxo_id);
+    let txid = clean_dedupe_id(input.txid);
+    if vtxo_id.is_none() && txid.is_none() {
         tracing::warn!(
             "money at an address of no payment request has no VTXO id or txid; not recorded"
         );
@@ -671,8 +682,8 @@ fn record_unexplained(conn: &Connection, input: &UnmatchedInput) -> Result<bool,
             input.address,
             input.rail,
             input.amount_sats,
-            input.vtxo_id,
-            input.txid,
+            vtxo_id,
+            txid,
             reason,
             input.detected_at,
             now_unix(),
@@ -704,6 +715,8 @@ pub fn already_recorded(
     vtxo_id: Option<&str>,
     txid: Option<&str>,
 ) -> Result<bool, AppError> {
+    let vtxo_id = clean_dedupe_id(vtxo_id);
+    let txid = clean_dedupe_id(txid);
     if vtxo_id.is_none() && txid.is_none() {
         return Ok(false);
     }
@@ -829,12 +842,14 @@ pub fn record_payment(
     } = observed;
     let amount_sats = *amount_sats;
     let detected_at = *detected_at;
+    let vtxo_id = clean_dedupe_id(vtxo_id.as_deref());
+    let txid = clean_dedupe_id(txid.as_deref());
     if amount_sats <= 0 {
         return Err(AppError::BadRequest(
             "payment amount must be greater than zero".into(),
         ));
     }
-    if !has_dedupe_id(vtxo_id.as_deref(), txid.as_deref()) {
+    if !has_dedupe_id(vtxo_id, txid) {
         tracing::warn!(
             invoice_id = %invoice_id,
             rail = %rail,

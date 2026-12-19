@@ -1386,7 +1386,9 @@ impl HistoryEntry {
             }
             return None;
         };
-        if self.vtxo_id.is_none() && self.txid.is_none() {
+        let vtxo_id = crate::invoice::clean_dedupe_id(self.vtxo_id.as_deref()).map(str::to_string);
+        let txid = crate::invoice::clean_dedupe_id(self.txid.as_deref()).map(str::to_string);
+        if vtxo_id.is_none() && txid.is_none() {
             if looks_like_a_payment {
                 tracing::warn!(
                     entry_status = ?self.status,
@@ -1406,14 +1408,14 @@ impl HistoryEntry {
         }
         Some(vec![WalletPayment {
             address,
-            rail: if self.vtxo_id.is_some() {
+            rail: if vtxo_id.is_some() {
                 Rail::Ark
             } else {
                 Rail::Onchain
             },
             amount_sats: self.amount_sats,
-            vtxo_id: self.vtxo_id,
-            txid: self.txid,
+            vtxo_id,
+            txid,
             detected_at,
             confirmed_at: self.confirmed_at,
         }])

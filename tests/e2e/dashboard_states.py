@@ -389,7 +389,7 @@ def main():
             want(pr, "source guide named", art, "docs/RECIPE_BACKUP.md")
             if p.locator("#help-article button:has-text('Download encrypted backup')").count():
                 pr.append("the Help answer must not add another Download button; it points at the existing one")
-            if p.is_visible("#help-more"):
+            if p.evaluate("document.getElementById('help-more').open") or p.is_visible("#help-more p"):
                 pr.append("More details starts folded")
             p.click("#help-more summary"); p.wait_for_timeout(100)
             if not p.is_visible("#help-more p"): pr.append("More details opens to show the technical wording")

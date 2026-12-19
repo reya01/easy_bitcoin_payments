@@ -73,6 +73,7 @@ nav button[data-v="inv"]{--ic:url("data:image/svg+xml,%3Csvg xmlns='http://www.w
 nav button[data-v="help"]{--ic:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M9.5 9.5a2.5 2.5 0 0 1 5 0c0 1.5-2.5 2-2.5 3.5M12 17v.5'/%3E%3C/svg%3E")}
 nav button[data-v="set"]{--ic:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 7h8'/%3E%3Cpath d='M18 7h2'/%3E%3Ccircle cx='15' cy='7' r='2.5'/%3E%3Cpath d='M4 17h2'/%3E%3Cpath d='M12 17h8'/%3E%3Ccircle cx='9' cy='17' r='2.5'/%3E%3C/svg%3E")}
 nav button.on{background:var(--tab-on);color:var(--fg);border-color:var(--line);font-weight:700}
+@media (max-width:420px){nav{gap:3px;padding-left:4px;padding-right:4px}nav button{font-size:10px;padding:6px 1px}}
 .pill{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;border:1.5px solid var(--line);color:var(--muted)}
 .codes{white-space:pre-line;font-size:16px}
 .qrbox img{width:200px;height:200px;max-width:100%;background:#fff;border-radius:12px;border:2px solid var(--line)}

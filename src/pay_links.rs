@@ -1,6 +1,6 @@
 //! Opt-in public Payment Links (`/pay` and `/pay/{slug}`).
 //!
-//! Off by default until the merchant turns it on in Settings. Every visitor
+//! Off by default until the merchant turns it on in the Get Paid tab. Every visitor
 //! submission creates a fresh, single-use invoice in `invoices` with
 //! `source = 'pay_link'` (no address reuse, 15-minute expiry, strict per-IP,
 //! global, and open-invoice caps). All validation, money conversion, bounds

@@ -102,11 +102,10 @@
 </section>
 
 <section id="v-inv" class="hidden">
-  <h2><span id="inv-page-title">Invoices</span> <span class="testtag">In testing</span></h2>
-  <p class="muted" id="inv-page-sub">Make a one-time invoice for a customer and send it by email or chat.</p>
-  <details class="fold hidden" id="fold-inv-links"><summary><span class="fx"><span class="ft">Pay Pages</span><span class="fs">Shareable pages for tips, donations, or quick payments.</span></span></summary>
-  <div id="inv-links-body"></div>
-  </details>
+  <h2><span id="inv-page-title">Get Paid</span> <span class="testtag">In testing</span></h2>
+  <p class="muted" id="inv-page-sub">Make a one-time invoice for a customer, or share a pay page for tips, donations, or fixed prices. Turn on either one below.</p>
+  <div class="card" id="inv-set"></div>
+  <div class="card" id="pay-links-card"></div>
   <details class="fold hidden" id="fold-manual-inv"><summary><span class="fx"><span class="ft">Invoices</span><span class="fs">Make a one-time invoice for a customer and send it by email or chat.</span></span></summary>
   <div id="inv-manual-body">
     <div class="card" id="inv-new">
@@ -134,6 +133,9 @@
     <p class="muted">Every invoice made here, oldest first, for your spreadsheet.</p>
     <p class="msg hidden" id="icsv-msg"></p>
   </div>
+  </details>
+  <details class="fold hidden" id="fold-inv-links"><summary><span class="fx"><span class="ft">Pay Pages</span><span class="fs">Shareable pages for tips, donations, or quick payments.</span></span></summary>
+  <div id="inv-links-body"></div>
   </details>
 </section>
 
@@ -254,12 +256,6 @@
       <p class="msg hidden" id="sweep-msg"></p>
     </div>
   </div>
-  </details>
-  <details class="fold" id="fold-inv"><summary><span class="fx"><span class="ft">Invoices (in testing)</span><span class="fs">Make invoices for customers outside your shop and send them yourself.</span></span></summary>
-  <div class="card" id="inv-set"></div>
-  </details>
-  <details class="fold" id="fold-pay-links"><summary><span class="fx"><span class="ft">Pay Pages (in testing)</span><span class="fs">Shareable pages for tips, donations, or fixed prices on your own web address.</span></span></summary>
-  <div class="card" id="pay-links-card"></div>
   </details>
   <details class="fold" id="ex-box"><summary><span class="fx"><span class="ft bad">Emergency: withdraw without the Ark server</span><span class="fs">A last resort for taking your money out yourself if the Ark server is gone or refuses to help.</span></span></summary>
     <div class="card">
@@ -395,7 +391,7 @@
   <button data-v="orders" type="button">Payments</button>
   <button data-v="alerts" type="button">Alerts<span class="badge hidden" id="alert-badge"></span></button>
   <button data-v="hooks" type="button">Connect</button>
-  <button data-v="inv" type="button" id="tab-inv" class="hidden">Invoices</button>
+  <button data-v="inv" type="button" id="tab-inv">Get Paid</button>
   <button data-v="set" type="button">Settings</button>
 </nav>
 

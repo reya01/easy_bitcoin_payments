@@ -407,7 +407,7 @@ function show(name) {
   if (name === "alerts") loadAlerts();
   if (name === "hooks") { PAGE.deliveries = 0; loadDeliveries(); loadKeylock(); }
   // The emergency answer is fetched ahead, so the section is usually ready when it is opened.
-  if (name === "set") { PAGE.audit = 0; loadAudit(); loadPayout(); loadExit(); loadInvSettings(); loadPayLinks(); loadAddress(); loadBrand(); } else odStopPoll();
+  if (name === "set") { PAGE.audit = 0; loadAudit(); loadPayout(); loadExit(); loadAddress(); loadBrand(); } else odStopPoll();
   if (name === "home" || name === "set" || name === "alerts") loadPhone();
   if (name === "home" || name === "set") loadTwofa();
   if (name === "home") loadRecon();
@@ -2857,7 +2857,7 @@ $("exo-off-go").addEventListener("click", function () {
     .then(function (yes) { if (yes) exOptIn(false, "exoff-pw", "exoff-code", $("exo-off-go")); });
 });
 
-// ---- Invoices (in testing; docs/dev/INVOICES.md). Off until turned on in Settings.
+// ---- Invoices (in testing; docs/dev/INVOICES.md). Off until turned on in the Get Paid tab.
 // The owner makes an invoice, then copies or shares the text or a picture of it.
 // Nothing here is sent anywhere by EBP; the picture is drawn in this browser.
 var INV = { enabled: false, s: null, cur: null, qTimer: null, watch: null };
@@ -2866,25 +2866,20 @@ var INV_WARN = "EBP cannot stop an email or chat message from being read or chan
 var INV_STATUS = { pending: "Open", paid: "Paid", overpaid: "Paid (a little extra)", underpaid: "Part paid", expired: "Expired", cancelled: "Cancelled" };
 
 var invDualMode = false;
-function invTabLabel() {
-  if (INV.enabled && PL.enabled) return "Get Paid";
-  if (PL.enabled) return "Pay Pages";
-  return "Invoices";
-}
 function updateInvTab() {
   var tab = $("tab-inv");
   var both = INV.enabled && PL.enabled;
   var single = INV.enabled !== PL.enabled;
-  var label = invTabLabel();
-  tab.classList.toggle("hidden", !(INV.enabled || PL.enabled));
-  tab.textContent = label;
-  if ($("inv-page-title")) $("inv-page-title").textContent = label;
+  if (tab) tab.textContent = "Get Paid";
+  if ($("inv-page-title")) $("inv-page-title").textContent = "Get Paid";
   if ($("inv-page-sub")) {
     $("inv-page-sub").textContent = both
       ? "Shareable pay pages for tips & donations, or one-time invoices for a specific customer. Tap one to open it."
-      : (PL.enabled
-          ? "Shareable pages for tips, donations, or quick payments. Drop a link on any website or social bio."
-          : "Make a one-time invoice for a customer and send it by email or chat.");
+      : (INV.enabled
+          ? "Make a one-time invoice for a customer and send it by email or chat."
+          : (PL.enabled
+              ? "Shareable pages for tips, donations, or quick payments. Drop a link on any website or social bio."
+              : "Make a one-time invoice for a customer, or share a pay page for tips, donations, or fixed prices. Turn on either one below."));
   }
   if ($("v-inv")) $("v-inv").classList.toggle("single-view", single);
   var fm = $("fold-manual-inv"), fl = $("fold-inv-links");
@@ -2923,8 +2918,9 @@ function renderInvSettings() {
   var box = $("inv-set");
   if (!box) return;
   clear(box);
+  box.appendChild(el("h3", "Invoices (in testing)"));
   box.appendChild(el("p", INV.enabled
-    ? "Invoices are on. Manage them on the " + invTabLabel() + " tab at the bottom of the screen. Invoices already sent still get paid if you turn this off."
+    ? "Invoices are on. Invoices already sent still get paid if you turn this off."
     : "Make an invoice for a customer who is not using your shop (a job, a market stall, a friend), then send it yourself by email or chat. In testing: not ready for everyday use yet.", "muted"));
   var b = el("div", "", "btns");
   b.appendChild(button(INV.enabled ? "Turn invoices off" : "Turn invoices on", function (btn) {
@@ -3011,8 +3007,9 @@ function renderPayLinksSettings() {
   var sbox = $("pay-links-card");
   if (!sbox) return;
   clear(sbox);
+  sbox.appendChild(el("h3", "Pay Pages (in testing)"));
   sbox.appendChild(el("p", PL.enabled
-    ? "Pay Pages are on. Manage them on the " + invTabLabel() + " tab at the bottom of the screen. Turning this off makes /pay pages stop working right away."
+    ? "Pay Pages are on. Turning this off makes /pay pages stop working right away."
     : "Create shareable pages for tips, donations, or fixed prices (like /pay/coffee) that you can paste into any website, button, or social bio — no shop plugin needed. Off until you turn it on.", "muted"));
   var tb = el("div", "", "btns");
   tb.appendChild(button(PL.enabled ? "Turn Pay Pages off" : "Turn Pay Pages on", function (btn) {
@@ -3036,6 +3033,7 @@ function loadPayLinks() {
       renderPayLinksList();
       if (PL.msg) say("pl-msg", PL.msg, PL.msgErr);
     } else {
+      if (!PL.enabled) { PL.creating = false; PL.tpl = null; }
       renderPayLinks();
     }
   }).catch(function () {});

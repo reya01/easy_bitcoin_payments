@@ -1052,6 +1052,31 @@ pub const TOPICS: &[Topic] = &[
         related: &["shop-brand", "invoices"],
         source: "EBP guide: docs/dev/BRANTA.md",
     },
+    Topic {
+        id: "onchain-address-list",
+        title: "Can I use a fresh on-chain Bitcoin address for every payout (CSV)?",
+        questions: &[
+            "How do I avoid reusing one on-chain payout address?",
+            "How do I upload a CSV of Bitcoin addresses?",
+            "What happens when my CSV address list runs out?",
+            "Can I export addresses from Sparrow or Electrum?",
+        ],
+        keywords: &[
+            "csv", "address list", "fresh address", "privacy", "reuse",
+            "on-chain", "onchain", "sparrow", "electrum", "payout pool",
+        ],
+        cause: "If you sweep to an on-chain Bitcoin wallet instead of Ark, reusing one address lets outsiders link your payouts together. Advanced users can upload a CSV of pre-generated addresses from their own wallet so each on-chain payout uses a fresh address once.",
+        steps: &[
+            step(SERVER, "Open Settings → Where your money goes and select On-chain Bitcoin (or have an on-chain payout address saved)."),
+            step(SERVER, "Open 'Advanced: use a fresh address for each on-chain payout (CSV)' at the bottom of the card."),
+            step(SERVER, "Choose your .csv or .txt file (comma-separated, one address per line, or a Sparrow/Electrum address export), enter your admin password (and 2FA/passkey if on), and press Upload address list."),
+            step(SERVER, "On a real-money server, the new list takes effect after the same safety delay as changing a payout address (you can cancel it until then)."),
+        ],
+        existing_action: Some("On your payment server: Settings → Where your money goes → Advanced: use a fresh address for each on-chain payout (CSV)."),
+        details: "Every address is checked for network (bc1 on live, tb1 on test) and checksum before upload, duplicates are skipped, and Ark addresses are refused. When 5 or fewer unused addresses remain, Settings warns you to upload a fresh batch. If the list hits 0, payouts automatically fall back to your single saved on-chain payout address so funds never get stuck in the till.",
+        related: &["payout-address"],
+        source: "EBP guide: docs/KNOWN_ISSUES.md",
+    },
 ];
 
 pub const WARNINGS: &[WarningHelp] = &[

@@ -328,6 +328,19 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/session", get(admin_session::session))
         .route("/admin/logout", post(admin_session::logout))
         .route("/admin/payout/cancel", post(payout::cancel))
+        .route(
+            "/admin/payout/pool/upload",
+            post(payout::upload_pool)
+                .layer(DefaultBodyLimit::max(
+                    crate::payout_pool::MAX_CSV_BYTES + 4096,
+                ))
+                .layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    signed_in_only,
+                )),
+        )
+        .route("/admin/payout/pool/cancel", post(payout::cancel_pool))
+        .route("/admin/payout/pool/clear", post(payout::clear_pool))
         .route("/admin/sweep", post(payout::sweep_now))
         .route("/admin/transfer-outcome", post(payout::transfer_outcome))
         .route("/admin/exit/status", post(exit::status))

@@ -1,0 +1,542 @@
+//! Advanced opt-in pool of pre-generated on-chain Bitcoin addresses for sweeps.
+//!
+//! Instead of sweeping every on-chain payout to a single reused address, an
+//! advanced merchant can upload a CSV of pre-generated on-chain addresses from
+//! their own wallet (for example Sparrow or Electrum). Each on-chain sweep
+//! consumes the next unused active address once. When the list runs out,
+//! sweeps safely fall back to the merchant's saved single payout address.
+//!
+//! Safety rules:
+//! * Every uploaded address is validated with `crate::payout::validate` AND
+//!   must be an on-chain Bitcoin address (`Rail::Onchain`) matching the server
+//!   network (`bc1` on live, `tb1` on test). Ark addresses and silent payments
+//!   are rejected.
+//! * Uploads require the admin password (+ 2FA/passkey when on) and go through
+//!   the exact same safety delay (`payout_rule::effective_delay`) as changing
+//!   the single payout address, with a Cancel button while pending.
+//! * If `EBP_SETTLEMENT_DESTINATION` is locked in server config, the pool is
+//!   never used and uploads are refused.
+//! * At sweep time, `settlement.rs` still re-checks the chosen address with
+//!   `crate::payout::check` before sending, and marks the row used only once a
+//!   real offboard begins (skipped/refused/fee-waiting cycles never burn an
+//!   address).
+
+use std::collections::HashSet;
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+
+use crate::error::AppError;
+use crate::payout::{self, Rail};
+use crate::util::{new_id, now_unix};
+
+/// Maximum CSV upload size (512 KiB — enough for ~5,000 addresses with metadata).
+pub const MAX_CSV_BYTES: usize = 512 * 1024;
+/// Maximum unique addresses accepted in a single CSV upload.
+pub const MAX_POOL_ADDRESSES: usize = 5_000;
+/// Warn in Settings when the active pool has this many or fewer unused addresses left.
+pub const LOW_THRESHOLD: i64 = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCsv {
+    pub addresses: Vec<String>,
+    pub duplicates_skipped: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PoolStatus {
+    pub active_total: i64,
+    pub active_remaining: i64,
+    pub active_used: i64,
+    pub next_address: Option<String>,
+    pub low: bool,
+    pub exhausted: bool,
+    pub pending_count: i64,
+    pub pending_effective_at: Option<i64>,
+    pub low_threshold: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageResult {
+    Now,
+    Pending { effective_at: i64 },
+}
+
+fn split_csv_row(line: &str) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if in_quotes => {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            }
+            '"' if cur.trim().is_empty() => {
+                in_quotes = true;
+            }
+            ',' if !in_quotes => {
+                cols.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    cols.push(cur.trim().to_string());
+    cols
+}
+
+fn is_header_cell(cell: &str) -> bool {
+    matches!(
+        cell.trim().to_ascii_lowercase().as_str(),
+        "address" | "addresses" | "bitcoin address" | "btc address" | "receiving address"
+    )
+}
+
+/// Parse and strictly validate a CSV (or comma/newline-separated list) of
+/// pre-generated on-chain Bitcoin addresses for `mode` (`"live"` or `"test"`).
+///
+/// Accepts:
+/// * Comma-separated addresses on one or more lines (`bc1q...,bc1q...`)
+/// * One address per line
+/// * Multi-column wallet exports (e.g. Sparrow / Electrum `Index,Address,Label`)
+///   where a header row names the `Address` column.
+pub fn parse_csv_addresses(raw: &str, mode: &str) -> Result<ParsedCsv, AppError> {
+    if raw.len() > MAX_CSV_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "That file is too large (max {} KB).",
+            MAX_CSV_BYTES / 1024
+        )));
+    }
+    let cleaned = raw.trim_start_matches('\u{feff}');
+    let non_empty_lines: Vec<(usize, &str)> = cleaned
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l.trim()))
+        .filter(|(_, l)| !l.is_empty())
+        .collect();
+
+    if non_empty_lines.is_empty() {
+        return Err(AppError::BadRequest(
+            "That file is empty. Upload a CSV containing at least one on-chain Bitcoin address."
+                .into(),
+        ));
+    }
+
+    // Detect a multi-column wallet CSV header like `Index,Address,Label`.
+    let first_cols = split_csv_row(non_empty_lines[0].1);
+    let address_col = if first_cols.len() > 1 {
+        first_cols.iter().position(|c| is_header_cell(c))
+    } else {
+        None
+    };
+
+    let mut addresses = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut duplicates_skipped = 0usize;
+
+    for (idx, (line_no, line)) in non_empty_lines.iter().enumerate() {
+        if idx == 0
+            && (address_col.is_some() || (first_cols.len() == 1 && is_header_cell(&first_cols[0])))
+        {
+            continue;
+        }
+        let cols = split_csv_row(line);
+        let candidates: Vec<&str> = if let Some(col_idx) = address_col {
+            match cols
+                .get(col_idx)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                Some(v) => vec![v],
+                None => continue,
+            }
+        } else {
+            cols.iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+
+        for candidate in candidates {
+            let validated = payout::validate(candidate, mode)
+                .map_err(|e| AppError::BadRequest(format!("Line {line_no}: {e}")))?;
+            if Rail::of(&validated) != Rail::Onchain {
+                return Err(AppError::BadRequest(format!(
+                    "Line {line_no}: this address list is only for regular Bitcoin (on-chain) addresses. Remove any Ark addresses and try again."
+                )));
+            }
+            if seen.insert(validated.clone()) {
+                if addresses.len() >= MAX_POOL_ADDRESSES {
+                    return Err(AppError::BadRequest(format!(
+                        "Too many addresses in one file (maximum is {MAX_POOL_ADDRESSES}). Split the file into smaller batches."
+                    )));
+                }
+                addresses.push(validated);
+            } else {
+                duplicates_skipped += 1;
+            }
+        }
+    }
+
+    if addresses.is_empty() {
+        return Err(AppError::BadRequest(
+            "No valid on-chain Bitcoin addresses were found in that CSV.".into(),
+        ));
+    }
+
+    Ok(ParsedCsv {
+        addresses,
+        duplicates_skipped,
+    })
+}
+
+fn log_audit(conn: &Connection, action: &str, detail: &str) {
+    if let Ok(Some(store)) = crate::store::first(conn) {
+        let _ = crate::audit::record(conn, &store.id, action, Some(detail));
+    }
+}
+
+/// Promote a pending CSV batch to active once its safety delay has elapsed.
+pub fn promote_due(conn: &Connection, now: i64) -> Result<bool, AppError> {
+    let pending_batch: Option<String> = conn
+        .query_row(
+            "SELECT batch_id FROM payout_address_pool
+             WHERE state = 'pending' AND effective_at <= ?1
+             ORDER BY id ASC LIMIT 1",
+            params![now],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    let Some(batch_id) = pending_batch else {
+        return Ok(false);
+    };
+
+    // Replace any previous active batch with the newly promoted batch.
+    conn.execute("DELETE FROM payout_address_pool WHERE state = 'active'", [])?;
+    let promoted = conn.execute(
+        "UPDATE payout_address_pool SET state = 'active' WHERE batch_id = ?1 AND state = 'pending'",
+        params![batch_id],
+    )?;
+    log_audit(
+        conn,
+        "payout.pool_activated",
+        &format!("{promoted} on-chain sweep addresses became active"),
+    );
+    Ok(promoted > 0)
+}
+
+/// Stage a validated list of on-chain addresses. Applies immediately if
+/// `effective_delay == 0`, otherwise stays `pending` until `now + delay`.
+pub fn stage_upload(
+    conn: &Connection,
+    addresses: &[String],
+    configured_delay: i64,
+    from_server_config: bool,
+    mode: &str,
+) -> Result<StageResult, AppError> {
+    if from_server_config {
+        return Err(AppError::Conflict(
+            "Your payout address is set in the server's own configuration (EBP_SETTLEMENT_DESTINATION) and cannot be overridden by an uploaded list.".into(),
+        ));
+    }
+    if addresses.is_empty() {
+        return Err(AppError::BadRequest(
+            "Upload at least one on-chain Bitcoin address.".into(),
+        ));
+    }
+
+    let now = now_unix();
+    promote_due(conn, now)?;
+
+    let delay = payout::effective_delay(configured_delay, mode);
+    let batch_id = new_id("pool");
+    let (state, effective_at, outcome) = if delay <= 0 {
+        ("active", now, StageResult::Now)
+    } else {
+        (
+            "pending",
+            now + delay,
+            StageResult::Pending {
+                effective_at: now + delay,
+            },
+        )
+    };
+
+    if state == "active" {
+        conn.execute("DELETE FROM payout_address_pool", [])?;
+    } else {
+        conn.execute(
+            "DELETE FROM payout_address_pool WHERE state = 'pending'",
+            [],
+        )?;
+    }
+
+    let mut stmt = conn.prepare(
+        "INSERT INTO payout_address_pool (
+            batch_id, position, address, state, effective_at, used_at, settlement_id, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6)",
+    )?;
+    for (idx, addr) in addresses.iter().enumerate() {
+        stmt.execute(params![
+            batch_id,
+            idx as i64,
+            addr,
+            state,
+            effective_at,
+            now
+        ])?;
+    }
+
+    let action = if state == "active" {
+        "payout.pool_uploaded_active"
+    } else {
+        "payout.pool_uploaded_pending"
+    };
+    log_audit(
+        conn,
+        action,
+        &format!("{} on-chain sweep addresses uploaded", addresses.len()),
+    );
+    Ok(outcome)
+}
+
+/// Cancel any pending CSV upload before its safety delay elapses.
+pub fn cancel_pending(conn: &Connection) -> Result<usize, AppError> {
+    let deleted = conn.execute(
+        "DELETE FROM payout_address_pool WHERE state = 'pending'",
+        [],
+    )?;
+    if deleted > 0 {
+        log_audit(
+            conn,
+            "payout.pool_pending_cancelled",
+            &format!("cancelled pending list of {deleted} on-chain addresses"),
+        );
+    }
+    Ok(deleted)
+}
+
+/// Remove all active and pending pooled addresses so sweeps use the single
+/// saved payout address again.
+pub fn clear_all(conn: &Connection) -> Result<usize, AppError> {
+    let deleted = conn.execute("DELETE FROM payout_address_pool", [])?;
+    if deleted > 0 {
+        log_audit(
+            conn,
+            "payout.pool_cleared",
+            "cleared on-chain sweep address list; reverting to single payout address",
+        );
+    }
+    Ok(deleted)
+}
+
+/// Peek at the next unused active on-chain address (promoting any due pending
+/// batch first). Does NOT mark it used yet.
+pub fn peek_next(conn: &Connection, now: i64) -> Result<Option<(i64, String)>, AppError> {
+    promote_due(conn, now)?;
+    conn.query_row(
+        "SELECT id, address FROM payout_address_pool
+         WHERE state = 'active' AND used_at IS NULL
+         ORDER BY position ASC, id ASC
+         LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Mark a pooled address as consumed by a sweep settlement.
+pub fn mark_used(
+    conn: &Connection,
+    pool_id: i64,
+    settlement_id: &str,
+    now: i64,
+) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE payout_address_pool
+         SET used_at = ?2, settlement_id = ?3
+         WHERE id = ?1 AND used_at IS NULL",
+        params![pool_id, now, settlement_id],
+    )?;
+    Ok(())
+}
+
+/// Snapshot of the pool for `GET /api/v1/payout`.
+pub fn status(conn: &Connection) -> Result<PoolStatus, AppError> {
+    let now = now_unix();
+    promote_due(conn, now)?;
+
+    let active_total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM payout_address_pool WHERE state = 'active'",
+        [],
+        |r| r.get(0),
+    )?;
+    let active_remaining: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM payout_address_pool WHERE state = 'active' AND used_at IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    let active_used = (active_total - active_remaining).max(0);
+    let next_address: Option<String> = conn
+        .query_row(
+            "SELECT address FROM payout_address_pool
+             WHERE state = 'active' AND used_at IS NULL
+             ORDER BY position ASC, id ASC
+             LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    let (pending_count, pending_effective_at): (i64, Option<i64>) = conn.query_row(
+        "SELECT COUNT(*), MIN(effective_at) FROM payout_address_pool WHERE state = 'pending'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    let exhausted = active_total > 0 && active_remaining == 0;
+    let low = active_total > 0 && active_remaining > 0 && active_remaining <= LOW_THRESHOLD;
+
+    Ok(PoolStatus {
+        active_total,
+        active_remaining,
+        active_used,
+        next_address,
+        low,
+        exhausted,
+        pending_count,
+        pending_effective_at,
+        low_threshold: LOW_THRESHOLD,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+
+    // Valid signet / testnet BIP-173 bech32 addresses (public test vectors).
+    const TB1_A: &str = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+    const TB1_B: &str = "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7";
+    // Valid mainnet BIP-173 bech32 address (public test vector).
+    const BC1_A: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+
+    #[test]
+    fn parses_comma_separated_newline_and_sparrow_csv_formats() {
+        // Comma-separated with duplicates and whitespace.
+        let p = parse_csv_addresses(&format!(" {TB1_A} , {TB1_B}, {TB1_A}\n"), "test").unwrap();
+        assert_eq!(p.addresses, vec![TB1_A, TB1_B]);
+        assert_eq!(p.duplicates_skipped, 1);
+
+        // Sparrow-style multi-column CSV with BOM and quotes.
+        let sparrow =
+            format!("\u{feff}Index,Address,Label\r\n0,\"{TB1_A}\",first\r\n1,{TB1_B},second\r\n");
+        let p2 = parse_csv_addresses(&sparrow, "test").unwrap();
+        assert_eq!(p2.addresses, vec![TB1_A, TB1_B]);
+        assert_eq!(p2.duplicates_skipped, 0);
+    }
+
+    #[test]
+    fn rejects_wrong_network_invalid_checksum_and_empty_csv() {
+        // Mainnet address on test server must be refused.
+        assert!(parse_csv_addresses(BC1_A, "test").is_err());
+        // Test address on live server must be refused.
+        assert!(parse_csv_addresses(TB1_A, "live").is_err());
+        // Typo / bad checksum must be refused with line number.
+        let err = parse_csv_addresses(
+            &format!("{TB1_A}\ntb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsy"),
+            "test",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Line 2"), "{err}");
+        // Empty file refused.
+        assert!(parse_csv_addresses("   \n  ", "test").is_err());
+    }
+
+    #[test]
+    fn stage_promote_consume_and_exhaust_lifecycle() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let db = Db::open(":memory:").unwrap();
+
+            // Live mode enforces safety delay (pending).
+            let res = db
+                .call(|c| stage_upload(c, &[BC1_A.to_string()], 0, false, "live"))
+                .await
+                .unwrap();
+            let eff = match res {
+                StageResult::Pending { effective_at } => effective_at,
+                StageResult::Now => panic!("live mode must enforce safety delay"),
+            };
+
+            // Not active yet before effective_at.
+            assert!(db
+                .call(|c| peek_next(c, now_unix()))
+                .await
+                .unwrap()
+                .is_none());
+            let st = db.call(|c| status(c)).await.unwrap();
+            assert_eq!(st.pending_count, 1);
+            assert_eq!(st.active_total, 0);
+
+            // Cancel pending works.
+            let cancelled = db.call(|c| cancel_pending(c)).await.unwrap();
+            assert_eq!(cancelled, 1);
+            assert_eq!(db.call(|c| status(c)).await.unwrap().pending_count, 0);
+
+            // Re-stage on test mode with 0 delay -> active immediately.
+            let res2 = db
+                .call(|c| {
+                    stage_upload(c, &[TB1_A.to_string(), TB1_B.to_string()], 0, false, "test")
+                })
+                .await
+                .unwrap();
+            assert_eq!(res2, StageResult::Now);
+            assert!(eff > 0);
+
+            let (id1, addr1) = db
+                .call(|c| peek_next(c, now_unix()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(addr1, TB1_A);
+
+            // Mark first used -> second becomes next.
+            db.call(move |c| mark_used(c, id1, "stl_1", now_unix()))
+                .await
+                .unwrap();
+            let (id2, addr2) = db
+                .call(|c| peek_next(c, now_unix()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(addr2, TB1_B);
+
+            // Mark second used -> exhausted, peek_next returns None (falls back to single address).
+            db.call(move |c| mark_used(c, id2, "stl_2", now_unix()))
+                .await
+                .unwrap();
+            assert!(db
+                .call(|c| peek_next(c, now_unix()))
+                .await
+                .unwrap()
+                .is_none());
+
+            let st = db.call(|c| status(c)).await.unwrap();
+            assert_eq!(st.active_total, 2);
+            assert_eq!(st.active_remaining, 0);
+            assert_eq!(st.active_used, 2);
+            assert!(st.exhausted);
+            assert!(!st.low);
+        });
+    }
+}

@@ -234,6 +234,7 @@
     <div class="po-current" id="po-current">
       <div class="po-label">Your money goes to <span class="st hidden" id="po-kind-pill"></span></div>
       <div id="po-now" class="po-addr-now">Loading…</div>
+      <div id="po-pool-banner" class="hidden"></div>
     </div>
     <div id="po-pending" class="msg hidden"></div>
     <div class="btns hidden" id="po-cancel-box"><button id="po-cancel" type="button">Cancel the pending change</button></div>
@@ -251,6 +252,22 @@
       <div class="btns"><button class="primary" id="po-go" type="button">Save payout address</button></div>
     </div>
     <p class="msg hidden" id="po-msg"></p>
+    <details class="more hidden" id="po-pool-fold">
+      <summary>Advanced: use a fresh address for each on-chain payout (CSV)</summary>
+      <p class="muted">For stronger on-chain privacy, upload a CSV file of pre-generated Bitcoin addresses from your wallet (comma-separated, one per line, or a Sparrow/Electrum address export). Each on-chain payout uses the next fresh address once. If the list runs out, payouts safely fall back to your single payout address above.</p>
+      <div id="po-pool-detail" class="muted"></div>
+      <label for="po-pool-file">Address list (.csv or .txt)</label>
+      <input type="file" id="po-pool-file" accept=".csv,.txt,text/csv,text/plain">
+      <div class="muted" id="po-pool-file-info"></div>
+      <label for="po-pool-pw">Admin password</label><input type="password" id="po-pool-pw" autocomplete="current-password">
+      <div class="needcode hidden"><label for="po-pool-code">Code from your authenticator app</label><input type="text" id="po-pool-code" inputmode="numeric" autocomplete="off" placeholder="6 digits"></div>
+      <p class="muted">For your safety, a new list takes effect after the same delay as a payout address change, and you can cancel it until then.</p>
+      <div class="btns">
+        <button id="po-pool-go" type="button">Upload address list</button>
+        <button id="po-pool-clear" type="button" class="ghost hidden">Remove address list</button>
+      </div>
+      <p class="msg hidden" id="po-pool-msg"></p>
+    </details>
   </div>
   </details>
   <details class="fold hidden" id="fold-when"><summary><span class="fx"><span class="ft">When to send my money</span><span class="fs" id="min-sub">The amount the server waits for before it sends your money on.</span></span></summary>

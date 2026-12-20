@@ -19,7 +19,11 @@ use crate::error::AppError;
 use crate::routes::admin_session::{require_password_and_second_step, require_session};
 use crate::routes::AppState;
 
-fn view(s: &crate::payout::Status, config: &crate::config::Config) -> Value {
+fn view(
+    s: &crate::payout::Status,
+    pool: &crate::payout_pool::PoolStatus,
+    config: &crate::config::Config,
+) -> Value {
     use crate::payout::Rail;
     let delay_secs = config.payout_delay_secs();
     let rail = s.active.as_deref().map(Rail::of);
@@ -48,6 +52,7 @@ fn view(s: &crate::payout::Status, config: &crate::config::Config) -> Value {
         "set_by_server_config": s.from_server_config,
         "change_delay_hours": delay_secs / 3600,
         "live": config.mode == "live",
+        "pool": pool,
         "display": {
             "kind_label": kind.map(crate::display::payout_kind_label),
             "min_why": crate::display::payout_min_why(matches!(rail, Some(Rail::Onchain)), floor),
@@ -58,11 +63,15 @@ fn view(s: &crate::payout::Status, config: &crate::config::Config) -> Value {
 pub async fn get(State(state): State<AppState>, _auth: OwnerAuth) -> Result<Json<Value>, AppError> {
     let cfg = state.config.settlement_destination.clone();
     let mode = state.config.mode.clone();
-    let s = state
+    let (s, pool) = state
         .db
-        .call(move |c| crate::payout::status(c, cfg.as_deref(), &mode))
+        .call(move |c| {
+            let s = crate::payout::status(c, cfg.as_deref(), &mode)?;
+            let pool = crate::payout_pool::status(c)?;
+            Ok((s, pool))
+        })
         .await?;
-    Ok(Json(view(&s, &state.config)))
+    Ok(Json(view(&s, &pool, &state.config)))
 }
 
 #[derive(Deserialize)]
@@ -104,15 +113,16 @@ pub async fn change(
     let delay = state.config.payout_delay_secs();
     let cfg = state.config.settlement_destination.clone();
     let mode = state.config.mode.clone();
-    let (change, s) = state
+    let (change, s, pool) = state
         .db
         .call(move |c| {
             let ch = crate::payout::request_change(c, &address, delay, cfg.as_deref(), &mode)?;
             let s = crate::payout::status(c, cfg.as_deref(), &mode)?;
-            Ok((ch, s))
+            let pool = crate::payout_pool::status(c)?;
+            Ok((ch, s, pool))
         })
         .await?;
-    let mut v = view(&s, &state.config);
+    let mut v = view(&s, &pool, &state.config);
     v["applied_now"] = json!(matches!(change, crate::payout::Change::Now));
     Ok(Json(v))
 }
@@ -154,17 +164,19 @@ pub async fn change_min(
     let cfg = state.config.settlement_destination.clone();
     let mode = state.config.mode.clone();
     let min = req.min_sats;
-    let s = state
+    let (s, pool) = state
         .db
         .call(move |c| {
             match min {
                 Some(v) => crate::payout::set_min(c, rail, v)?,
                 None => crate::payout::clear_min(c, rail)?,
             }
-            crate::payout::status(c, cfg.as_deref(), &mode)
+            let s = crate::payout::status(c, cfg.as_deref(), &mode)?;
+            let pool = crate::payout_pool::status(c)?;
+            Ok((s, pool))
         })
         .await?;
-    Ok(Json(view(&s, &state.config)))
+    Ok(Json(view(&s, &pool, &state.config)))
 }
 
 pub async fn cancel(
@@ -174,14 +186,124 @@ pub async fn cancel(
     require_session(&state, &headers).await?;
     let cfg = state.config.settlement_destination.clone();
     let mode = state.config.mode.clone();
-    let s = state
+    let (s, pool) = state
         .db
         .call(move |c| {
             crate::payout::cancel(c)?;
-            crate::payout::status(c, cfg.as_deref(), &mode)
+            let s = crate::payout::status(c, cfg.as_deref(), &mode)?;
+            let pool = crate::payout_pool::status(c)?;
+            Ok((s, pool))
         })
         .await?;
-    Ok(Json(view(&s, &state.config)))
+    Ok(Json(view(&s, &pool, &state.config)))
+}
+
+#[derive(Deserialize)]
+pub struct PoolUploadRequest {
+    pub csv: String,
+    #[serde(default)]
+    pub admin_password: String,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+/// `POST /admin/payout/pool/upload` — upload a CSV of pre-generated on-chain
+/// Bitcoin addresses for sweeps. Protected by session + CSRF + admin password
+/// + 2FA/passkey + the same safety delay as changing the single payout address.
+pub async fn upload_pool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PoolUploadRequest>,
+) -> Result<Json<Value>, AppError> {
+    require_session(&state, &headers).await?;
+    let from_cfg = state
+        .config
+        .settlement_destination
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if from_cfg {
+        return Err(AppError::Conflict(
+            "Your payout address is set in the server's own configuration (EBP_SETTLEMENT_DESTINATION) and cannot be overridden by an uploaded list.".into(),
+        ));
+    }
+    // Validate the entire CSV before spending CPU on the slow password check.
+    let parsed = crate::payout_pool::parse_csv_addresses(&req.csv, &state.config.mode)?;
+
+    require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
+
+    let delay = state.config.payout_delay_secs();
+    let cfg = state.config.settlement_destination.clone();
+    let mode = state.config.mode.clone();
+    let uploaded = parsed.addresses.len();
+    let duplicates_skipped = parsed.duplicates_skipped;
+    let addresses = parsed.addresses;
+    let (stage, s, pool) = state
+        .db
+        .call(move |c| {
+            let stage = crate::payout_pool::stage_upload(c, &addresses, delay, from_cfg, &mode)?;
+            let s = crate::payout::status(c, cfg.as_deref(), &mode)?;
+            let pool = crate::payout_pool::status(c)?;
+            Ok((stage, s, pool))
+        })
+        .await?;
+    let mut v = view(&s, &pool, &state.config);
+    v["uploaded"] = json!(uploaded);
+    v["duplicates_skipped"] = json!(duplicates_skipped);
+    v["applied_now"] = json!(matches!(stage, crate::payout_pool::StageResult::Now));
+    Ok(Json(v))
+}
+
+/// `POST /admin/payout/pool/cancel` — cancel a pending CSV upload before its
+/// safety delay elapses.
+pub async fn cancel_pool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    require_session(&state, &headers).await?;
+    let cfg = state.config.settlement_destination.clone();
+    let mode = state.config.mode.clone();
+    let (s, pool) = state
+        .db
+        .call(move |c| {
+            crate::payout_pool::cancel_pending(c)?;
+            let s = crate::payout::status(c, cfg.as_deref(), &mode)?;
+            let pool = crate::payout_pool::status(c)?;
+            Ok((s, pool))
+        })
+        .await?;
+    Ok(Json(view(&s, &pool, &state.config)))
+}
+
+#[derive(Deserialize)]
+pub struct PoolClearRequest {
+    #[serde(default)]
+    pub admin_password: String,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+/// `POST /admin/payout/pool/clear` — remove the active/pending address list
+/// and go back to sweeping to the single saved payout address.
+pub async fn clear_pool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PoolClearRequest>,
+) -> Result<Json<Value>, AppError> {
+    require_session(&state, &headers).await?;
+    require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
+
+    let cfg = state.config.settlement_destination.clone();
+    let mode = state.config.mode.clone();
+    let (s, pool) = state
+        .db
+        .call(move |c| {
+            crate::payout_pool::clear_all(c)?;
+            let s = crate::payout::status(c, cfg.as_deref(), &mode)?;
+            let pool = crate::payout_pool::status(c)?;
+            Ok((s, pool))
+        })
+        .await?;
+    Ok(Json(view(&s, &pool, &state.config)))
 }
 
 /// `POST /admin/sweep` — the merchant asks for the whole till to be sent to

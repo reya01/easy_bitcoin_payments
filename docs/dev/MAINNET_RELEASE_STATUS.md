@@ -1,4 +1,4 @@
-# First real-money release: where things stand (updated 25 November 2026)
+# First real-money release: where things stand (updated 20 December 2026)
 
 This is the one page to read before deciding to cut the first release that is
 meant to be tried with real money. It replaces the signet-only wording in
@@ -28,6 +28,9 @@ repository. Results are described in words.
 | Duplicate and late payments, stuck claims, fee ranges, board and offboard sizes | Measured; code changed to match (late full payment now completes) | `archive/SERIES2_TESTS_2026-11-15.md`, `archive/MAINNET_DRILL_RESPONSE.md` |
 | Wallet restore from the 12 words, crash recovery | Worked (about a second) | `archive/MAINNET_DRILL_2026-11-15_round2.md` |
 | Emergency exit, whole lifecycle on about 99,000 sats | Worked: claimable after about 24 hours at the predicted block; the claim paid the owner's own Bitcoin address directly; total cost about 700 sats (0.7%) | `EMERGENCY_EXIT_2026-11-15.md` |
+| Custom domain switch (`Use your own address`, zero-CLI address helper) + WooCommerce update | Worked end to end: switched from sslip.io to own domain with HTTPS certificate, updated WooCommerce Server address, and completed 3 live orders | owner's run, 12–13 Dec (`v0.3.6-rc5`/`rc6`) |
+| Manual Invoices (Lightning & Ark) + styled PDF receipts + Pay Pages (`/pay/{slug}`) | Worked end to end on mainnet: paid Lightning invoice with PDF receipt, multiple Pay Page payments with auto-return and two-decimal USD formatting | owner's run, 12–20 Dec (`v0.3.6-rc5`–`v0.3.7-rc2`) |
+| `v0.3.7-rc1` & `v0.3.7-rc2` signed Home updates on `barkd 0.9.1` (117 cumulative mainnet payments, 776,857 sats, 34 sweeps) | Worked: Home update cleanly moved to `0.3.7-rc2` + WooCommerce `0.3.7-rc2`; framed logos, Get Paid tab, Help tab, mascot celebrations, fiat comma guard (`1,500` refused), 8/8 Doctor checks OK, and penny-exact reconciliation across Payments, Transfers, QuickBooks, Xero, and Monthly Statement CSVs | owner's run, 17 & 20 Dec (`v0.3.7-rc1`/`rc2`) |
 
 ## 2. Built since those tests, proven by CI and browser tests only
 
@@ -126,20 +129,22 @@ open the emergency-exit page.
 - The bare-binary installer uses the newest pre-release while there is no stable release.
 - Newer database library (SQLite) and Caddy 2.11; not yet seen on a live server.
 
-## 3. Still open
+## 3. Still open (ahead of v0.4.0 & v0.5 audit)
 
-Needs a real-money test or an answer from someone else:
+Needs a real-money check or an answer from someone else:
 
+- Observe one native `barkd 0.9.1` scheduled delegated renewal on mainnet (now
+  that EBP's hand-rolled renewal scheduler is retired).
+- Confirm one fresh restore from a `v0.3.7+` `.ebpbackup` (verifying Pay Pages,
+  custom branding/logo, own-domain settings, and two-step sign-in coming back
+  off cleanly).
+- Confirm settling an unclear transfer from `barkd 0.9.1` history on a live send.
+- Test opt-in Passkey-first sign-in & approvals live once PR #566 ships.
 - Lightning claims depend on mailbox notifications; a missed one stayed stuck
   for hours in the drills. Ask Second how claims are issued and whether a
   missed one can be retried.
-- Does a refresh clear the "cannot price the exit" error inside EBP's own
-  flow (seen by hand, not through the page)?
-- Renewal cost looks small: wallet-flagged Lightning coins are refreshed at
-  once and a refresh can cost 0 to 213 sats in the drills, but three real
-  renewals cost about 5 sats in total. Keep watching; add a cost guard only if
-  small coins start losing a real share.
-- A first payment on an empty till: kept as a note in the test sheet only.
+- Independent security audit of the payment server and wallet integration
+  (Issue #444, targeted for `v0.5`).
 
 Decided (16 November 2026):
 
@@ -156,7 +161,6 @@ Decisions for the owner:
 
 - Public name, security reports setting, protected tags, stale branches
   (`RC_CHECKLIST.md` section 3).
-- Held pull requests: Dependabot #165, #166, #236, #238 and #265 (not merged with a risky change; each needs a release dry run).
 
 ## 4. Suggested wording about real money, for release notes
 

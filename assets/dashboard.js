@@ -3246,10 +3246,10 @@ function renderInvSettings() {
   var box = $("inv-set");
   if (!box) return;
   clear(box);
-  box.appendChild(el("h3", "Invoices (in testing)"));
+  box.appendChild(el("h3", "Invoices"));
   box.appendChild(el("p", INV.enabled
     ? "Invoices are on. Invoices already sent still get paid if you turn this off."
-    : "Make an invoice for a customer who is not using your shop (a job, a market stall, a friend), then send it yourself by email or chat. In testing: not ready for everyday use yet.", "muted"));
+    : "Make an invoice for a customer who is not using your shop (a job, a market stall, a friend), then send it yourself by email or chat.", "muted"));
   var b = el("div", "", "btns");
   b.appendChild(button(INV.enabled ? "Turn invoices off" : "Turn invoices on", function (btn) {
     var turningOn = !INV.enabled;
@@ -3339,7 +3339,7 @@ function renderPayLinksSettings() {
   var sbox = $("pay-links-card");
   if (!sbox) return;
   clear(sbox);
-  sbox.appendChild(el("h3", "Pay Pages (in testing)"));
+  sbox.appendChild(el("h3", "Pay Pages"));
   sbox.appendChild(el("p", PL.enabled
     ? "Pay Pages are on. Turning this off makes /pay pages stop working right away."
     : "Create shareable pages for tips, donations, or fixed prices (like /pay/coffee) that you can paste into any website, button, or social bio — no shop plugin needed. Off until you turn it on.", "muted"));
@@ -3663,7 +3663,7 @@ function renderAddress(st) {
   var box = $("od-set"); clear(box);
   var msgId = "od-msg";
   if (!st.enabled) {
-    box.appendChild(el("p", "When you are comfortable with EBP, you can move from the free sslip.io address to your own domain, like pay.myshop.com. Your current address keeps working as a backup until the new one has worked for weeks. In testing: domains are a common place for things to go wrong, so get your shop running first.", "muted"));
+    box.appendChild(el("p", "When you are comfortable with EBP, you can move from the free sslip.io address to your own domain, like pay.myshop.com. Your current address keeps working as a backup until the new one has worked for weeks. Domains are a common place for things to go wrong, so get your shop running first.", "muted"));
     var b0 = el("div", "", "btns");
     b0.appendChild(button("Turn this on", function (b) { odPost("/api/v1/admin/address/enabled", { enabled: true }, msgId, b); }, "primary"));
     box.appendChild(b0);

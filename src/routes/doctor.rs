@@ -48,7 +48,7 @@ pub async fn report(
                 ("Payout change waiting".to_string(), yes(get(crate::payout::KEY_PENDING).is_some_and(|v| !v.is_empty()))),
                 ("Invoices tab turned on".to_string(), yes(crate::manual_invoice::is_enabled(conn).unwrap_or(false))),
                 ("Pay Pages turned on".to_string(), yes(crate::pay_links::is_enabled(conn).unwrap_or(false))),
-                ("Own address (in testing) turned on".to_string(), yes(crate::own_domain::is_enabled(conn).unwrap_or(false))),
+                ("Own address turned on".to_string(), yes(crate::own_domain::is_enabled(conn).unwrap_or(false))),
                 ("Shop plugin version".to_string(), get(crate::shop_plugin::KEY).unwrap_or_else(|| "not seen yet".into())),
                 ("Shop notification address set".to_string(), yes(count("SELECT COUNT(*) FROM stores WHERE webhook_url IS NOT NULL AND webhook_url <> ''")? > 0)),
                 ("Update helper installed".to_string(), yes(crate::updates::helper_installed().is_some())),

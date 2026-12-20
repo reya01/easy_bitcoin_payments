@@ -280,7 +280,7 @@ function renderBrand(b) {
     if (!v) { say("Enter a name for your shop.", true); return; }
     nameSave.disabled = true;
     api("POST", "/admin/brand/name", { name: v })
-      .then(function (j) { renderBrand(j || {}); say2("Saved. Your shop name is updated everywhere."); })
+      .then(function (j) { renderBrand(j || {}); say2("Saved. Your shop name is updated everywhere."); celebrate("dad", "Now we\u2019re cookin\u2019!", "Your shop name is updated everywhere."); })
       .catch(function (e) { nameSave.disabled = false; say(e.message, true); });
   });
   nameRow.appendChild(nameSave);
@@ -314,7 +314,7 @@ function renderBrand(b) {
           return j;
         });
       })
-      .then(function (j) { renderBrand(j || {}); say2("Saved. Your logo is on the payment page now."); })
+      .then(function (j) { renderBrand(j || {}); say2("Saved. Your logo is on the payment page now."); celebrate("dad", "Looking delicious!", "Your shop logo is live on checkout and pay pages."); })
       .catch(function (e) { up.disabled = false; say(e.message, true); });
   });
   row.appendChild(up);
@@ -961,7 +961,7 @@ function loadRecon() {
     if (r.last_checked_at) box.appendChild(el("p", "Last checked " + when(r.last_checked_at * 1000) + ".", "muted"));
     var btns = el("div", "", "btns");
     var ok = el("button", "I checked: it matches", "primary"); ok.type = "button";
-    ok.addEventListener("click", function () { ok.disabled = true; api("POST", "/admin/reconcile/done", {}).then(loadRecon).catch(function () { ok.disabled = false; }); });
+    ok.addEventListener("click", function () { ok.disabled = true; api("POST", "/admin/reconcile/done", {}).then(function () { loadRecon(); celebrate("judge", "Order in the Bitcoin court!", "Weekly wallet check all squared away."); }).catch(function () { ok.disabled = false; }); });
     btns.appendChild(ok);
     box.appendChild(btns);
     var d = document.createElement("details");
@@ -1112,7 +1112,7 @@ function renderPhone(box, a, onHome) {
       b.disabled = false; msg.classList.remove("hidden");
       msg.className = "msg " + (e ? "bad" : "ok");
       msg.textContent = e ? e.message : "Sent. It should appear on your phone in a few seconds.";
-      if (!e) { phoneTopicChanged = false; var mv = $("phone-moved"); if (mv) mv.remove(); }
+      if (!e) { phoneTopicChanged = false; var mv = $("phone-moved"); if (mv) mv.remove(); celebrate("satoshi", "Satoshi approves!", "Test alert sent straight to your phone."); }
     });
   }));
   // Turning working alerts off asks for a code, but only while two-step sign-in is on (the box is
@@ -1411,6 +1411,150 @@ function milestoneCheck(m, serverLabel) {
   } catch (e) { /* optional */ }
 }
 
+// Fun task celebrations: playful mascot animations when the owner finishes common tasks.
+// Pure fun, never blocks clicks or touches the money path, respects prefers-reduced-motion.
+var FUN_MASCOTS = {
+  surfer:  { src: "/assets/mascot/ebp-surfer.webp",     cls: "fun-surfer",  flyer: true,  ms: 4600 },
+  cool:    { src: "/assets/mascot/ebp-cool.webp",       cls: "fun-cool",    flyer: true,  ms: 4600 },
+  cat:     { src: "/assets/mascot/register-cat.webp",   cls: "fun-cat",     coins: true,  ms: 5200 },
+  mech:    { src: "/assets/mascot/da-boy-bitcoin.webp", cls: "fun-mech",    puffs: true,  ms: 4600 },
+  judge:   { src: "/assets/mascot/judge.webp",          cls: "fun-judge",   ring: true,   ms: 4600 },
+  dad:     { src: "/assets/mascot/dad.webp",            cls: "fun-dad",     smoke: true,  ms: 4600 },
+  satoshi: { src: "/assets/mascot/satoshi.webp",        cls: "fun-satoshi", flyer: true,  ms: 4800 }
+};
+var FUN_STATE = { timer: null, outTimer: null };
+var SWEEP_SEEN = null, SWEEP_CELEBRATED_AT = 0;
+
+function dismissFun() {
+  try {
+    clearTimeout(FUN_STATE.timer);
+    clearTimeout(FUN_STATE.outTimer);
+    var stage = $("fun-stage");
+    if (!stage) return;
+    stage.classList.add("hidden");
+    stage.className = "fun-stage hidden";
+    stage.removeAttribute("data-fun");
+    clear(stage);
+  } catch (e) { /* optional */ }
+}
+
+function celebrate(kind, title, subtitle) {
+  try {
+    var cfg = FUN_MASCOTS[kind];
+    var stage = $("fun-stage");
+    if (!cfg || !stage) return;
+    clearTimeout(FUN_STATE.timer);
+    clearTimeout(FUN_STATE.outTimer);
+    clear(stage);
+    stage.className = "fun-stage " + cfg.cls;
+    stage.setAttribute("data-fun", kind);
+
+    // Flying emblem / strutting mascot across the screen (EBP Logo 1, EBP Logo 2, Satoshi)
+    if (cfg.flyer) {
+      var fly = el("div", "", "fun-flyer");
+      var fimg = document.createElement("img");
+      fimg.alt = ""; fimg.src = cfg.src;
+      fimg.onerror = function () { if (fly.parentNode) fly.parentNode.removeChild(fly); };
+      fly.appendChild(fimg);
+      stage.appendChild(fly);
+      if (kind === "surfer" || kind === "cool") {
+        var colors = kind === "surfer" ? ["#f7931a", "#38bdf8", "#fde047", "#22d3ee"] : ["#f7931a", "#fde047", "#38bdf8", "#fb923c"];
+        for (var si = 0; si < 8; si++) {
+          var st = el("div", "", "fun-streak");
+          st.style.top = (28 + Math.random() * 22) + "%";
+          st.style.left = (kind === "surfer" ? (5 + Math.random() * 55) : (35 + Math.random() * 55)) + "%";
+          st.style.width = (50 + Math.random() * 90) + "px";
+          st.style.background = colors[si % colors.length];
+          st.style.setProperty("--dx", (kind === "surfer" ? 240 : -240) + "px");
+          st.style.animationDelay = (si * 0.08) + "s";
+          stage.appendChild(st);
+        }
+      }
+      if (kind === "satoshi") {
+        for (var sp = 0; sp < 7; sp++) {
+          var sk = el("div", "\u20BF", "fun-spark");
+          sk.style.left = (12 + sp * 12) + "%";
+          sk.style.bottom = (180 + (sp % 2) * 26) + "px";
+          sk.style.setProperty("--del", (0.2 + sp * 0.22) + "s");
+          stage.appendChild(sk);
+        }
+      }
+    }
+
+    var toast = el("div", "", "fun-toast");
+    toast.setAttribute("role", "status");
+    var art = el("div", "", "fun-art");
+    var img = document.createElement("img");
+    img.alt = ""; img.src = cfg.src;
+    img.onerror = function () { if (art.parentNode) art.parentNode.removeChild(art); };
+    art.appendChild(img);
+
+    // Register Cat: golden Bitcoin coins pouring out of the open cash drawer
+    if (cfg.coins) {
+      for (var ci = 0; ci < 22; ci++) {
+        var c = el("i", "\u20BF", "fun-btc-coin");
+        var spread = (Math.random() - 0.5) * 190;
+        var midX = spread * 0.48;
+        var midY = -(36 + Math.random() * 68);
+        var endY = 58 + Math.random() * 54;
+        c.style.setProperty("--mx", midX.toFixed(0) + "px");
+        c.style.setProperty("--my", midY.toFixed(0) + "px");
+        c.style.setProperty("--tx", spread.toFixed(0) + "px");
+        c.style.setProperty("--ty", endY.toFixed(0) + "px");
+        c.style.setProperty("--del", (ci * 0.065).toFixed(2) + "s");
+        c.style.setProperty("--dur", (1.15 + Math.random() * 0.45).toFixed(2) + "s");
+        art.appendChild(c);
+      }
+      if (cheerSoundOn()) kaChing();
+    }
+
+    // Da Boy Bitcoin: steam puffs rising from the twin exhaust pipes
+    if (cfg.puffs) {
+      [[56, 8, -10, 0.05], [66, 6, 12, 0.22], [60, 4, 2, 0.42], [70, 10, 18, 0.58]].forEach(function (p) {
+        var pf = el("i", "", "fun-puff");
+        pf.style.left = p[0] + "%"; pf.style.top = p[1] + "%";
+        pf.style.setProperty("--px", p[2] + "px");
+        pf.style.setProperty("--del", p[3] + "s");
+        art.appendChild(pf);
+      });
+    }
+
+    // Judge: golden shockwave rings on each gavel slam
+    if (cfg.ring) {
+      [0.25, 0.42].forEach(function (d) {
+        var rg = el("i", "", "fun-ring");
+        rg.style.setProperty("--del", d + "s");
+        art.appendChild(rg);
+      });
+    }
+
+    // Dad: curling BBQ grill smoke wisps
+    if (cfg.smoke) {
+      [[-8, 0], [6, 0.3], [-4, 0.65]].forEach(function (s) {
+        var sm = el("i", "", "fun-smoke");
+        sm.style.setProperty("--sx", s[0] + "px");
+        sm.style.setProperty("--del", s[1] + "s");
+        art.appendChild(sm);
+      });
+    }
+
+    var body = el("div", "", "fun-body");
+    body.appendChild(el("div", title, "fun-title"));
+    if (subtitle) body.appendChild(el("div", subtitle, "fun-sub"));
+    var closeBtn = el("button", "\u00D7", "fun-x");
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Dismiss celebration");
+    toast.appendChild(art);
+    toast.appendChild(body);
+    toast.appendChild(closeBtn);
+    toast.addEventListener("click", dismissFun);
+    stage.appendChild(toast);
+
+    FUN_STATE.outTimer = setTimeout(function () { toast.classList.add("fun-out"); }, cfg.ms - 360);
+    FUN_STATE.timer = setTimeout(dismissFun, cfg.ms);
+  } catch (e) { /* celebrations are always optional */ }
+}
+
 function loadHome() {
   api("GET", "/api/v1/admin/status").then(function (s) {
     var prevDetails = $("health-details");
@@ -1643,6 +1787,27 @@ function loadSettlementList(group, key, boxId) {
       box.appendChild(pw);
     }
     list.slice(0, PAGE_SIZE[key]).forEach(function (x) { box.appendChild(settleLine(x)); });
+    if (group === "transfers" && PAGE[key] === 0) {
+      try {
+        var firstSweep = !SWEEP_SEEN, freshSweep = null, seenNow = {};
+        (list || []).forEach(function (x) {
+          var st = String(x.status || "").toLowerCase();
+          if (st === "completed" || st === "confirmed" || st === "sent" || st === "settled") {
+            var sid = String(x.id || x.txid || x.created_at || "");
+            if (sid) {
+              seenNow[sid] = true;
+              if (!firstSweep && !SWEEP_SEEN[sid] && !freshSweep) freshSweep = x;
+            }
+          }
+        });
+        SWEEP_SEEN = Object.assign(SWEEP_SEEN || {}, seenNow);
+        if (freshSweep && Date.now() - SWEEP_CELEBRATED_AT > 10000 && !document.hidden && !$("v-home").classList.contains("hidden")) {
+          SWEEP_CELEBRATED_AT = Date.now();
+          var amt = Number(freshSweep.amount_sats || freshSweep.swept_sats || 0);
+          celebrate("cat", amt > 0 ? "Cha-ching! " + fmtSats(amt) + " swept!" : "Cha-ching! Money swept!", "Bitcoin pouring straight into your wallet.");
+        }
+      } catch (e) { /* optional */ }
+    }
     if (!list.length && !(group === "transfers" && SWEEP_WAITS)) {
       box.appendChild(el("span", group === "upkeep"
         ? "Your wallet renews coins automatically in the background before they expire. Nothing needs your attention here."
@@ -1663,6 +1828,7 @@ $("tp-go").addEventListener("click", function () {
   api("POST", "/api/v1/invoices", { sats: sats, metadata: { source: "admin test payment" } }).then(function (inv) {
     $("tp-link").href = inv.checkout_url; $("tp-link-box").classList.remove("hidden");
     say("tp-msg", "Created. Open the checkout page and pay it from your wallet; it will show up below once paid.");
+    celebrate("satoshi", "Satoshi approves!", "Test payment ready — open checkout and give it a try.");
     loadOrders();
   }).catch(function (e) { say("tp-msg", e.message, true); }).then(function () { b.disabled = false; });
 });
@@ -1938,7 +2104,7 @@ $("hook-test").addEventListener("click", function () {
       api("GET", "/api/v1/webhook-deliveries?limit=10").then(function (list) {
         var t = null;
         for (var i = 0; i < list.length; i++) if (list[i].event === "webhook.test") { t = list[i]; break; }
-        if (t && t.status === "delivered") { say("test-msg", "Your shop received the test. You're connected."); btn.disabled = false; loadDeliveries(); return; }
+        if (t && t.status === "delivered") { say("test-msg", "Your shop received the test. You're connected."); celebrate("dad", "Now we\u2019re cookin\u2019!", "Your shop received the test \u2014 you\u2019re connected."); btn.disabled = false; loadDeliveries(); return; }
         if (t && t.status === "failed") { say("test-msg", "Your shop did not accept it" + (t.last_error ? " (" + String(t.last_error).slice(0, 120) + ")" : "") + ". Check the address and the signing secret.", true); btn.disabled = false; loadDeliveries(); return; }
         if (++tries > 15) { say("test-msg", "No answer yet. It keeps retrying; see the delivery log below.", true); btn.disabled = false; loadDeliveries(); return; }
         if (t && t.attempts > 0 && t.last_error) say("test-msg", "Not there yet, retrying… (" + String(t.last_error).slice(0, 80) + ")", true);
@@ -1990,6 +2156,7 @@ $("bk-go").addEventListener("click", function () {
       setTimeout(function () { URL.revokeObjectURL(a.href); }, 10000);
       $("bk-admin").value = ""; $("bk-code").value = "";
       say("bk-msg", "Saved as " + f.name + ". " + (included ? "It includes your wallet files." : "Your wallet runs outside this app, so its files are NOT inside; your recovery words are its backup.") + " Keep it somewhere safe, away from this server.");
+      celebrate("mech", "Fortress secured!", "Your encrypted backup is downloaded and safe.");
     })
     .catch(function (e) { say("bk-msg", e.message, true); })
     .then(function () { btn.disabled = false; resetPkInputs(); });
@@ -2018,6 +2185,7 @@ $("ck-go").addEventListener("click", function () {
       $("ck-pw").value = "";
       var holds = [j.has_database ? "your order history and settings" : null, j.has_key ? "the key that protects them" : null, j.wallet_included ? "your wallet files" : null].filter(Boolean).join(", ");
       say("ck-msg", "This backup is good. It opens and holds " + j.file_count + " files: " + holds + "." + (j.wallet_included ? "" : " Your wallet runs outside this app, so its files are not inside; your recovery words are its backup."));
+      celebrate("mech", "Backup verified!", "Rock solid \u2014 every file inside opened cleanly.");
     })
     .catch(function (e) { say("ck-msg", e.message, true); })
     .then(function () { btn.disabled = false; });
@@ -2040,6 +2208,10 @@ $("sweep-go").addEventListener("click", function () {
     $("sweep-go").disabled = true;
     api("POST", "/admin/sweep", {}).then(function (r) {
       say("sweep-msg", sweepMessage(r));
+      if (r && Number(r.swept_sats) > 0) {
+        SWEEP_CELEBRATED_AT = Date.now();
+        celebrate("cat", "Cha-ching! " + fmtSats(r.swept_sats) + " swept!", "Bitcoin pouring straight into your wallet.");
+      }
     }).catch(function (e) { say("sweep-msg", e.message, true); }).then(function () { $("sweep-go").disabled = false; });
   });
 });
@@ -2129,6 +2301,7 @@ $("po-go").addEventListener("click", function () {
   api("POST", "/admin/payout", { address: $("po-addr").value, admin_password: $("po-pw").value, code: $("po-code").value }).then(function (r) {
     $("po-addr").value = ""; $("po-pw").value = ""; $("po-code").value = ""; $("po-switched").className = "msg hidden";
     say("po-msg", r.applied_now ? "Saved. Payouts now go to the new address." : "Saved. For safety it takes effect in about " + r.change_delay_hours + " hours; you can cancel until then. If you are having any issues, you can also use \"Pause new payments\" under Safety below.");
+    celebrate("judge", "Case closed!", r.applied_now ? "Your payout address is locked in." : "New payout address queued safely.");
     loadPayout();
   }).catch(function (e) { say("po-msg", e.message, true); }).then(function () { b.disabled = false; });
 });
@@ -2937,9 +3110,13 @@ function renderInvSettings() {
     : "Make an invoice for a customer who is not using your shop (a job, a market stall, a friend), then send it yourself by email or chat. In testing: not ready for everyday use yet.", "muted"));
   var b = el("div", "", "btns");
   b.appendChild(button(INV.enabled ? "Turn invoices off" : "Turn invoices on", function (btn) {
+    var turningOn = !INV.enabled;
     btn.disabled = true;
-    api("POST", "/api/v1/admin/invoices/enabled", { enabled: !INV.enabled })
-      .then(function () { return loadInvSettings(); })
+    api("POST", "/api/v1/admin/invoices/enabled", { enabled: turningOn })
+      .then(function () {
+        if (turningOn) celebrate("surfer", "Invoices are live!", "Congrats — ready to ride the Bitcoin wave.");
+        return loadInvSettings();
+      })
       .catch(function (e) { say("inv-set-msg", e.message, true); })
       .then(function () { btn.disabled = false; });
   }, INV.enabled ? "" : "primary"));
@@ -3026,9 +3203,13 @@ function renderPayLinksSettings() {
     : "Create shareable pages for tips, donations, or fixed prices (like /pay/coffee) that you can paste into any website, button, or social bio — no shop plugin needed. Off until you turn it on.", "muted"));
   var tb = el("div", "", "btns");
   tb.appendChild(button(PL.enabled ? "Turn Pay Pages off" : "Turn Pay Pages on", function (btn) {
+    var turningOn = !PL.enabled;
     btn.disabled = true;
-    api("POST", "/api/v1/admin/pay-links/enabled", { enabled: !PL.enabled })
-      .then(function () { return loadPayLinks(); })
+    api("POST", "/api/v1/admin/pay-links/enabled", { enabled: turningOn })
+      .then(function () {
+        if (turningOn) celebrate("cool", "Pay Pages are live!", "Congrats — share your link and get paid in Bitcoin.");
+        return loadPayLinks();
+      })
       .catch(function (e) { say("pl-set-msg", e.message, true); })
       .then(function () { btn.disabled = false; });
   }, PL.enabled ? "" : "primary"));
@@ -3277,6 +3458,7 @@ function renderPayLinks() {
         .then(function () {
           PL.creating = false; PL.tpl = null;
           PL.msg = "Pay page created."; PL.msgErr = false;
+          celebrate("cool", "Pay Page live!", "Looking sharp — share your new link anywhere.");
           return loadPayLinks();
         })
         .catch(function (e) { say("pl-form-msg", e.message, true); })
@@ -4008,6 +4190,7 @@ function invCreate(body) {
   api("POST", "/api/v1/admin/invoices", body).then(function (r) {
     $("inv-amt").value = ""; $("inv-note").value = ""; $("inv-cust").value = ""; $("inv-num").setAttribute("data-auto", "1"); $("inv-num").value = "";
     invHint(); renderInvoice(r); loadInvList(); loadInvSettings();
+    celebrate("surfer", "Invoice ready!", "Send it to your customer and ride the Bitcoin wave.");
     try { $("inv-out").scrollIntoView({ behavior: "smooth" }); } catch (e) {}
   }).catch(function (e) { say("inv-msg", e.message, true); }).then(function () { b.disabled = false; });
 }

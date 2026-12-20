@@ -7948,33 +7948,36 @@ async fn passkey_first_sign_in_and_approvals_require_uv_keep_fallback_and_keep_b
     );
 
     // 6. Backup download STILL requires the admin password (encryption key), even with `pkf:`.
-    let t_bk1 = get_pkf_ticket().await;
-    assert_eq!(
-        send(
-            "/admin/backup",
-            sess2,
-            serde_json::json!({"admin_password": "", "code": t_bk1}),
-        )
-        .await
-        .unwrap()
-        .status()
-        .as_u16(),
-        400
-    );
-    // With the real password + `pkf:` ticket, backup download succeeds.
-    let t_bk2 = get_pkf_ticket().await;
-    assert_eq!(
-        send(
-            "/admin/backup",
-            sess2,
-            serde_json::json!({"admin_password": pw, "code": t_bk2}),
-        )
-        .await
-        .unwrap()
-        .status()
-        .as_u16(),
-        200
-    );
+    {
+        let _one_backup_at_a_time = BACKUP_LOCK.lock().await;
+        let t_bk1 = get_pkf_ticket().await;
+        assert_eq!(
+            send(
+                "/admin/backup",
+                sess2,
+                serde_json::json!({"admin_password": "", "code": t_bk1}),
+            )
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+            400
+        );
+        // With the real password + `pkf:` ticket, backup download succeeds.
+        let t_bk2 = get_pkf_ticket().await;
+        assert_eq!(
+            send(
+                "/admin/backup",
+                sess2,
+                serde_json::json!({"admin_password": pw, "code": t_bk2}),
+            )
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+            200
+        );
+    }
 
     // 7. Option A fallback: password + recovery code still signs in while passkey-first is on.
     let r_fb = send(

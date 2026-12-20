@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Fun task celebration animations (`assets/mascot/*.webp`, `src/routes/checkout.rs`, `assets/dashboard.html`, `assets/dashboard.css`, `assets/dashboard.js`, `tests/e2e/fun_animations.py`):** added playful, non-blocking mascot celebrations for common tasks — EBP Logos 1 & 2 zooming across the screen when turning on or creating Invoices and Pay Pages, Register Cat pouring golden Bitcoin coins out of the cash register when a sweep completes (manual or automatic), Da Boy Bitcoin stomping with exhaust steam on encrypted backups, Judge slamming the gavel on payout saves and weekly wallet checks, Dad grilling on shop connection tests and brand updates, and Satoshi strutting on test payments and test phone alerts. All 7 transparent WebP assets (~219 KB total) are compiled into the binary, tap-to-dismiss, and respect `prefers-reduced-motion`. No database schema change.
 - **Brand & logos: larger framed logos across Dashboard, Pay Pages & Settings, plus editable Shop name (`src/brand.rs`, `src/routes/brand.rs`, `src/routes/admin.rs`, `assets/dashboard.html`, `assets/dashboard.css`, `assets/dashboard.js`, `assets/pay.css`):**
   - Upgraded the Dashboard header to a framed `76px` logo badge matching EBP's card outline/shadow style, showing your shop name with an *"Easy Bitcoin Payments"* subtitle underneath (falling back to *"Easy Bitcoin Payments"* if unset).
   - Upgraded public Pay Pages (`/pay` & `/pay/{slug}`) to center a `96px` framed logo above your shop name, matching Customer Checkout seamlessly.

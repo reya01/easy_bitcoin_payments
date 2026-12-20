@@ -32,6 +32,7 @@ macro_rules! checkout_asset {
 }
 
 const PNG: &str = "image/png";
+const WEBP: &str = "image/webp";
 const MASCOT_CACHE: &str = "public, max-age=86400";
 
 checkout_asset!(
@@ -124,6 +125,48 @@ checkout_asset!(
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/planet.png")
 );
+checkout_asset!(
+    MASCOT_EBP_SURFER,
+    WEBP,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/ebp-surfer.webp")
+);
+checkout_asset!(
+    MASCOT_EBP_COOL,
+    WEBP,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/ebp-cool.webp")
+);
+checkout_asset!(
+    MASCOT_REGISTER_CAT,
+    WEBP,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/register-cat.webp")
+);
+checkout_asset!(
+    MASCOT_DA_BOY_BITCOIN,
+    WEBP,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/da-boy-bitcoin.webp")
+);
+checkout_asset!(
+    MASCOT_JUDGE,
+    WEBP,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/judge.webp")
+);
+checkout_asset!(
+    MASCOT_DAD,
+    WEBP,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/dad.webp")
+);
+checkout_asset!(
+    MASCOT_SATOSHI,
+    WEBP,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/satoshi.webp")
+);
 
 /// The vendored QR generator (`assets/qr.js`), served same-origin so the
 /// page CSP (`script-src 'self'`) holds without a CDN. Public, cacheable.
@@ -131,10 +174,10 @@ pub async fn qr_js(headers: HeaderMap) -> Response {
     QR_JS.respond(&headers)
 }
 
-/// The success-screen mascot art (`assets/mascot/*.png`). The pictures are compiled into the
-/// program and served from this fixed list only: there is deliberately no way to add, replace or
-/// upload an image while the server runs, and any other name is a plain 404. GET only (the
-/// router answers every other method with 405). Public, cacheable.
+/// The success-screen and task-celebration mascot art (`assets/mascot/*.{png,webp}`). The pictures
+/// are compiled into the program and served from this fixed list only: there is deliberately no
+/// way to add, replace or upload an image while the server runs, and any other name is a plain
+/// 404. GET only (the router answers every other method with 405). Public, cacheable.
 pub async fn mascot(Path(name): Path<String>, headers: HeaderMap) -> Result<Response, AppError> {
     let asset: &'static StaticAsset = match name.as_str() {
         "sir-body.png" => &MASCOT_SIR_BODY,
@@ -150,6 +193,13 @@ pub async fn mascot(Path(name): Path<String>, headers: HeaderMap) -> Result<Resp
         "cozy.png" => &MASCOT_COZY,
         "drums.png" => &MASCOT_DRUMS,
         "planet.png" => &MASCOT_PLANET,
+        "ebp-surfer.webp" => &MASCOT_EBP_SURFER,
+        "ebp-cool.webp" => &MASCOT_EBP_COOL,
+        "register-cat.webp" => &MASCOT_REGISTER_CAT,
+        "da-boy-bitcoin.webp" => &MASCOT_DA_BOY_BITCOIN,
+        "judge.webp" => &MASCOT_JUDGE,
+        "dad.webp" => &MASCOT_DAD,
+        "satoshi.webp" => &MASCOT_SATOSHI,
         _ => return Err(AppError::NotFound),
     };
     Ok(asset.respond(&headers))

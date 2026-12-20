@@ -257,3 +257,59 @@ button.linkish{background:none;border:none;box-shadow:none;padding:4px 0;color:v
 .help-source{margin:12px 0 0;font-size:13px}
 .help-related{margin-top:14px;padding-top:6px;border-top:1.5px solid var(--soft)}
 .help-related .btns button{white-space:normal;height:auto;min-height:44px;text-align:left}
+
+/* Fun task celebrations (pure delight, non-blocking, respects prefers-reduced-motion) */
+.fun-stage{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:60;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;padding:16px 14px calc(82px + env(safe-area-inset-bottom))}
+.fun-stage.hidden{display:none}
+.fun-toast{position:relative;pointer-events:auto;display:flex;align-items:center;gap:14px;max-width:440px;width:100%;padding:12px 14px;border:2.5px solid var(--line);border-radius:18px;background:var(--card);color:var(--fg);box-shadow:0 6px 0 var(--shadow);cursor:pointer;animation:fun-toast-in .45s cubic-bezier(.22,1.25,.36,1) both}
+.fun-toast.fun-out{animation:fun-toast-out .35s ease-in forwards}
+.fun-art{position:relative;width:104px;height:104px;flex:none;display:flex;align-items:center;justify-content:center;overflow:visible}
+.fun-art img{width:100%;height:100%;object-fit:contain;display:block;filter:drop-shadow(0 3px 0 rgba(21,15,38,.18))}
+.fun-body{flex:1;min-width:0}
+.fun-title{font-weight:800;font-size:17px;line-height:1.25;margin:0 0 2px}
+.fun-sub{font-size:14px;line-height:1.35;color:var(--muted);margin:0}
+.fun-x{position:absolute;top:6px;right:8px;width:28px;height:28px;min-height:28px;padding:0;border:1.5px solid var(--soft);border-radius:999px;background:var(--bg);color:var(--muted);font-size:16px;line-height:1;box-shadow:none;display:flex;align-items:center;justify-content:center}
+/* EBP Logo 1 & 2: zoom across the screen with lightning/wave trail */
+.fun-flyer{position:fixed;top:36%;left:-160px;width:136px;height:136px;pointer-events:none;z-index:62;filter:drop-shadow(0 8px 14px rgba(21,15,38,.28))}
+.fun-flyer img{width:100%;height:100%;object-fit:contain;display:block}
+.fun-surfer .fun-flyer{animation:fun-zoom-wave 1.55s cubic-bezier(.25,.7,.3,1) forwards}
+.fun-cool .fun-flyer{animation:fun-zoom-bolt 1.5s cubic-bezier(.22,.8,.32,1) forwards}
+.fun-surfer .fun-art img{animation:fun-surf-bob 1.1s ease-in-out 3}
+.fun-cool .fun-art img{animation:fun-cool-pop 1s ease-in-out 3}
+.fun-streak{position:fixed;height:5px;border-radius:999px;pointer-events:none;z-index:61;opacity:0;animation:fun-streak-go .85s ease-out forwards}
+/* Register Cat: Bitcoin coins pouring out of the open cash register drawer */
+.fun-cat .fun-art{width:118px;height:118px}
+.fun-cat .fun-art img{transform-origin:50% 90%;animation:fun-cat-bounce .65s ease-in-out 5}
+.fun-btc-coin{position:absolute;left:50%;top:76%;width:22px;height:22px;margin:-11px 0 0 -11px;border-radius:50%;background:radial-gradient(circle at 32% 30%,#ffe27a,#f7931a 68%,#c96a00);border:2px solid var(--line);color:#fff;font:800 12px/18px system-ui,sans-serif;text-align:center;box-shadow:0 2px 0 rgba(21,15,38,.25);pointer-events:none;animation:fun-coin-pour var(--dur,1.35s) cubic-bezier(.15,.72,.28,1) var(--del,0s) both}
+/* Da Boy Bitcoin: mech stomp + exhaust steam puffs */
+.fun-mech .fun-art img{transform-origin:50% 92%;animation:fun-mech-stomp .85s ease-out 2}
+.fun-puff{position:absolute;width:16px;height:16px;border-radius:50%;background:rgba(200,205,220,.88);border:1.5px solid var(--line);pointer-events:none;animation:fun-puff-up 1.2s ease-out var(--del,0s) 2 both}
+/* Judge: gavel slam + golden starburst ring */
+.fun-judge .fun-art img{transform-origin:50% 85%;animation:fun-judge-slam .75s ease-in-out 2}
+.fun-ring{position:absolute;left:64%;top:42%;width:24px;height:24px;margin:-12px 0 0 -12px;border-radius:50%;border:3px solid #f7931a;pointer-events:none;animation:fun-ring-pop .75s ease-out var(--del,0s) 2 both}
+/* Dad: grill hop + rising BBQ smoke wisps */
+.fun-dad .fun-art img{transform-origin:50% 92%;animation:fun-dad-hop .8s ease-in-out 3}
+.fun-smoke{position:absolute;left:18%;top:22%;width:12px;height:12px;border-radius:50%;background:rgba(180,185,200,.75);pointer-events:none;animation:fun-smoke-rise 1.4s ease-out var(--del,0s) 2 both}
+/* Satoshi: confident strut across the screen */
+.fun-satoshi .fun-flyer{top:auto;bottom:calc(168px + env(safe-area-inset-bottom));width:118px;height:118px;animation:fun-satoshi-strut 2.2s linear forwards}
+.fun-satoshi .fun-art img{transform-origin:50% 92%;animation:fun-satoshi-bob .55s ease-in-out 5}
+.fun-spark{position:fixed;font:800 18px/1 system-ui,sans-serif;color:#f7931a;text-shadow:0 1px 0 var(--line);pointer-events:none;z-index:61;animation:fun-spark-pop 1.1s ease-out var(--del,0s) forwards}
+@keyframes fun-toast-in{0%{opacity:0;transform:translateY(28px) scale(.92)}100%{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes fun-toast-out{to{opacity:0;transform:translateY(22px) scale(.95)}}
+@keyframes fun-zoom-wave{0%{transform:translate(-40px,24px) rotate(-14deg) scale(.75);opacity:0}12%{opacity:1}35%{transform:translate(36vw,-34px) rotate(6deg) scale(1.12)}65%{transform:translate(72vw,16px) rotate(-8deg) scale(1.06)}100%{transform:translate(122vw,-28px) rotate(10deg) scale(.85);opacity:0}}
+@keyframes fun-zoom-bolt{0%{transform:translate(115vw,-10px) rotate(16deg) scale(.72);opacity:0}14%{opacity:1}48%{transform:translate(46vw,-24px) rotate(-8deg) scale(1.15)}75%{transform:translate(18vw,14px) rotate(6deg) scale(1.02)}100%{transform:translate(-180px,-18px) rotate(-14deg) scale(.8);opacity:0}}
+@keyframes fun-streak-go{0%{transform:translateX(0) scaleX(.3);opacity:0}25%{opacity:.95}100%{transform:translateX(var(--dx,260px)) scaleX(1.3);opacity:0}}
+@keyframes fun-surf-bob{0%,100%{transform:translateY(0) rotate(-3deg)}50%{transform:translateY(-8px) rotate(4deg)}}
+@keyframes fun-cool-pop{0%,100%{transform:scale(1) rotate(0)}35%{transform:scale(1.09) rotate(-5deg)}70%{transform:scale(1.05) rotate(4deg)}}
+@keyframes fun-cat-bounce{0%,100%{transform:translateY(0) scale(1,1)}30%{transform:translateY(3px) scale(1.06,.94)}60%{transform:translateY(-10px) scale(.96,1.06) rotate(-2deg)}}
+@keyframes fun-coin-pour{0%{transform:translate(0,0) scale(.5) rotate(0deg);opacity:0}12%{opacity:1}45%{transform:translate(var(--mx,24px),var(--my,-58px)) scale(1.05) rotate(180deg);opacity:1}100%{transform:translate(var(--tx,64px),var(--ty,78px)) scale(.85) rotate(520deg);opacity:0}}
+@keyframes fun-mech-stomp{0%{transform:translateY(-16px) scale(.96)}40%{transform:translateY(3px) scale(1.07,.92)}65%{transform:translateY(-5px) scale(.99,1.03)}100%{transform:translateY(0) scale(1)}}
+@keyframes fun-puff-up{0%{transform:translate(0,0) scale(.4);opacity:0}25%{opacity:.9}100%{transform:translate(var(--px,12px),-44px) scale(1.35);opacity:0}}
+@keyframes fun-judge-slam{0%,100%{transform:rotate(0) scale(1)}30%{transform:rotate(-8deg) translateY(-6px)}52%{transform:rotate(5deg) translateY(3px) scale(1.05,.95)}75%{transform:rotate(-2deg)}}
+@keyframes fun-ring-pop{0%{transform:scale(.4);opacity:0}30%{opacity:1}100%{transform:scale(2.8);opacity:0}}
+@keyframes fun-dad-hop{0%,100%{transform:translateY(0)}45%{transform:translateY(-7px) rotate(-2deg)}}
+@keyframes fun-smoke-rise{0%{transform:translate(0,0) scale(.5);opacity:0}25%{opacity:.85}100%{transform:translate(var(--sx,-8px),-38px) scale(1.6);opacity:0}}
+@keyframes fun-satoshi-strut{0%{transform:translate(0,0) rotate(-4deg);opacity:0}8%{opacity:1}25%{transform:translate(28vw,-10px) rotate(4deg)}50%{transform:translate(56vw,0) rotate(-4deg)}75%{transform:translate(84vw,-10px) rotate(4deg)}92%{opacity:1}100%{transform:translate(118vw,0) rotate(-3deg);opacity:0}}
+@keyframes fun-satoshi-bob{0%,100%{transform:translateY(0) rotate(-3deg)}50%{transform:translateY(-6px) rotate(3deg)}}
+@keyframes fun-spark-pop{0%{transform:translateY(0) scale(.5);opacity:0}25%{opacity:1}100%{transform:translateY(-36px) scale(1.2);opacity:0}}
+@media(prefers-reduced-motion:reduce){.fun-flyer,.fun-streak,.fun-btc-coin,.fun-puff,.fun-ring,.fun-smoke,.fun-spark{display:none!important}.fun-toast,.fun-art img{animation:none!important}}

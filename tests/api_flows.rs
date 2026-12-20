@@ -1728,6 +1728,34 @@ async fn mascot_art_is_built_in_read_only_and_cannot_be_uploaded() {
         );
         originals.push(body);
     }
+    let webp_names = [
+        "ebp-surfer",
+        "ebp-cool",
+        "register-cat",
+        "da-boy-bitcoin",
+        "judge",
+        "dad",
+        "satoshi",
+    ];
+    for name in webp_names {
+        let r = client
+            .get(format!("{base}/assets/mascot/{name}.webp"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{name}");
+        assert_eq!(
+            r.headers()["content-type"].to_str().unwrap(),
+            "image/webp",
+            "{name}"
+        );
+        let body = r.bytes().await.unwrap();
+        assert!(
+            body.len() >= 12 && &body[0..4] == b"RIFF" && &body[8..12] == b"WEBP",
+            "{name} is a WebP"
+        );
+    }
     // Only the fixed names exist; anything else (odd spellings, path tricks) is a plain 404.
     for bad in [
         "nope.png",

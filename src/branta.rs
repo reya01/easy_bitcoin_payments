@@ -23,6 +23,7 @@
 use std::time::Duration;
 
 use chrono::{Datelike, TimeZone, Utc};
+use hmac::digest::KeyInit;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};

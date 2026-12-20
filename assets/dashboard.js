@@ -4547,7 +4547,6 @@ function renderBranta(d) {
 
   var guide = document.createElement("details");
   guide.className = "more";
-  if (!d.enabled && !d.has_key) guide.open = true;
   guide.appendChild(el("summary", "How to set up Branta (3 steps)"));
   var ol = document.createElement("ol");
   ol.className = "muted";

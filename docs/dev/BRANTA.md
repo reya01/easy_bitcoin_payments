@@ -1,61 +1,166 @@
-# Branta (planned for a much later release)
+# Branta (planned optional integration — post-v0.3.7)
 
-**Status: an idea only. Nothing is built, and nothing here is promised.** It sits
-after WooCommerce is thoroughly tested, alongside [Shopify](SHOPIFY.md).
+**Status: planned optional integration for a later release (off by default).**
+Nothing is built yet. No code, migrations, or dependencies should be added until
+**Gate 0** below is completed and explicitly signed off by the owner.
 
-## What it is, and why we like it
+## What it is, and why we want it
 
-Branta (<https://github.com/BrantaOps>) makes tools that let a person check, before
-paying, that a Bitcoin payment address really belongs to the shop they think they
-are paying. Its merchant product is called **Guardrail**, a "pre-payment
-verification plug-in". In the one merchant case study we read, the checkout looks
-the same except for a small "Click to verify with Branta" link; clicking it opens a
-page showing whether the payment will go to the correct address. Branta also has
-wallet-side pieces (a Windows app with wallet verification, and a partnership with
-the Manna wallet showing verified merchant details), and a Python package on PyPI.
+Branta (<https://branta.pro>, <https://github.com/BrantaOps>) lets a customer's
+wallet display a shop's **name and logo** when the customer scans a Bitcoin
+payment code — and warn when a scanned destination does not match what the shop
+registered. EBP acts as the **receive** side (Branta Guardrail): when enabled,
+EBP registers each invoice's Ark address and Lightning invoice with Branta, and
+the customer's wallet performs the lookup.
 
-Why it fits EBP: our biggest remaining risk is a tampered or hijacked server or
-checkout page showing customers the wrong address. Today only the shop owner's
-weekly check against their own wallet catches that. A second, independent place
-where the customer can confirm "this address is really this shop's" would help
-customers feel safer and would make that attack harder, which matches EBP's goal of
-better security and easier use together.
+Why it fits EBP:
+- Gives customers a recognizable brand signal (shop name + logo) inside
+  Branta-aware wallets before they hit send.
+- Helps catch unregistered/fake payment pages or third-party address swapping.
+- Stays 100% optional and off by default for beginners who want zero outside
+  services.
 
-## What we would want, in plain words
+## Verified facts (checked December 2026 — re-verify at Gate 0)
 
-- A small "Verify this payment" option on the EBP checkout page, in the same quiet
-  style as Branta's own.
-- The shop's payment address registered with Branta when a payment request is
-  created, so a customer's wallet or the Branta page can confirm it.
-- Off by default and optional, with a plain explanation of what is shared.
-- Technical names (and any standards involved) kept in the background, per our
-  [design principle](../../CONTRIBUTING.md).
+- **Destination support:** `DestinationType::{ArkAddress, Bolt11}` are
+  first-class. `ark1`/`tark1` and BOLT11 strings are hash/zero-knowledge looked
+  up from the bare payment string, so EBP's existing `ark.svg` and `ln.svg` QR
+  codes need **no format change**.
+- **Privacy / encryption:** Branta's `add_payment` encrypts destinations by
+  default (zero-knowledge lookup) and carries no amount field. EBP must never
+  send customer names, invoice notes, order IDs, or personal data.
+- **Pricing (paid per destination — never say "free"):**
+  - Branta's receive side is **paid per API call** (send-side wallet lookups are
+    free). As of December 2026, Branta's Trial plan is **$0.02 per API call**
+    with no monthly fee; Growth/Standard plans are custom-quoted.
+  - Each registered destination counts as one call — registering both an Ark
+    address and a BOLT11 invoice costs **2 calls (~$0.04/invoice on Trial)**.
+  - Self-hosted products (like BTCPay Server and EBP) each operate as their own
+    Branta platform with their own account and API key (manual light KYB/brand
+    approval via Branta's Platform Request).
+- **Wallet support:** Bark Wallet (Second's reference app, v0.13.0, Dec 2026),
+  Arkade, and Manna support Branta send-side verification. Check whether EBP's
+  recommended wallets (Noah, Arké) support Branta before mentioning them in UI
+  copy.
+- **SDK / dependency footprint:** The official `branta` crate (v4.8.0, MIT, MSRV
+  1.75) pulls `reqwest 0.13` alongside EBP's current `reqwest 0.12` (plus
+  `aes-gcm`, `uuid`, etc.). Before adding it, upgrade EBP to `reqwest 0.13` (or
+  check the latest `branta` crate) so we do not bundle two HTTP/TLS stacks.
+- **Existing EBP building blocks already in place:**
+  - Public `/brand/logo` endpoint and editable **Shop name** (`src/brand.rs`).
+  - Authenticated encryption at rest for readable secrets (`SecretBox`,
+    ChaCha20-Poly1305 with AAD in `src/secrets.rs`).
+  - Add-only SQL migrations (`migrations/00NN_*.sql`, never editing shipped
+    migrations).
 
-## Open questions (nothing below has been checked)
+## Hard rules
 
-- **Privacy:** what Branta learns about each payment (address, amount, shop) and
-  whether that fits "no company in the middle".
-- **Trust and sovereignty:** does it depend on Branta's service being up and honest,
-  and what happens to checkout if it is down? It must never block a payment.
-- **Cost and licence:** the pages we read say nothing about pricing or licences, and
-  the code's licences have not been checked.
-- **Integration route:** the case study names BTCPay Server only; we found no
-  WooCommerce or Shopify plugin. We would need to call their service or library
-  ourselves, or ask them.
-- **Maturity and ownership:** how stable and widely used it is, and who runs it.
-- **Our own part:** whether the address EBP shows can be signed or published in a way
-  that does not need Branta at all (a self-hosted version of the same idea).
+1. **Payments and `barkd` always win.** Branta must never run inline in invoice
+   creation, checkout page rendering, watcher polling, payout sweeps, or shop
+   webhooks. If Branta is slow or unreachable, checkout stays unchanged and
+   invoices return at normal speed.
+2. **Explicit owner approval before adding the outside connection & crate.**
+   `AGENTS.md` restricts outbound calls to price lookups and the GitHub update
+   check unless approved; update `AGENTS.md`, `docs/dev/THREAT_MODEL.md`, and
+   user docs when shipping.
+3. **Off by default, zero CLI, plain beginner words.** One optional card in
+   Settings ("Wallet checkmark (Branta)"). Never put jargon ("API", "HMAC",
+   "KYB", "endpoint", "webhook") in owner-facing screens.
+4. **Honest about cost and third-party status.** Clearly state in Settings and
+   docs that Branta is a separate paid company service requiring account
+   approval and charging per payment code registered. Never write "free".
+5. **Bill-shock protection.** Because every registered destination is billable
+   (including public Pay Pages or a stolen WooCommerce API key), include a
+   configurable safety cap (e.g. max registrations per hour/month) and clear
+   rail/source controls so spam cannot create an unexpected Branta bill.
+6. **Secrets never leak.** Store the Branta API key (and HMAC secret or
+   `AddPaymentResult.secret` if required) encrypted via `src/secrets.rs`. Never
+   log them, never return them to the browser beyond masked/connected state, and
+   never include them in CSVs, receipts, or Doctor reports.
+7. **Honest threat model.** A fully compromised EBP server holds the shop's
+   Branta API key and can register attacker destinations under the shop's brand.
+   Branta protects against fake/tampered checkout pages and unregistered
+   addresses, **not** against a compromised payment server. State this plainly.
+8. **No hand-rolled cryptography.** Use the official SDK or audited crates only.
 
-## Next steps when we get there
+## Gate 0 — Must complete before writing code
 
-1. Read Branta's docs and code licences properly and talk to the team.
-2. Prototype on signet only, behind a switch, with a failure that never blocks checkout.
-3. Decide privacy wording, then write it into the checkout and the guide.
+1. **Owner approval + pricing confirmation:** Re-check Branta's current pricing
+   and terms for self-hosted merchants (including whether Branta offers a
+   self-hosted tier), explicitly approve the outbound connection + dependency,
+   and finalize the Settings cost wording.
+2. **Signet staging proof (signet only — staging and production are siloed):**
+   - Create a Branta staging account, Platform Request, and staging API key.
+   - Register an EBP signet invoice's Ark address and BOLT11 invoice.
+   - Scan EBP's existing `ark.svg` and `ln.svg` QR codes in real Branta-aware
+     wallets (Bark Wallet, Arkade, Manna; also check Noah and Arké) and confirm
+     the shop name and logo appear (`match`), plus record wallet behavior for
+     `unknown`, `tampered`, and `incomplete`.
+   - Verify:
+     - Branta's logo fetch from EBP's public HTTPS `/brand/logo` (and graceful
+       name-only fallback when no logo is uploaded or fetch fails).
+     - TTL behavior for 20-minute shop invoices and 24-hour manual invoices
+       (covering EBP's 3-hour late-payment grace window, or documenting
+       `unknown` behavior for late payers).
+     - Whether `AddPaymentResult.secret` must be persisted for Ark/BOLT11.
+     - Duplicate-submission / lost-response idempotency and whether HMAC is
+       required.
+3. **Owner product decisions:**
+   - **Rails & sources:** Register both Ark + Lightning (2 calls/invoice) or one
+     rail? Should public Pay Pages register by default or opt in separately?
+     What default monthly/hourly registration safety cap?
+   - **Checkout page:** Keep Checkout completely unchanged (wallet-side only),
+     or add a quiet *"Verify this payment"* link (`verify_url`) once registered
+     (zero external scripts/resources)?
+   - **Final UI name & wording** for the Settings card.
 
-## Sources (read briefly, not in depth)
+## Planned architecture (after Gate 0 sign-off)
 
-- Branta on GitHub: https://github.com/BrantaOps (the page itself would not load for
-  us, so the repository list was not reviewed)
-- Case study, merchants using Guardrail: https://brantaops.substack.com/p/case-study-merchants-implement-brantas
-- Manna wallet partnership: https://bitcoinmagazine.com/business/manna-wallet-branta-guardrails-self-custodial-bitcoin-payments-now-show-verified-merchant-details
-- Windows wallet verification: https://www.github.com/BrantaOps/branta-windows
+- **Module (`src/branta.rs`):** Reads encrypted settings; completely disabled
+  (zero outbound calls) when off or unconfigured. Production default; staging
+  endpoint and HMAC (if optional) stay env/developer-only, never beginner UI
+  toggles.
+- **Database (new add-only migration):** Tracks per-invoice registration state
+  (`none` / `pending` / `registered` / `failed` / `skipped`), `branta_payment_id`,
+  `branta_verify_url`, attempt count, next-retry timestamp, safe last-error
+  summary, and encrypted `branta_secret` only if Gate 0 requires it. Update
+  `tests/upgrade/run_upgrade.py` alongside the migration.
+- **Background outbox worker:**
+  - Enqueues asynchronously after invoice commit — never inline on create or
+    `GET` status/page requests.
+  - Covers **every rail-issuing path**: WooCommerce/API invoices
+    (`src/routes/invoices.rs`), manual invoices
+    (`src/routes/manual_invoices.rs`), Pay Pages (`src/pay_links.rs`, if
+    enabled), and **fresh Lightning invoices** (`issue_lightning` /
+    `POST /api/v1/admin/invoices/{id}/lightning`) whenever a new BOLT11 is
+    minted.
+  - Persisted retries with exponential backoff, max-attempt cap, registration
+    rate/budget cap, and expiry/cancel deadline. An invalid API key halts
+    retries immediately and surfaces one quiet Settings status line (no Home red
+    banner, no phone alert, no payment impact).
+- **Settings card:** Off by default. Turning on walks through 3 plain steps:
+  1. Create a Branta account (opens Guardrail).
+  2. Request store approval (opens Platform Request with pre-filled shop name
+     and site).
+  3. Paste the key (password input + Save, verified via `is_api_key_valid`).
+  States: Connected, Waiting for approval, Key problem.
+- **Tests required before shipping:**
+  - Disabled/unconfigured: zero outbound calls; identical checkout behavior.
+  - Slow/unreachable Branta stub: invoice creation latency and checkout
+    unaffected; outbox retries with backoff/cap/deadline.
+  - Fresh Lightning invoice re-registration, expiry/cancel handling, and
+    budget/rate cap enforcement.
+  - Secret handling (encrypted at rest, never in logs/API responses/CSV/Doctor)
+    plus `upgrade + backup/restore` coverage.
+  - Mocked Playwright browser tests (`tests/e2e/`) for every Settings card state
+    and Checkout (if the quiet link option is chosen).
+  - Full CI green (`cargo audit`, `cargo deny`, reproducible builds, E2E,
+    WooCommerce).
+
+## Sources
+
+- Branta website & GitHub: <https://branta.pro>, <https://github.com/BrantaOps>
+- Case study, merchants using Guardrail:
+  <https://brantaops.substack.com/p/case-study-merchants-implement-brantas>
+- Manna wallet partnership:
+  <https://bitcoinmagazine.com/business/manna-wallet-branta-guardrails-self-custodial-bitcoin-payments-now-show-verified-merchant-details>

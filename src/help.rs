@@ -1002,6 +1002,31 @@ pub const TOPICS: &[Topic] = &[
         related: &["payout-address", "emergency-withdrawal"],
         source: "EBP guides: docs/START_HERE.md and docs/KNOWN_ISSUES.md",
     },
+    Topic {
+        id: "shop-brand",
+        title: "How do I change my shop name, logo, or checkout colour?",
+        questions: &[
+            "How do I change my shop name or logo?",
+            "How do I upload my logo?",
+            "How do I change the checkout colour?",
+            "Where does my shop name appear?",
+        ],
+        keywords: &[
+            "shop name", "store name", "brand", "logo", "colour", "color",
+            "checkout look", "picture", "upload logo", "framed logo",
+        ],
+        cause: "Your shop name, logo, and accent colour are shown on your dashboard header, customer checkout pages, Pay Pages, and printable receipts. You can change them anytime without touching your WooCommerce plugin or restarting the server.",
+        steps: &[
+            step(SERVER, "Open Settings → Your checkout's look."),
+            step(SERVER, "Type your store's name under Shop name and press Save shop name to update your dashboard, checkout, Pay Pages, and receipts right away."),
+            step(SERVER, "Under Logo, pick a PNG, JPEG, or WebP picture (larger files are shrunk automatically in your browser) and press Use this picture."),
+            step(SERVER, "Pick an accent colour and check the live checkout preview right below before pressing Save colour."),
+        ],
+        existing_action: Some("On your payment server: Settings → Your checkout's look → Save shop name / Use this picture / Save colour."),
+        details: "Uploaded logos are decoded and re-encoded server-side with metadata (EXIF) stripped, capped at 500 KB, and served same-origin at /brand/logo. Square emblems and wide logos both sit cleanly inside the framed badge on the dashboard, checkout, and Pay Pages.",
+        related: &["invoices", "own-domain"],
+        source: "EBP guide: docs/KNOWN_ISSUES.md",
+    },
 ];
 
 pub const WARNINGS: &[WarningHelp] = &[
@@ -1701,6 +1726,7 @@ mod tests {
             ),
             ("How do I make an invoice?", "invoices"),
             ("Which wallet app should I use?", "wallet-apps"),
+            ("How do I change my shop name or logo?", "shop-brand"),
         ];
         for (q, expected) in sheet {
             let hits = search(q);

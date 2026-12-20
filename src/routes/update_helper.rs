@@ -20,9 +20,8 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::admin_auth as aa;
 use crate::error::AppError;
-use crate::routes::admin_session::{check_second_step, require_session};
+use crate::routes::admin_session::{require_password_and_second_step, require_session};
 use crate::routes::AppState;
 use crate::updates;
 
@@ -112,6 +111,7 @@ pub async fn check(
 pub struct ApplyRequest {
     pub version: String,
     pub digest: String,
+    #[serde(default)]
     pub password: String,
     #[serde(default)]
     pub code: Option<String>,
@@ -159,30 +159,7 @@ pub async fn apply(
             "Before updating, make sure you still have your 12 recovery words saved, and tick the box that says you do.".into(),
         ));
     }
-    // Password first (slow hash, outside the database lock), then the second step.
-    if req.password.len() > 1024 {
-        return Err(AppError::BadRequest(
-            "That is not your admin password.".into(),
-        ));
-    }
-    let stored = state.db.call(|c| aa::stored_hash(c)).await?;
-    if !aa::verify_login_slow(stored, req.password).await? {
-        state
-            .db
-            .call(|c| {
-                audit(
-                    c,
-                    "admin.update_password_wrong",
-                    "wrong password when approving an update",
-                );
-                Ok(())
-            })
-            .await?;
-        return Err(AppError::BadRequest(
-            "That is not your admin password.".into(),
-        ));
-    }
-    check_second_step(&state, &headers, req.code).await?;
+    require_password_and_second_step(&state, &headers, req.password, req.code).await?;
     let digest = req.digest.clone();
     let id =
         updates::write_request("apply", &version, Some(&digest)).map_err(|_| not_installed())?;

@@ -377,6 +377,15 @@ pub fn router(state: AppState) -> Router {
                 // Finishes a sign-in with a passkey; the challenge only exists after the
                 // password was right, and the route shares the brake all the same.
                 .route("/admin/login/passkey", post(admin_session::login_passkey))
+                // Passkey-first sign-in (one-tap passkey without password, UV required).
+                .route(
+                    "/admin/login/passkey/begin",
+                    post(admin_session::login_passkey_begin),
+                )
+                .route(
+                    "/admin/login/passkey/finish",
+                    post(admin_session::login_passkey_finish),
+                )
                 // Checks the admin password again, so it shares the brake.
                 .route("/admin/backup", post(backup::download))
                 // Opens a downloaded backup to say what is inside; takes a
@@ -411,6 +420,7 @@ pub fn router(state: AppState) -> Router {
                 .route("/admin/passkeys/finish", post(passkeys::finish))
                 .route("/admin/passkeys/remove", post(passkeys::remove))
                 .route("/admin/passkeys/disable", post(passkeys::disable))
+                .route("/admin/passkeys/mode", post(passkeys::set_mode))
                 // Checks the current password, so it shares the brake too.
                 .route("/admin/password", post(admin_session::change_password))
                 // Update from the Home tab: "apply" checks the admin password and a

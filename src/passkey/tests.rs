@@ -886,3 +886,47 @@ async fn the_backup_flags_come_back_from_the_database_as_stored() {
     .await
     .unwrap();
 }
+
+#[test]
+fn assertion_options_with_uv_sets_required_only_when_requested() {
+    let rp = Rp {
+        id: "pay.example.com".into(),
+        origin: "https://pay.example.com".into(),
+    };
+    let pref = assertion_options(&rp, &[1u8; 32], &["cred1".into()]);
+    assert_eq!(pref["userVerification"], "preferred");
+    let req = assertion_options_with_uv(&rp, &[1u8; 32], &["cred1".into()], true);
+    assert_eq!(req["userVerification"], "required");
+}
+
+#[tokio::test]
+async fn passkey_first_requires_2fa_and_passkey_and_turns_off_when_last_passkey_removed() {
+    let db = db();
+    db.call(|c| {
+        assert!(!is_passkey_first(c)?);
+        // Refused without 2FA.
+        assert!(set_passkey_first(c, true).is_err());
+
+        // Turn on 2FA, still refused without a passkey.
+        let secret = crate::totp::begin_setup(c)?;
+        let code = crate::totp::code_for(&secret, 1000 / 30).unwrap();
+        crate::totp::confirm(c, &code, 1000)?;
+        assert!(set_passkey_first(c, true).is_err());
+
+        // Add a passkey -> now passkey-first can be turned on.
+        let saved = add(c, &new_cred(1), "Laptop", 100)?;
+        set_passkey_first(c, true)?;
+        assert!(is_passkey_first(c)?);
+
+        // Removing the last passkey automatically turns passkey-first off.
+        assert!(remove(c, saved.id)?);
+        assert!(!is_passkey_first(c)?);
+        assert!(
+            crate::settings::get(c, PASSKEY_FIRST_KEY)?.as_deref() == Some("false"),
+            "removing the last passkey must clear passkey_first"
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

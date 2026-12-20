@@ -36,7 +36,8 @@ pub async fn session(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let token = aa::token_from_headers(&headers, secure(&state));
-    let (set, csrf, twofa, declined, paused, passkeys) = state
+    let rp_ok = crate::routes::passkeys::rp_for_request(&state, &headers).is_ok();
+    let (set, csrf, twofa, declined, paused, passkeys, passkey_first) = state
         .db
         .call(move |c| {
             let csrf = match token {
@@ -50,11 +51,14 @@ pub async fn session(
                 crate::totp::is_declined(c)?,
                 crate::shopkey::is_paused(c)?,
                 crate::passkey::any(c)?,
+                crate::passkey::is_passkey_first(c)?,
             ))
         })
         .await?;
     // The 2FA flags are only for signed-in pages (the sign-in screen asks for
     // a code after the password is right, so it never needs them).
+    // `passkey_first_login` is a single boolean telling the sign-in page whether
+    // to offer one-tap passkey sign-in; it reveals no credential IDs or secrets.
     let signed_in = csrf.is_some();
     Ok(Json(json!({
         "password_set": set,
@@ -64,6 +68,8 @@ pub async fn session(
         "twofa_declined": signed_in && declined,
         "paused": signed_in && paused,
         "passkeys": signed_in && passkeys,
+        "passkey_first": signed_in && passkey_first,
+        "passkey_first_login": passkey_first && rp_ok,
     })))
 }
 
@@ -119,7 +125,25 @@ pub(crate) async fn check_second_step(
                     .into(),
                 ));
             };
-            // A passkey approval (see `passkeys::stepup_finish`) stands in for a code, once.
+            // A passkey-first approval (`pkf:`) or normal second-step approval (`pk:`)
+            // stands in for a code, once.
+            if let Some(ticket) = code
+                .trim()
+                .strip_prefix(crate::routes::passkeys::TICKET_PREFIX_FIRST)
+            {
+                return match crate::passkey::challenges().take(
+                    ticket,
+                    crate::passkey::Purpose::PasswordlessStepUp,
+                    &ticket_binding,
+                    crate::util::now_unix(),
+                ) {
+                    Some(_) => Ok(()),
+                    None => Err(AppError::BadRequest(
+                        "That passkey approval expired or was already used. Use your passkey again."
+                            .into(),
+                    )),
+                };
+            }
             if let Some(ticket) = code
                 .trim()
                 .strip_prefix(crate::routes::passkeys::TICKET_PREFIX)
@@ -152,6 +176,62 @@ pub(crate) async fn check_second_step(
             }
         })
         .await
+}
+
+/// Approve a protected action: either a passkey-first UV-verified ticket (`pkf:...`,
+/// only valid when passkey-first mode is on) OR the admin password + second step
+/// (keeping password + app code available as fallback).
+pub(crate) async fn require_password_and_second_step(
+    state: &AppState,
+    headers: &HeaderMap,
+    password: String,
+    code: Option<String>,
+) -> Result<(), AppError> {
+    if let Some(ticket) = code
+        .as_deref()
+        .map(str::trim)
+        .and_then(|s| s.strip_prefix(crate::routes::passkeys::TICKET_PREFIX_FIRST))
+        .map(str::to_string)
+    {
+        let ticket_binding = crate::routes::passkeys::ticket_binding(
+            &aa::token_from_headers(headers, secure(state)).unwrap_or_default(),
+        );
+        return state
+            .db
+            .call(move |c| {
+                if !crate::passkey::is_passkey_first(c)? {
+                    return Err(AppError::BadRequest(
+                        "Passkey-first sign-in is turned off. Enter your admin password and code."
+                            .into(),
+                    ));
+                }
+                match crate::passkey::challenges().take(
+                    &ticket,
+                    crate::passkey::Purpose::PasswordlessStepUp,
+                    &ticket_binding,
+                    crate::util::now_unix(),
+                ) {
+                    Some(_) => Ok(()),
+                    None => Err(AppError::BadRequest(
+                        "That passkey approval expired or was already used. Use your passkey again."
+                            .into(),
+                    )),
+                }
+            })
+            .await;
+    }
+    if password.len() > 1024 {
+        return Err(AppError::BadRequest(
+            "that admin password isn't right".into(),
+        ));
+    }
+    let stored = state.db.call(|c| aa::stored_hash(c)).await?;
+    if !aa::verify_login_slow(stored, password).await? {
+        return Err(AppError::BadRequest(
+            "that admin password isn't right".into(),
+        ));
+    }
+    check_second_step(state, headers, code).await
 }
 
 /// `POST /admin/login`
@@ -281,6 +361,7 @@ pub async fn login_passkey(
         &state,
         crate::passkey::Purpose::SignIn,
         crate::routes::passkeys::LOGIN_BINDING,
+        false,
         answer,
     )
     .await?;
@@ -289,6 +370,85 @@ pub async fn login_passkey(
         .call(|c| {
             let s = aa::create_session(c)?;
             audit(c, "admin.login", "signed in with a passkey");
+            Ok(s)
+        })
+        .await?;
+    let body = Json(json!({ "authenticated": true, "csrf": s.csrf }));
+    Ok(with_cookie(
+        (StatusCode::OK, body).into_response(),
+        &aa::set_cookie_value(&s.token, secure(&state)),
+    ))
+}
+
+/// `POST /admin/login/passkey/begin` — start a one-tap passkey sign-in without a
+/// password. Only works when passkey-first mode is turned on. Issues a challenge
+/// requiring user verification (fingerprint, face, or device PIN).
+pub async fn login_passkey_begin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let rp = crate::routes::passkeys::rp_for_request(&state, &headers)?;
+    let (ids, passkey_domain_moved) = state
+        .db
+        .call(move |c| {
+            if !crate::passkey::is_passkey_first(c)? {
+                return Err(AppError::BadRequest(
+                    "Passkey-first sign-in is not turned on.".into(),
+                ));
+            }
+            let keys = crate::passkey::list(c)?;
+            if keys.is_empty() {
+                return Err(AppError::BadRequest("No passkeys are set up.".into()));
+            }
+            let od = crate::own_domain::load(c)?;
+            let moved = passkey_needs_new_domain(&od, &rp.id, &keys);
+            let ids = keys
+                .into_iter()
+                .map(|p| p.credential_id)
+                .collect::<Vec<_>>();
+            Ok((ids, moved))
+        })
+        .await?;
+    let rp = crate::routes::passkeys::rp_for_request(&state, &headers)?;
+    let challenge = crate::passkey::challenges().issue(
+        crate::passkey::Purpose::PasswordlessSignIn,
+        crate::routes::passkeys::LOGIN_BINDING,
+        crate::util::now_unix(),
+    );
+    Ok(Json(json!({
+        "options": crate::passkey::assertion_options_with_uv(&rp, &challenge, &ids, true),
+        "passkey_domain_moved": passkey_domain_moved,
+    })))
+}
+
+/// `POST /admin/login/passkey/finish` — finish a one-tap passkey sign-in. Requires
+/// passkey-first mode to be on and User Verification (`UV`) in the authenticator data.
+pub async fn login_passkey_finish(
+    State(state): State<AppState>,
+    Json(answer): Json<crate::routes::passkeys::AssertionBody>,
+) -> Result<Response, AppError> {
+    let on = state
+        .db
+        .call(|c| crate::passkey::is_passkey_first(c))
+        .await?;
+    if !on {
+        return Err(AppError::BadRequest(
+            "Passkey-first sign-in is not turned on.".into(),
+        ));
+    }
+    crate::routes::passkeys::check_answer(
+        &state,
+        crate::passkey::Purpose::PasswordlessSignIn,
+        crate::routes::passkeys::LOGIN_BINDING,
+        true,
+        answer,
+    )
+    .await?;
+    let s = state
+        .db
+        .call(|c| {
+            let s = aa::create_session(c)?;
+            audit(c, "admin.login", "signed in with a passkey (passkey-first)");
             Ok(s)
         })
         .await?;

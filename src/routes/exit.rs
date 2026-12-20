@@ -9,10 +9,9 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::admin_auth as aa;
 use crate::emergency_exit as ee;
 use crate::error::AppError;
-use crate::routes::admin_session::require_session;
+use crate::routes::admin_session::{require_password_and_second_step, require_session};
 use crate::routes::AppState;
 use crate::wallet::barkd::{vtxo_expiry_unix, BarkdClient};
 
@@ -63,7 +62,7 @@ async fn onchain_payout(state: &AppState) -> Option<String> {
         .filter(|a| ee::check_destination(a, &mode).is_ok())
 }
 
-/// Signed in, two-step sign-in on, the admin password right, and the code.
+/// Signed in, two-step sign-in on, and either a passkey-first approval or the admin password + code.
 async fn authorize(
     state: &AppState,
     headers: &HeaderMap,
@@ -76,13 +75,7 @@ async fn authorize(
             "Turn on two-step sign-in in Settings first: an emergency withdrawal needs your admin password and a code from your authenticator app.".into(),
         ));
     }
-    let stored = state.db.call(|c| aa::stored_hash(c)).await?;
-    if !aa::verify_login_slow(stored, password).await? {
-        return Err(AppError::BadRequest(
-            "that admin password isn't right".into(),
-        ));
-    }
-    crate::routes::admin_session::check_second_step(state, headers, code).await
+    require_password_and_second_step(state, headers, password, code).await
 }
 
 /// `POST /admin/exit/status` — everything the page shows before (and while)
@@ -269,6 +262,7 @@ pub async fn deposit_address(
 
 #[derive(Deserialize)]
 pub struct ExitRequest {
+    #[serde(default)]
     pub admin_password: String,
     #[serde(default)]
     pub code: Option<String>,
@@ -576,6 +570,7 @@ pub async fn claim(
 pub struct OptInRequest {
     /// true = turn the emergency withdrawal on; false = turn it off.
     pub on: bool,
+    #[serde(default)]
     pub admin_password: String,
     /// Authenticator code (or passkey approval), when two-step sign-in is on.
     #[serde(default)]
@@ -603,13 +598,7 @@ pub async fn set_opt_in(
         }
         authorize(&state, &headers, req.admin_password, req.code).await?;
     } else {
-        let stored = state.db.call(|c| aa::stored_hash(c)).await?;
-        if !aa::verify_login_slow(stored, req.admin_password).await? {
-            return Err(AppError::BadRequest(
-                "that admin password isn't right".into(),
-            ));
-        }
-        crate::routes::admin_session::check_second_step(&state, &headers, req.code).await?;
+        require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
         let running = state
             .db
             .call(|c| crate::settings::get(c, ee::EXIT_STARTED_AT_KEY))

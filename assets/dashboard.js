@@ -16,7 +16,7 @@ pwHelper("pw-new", "pw-new-show", "pw-new-count");
 (function () {
 "use strict";
 var csrf = "";
-var twofaOn = false, twofaDeclined = false, paused = false, passkeysOn = false, loginPasskey = null;
+var twofaOn = false, twofaDeclined = false, paused = false, passkeysOn = false, passkeyFirstOn = false, passkeyFirstLogin = false, loginPasskey = null;
 var $ = function (id) { return document.getElementById(id); };
 var views = ["login", "home", "orders", "inv", "alerts", "hooks", "help", "set"];
 
@@ -413,15 +413,24 @@ function show(name) {
   if (name === "home" || name === "set") loadTwofa();
   if (name === "home") loadRecon();
 }
-function signedOut() { var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; loginPasskey = null; INV.enabled = false; PL.enabled = false; PL.links = []; PL.creating = false; PL.tpl = null; PL.msg = ""; PL.msgErr = false; invDualMode = false; $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); show("login"); }
+function applyLoginPasskeyFirst() {
+  var showFirst = !!(passkeyFirstLogin && passkeysCanSignIn());
+  $("login-pk-first").classList.toggle("hidden", !showFirst);
+  $("login-pk-first-moved").classList.add("hidden");
+  $("login-form").classList.toggle("hidden", showFirst);
+  $("login-pw-toggle").classList.toggle("hidden", !showFirst);
+}
+function signedOut() { var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null; INV.enabled = false; PL.enabled = false; PL.links = []; PL.creating = false; PL.tpl = null; PL.msg = ""; PL.msgErr = false; invDualMode = false; $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); applyLoginPasskeyFirst(); show("login"); }
 function signedIn(token) { csrf = token; loadInvSettings(); loadPayLinks(); renderSoundCard(); $("tabs").classList.remove("hidden"); $("logout").classList.remove("hidden"); $("base").textContent = location.origin; show(location.hash === "#test" ? "orders" : "home"); if (location.hash === "#test") { try { $("tp-sats").focus(); } catch (e) {} } }
 
 function boot() {
   fetch("/admin/session", { credentials: "same-origin" }).then(function (r) { return r.json(); }).then(function (s) {
-    if (s.authenticated) { twofaOn = !!s.twofa; twofaDeclined = !!s.twofa_declined; paused = !!s.paused; passkeysOn = !!s.passkeys; return signedIn(s.csrf); }
+    passkeyFirstLogin = !!s.passkey_first_login;
+    if (s.authenticated) { twofaOn = !!s.twofa; twofaDeclined = !!s.twofa_declined; paused = !!s.paused; passkeysOn = !!s.passkeys; passkeyFirstOn = !!s.passkey_first; return signedIn(s.csrf); }
     $("nopw").classList.toggle("hidden", !!s.password_set);
+    applyLoginPasskeyFirst();
     show("login");
-  }).catch(function () { show("login"); });
+  }).catch(function () { applyLoginPasskeyFirst(); show("login"); });
 }
 
 $("login-form").addEventListener("submit", function (e) {
@@ -2400,7 +2409,7 @@ function loadTwofa() {
   var clicksAtStart = pauseClicks;
   fetch("/admin/session", { credentials: "same-origin" }).then(function (r) { return r.json(); }).then(function (s) {
     applyTwofa(!!s.twofa, !!s.twofa_declined);
-    passkeysOn = !!s.passkeys; decoratePasskeyInputs();
+    passkeysOn = !!s.passkeys; passkeyFirstOn = !!s.passkey_first; passkeyFirstLogin = !!s.passkey_first_login; decoratePasskeyInputs();
     if (clicksAtStart === pauseClicks) { paused = !!s.paused; renderPause(); }
     renderPrompt();
     if (!twofaBusy) renderTwofaCard();
@@ -2519,6 +2528,35 @@ function passkeyUseErrorText(e) {
   if (n === "NotAllowedError") return "The passkey was cancelled or timed out. You can try again, or type your app code instead.";
   return (e && e.message) || "That did not work.";
 }
+// Sign in: one-tap passkey-first sign-in (no password needed when passkey-first is on).
+$("login-pk-first-btn").addEventListener("click", function () {
+  var m = $("login-err"); m.classList.add("hidden");
+  var moved = $("login-pk-first-moved"); moved.classList.add("hidden");
+  var btn = $("login-pk-first-btn"); btn.disabled = true;
+  var options;
+  api("POST", "/admin/login/passkey/begin", {}).then(function (r) {
+    if (r.passkey_domain_moved) {
+      moved.textContent = "You moved to a new web address, so passkeys from your old address won't work here. Sign in with your password and 6-digit authenticator app code (or a backup code) below, then add a new passkey under Settings → Two-step sign-in.";
+      moved.classList.remove("hidden");
+      $("login-form").classList.remove("hidden");
+      $("login-pw-toggle").classList.add("hidden");
+    }
+    options = r.options;
+    return navigator.credentials.get(requestOptions(options));
+  }).then(function (cred) {
+    return api("POST", "/admin/login/passkey/finish", assertionBody(options.challenge, cred));
+  }).then(function (r) {
+    $("pw").value = ""; $("code").value = ""; $("code-box").classList.add("hidden"); $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); loginPasskey = null; signedIn(r.csrf);
+  }).catch(function (e) {
+    m.textContent = passkeyUseErrorText(e);
+    m.classList.remove("hidden");
+  }).then(function () { btn.disabled = false; });
+});
+$("login-pw-toggle").addEventListener("click", function () {
+  $("login-form").classList.remove("hidden");
+  $("login-pw-toggle").classList.add("hidden");
+  try { $("pw").focus(); } catch (e) {}
+});
 // Sign in: the password was right, now the passkey instead of a code.
 $("login-pk-btn").addEventListener("click", function () {
   var o = loginPasskey; if (!o) return;
@@ -2533,47 +2571,108 @@ $("login-pk-btn").addEventListener("click", function () {
     m.classList.remove("hidden");
   }).then(function () { btn.disabled = false; });
 });
-// Approve one action: a "Use a passkey instead" button under every code box. A good
-// touch fills the box with a one-use ticket (shown as dots), which the action's own
-// request sends in place of a code. It is wiped after any request that carried a code.
+// Approve one action: a "Use a passkey instead" button under every code box (or, when
+// passkey-first mode is on, a prominent "Approve with passkey" button with password & code
+// tucked behind a quiet fallback toggle — except encrypted backup download and password change,
+// which always keep their password box visible).
 function pkSpecialInputs() { return document.querySelectorAll('input[id$="-code"]:not(#tf-code), input[id^="resume-code-"]'); }
+function pairedPasswordForCode(inp) {
+  if (!inp || !inp.id || inp.id === "bk-code" || inp.id === "pw-code") return null;
+  if (inp.id.slice(-5) !== "-code") return null;
+  return $(inp.id.slice(0, -5) + "-pw");
+}
+function setFieldHidden(inp, hide) {
+  if (!inp) return;
+  inp.classList.toggle("pkf-hide", !!hide);
+  var lbl = inp.id ? document.querySelector('label[for="' + inp.id + '"]') : null;
+  if (lbl) lbl.classList.toggle("pkf-hide", !!hide);
+}
+function syncPkFieldMode(inp) {
+  var pw = pairedPasswordForCode(inp);
+  var w = inp.nextElementSibling;
+  if (!w || !w.classList.contains("pkuse")) {
+    setFieldHidden(pw, false);
+    setFieldHidden(inp, false);
+    return;
+  }
+  var mainBtn = w.querySelector(".pkbtn");
+  var sw = w.querySelector(".pkswitch");
+  var hint = w.querySelector(".pkhint");
+  var firstMode = !!(passkeyFirstOn && pw);
+  var manual = inp.dataset.pkManual === "1";
+  if (firstMode && !manual) {
+    setFieldHidden(pw, true);
+    setFieldHidden(inp, true);
+    if (mainBtn) {
+      if (mainBtn.textContent !== "Approve with passkey") mainBtn.textContent = "Approve with passkey";
+      if (mainBtn.className !== "primary pkbtn") mainBtn.className = "primary pkbtn";
+    }
+    if (sw) {
+      if (sw.textContent !== "Use password & app code instead") sw.textContent = "Use password & app code instead";
+      sw.classList.remove("hidden");
+    }
+    if (hint) hint.classList.add("hidden");
+  } else {
+    setFieldHidden(pw, false);
+    setFieldHidden(inp, false);
+    if (mainBtn) {
+      if (mainBtn.textContent !== "Use a passkey instead") mainBtn.textContent = "Use a passkey instead";
+      if (mainBtn.className !== "small pkbtn") mainBtn.className = "small pkbtn";
+    }
+    if (sw) {
+      if (sw.textContent !== "Use an app code instead") sw.textContent = "Use an app code instead";
+      sw.classList.toggle("hidden", !inp.dataset.pk);
+    }
+    if (hint) hint.classList.remove("hidden");
+  }
+}
 // Back to a normal code box: drops a passkey approval, so an app code (or a backup code) can be typed.
-function pkShowCodeBox(inp, clearValue) {
+function pkShowCodeBox(inp, clearValue, showManual) {
   if (clearValue) inp.value = "";
   delete inp.dataset.pk; inp.type = inp.dataset.pkType || "text";
+  if (showManual) inp.dataset.pkManual = "1";
   var w = inp.nextElementSibling;
   if (w && w.classList.contains("pkuse")) {
-    var n = w.querySelector(".pknote"), s = w.querySelector(".pkswitch");
+    var n = w.querySelector(".pknote");
     if (n) { n.textContent = ""; n.classList.add("hidden"); }
-    if (s) s.classList.add("hidden");
   }
+  syncPkFieldMode(inp);
+  try { inp.dispatchEvent(new Event("input", { bubbles: true })); } catch (e) {}
 }
 function resetPkInputs() {
   var all = document.querySelectorAll("input[data-pk]");
-  for (var i = 0; i < all.length; i++) pkShowCodeBox(all[i], true);
+  for (var i = 0; i < all.length; i++) { delete all[i].dataset.pkManual; pkShowCodeBox(all[i], true, false); }
   var notes = document.querySelectorAll(".pkuse .pknote");
   for (var j = 0; j < notes.length; j++) { notes[j].textContent = ""; notes[j].classList.add("hidden"); }
-  var sw = document.querySelectorAll(".pkuse .pkswitch");
-  for (var k = 0; k < sw.length; k++) sw[k].classList.add("hidden");
 }
 function decoratePasskeyInputs() {
   var inputs = pkSpecialInputs();
   if (!passkeysOn || !passkeysCanSignIn()) {
     var gone = document.querySelectorAll(".pkuse");
     for (var g = 0; g < gone.length; g++) gone[g].remove();
+    for (var r = 0; r < inputs.length; r++) {
+      setFieldHidden(pairedPasswordForCode(inputs[r]), false);
+      setFieldHidden(inputs[r], false);
+    }
     return;
   }
   for (var i = 0; i < inputs.length; i++) {
     var inp = inputs[i];
-    if (inp.nextElementSibling && inp.nextElementSibling.classList.contains("pkuse")) continue;
-    var wrap = el("div", "", "pkuse"), note = el("p", "", "muted pknote hidden");
-    var back = button("Use an app code instead", (function (box) { return function () { pkShowCodeBox(box, true); box.focus(); }; })(inp), "small pkswitch hidden");
-    wrap.appendChild(button("Use a passkey instead", pkApprove(inp, note, back), "small"));
-    wrap.appendChild(back);
-    wrap.appendChild(note);
-    wrap.appendChild(el("p", "Passkey not working? Type the 6-digit code from your authenticator app (or a backup code) in the box above instead.", "muted pkhint"));
-    inp.insertAdjacentElement("afterend", wrap);
-    inp.addEventListener("input", function (e) { if (e.target.dataset.pk) pkShowCodeBox(e.target, false); });
+    if (!(inp.nextElementSibling && inp.nextElementSibling.classList.contains("pkuse"))) {
+      var wrap = el("div", "", "pkuse"), note = el("p", "", "muted pknote hidden");
+      var back = button("Use an app code instead", (function (box) { return function () {
+        var pw = pairedPasswordForCode(box);
+        pkShowCodeBox(box, true, true);
+        try { (pw && passkeyFirstOn ? pw : box).focus(); } catch (e) {}
+      }; })(inp), "small pkswitch hidden");
+      wrap.appendChild(button("Use a passkey instead", pkApprove(inp, note, back), "small pkbtn"));
+      wrap.appendChild(back);
+      wrap.appendChild(note);
+      wrap.appendChild(el("p", "Passkey not working? Type the 6-digit code from your authenticator app (or a backup code) in the box above instead.", "muted pkhint"));
+      inp.insertAdjacentElement("afterend", wrap);
+      inp.addEventListener("input", function (e) { if (e.isTrusted && e.target.dataset.pk) pkShowCodeBox(e.target, false, false); });
+    }
+    syncPkFieldMode(inp);
   }
 }
 function pkApprove(inp, note, back) {
@@ -2588,10 +2687,14 @@ function pkApprove(inp, note, back) {
       return api("POST", "/admin/passkeys/stepup/finish", assertionBody(options.challenge, cred));
     }).then(function (r) {
       inp.dataset.pkType = inp.type === "password" ? "text" : inp.type;
-      inp.value = "pk:" + r.ticket; inp.type = "password"; inp.dataset.pk = "1";
-      note.textContent = "Passkey approved. It works for one action, for two minutes.";
+      var prefix = r.prefix || "pk:";
+      inp.value = prefix + r.ticket; inp.type = "password"; inp.dataset.pk = "1";
+      note.textContent = prefix === "pkf:" && pairedPasswordForCode(inp)
+        ? "Passkey approved. Press the action button below to continue (valid for two minutes)."
+        : "Passkey approved. It works for one action, for two minutes.";
       back.classList.remove("hidden");
-    }).catch(function (e) { note.textContent = passkeyUseErrorText(e) + (e && e.name === "NotAllowedError" ? "" : " You can also type your app code in the box above."); })
+      try { inp.dispatchEvent(new Event("input", { bubbles: true })); } catch (e) {}
+    }).catch(function (e) { note.textContent = passkeyUseErrorText(e) + (e && e.name === "NotAllowedError" ? "" : " You can also use your password and app code instead."); })
       .then(function () { btn.disabled = false; });
   };
 }
@@ -2639,7 +2742,10 @@ function pkFormButtons(go, label, again) {
 function renderPasskeys(d) {
   var box = $("pk-box"); if (!box) return; clear(box);
   var keys = d.passkeys || [];
-  passkeysOn = keys.length > 0; decoratePasskeyInputs();
+  passkeysOn = keys.length > 0;
+  passkeyFirstOn = !!d.passkey_first;
+  passkeyFirstLogin = passkeyFirstOn;
+  decoratePasskeyInputs();
   box.appendChild(el("strong", "Passkeys (beta)"));
   if (d.unavailable) { box.appendChild(el("p", "Passkeys cannot be used on this server's address. " + d.unavailable, "muted")); return; }
   if (!passkeysSupported()) { box.appendChild(el("p", "This browser cannot make passkeys. Try a recent Chrome, Edge, Safari or Firefox.", "muted")); return; }
@@ -2656,6 +2762,41 @@ function renderPasskeys(d) {
   var btns = el("div", "", "btns"); box.appendChild(btns);
   if (keys.length < (d.max || 10)) btns.appendChild(button("Add a passkey", showPasskeyAdd, "primary"));
   if (keys.length) btns.appendChild(button("Turn off passkeys", showPasskeysOff));
+  if (keys.length) {
+    var pf = el("div", "", "pkf-box"); pf.id = "pk-first-box";
+    var head = el("div", "", "pkf-head");
+    head.appendChild(el("strong", "Passkey-first sign-in & approvals"));
+    if (passkeyFirstOn) head.appendChild(pill("paid", "On"));
+    pf.appendChild(head);
+    pf.appendChild(el("p", passkeyFirstOn
+      ? "On — you can sign in and approve protected actions with just your passkey (fingerprint, face, or device PIN). Your password and app code still work anytime as a fallback, and downloading an encrypted backup still asks for your password to lock the file."
+      : "Sign in and approve protected actions with just your passkey (fingerprint, face, or device PIN) instead of typing your password every time. Your password and app code still work as a fallback, and downloading an encrypted backup still asks for your password to lock the file.", "muted"));
+    var pfb = el("div", "", "btns");
+    pfb.appendChild(button(passkeyFirstOn ? "Turn off passkey-first" : "Turn on passkey-first", function () { showPasskeyModeForm(!passkeyFirstOn); }, passkeyFirstOn ? "" : "primary"));
+    pf.appendChild(pfb);
+    box.appendChild(pf);
+  }
+  var m = el("p", "", "msg hidden"); m.id = "pk-msg"; box.appendChild(m);
+}
+function showPasskeyModeForm(turnOn) {
+  var box = $("pk-box"); clear(box);
+  box.appendChild(el("strong", turnOn ? "Turn on passkey-first sign-in & approvals" : "Turn off passkey-first sign-in & approvals"));
+  box.appendChild(el("p", turnOn
+    ? "Confirm it is you. Once turned on, signing in and approving protected actions only needs your passkey (with your device's fingerprint, face, or PIN). Your password and app code always stay available as a fallback."
+    : "Confirm it is you. Signing in and protected actions will go back to asking for your password plus your passkey or 6-digit app code.", "muted"));
+  box.appendChild(field("pk-pw", "Admin password", "password"));
+  box.appendChild(field("pk-code", "Code from your authenticator app (or a backup code)", "tel", "6 digits"));
+  box.appendChild(pkFormButtons(function (btn) {
+    btn.disabled = true;
+    api("POST", "/admin/passkeys/mode", { passkey_first: turnOn, admin_password: $("pk-pw").value, code: $("pk-code").value })
+      .then(function () {
+        loadPasskeys();
+        setTimeout(function () {
+          if ($("pk-msg")) say("pk-msg", turnOn ? "Passkey-first sign-in & approvals turned on." : "Passkey-first sign-in & approvals turned off.", false);
+        }, 300);
+      })
+      .catch(function (e) { say("pk-msg", e.message, true); btn.disabled = false; });
+  }, turnOn ? "Turn on passkey-first" : "Turn off passkey-first", loadPasskeys));
   var m = el("p", "", "msg hidden"); m.id = "pk-msg"; box.appendChild(m);
 }
 function showPasskeyAdd() {
@@ -2823,8 +2964,8 @@ function exChecklist() {
       : waiting ? "Fee money was sent and is waiting for 1 confirmation. This can take a while; nothing else is needed."
       : "Fee money: send at least " + fmtSats(needed) + " more to the address in Step 1." },
     { ok: d.ok, text: d.text },
-    { ok: !!$("ex-pw").value, text: $("ex-pw").value ? "Admin password typed." : "Type your admin password." },
-    { ok: !!$("ex-code").value.trim(), text: $("ex-code").value.trim() ? "Code typed." : "Type the code from your authenticator app." },
+    { ok: $("ex-code").value.indexOf("pkf:") === 0 || !!$("ex-pw").value, text: $("ex-code").value.indexOf("pkf:") === 0 ? "Approved with passkey." : ($("ex-pw").value ? "Admin password typed." : "Type your admin password.") },
+    { ok: !!$("ex-code").value.trim(), text: $("ex-code").value.indexOf("pkf:") === 0 ? "Passkey approval ready." : ($("ex-code").value.trim() ? "Code typed." : "Type the code from your authenticator app.") },
     { ok: $("ex-ok").checked, text: $("ex-ok").checked ? "You confirmed you understand." : "Tick the box above the button." }
   ];
   var left = items.filter(function (i) { return !i.ok; }).length;
@@ -2839,8 +2980,9 @@ function exReady() {
   var note = $("ex-dest-note");
   note.textContent = d.empty ? "A regular Bitcoin (on-chain) address, not an Ark address, from a wallet you hold outside this server. The money is sent straight there." : d.text;
   note.className = "msg " + (d.empty ? "muted" : d.ok ? "ok" : "bad");
+  var pkFirstOk = $("ex-code").value.indexOf("pkf:") === 0;
   $("ex-start").disabled = !(s && s.allowed && s.two_step_on && s.deposit_needed_sats === 0 && s.fundable !== false && !s.in_progress_since && !(s.live || []).length &&
-    $("ex-ok").checked && $("ex-pw").value && $("ex-code").value.trim() && d.ok);
+    $("ex-ok").checked && (pkFirstOk || ($("ex-pw").value && $("ex-code").value.trim())) && d.ok);
   exChecklist();
 }
 function exFetchAddr() {

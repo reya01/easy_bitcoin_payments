@@ -95,6 +95,7 @@ nav button.on{background:var(--tab-on);color:var(--fg);border-color:var(--line);
 .passkeys{margin-top:18px;padding-top:14px;border-top:1.5px solid var(--soft)}
 .pklist{margin:6px 0 10px}
 .pkuse,.pklogin{margin:6px 0 4px}.pkuse .pknote{margin:6px 0 0}.pkuse .pkswitch{margin-left:8px}.pkuse .pkhint{margin:6px 0 0;font-size:13px}
+.pkf-hide{display:none !important}.pkf-box{margin-top:16px;padding-top:14px;border-top:1.5px solid var(--soft)}.pkf-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
 details.updfold{margin-top:12px}
 details.updfold>summary{cursor:pointer;color:var(--muted);font-size:.95em;padding:8px 0}
 

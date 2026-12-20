@@ -19,10 +19,11 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::admin_auth as aa;
 use crate::alerts as al;
 use crate::error::AppError;
-use crate::routes::admin_session::{check_second_step, require_session};
+use crate::routes::admin_session::{
+    check_second_step, require_password_and_second_step, require_session,
+};
 use crate::routes::AppState;
 
 async fn view(state: &AppState) -> Result<Json<Value>, AppError> {
@@ -147,6 +148,7 @@ pub async fn disable(
 #[derive(Deserialize)]
 pub struct NewTopicRequest {
     /// The admin password, asked for like every other action that can hide trouble or move money.
+    #[serde(default)]
     pub admin_password: String,
     /// Authenticator code, backup code or passkey approval; needed only when two-step sign-in is on.
     #[serde(default)]
@@ -161,14 +163,8 @@ pub async fn new_topic(
     require_session(&state, &headers).await?;
     // Moving alerts to a name the owner's phone is not on would silence them, which is what an
     // attacker wants. So, like the payout address, it needs the admin password and, when two-step
-    // sign-in is on, the second step.
-    let stored = state.db.call(|c| aa::stored_hash(c)).await?;
-    if !aa::verify_login_slow(stored, req.admin_password).await? {
-        return Err(AppError::BadRequest(
-            "that admin password isn't right".into(),
-        ));
-    }
-    check_second_step(&state, &headers, req.code).await?;
+    // sign-in is on, the second step (or a passkey-first approval).
+    require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
     al::move_to_new_topic(&state.db).await?;
     view(&state).await
 }

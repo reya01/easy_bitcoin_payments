@@ -29,6 +29,7 @@ TASKS = [
     ("Own address", ["tests/e2e/own_address.py"], None),
     ("Payment cheer", ["tests/e2e/payment_cheer.py"], None),
     ("Fun task animations", ["tests/e2e/fun_animations.py"], None),
+    ("Passkey-first mode", ["tests/e2e/passkey_first.py"], None),
     ("Setup wizard states", ["tests/e2e/setup_wizard_states.py"], None),
     ("Mainnet screens", ["tests/e2e/mainnet_screens.py"], None),
     ("Cross-origin headers", ["tests/e2e/cross_origin_headers.py"], None),

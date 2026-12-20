@@ -91,7 +91,9 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
 
 **No tracking, few connections**
 - No telemetry, no pings to outside sources, no loading fonts or scripts from other sites (build them
-  into the pages). The price lookups and the GitHub update check are the only accepted outside calls.
+  into the pages). The price lookups and the GitHub update check are the only always-on outside calls;
+  phone alerts (`ntfy`) and Branta Guardrail wallet verification (`guardrail.branta.pro`) are strictly
+  opt-in (off by default, zero outbound calls when off).
 - Nothing outside the server may be able to slow a page or stop a payment: look it up in the
   background, store the last good answer, read the stored one when someone is waiting.
 - No auto-update, ever. Updates are started by the owner, who decides twice (start, then proceed after

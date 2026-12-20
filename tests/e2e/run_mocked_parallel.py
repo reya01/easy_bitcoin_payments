@@ -34,6 +34,7 @@ TASKS = [
     ("Mainnet screens", ["tests/e2e/mainnet_screens.py"], None),
     ("Cross-origin headers", ["tests/e2e/cross_origin_headers.py"], None),
     ("Payout form", ["tests/e2e/payout_form.py"], None),
+    ("Branta settings", ["tests/e2e/branta_settings.py"], None),
 ]
 
 EXPECTED_SHARDS = {

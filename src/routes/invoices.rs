@@ -726,6 +726,17 @@ pub async fn create(
         None
     };
 
+    crate::branta::enqueue_best_effort(
+        &state.db,
+        invoice.id.clone(),
+        "shop",
+        Some(invoice.ark_address.clone()),
+        lightning_invoice.clone(),
+        expiry_minutes * 60,
+        invoice.expires_at,
+    )
+    .await;
+
     let response = to_response(&invoice, &state.config, lightning_invoice);
     Ok((StatusCode::CREATED, Json(response)))
 }

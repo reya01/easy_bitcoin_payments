@@ -661,6 +661,29 @@ pub async fn public_submit(
     )
     .await;
 
+    let inv_id_for_branta = invoice_id.clone();
+    let store_id_for_branta = s.id.clone();
+    if let Ok(Some((ark, bolt11, exp))) = state
+        .db
+        .call(move |conn| {
+            let inv = invoice::get(conn, &store_id_for_branta, &inv_id_for_branta)?;
+            let ln = invoice::get_lightning_invoice(conn, &inv_id_for_branta)?;
+            Ok(inv.map(|i| (i.ark_address, ln, i.expires_at)))
+        })
+        .await
+    {
+        crate::branta::enqueue_best_effort(
+            &state.db,
+            invoice_id.clone(),
+            "pay_page",
+            Some(ark),
+            bolt11,
+            pay_links::OPEN_SECS,
+            exp,
+        )
+        .await;
+    }
+
     Ok(Redirect::to(&format!("/i/{invoice_id}")).into_response())
 }
 

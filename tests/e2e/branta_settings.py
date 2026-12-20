@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Settings -> Safety -> Wallet checkmark (Branta), mocked at phone width.
+
+Verifies:
+1. Off by default with honest paid-service wording (never says "free"),
+   3-step guide expanded, Pay Pages unchecked, monthly cap 500.
+2. Saving with API key, Pay Pages toggle, and custom cap sends POST /admin/branta/save
+   and renders Connected status with masked key and monthly usage.
+3. Turning off and removing saved key (with confirm modal) work cleanly.
+4. Key problem banner renders clearly when Branta rejects the key.
+5. Zero page errors, zero CSP violations, zero horizontal overflow.
+Run: python3 tests/e2e/branta_settings.py
+"""
+import json
+import os
+import sys
+from playwright.sync_api import sync_playwright
+from page_assets import HEADERS, serve_asset, watch_csp
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+HTML = open(os.path.join(ROOT, "assets", "dashboard.html")).read()
+ORIGIN = "http://localhost:8099"
+
+
+def base_branta():
+    return {
+        "enabled": False,
+        "has_key": False,
+        "key_masked": None,
+        "pay_pages": False,
+        "monthly_cap": 500,
+        "used_this_month": 0,
+        "key_error": None,
+        "pending_count": 0,
+        "failed_count": 0,
+    }
+
+
+def open_settings(browser, initial_branta):
+    ctx = browser.new_context(viewport={"width": 390, "height": 1400})
+    p = ctx.new_page()
+    errs, posts = [], []
+    box = {"branta": dict(initial_branta)}
+    p.on("pageerror", lambda e: errs.append(str(e)))
+    watch_csp(p, errs)
+
+    def handler(route):
+        req = route.request
+        if not req.url.startswith(ORIGIN):
+            errs.append(f"unexpected external request: {req.url}")
+            return route.abort()
+        path = req.url[len(ORIGIN):].split("?")[0]
+        j = lambda body, code=200: route.fulfill(
+            status=code, content_type="application/json", body=json.dumps(body)
+        )
+        if path in ("/admin", "/admin/"):
+            return route.fulfill(status=200, content_type="text/html", body=HTML, headers=HEADERS)
+        if serve_asset(route, path):
+            return
+        if path == "/admin/session":
+            return j({"authenticated": True, "csrf": "tok", "password_set": True, "twofa": False})
+        if path == "/admin/branta/status":
+            return j(box["branta"])
+        if path == "/admin/branta/save":
+            body = json.loads(req.post_data or "{}")
+            posts.append(("save", body))
+            box["branta"]["enabled"] = bool(body.get("enabled", True))
+            if body.get("api_key"):
+                k = body["api_key"]
+                box["branta"]["has_key"] = True
+                box["branta"]["key_masked"] = "••••••••" + k[-4:]
+            box["branta"]["pay_pages"] = bool(body.get("pay_pages", False))
+            box["branta"]["monthly_cap"] = int(body.get("monthly_cap", 500))
+            box["branta"]["used_this_month"] = 12
+            box["branta"]["key_error"] = None
+            return j(box["branta"])
+        if path == "/admin/branta/disable":
+            body = json.loads(req.post_data or "{}")
+            posts.append(("disable", body))
+            box["branta"]["enabled"] = False
+            box["branta"]["key_error"] = None
+            if body.get("clear_key"):
+                box["branta"]["has_key"] = False
+                box["branta"]["key_masked"] = None
+            return j(box["branta"])
+        if path == "/api/v1/admin/status":
+            return j({
+                "mode": "signet", "version": "0.3.7-rc2", "store": {"name": "Test Shop"},
+                "wallet": {"connected": True, "spendable_sats": 10000, "pending_sats": 0},
+                "checks": [], "payout": {"destination": "tb1qtest", "min_sweep_sats": 50000},
+                "price": {"usd_per_btc": 100000.0, "currency": "USD"},
+            })
+        if path.startswith("/api/v1/invoices") or path.startswith("/api/v1/admin/settlements") or path.startswith("/api/v1/audit-log"):
+            return route.fulfill(status=200, content_type="application/json", body="[]")
+        if path.startswith("/api/") or path.startswith("/admin/"):
+            return j({})
+        return route.fulfill(status=404, body="")
+
+    p.route("**/*", handler)
+    p.goto(f"{ORIGIN}/admin", wait_until="domcontentloaded")
+    p.locator('#tabs button[data-v="set"]').click()
+    p.locator("#fold-branta > summary").click()
+    p.locator("#branta-save").wait_for(state="visible")
+    return ctx, p, errs, posts
+
+
+def main():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+
+        # Case 1: Off by default -> Save and turn on -> Turn off -> Remove saved key
+        ctx, p, errs, posts = open_settings(browser, base_branta())
+        card_text = p.locator("#branta-card").inner_text()
+        assert "separate paid service" in card_text, card_text
+        assert "Currently off. Nothing is sent to Branta." in card_text, card_text
+        assert not p.locator("#branta-pay-pages").is_checked()
+        assert p.locator("#branta-cap").input_value() == "500"
+        overflow = p.evaluate("document.documentElement.scrollWidth > window.innerWidth")
+        assert not overflow, "horizontal overflow on phone width"
+        print("PASS branta_off_defaults")
+
+        p.locator("#branta-key").fill("branta_live_demo_9876")
+        p.locator("#branta-pay-pages").check()
+        p.locator("#branta-cap").fill("250")
+        p.locator("#branta-save").click()
+        p.locator("#branta-off").wait_for(state="visible")
+
+        assert posts[-1][0] == "save"
+        assert posts[-1][1]["api_key"] == "branta_live_demo_9876"
+        assert posts[-1][1]["pay_pages"] is True
+        assert posts[-1][1]["monthly_cap"] == 250
+        card_text = p.locator("#branta-card").inner_text()
+        assert "Connected to Branta" in card_text, card_text
+        assert "12 of 250 registrations used this month" in card_text, card_text
+        assert "••••••••9876" in card_text, card_text
+        assert "branta_live_demo_9876" not in card_text
+        print("PASS branta_save_and_connected")
+
+        p.locator("#branta-off").click()
+        p.locator("#branta-off").wait_for(state="detached")
+        assert posts[-1] == ("disable", {"clear_key": False, "code": ""})
+        assert "Currently off. Nothing is sent to Branta." in p.locator("#branta-card").inner_text()
+        print("PASS branta_turn_off")
+
+        p.locator("#branta-clear").click()
+        p.locator("#dlg-back button.danger").click()
+        p.locator("#branta-clear").wait_for(state="detached")
+        assert posts[-1] == ("disable", {"clear_key": True, "code": ""})
+        print("PASS branta_remove_key")
+        assert not errs, f"errors: {errs}"
+        ctx.close()
+
+        # Case 2: Key problem banner
+        bad = base_branta()
+        bad.update({
+            "enabled": True,
+            "has_key": True,
+            "key_masked": "••••••••1111",
+            "key_error": "Branta rejected the API key (HTTP 401).",
+        })
+        ctx, p, errs, _ = open_settings(browser, bad)
+        card_text = p.locator("#branta-card").inner_text()
+        assert "Branta API key problem" in card_text, card_text
+        assert "HTTP 401" in card_text, card_text
+        assert "Key problem" in p.locator("#branta-sub").inner_text()
+        assert not errs, f"errors: {errs}"
+        print("PASS branta_key_error_state")
+        ctx.close()
+
+        browser.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -909,7 +909,8 @@ async fn passkey_first_requires_2fa_and_passkey_and_turns_off_when_last_passkey_
 
         // Turn on 2FA, still refused without a passkey.
         let secret = crate::totp::begin_setup(c)?;
-        let code = crate::totp::code_for(&secret, 1000 / 30).unwrap();
+        let key = crate::totp::base32_decode(&secret).unwrap();
+        let code = crate::totp::code_for_step(&key, 1000 / 30);
         crate::totp::confirm(c, &code, 1000)?;
         assert!(set_passkey_first(c, true).is_err());
 

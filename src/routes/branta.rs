@@ -18,7 +18,7 @@ use crate::routes::admin_session::{check_second_step, require_session};
 use crate::routes::AppState;
 
 async fn view(state: &AppState) -> Result<Json<Value>, AppError> {
-    let st = state.db.call(br::status).await?;
+    let st = state.db.call(|c| br::status(c)).await?;
     Ok(Json(json!(st)))
 }
 
@@ -64,7 +64,7 @@ pub async fn save(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let was_enabled = state.db.call(br::is_enabled).await?;
+    let was_enabled = state.db.call(|c| br::is_enabled(c)).await?;
     if new_key.is_some() || (req.enabled && !was_enabled) {
         check_second_step(&state, &headers, req.code.clone()).await?;
     }
@@ -114,7 +114,7 @@ pub async fn disable(
     Json(req): Json<DisableRequest>,
 ) -> Result<Json<Value>, AppError> {
     require_session(&state, &headers).await?;
-    let was_enabled = state.db.call(br::is_enabled).await?;
+    let was_enabled = state.db.call(|c| br::is_enabled(c)).await?;
     if was_enabled {
         check_second_step(&state, &headers, req.code).await?;
     }

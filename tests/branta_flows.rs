@@ -178,7 +178,7 @@ async fn branta_worker_respects_disabled_encrypts_rails_enforces_cap_and_halts_o
         assert!(v.get("metadata").is_none());
     }
 
-    let st = db.call(branta::status).await.unwrap();
+    let st = db.call(|c| branta::status(c)).await.unwrap();
     assert_eq!(st.used_this_month, 1);
     assert_eq!(st.monthly_cap, 1);
     assert_eq!(st.key_masked.as_deref(), Some("••••••••9876"));
@@ -222,6 +222,6 @@ async fn branta_worker_respects_disabled_encrypts_rails_enforces_cap_and_halts_o
     assert_eq!(sent, 0);
     // Stopped after the first 401 — inv_4 was NOT attempted.
     assert_eq!(mock.requests.lock().unwrap().len(), 1);
-    let st = db.call(branta::status).await.unwrap();
+    let st = db.call(|c| branta::status(c)).await.unwrap();
     assert!(st.key_error.as_deref().is_some_and(|e| e.contains("401")));
 }

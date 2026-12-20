@@ -899,7 +899,7 @@ mod tests {
                 .unwrap();
             assert!(!inserted);
 
-            let st = db.call(status).await.unwrap();
+            let st = db.call(|c| status(c)).await.unwrap();
             assert!(!st.enabled);
             assert!(!st.has_key);
             assert!(!st.pay_pages);
@@ -926,7 +926,7 @@ mod tests {
             assert!(raw.starts_with(crate::secrets::PREFIX));
             assert!(!raw.contains("branta_live_secret_9876"));
 
-            let st = db.call(status).await.unwrap();
+            let st = db.call(|c| status(c)).await.unwrap();
             assert!(st.enabled);
             assert!(st.has_key);
             assert_eq!(st.key_masked.as_deref(), Some("••••••••9876"));

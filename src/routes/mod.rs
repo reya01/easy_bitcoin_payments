@@ -552,6 +552,10 @@ async fn security_headers(
         ("cross-origin-opener-policy", "same-origin"),
         ("cross-origin-resource-policy", "same-origin"),
         (
+            "permissions-policy",
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+        ),
+        (
             "content-security-policy",
             "default-src 'none'; script-src 'self'; \
              style-src 'self'; img-src 'self' data:; \

@@ -12,7 +12,6 @@
 use std::num::NonZeroU32;
 
 use axum::http::{header, HeaderMap};
-use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::auth::{ct_eq, hash_secret};
@@ -79,20 +78,51 @@ pub fn validate_password(password: &str) -> Result<(), AppError> {
     crate::weak_password::check(password)
 }
 
-/// `pbkdf2-sha256$<iterations>$<salt hex>$<hash hex>`
-pub fn hash_password(password: &str, iterations: u32) -> String {
-    let iterations = iterations.max(MIN_ITERATIONS);
-    let mut salt = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut salt);
-    let h = pbkdf2(password.as_bytes(), &salt, iterations);
-    format!(
-        "pbkdf2-sha256${iterations}${}${}",
-        hex::encode(salt),
-        hex::encode(h)
-    )
+/// Argon2id cost parameters for new password hashes (OWASP's 19 MiB / t=2 / p=1).
+/// Verification reads the parameters from each stored PHC hash, so these can be
+/// raised later without invalidating existing passwords.
+const ARGON2_MEMORY_KIB: u32 = 19_456;
+const ARGON2_ITERS: u32 = 2;
+const ARGON2_LANES: u32 = 1;
+
+fn argon2id() -> argon2::Argon2<'static> {
+    let params = argon2::Params::new(ARGON2_MEMORY_KIB, ARGON2_ITERS, ARGON2_LANES, None)
+        .expect("valid Argon2id parameters");
+    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
 }
 
+/// Hash a password. New hashes are Argon2id PHC strings. The `iterations`
+/// argument is kept for call-site compatibility with older PBKDF2 settings
+/// (and so existing tests/CLI code need no signature changes); it does not
+/// weaken or control the Argon2id parameters.
+pub fn hash_password(password: &str, _iterations: u32) -> String {
+    use argon2::password_hash::rand_core::OsRng;
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    let salt = SaltString::generate(&mut OsRng);
+    argon2id()
+        .hash_password(password.as_bytes(), &salt)
+        .expect("Argon2id hashing in memory cannot fail")
+        .to_string()
+}
+
+/// Verify against both new Argon2id PHC hashes and legacy `pbkdf2-sha256$...`
+/// hashes written by earlier EBP versions. Legacy hashes stay valid forever; no
+/// password reset is needed when upgrading.
 pub fn verify_password(password: &str, stored: &str) -> bool {
+    if stored.starts_with("$argon2") {
+        use argon2::password_hash::{PasswordHash, PasswordVerifier};
+        let Ok(parsed) = PasswordHash::new(stored) else {
+            return false;
+        };
+        return argon2id()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok();
+    }
+    verify_legacy_pbkdf2(password, stored)
+}
+
+/// Verify an old `pbkdf2-sha256$<iterations>$<salt hex>$<hash hex>` hash.
+fn verify_legacy_pbkdf2(password: &str, stored: &str) -> bool {
     let parts: Vec<&str> = stored.split('$').collect();
     let [scheme, iters, salt, hash] = parts.as_slice() else {
         return false;
@@ -153,7 +183,12 @@ pub fn verify_login(stored: Option<&str>, password: &str) -> bool {
     match stored {
         Some(s) => verify_password(password, s),
         None => {
-            let _ = pbkdf2(password.as_bytes(), b"ebp-no-account", DEFAULT_ITERATIONS);
+            // Spend a comparable password-hashing cost even when no account
+            // exists so timing does not reveal whether a password is set.
+            use argon2::password_hash::rand_core::OsRng;
+            use argon2::password_hash::{PasswordHasher, SaltString};
+            let salt = SaltString::generate(&mut OsRng);
+            let _ = argon2id().hash_password(password.as_bytes(), &salt);
             false
         }
     }
@@ -372,6 +407,7 @@ mod tests {
     #[test]
     fn hash_and_verify_round_trip() {
         let h = hash_password("correct horse battery", 1_000);
+        assert!(h.starts_with("$argon2id$"), "new hashes are Argon2id: {h}");
         assert!(verify_password("correct horse battery", &h));
         assert!(!verify_password("correct horse batterz", &h));
         assert!(!verify_password("x", "garbage"));
@@ -379,6 +415,22 @@ mod tests {
             !verify_password("x", "pbkdf2-sha256$1$aa$bb"),
             "iteration floor"
         );
+    }
+
+    #[test]
+    fn legacy_pbkdf2_hashes_still_verify() {
+        // A hash written by EBP before Argon2id keeps working unchanged.
+        let salt = b"0123456789abcdef";
+        let iterations = 1_000;
+        let hash = pbkdf2("correct horse battery".as_bytes(), salt, iterations);
+        let legacy = format!(
+            "pbkdf2-sha256${iterations}${}${}",
+            hex::encode(salt),
+            hex::encode(hash)
+        );
+        assert!(!legacy.starts_with("$argon2"));
+        assert!(verify_password("correct horse battery", &legacy));
+        assert!(!verify_password("wrong horse battery", &legacy));
     }
 
     #[test]

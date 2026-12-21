@@ -658,6 +658,142 @@ mod tests {
     }
 
     #[test]
+    fn fuzz_base32_and_recovery_helpers_never_panic_and_round_trip() {
+        use crate::fuzz::{cases, Rng};
+
+        let seeds: &[&[u8]] = &[b"MZXW6YTBOI", b"mzxw 6ytb-oi", b"not base32!"];
+        for case in 0..cases(3_000) {
+            let mut rng = Rng::for_case(0x7037, case);
+            let raw = match rng.below(2) {
+                0 => rng.bytes(48),
+                _ => {
+                    let seed = seeds[rng.below(seeds.len() as u64) as usize];
+                    rng.mutate(seed)
+                }
+            };
+            let s = String::from_utf8_lossy(&raw);
+            let decoded = base32_decode(&s);
+            let only_valid = s.chars().all(|c| {
+                c == ' '
+                    || c == '-'
+                    || c == '='
+                    || c.is_ascii_alphabetic()
+                    || ('2'..='7').contains(&c)
+            });
+            assert_eq!(decoded.is_some(), only_valid, "case {case}: {s:?}");
+            if let Some(bytes) = decoded {
+                assert_eq!(
+                    base32_decode(&base32_encode(&bytes)),
+                    Some(bytes),
+                    "case {case}"
+                );
+            }
+        }
+        // Every byte sequence survives an encode/decode round trip, with noise ignored.
+        for case in 0..cases(1_000) {
+            let mut rng = Rng::for_case(0x7038, case);
+            let bytes = rng.bytes(64);
+            let encoded = base32_encode(&bytes);
+            assert_eq!(base32_decode(&encoded), Some(bytes.clone()));
+            let noisy: String = encoded
+                .chars()
+                .flat_map(|c| [c.to_ascii_lowercase(), ' ', '-'])
+                .collect();
+            assert_eq!(base32_decode(&noisy), Some(bytes), "case {case}");
+        }
+        // Recovery normalisation and the otpauth link handle arbitrary text.
+        for case in 0..cases(1_000) {
+            let mut rng = Rng::for_case(0x7039, case);
+            let s = String::from_utf8_lossy(&rng.bytes(60)).to_string();
+            let norm = normalise_recovery(&s);
+            assert!(norm
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+            let uri = otpauth_uri("ABCDEF", &s);
+            assert!(uri.starts_with("otpauth://totp/"));
+            assert!(uri.is_ascii());
+            assert!(!uri.contains(' ') && !uri.contains('\n') && !uri.contains('\r'));
+        }
+    }
+
+    #[test]
+    fn fuzz_matching_step_only_accepts_codes_in_window_and_after_min_step() {
+        use crate::fuzz::{cases, Rng};
+
+        for case in 0..cases(2_000) {
+            let mut rng = Rng::for_case(0x7040, case);
+            let key = rng.bytes(20);
+            let now = (rng.next() % 4_000_000_000) as i64;
+            let cur = now / STEP_SECS;
+            let min_step = cur - (rng.below(5) as i64) + 1;
+            let typed = match rng.below(4) {
+                0 => code_for_step(&key, cur + (rng.below(3) as i64) - 1),
+                1 => format!("{:06}", rng.below(1_000_000)),
+                2 => String::from_utf8_lossy(&rng.bytes(10)).to_string(),
+                _ => {
+                    let code = code_for_step(&key, cur - 1);
+                    format!("{} {}", &code[..2], &code[2..])
+                }
+            };
+            if let Some(step) = matching_step(&key, &typed, now, min_step) {
+                assert!((cur - 1..=cur + 1).contains(&step), "case {case}");
+                assert!(step >= min_step, "case {case}");
+                let cleaned: String = typed.chars().filter(|c| !c.is_whitespace()).collect();
+                assert_eq!(cleaned.len(), DIGITS as usize, "case {case}");
+                assert!(cleaned.chars().all(|c| c.is_ascii_digit()), "case {case}");
+                assert_eq!(code_for_step(&key, step), cleaned, "case {case}");
+            }
+            // A wrong shape can never match, whatever the key and clock.
+            for bad in ["", "12345", "1234567", "12345a", "12 34 5", "١٢٣٤٥٦"] {
+                assert_eq!(matching_step(&key, bad, now, min_step), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_codes_work_once_ignoring_case_and_separators() {
+        let now = 1_700_000_000;
+        let db = Db::open(":memory:").unwrap();
+        let (_, codes) = db
+            .call(move |c| {
+                let b32 = begin_setup(c)?;
+                let key = base32_decode(&b32).unwrap();
+                let codes = confirm(c, &code_for_step(&key, now / STEP_SECS), now)?;
+                Ok((key, codes))
+            })
+            .await
+            .unwrap();
+        assert_eq!(codes.len(), RECOVERY_CODES);
+        let (left, right) = codes[0].split_once('-').unwrap();
+        let messy = format!("  {} - {}  ", left.to_uppercase(), right.to_lowercase());
+        db.call(move |c| {
+            assert_eq!(verify(c, &messy, now, false)?, Second::Ok);
+            assert_eq!(verify(c, &messy, now, false)?, Second::Wrong);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lock_lifts_exactly_at_locked_until() {
+        let now = 1_700_000_000;
+        let (db, key) = with_two_step(now).await;
+        db.call(move |c| {
+            let wrong = wrong_code(&key, now);
+            for _ in 0..MAX_FAILS {
+                verify(c, &wrong, now, false)?;
+            }
+            let good = code_for_step(&key, (now + 600) / STEP_SECS);
+            assert_eq!(verify(c, &good, now + 599, false)?, Second::Locked);
+            assert_eq!(verify(c, &good, now + 600, false)?, Second::Ok);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
     fn waits_are_said_in_plain_words() {
         assert_eq!(wait_text(0), "a minute");
         assert_eq!(wait_text(30), "a minute");

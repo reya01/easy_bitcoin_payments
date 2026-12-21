@@ -151,7 +151,7 @@ pub async fn dispatch_due(
             .await?;
         // `Err` = the secret could not be read right now: tried again later
         // (with backoff), never dropped as if no webhook were set up.
-        let target: Result<Option<(String, String)>, String> = match store {
+        let target: Result<Option<(String, zeroize::Zeroizing<String>)>, String> = match store {
             Some(s) => match crate::store::webhook_secret_plain(&s) {
                 Ok(secret) => Ok(match (s.webhook_url.clone(), secret) {
                     (Some(url), Some(secret)) => Some((url, secret)),
@@ -174,7 +174,13 @@ pub async fn dispatch_due(
                     let payload: serde_json::Value =
                         serde_json::from_str(&item.payload_json).unwrap_or(serde_json::Value::Null);
                     emitter
-                        .emit(&url, &secret, &item.event, &item.idempotency_key, &payload)
+                        .emit(
+                            &url,
+                            secret.as_str(),
+                            &item.event,
+                            &item.idempotency_key,
+                            &payload,
+                        )
                         .await
                         .map_err(|e| (e.to_string(), false))
                 }

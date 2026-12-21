@@ -1,8 +1,11 @@
-# Branta (planned optional integration — post-v0.3.7)
+# Branta Guardrail v2 (optional integration — implemented, off by default)
 
-**Status: planned optional integration for a later release (off by default).**
-Nothing is built yet. No code, migrations, or dependencies should be added until
-**Gate 0** below is completed and explicitly signed off by the owner.
+**Status: implemented (off by default, zero outbound calls when off).**
+Gate 0 was signed off by the owner on 20 December 2026:
+- **Rails & sources:** Both Ark (`ark_address`) and Lightning (`bolt11`) on WooCommerce shop orders and manual invoices, with Pay Pages opt-in (off by default) and a default monthly safety cap of **500** registrations/month.
+- **Checkout page:** Wallet-side only — Customer Checkout stays 100% unchanged with zero external links or scripts.
+- **Dependencies:** Implemented directly in [`src/branta.rs`](../../src/branta.rs) using EBP's existing `reqwest 0.12`, `ring`, `hmac`, and `sha2` crates (zero new crates) with Guardrail v2 derived-key AES-256-GCM encryption verified against Branta's cross-SDK test vectors.
+
 
 ## What it is, and why we want it
 

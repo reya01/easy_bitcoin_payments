@@ -3,6 +3,7 @@ pub mod admin_session;
 pub mod alerts;
 pub mod backup;
 pub mod brand;
+pub mod branta;
 pub mod checkout;
 pub mod checkout_rails;
 pub mod dashboard;
@@ -338,6 +339,9 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/alerts/test", post(alerts::test))
         .route("/admin/alerts/activity", post(alerts::activity))
         .route("/admin/alerts/weekly", post(alerts::weekly))
+        .route("/admin/branta/status", post(branta::get))
+        .route("/admin/branta/save", post(branta::save))
+        .route("/admin/branta/disable", post(branta::disable))
         .route("/admin/brand/status", post(brand::get))
         .route("/admin/brand/name", post(brand::set_name))
         .route("/admin/brand/accent", post(brand::set_accent))

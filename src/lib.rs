@@ -15,6 +15,7 @@ pub mod audit;
 pub mod auth;
 pub mod backup;
 pub mod brand;
+pub mod branta;
 pub mod config;
 pub mod credit_rule;
 pub mod db;

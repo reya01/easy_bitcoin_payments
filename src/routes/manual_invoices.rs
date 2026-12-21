@@ -526,6 +526,18 @@ pub async fn create(
         .call(move |conn| manual_invoice::get(conn, &store_id, &id))
         .await?
         .ok_or(AppError::NotFound)?;
+
+    crate::branta::enqueue_best_effort(
+        &state.db,
+        made.invoice.id.clone(),
+        "invoice",
+        Some(made.invoice.ark_address.clone()),
+        made.bolt11.clone(),
+        (made.invoice.expires_at - now_unix()).max(60),
+        made.invoice.expires_at,
+    )
+    .await;
+
     Ok((
         StatusCode::CREATED,
         Json(to_response(&made, &state, &auth.store.name)),
@@ -579,6 +591,17 @@ pub async fn fresh_lightning(
             "The wallet could not make a Lightning invoice just now. The Ark option still works; try again in a few minutes.".into(),
         ));
     }
+    let ln_exp = lightning_expiry(&m).unwrap_or(m.invoice.expires_at);
+    crate::branta::enqueue_best_effort(
+        &state.db,
+        m.invoice.id.clone(),
+        "invoice",
+        None,
+        m.bolt11.clone(),
+        (ln_exp - now_unix()).max(60),
+        ln_exp,
+    )
+    .await;
     Ok(Json(to_response(&m, &state, &auth.store.name)))
 }
 

@@ -408,7 +408,7 @@ function show(name) {
   if (name === "alerts") loadAlerts();
   if (name === "hooks") { PAGE.deliveries = 0; loadDeliveries(); loadKeylock(); }
   // The emergency answer is fetched ahead, so the section is usually ready when it is opened.
-  if (name === "set") { PAGE.audit = 0; loadAudit(); loadPayout(); loadExit(); loadAddress(); loadBrand(); } else odStopPoll();
+  if (name === "set") { PAGE.audit = 0; loadAudit(); loadPayout(); loadExit(); loadAddress(); loadBrand(); loadBranta(); } else odStopPoll();
   if (name === "home" || name === "set" || name === "alerts") loadPhone();
   if (name === "home" || name === "set") loadTwofa();
   if (name === "home") loadRecon();
@@ -4489,6 +4489,196 @@ function renderHelpArticle(t) {
     HELP.timer = setTimeout(function () { loadHelpSearch(v, true); }, 180);
   });
 })();
+
+function loadBranta() {
+  var box = $("branta-card"); if (!box) return;
+  api("POST", "/admin/branta/status", {}).then(renderBranta).catch(function (e) {
+    box.textContent = "";
+    box.appendChild(el("p", "Could not load Branta settings: " + e.message, "muted"));
+  });
+}
+
+function renderBranta(d) {
+  var box = $("branta-card"); if (!box) return;
+  box.textContent = "";
+
+  var sub = $("branta-sub");
+  if (sub) {
+    if (d.key_error) {
+      sub.textContent = "Key problem — open to fix.";
+    } else if (d.enabled) {
+      sub.textContent = "On · " + (d.used_this_month || 0) + " / " + (d.monthly_cap || 500) + " used this month.";
+    } else {
+      sub.textContent = "Let compatible customer wallets check your payment address before paying (optional paid service).";
+    }
+  }
+
+  box.appendChild(el(
+    "p",
+    "When turned on, this server quietly registers each new Ark and Lightning payment address with Branta so compatible Bitcoin wallets can show your customer a verified checkmark before they pay. Your checkout page stays unchanged.",
+    "muted"
+  ));
+  box.appendChild(el(
+    "p",
+    "Branta is a separate paid service (not part of Easy Bitcoin Payments). It requires store approval and charges per verification (around $0.02 per code on their Trial tier). When off, nothing is sent to Branta.",
+    "muted"
+  ));
+
+  if (d.key_error) {
+    var warn = el("div", "", "notice warn");
+    warn.appendChild(el("strong", "Branta API key problem"));
+    warn.appendChild(el("p", d.key_error));
+    box.appendChild(warn);
+  } else if (d.enabled) {
+    var used = d.used_this_month || 0;
+    var cap = d.monthly_cap || 500;
+    var st = el("div", "", used >= cap ? "notice warn" : "notice ok");
+    st.appendChild(el("strong", used >= cap ? "Monthly safety cap reached" : "Connected to Branta"));
+    var detail = used + " of " + cap + " registrations used this month";
+    if (d.key_masked) detail += " · Saved key: " + d.key_masked;
+    if (used >= cap) detail += ". New payments will skip Branta until next month (or until you raise the cap).";
+    st.appendChild(el("p", detail));
+    box.appendChild(st);
+  } else {
+    var offMsg = "Currently off. Nothing is sent to Branta.";
+    if (d.key_masked) offMsg += " Saved key: " + d.key_masked + ".";
+    box.appendChild(el("p", offMsg, "muted"));
+  }
+
+  var guide = document.createElement("details");
+  guide.className = "more";
+  guide.appendChild(el("summary", "How to set up Branta (3 steps)"));
+  var ol = document.createElement("ol");
+  ol.className = "muted";
+  [
+    "Create a Branta account at branta.pro and get your store approved.",
+    "Copy your Guardrail API key from your Branta dashboard.",
+    "Paste the key below and click Save and turn on. EBP checks the key right away."
+  ].forEach(function (step) {
+    var li = document.createElement("li");
+    li.textContent = step;
+    ol.appendChild(li);
+  });
+  guide.appendChild(ol);
+  box.appendChild(guide);
+
+  var keyLbl = el("label", "Branta API key"); keyLbl.htmlFor = "branta-key";
+  var keyInp = document.createElement("input");
+  keyInp.type = "password"; keyInp.id = "branta-key";
+  keyInp.autocomplete = "off"; keyInp.spellcheck = false;
+  keyInp.placeholder = d.key_masked
+    ? "Leave blank to keep saved key (" + d.key_masked + ")"
+    : "Paste your Branta API key";
+  box.appendChild(keyLbl);
+  box.appendChild(keyInp);
+
+  var ppRow = el("label", "", "chk");
+  ppRow.style.display = "flex"; ppRow.style.alignItems = "center"; ppRow.style.gap = "8px"; ppRow.style.marginTop = "12px";
+  var ppChk = document.createElement("input");
+  ppChk.type = "checkbox"; ppChk.id = "branta-pay-pages"; ppChk.checked = !!d.pay_pages;
+  ppRow.appendChild(ppChk);
+  ppRow.appendChild(document.createTextNode("Also check Pay Page payments"));
+  box.appendChild(ppRow);
+  box.appendChild(el(
+    "p",
+    "Off by default. Because Pay Pages are public, leaving this off prevents strangers from using up your monthly cap.",
+    "muted"
+  ));
+
+  var capLbl = el("label", "Monthly safety cap"); capLbl.htmlFor = "branta-cap";
+  var capInp = document.createElement("input");
+  capInp.type = "number"; capInp.id = "branta-cap";
+  capInp.min = "1"; capInp.max = "100000"; capInp.step = "1";
+  capInp.value = String(d.monthly_cap || 500);
+  box.appendChild(capLbl);
+  box.appendChild(capInp);
+  box.appendChild(el(
+    "p",
+    "Stops registering new payments once this many succeed in a calendar month so you never get a surprise bill.",
+    "muted"
+  ));
+
+  var cw = el("div"); cw.className = "needcode" + (twofaOn ? "" : " hidden");
+  var cl = el("label", "Code from your authenticator app"); cl.htmlFor = "branta-code";
+  var ci = document.createElement("input");
+  ci.type = "text"; ci.id = "branta-code"; ci.inputMode = "numeric"; ci.autocomplete = "off"; ci.placeholder = "6 digits";
+  cw.appendChild(cl); cw.appendChild(ci);
+  box.appendChild(cw);
+
+  var btns = el("div", "", "btns");
+  var saveBtn = el("button", d.enabled ? "Save changes" : "Save and turn on");
+  saveBtn.type = "button"; saveBtn.id = "branta-save";
+  btns.appendChild(saveBtn);
+
+  if (d.enabled) {
+    var offBtn = el("button", "Turn off", "ghost");
+    offBtn.type = "button"; offBtn.id = "branta-off";
+    btns.appendChild(offBtn);
+    offBtn.addEventListener("click", function () {
+      offBtn.disabled = true;
+      say("branta-msg", "Turning off…");
+      api("POST", "/admin/branta/disable", { clear_key: false, code: ci.value }).then(function (r) {
+        renderBranta(r);
+        say("branta-msg", "Turned off. Nothing will be sent to Branta.");
+      }).catch(function (e) { offBtn.disabled = false; say("branta-msg", e.message, true); });
+    });
+  }
+
+  if (d.has_key) {
+    var delBtn = el("button", "Remove saved key", "ghost");
+    delBtn.type = "button"; delBtn.id = "branta-clear";
+    btns.appendChild(delBtn);
+    delBtn.addEventListener("click", function () {
+      askConfirm({
+        title: "Remove saved Branta API key?",
+        body: "This turns off Branta wallet verification and deletes your saved API key from this server.",
+        cancel: "Keep key",
+        ok: "Remove key"
+      }).then(function (yes) {
+        if (!yes) return;
+        delBtn.disabled = true;
+        say("branta-msg", "Removing…");
+        api("POST", "/admin/branta/disable", { clear_key: true, code: ci.value }).then(function (r) {
+          renderBranta(r);
+          say("branta-msg", "Removed. Branta is off.");
+        }).catch(function (e) { delBtn.disabled = false; say("branta-msg", e.message, true); });
+      });
+    });
+  }
+
+  box.appendChild(btns);
+  var msg = el("p", "", "msg hidden"); msg.id = "branta-msg";
+  box.appendChild(msg);
+
+  saveBtn.addEventListener("click", function () {
+    var rawKey = keyInp.value.trim();
+    if (!rawKey && !d.has_key) {
+      say("branta-msg", "Paste your Branta API key first.", true);
+      return;
+    }
+    var capVal = parseInt(capInp.value, 10);
+    if (!Number.isFinite(capVal) || capVal < 1 || capVal > 100000) {
+      say("branta-msg", "Monthly safety cap must be between 1 and 100,000.", true);
+      return;
+    }
+    saveBtn.disabled = true;
+    say("branta-msg", rawKey ? "Checking key with Branta…" : "Saving…");
+    var payload = {
+      enabled: true,
+      pay_pages: !!ppChk.checked,
+      monthly_cap: capVal,
+      code: ci.value
+    };
+    if (rawKey) payload.api_key = rawKey;
+    api("POST", "/admin/branta/save", payload).then(function (r) {
+      renderBranta(r);
+      say("branta-msg", "Saved. New shop and invoice payments will be registered with Branta.");
+    }).catch(function (e) {
+      saveBtn.disabled = false;
+      say("branta-msg", e.message, true);
+    });
+  });
+}
 
 boot();
 })();

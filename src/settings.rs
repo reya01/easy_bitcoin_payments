@@ -66,6 +66,13 @@ pub fn set(conn: &Connection, key: &str, value: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Delete one setting key (no-op if absent).
+pub fn delete(conn: &Connection, key: &str) -> Result<(), AppError> {
+    ensure_table(conn)?;
+    conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+    Ok(())
+}
+
 /// Read one setting as a boolean ("true" / anything else).
 pub fn get_bool(conn: &Connection, key: &str) -> Result<bool, AppError> {
     Ok(matches!(get(conn, key)?, Some(value) if value == "true"))

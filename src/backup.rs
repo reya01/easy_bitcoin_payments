@@ -1214,4 +1214,210 @@ mod tests {
         assert_eq!(k, 7);
         let _ = std::fs::remove_dir_all(base);
     }
+
+    #[test]
+    fn fuzz_decode_never_panics_and_only_yields_safe_entries() {
+        use crate::fuzz::{cases, Rng};
+
+        let valid = encode(&sample()).unwrap();
+        for case in 0..cases(4_000) {
+            let mut rng = Rng::for_case(0xBA4B, case);
+            let raw = match rng.below(3) {
+                0 => rng.mutate(&valid),
+                1 => rng.bytes(256),
+                _ => {
+                    let mut v = Vec::new();
+                    let count = rng.below(5) as u32;
+                    if rng.below(4) == 0 {
+                        v.extend_from_slice(&(rng.next() as u32).to_be_bytes());
+                    } else {
+                        v.extend_from_slice(&count.to_be_bytes());
+                    }
+                    for _ in 0..count {
+                        let name: Vec<u8> = match rng.below(4) {
+                            0 => b"barkd/wallet/state.db".to_vec(),
+                            1 => b"../evil".to_vec(),
+                            2 => rng.bytes(24),
+                            _ => Vec::new(),
+                        };
+                        v.extend_from_slice(&(name.len() as u16).to_be_bytes());
+                        v.extend_from_slice(&name);
+                        let claimed = match rng.below(4) {
+                            0 => rng.next(),
+                            1 => u64::MAX,
+                            2 => 0,
+                            _ => rng.below(64),
+                        };
+                        v.extend_from_slice(&claimed.to_be_bytes());
+                        let actual = rng.below(claimed.min(32) + 1) as usize;
+                        for _ in 0..actual {
+                            v.push(rng.next() as u8);
+                        }
+                    }
+                    if rng.below(2) == 0 {
+                        v.push(rng.next() as u8);
+                    }
+                    v
+                }
+            };
+            if let Ok(entries) = decode(&raw) {
+                assert!(entries.len() <= MAX_ENTRIES, "case {case}");
+                let mut total = 0usize;
+                for e in &entries {
+                    assert!(valid_name(&e.name), "case {case}: unsafe name {:?}", e.name);
+                    total = total.saturating_add(e.data.len());
+                    assert!(total <= MAX_TOTAL_BYTES, "case {case}: too large");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_open_and_inspect_never_panic_and_agree_on_damaged_bundles() {
+        use crate::fuzz::{cases, Rng};
+
+        let sealed = seal_with(&sample(), PW, MIN_ITERATIONS).unwrap();
+        // The iteration range is checked before PBKDF2 runs, so these are cheap.
+        for iterations in [0u32, MIN_ITERATIONS - 1, MAX_ITERATIONS + 1, u32::MAX] {
+            let mut bad = sealed.clone();
+            bad[8..12].copy_from_slice(&iterations.to_be_bytes());
+            assert!(open(&bad, PW).is_err(), "iterations {iterations}");
+            assert!(inspect(&bad, PW).is_err(), "iterations {iterations}");
+        }
+        for case in 0..cases(300) {
+            let mut rng = Rng::for_case(0xBA4C, case);
+            let mut bad = match rng.below(4) {
+                0 => rng.mutate(&sealed),
+                1 => rng.bytes(120),
+                2 => sealed[..rng.below(sealed.len() as u64 + 1) as usize].to_vec(),
+                _ => {
+                    let mut v = sealed.clone();
+                    let i = rng.below(v.len() as u64) as usize;
+                    v[i] ^= 1 + (rng.next() % 255) as u8;
+                    v
+                }
+            };
+            // A random valid-looking header must not turn into millions of PBKDF2 rounds;
+            // the iteration bounds themselves are checked above.
+            if bad.len() >= HEADER_LEN && &bad[..8] == MAGIC {
+                bad[8..12].copy_from_slice(&MIN_ITERATIONS.to_be_bytes());
+            }
+            let opened = open(&bad, PW);
+            let inspected = inspect(&bad, PW);
+            match opened {
+                Ok(list) => {
+                    let listed: Vec<(String, usize)> = list
+                        .iter()
+                        .map(|e| (e.name.clone(), e.data.len()))
+                        .collect();
+                    assert!(list.iter().all(|e| valid_name(&e.name)), "case {case}");
+                    assert_eq!(
+                        inspected.unwrap(),
+                        listed,
+                        "case {case}: open and inspect disagree"
+                    );
+                }
+                Err(_) => assert!(
+                    inspected.is_err(),
+                    "case {case}: inspect accepted what open refused"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn valid_name_accepts_only_plain_relative_paths() {
+        use crate::fuzz::{cases, Rng};
+
+        assert!(valid_name(&"a".repeat(200)));
+        assert!(!valid_name(&"a".repeat(201)));
+        for good in ["ebp.sqlite3", "barkd/wallet/state.db", "a_b-c.1"] {
+            assert!(valid_name(good), "{good:?}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "/a",
+            "a/",
+            "a//b",
+            "a/./b",
+            "a/../b",
+            "a b",
+            "a\\b",
+            "a\0b",
+            "a:b",
+            "é",
+            &"a".repeat(201),
+        ] {
+            assert!(!valid_name(bad), "{bad:?} must be refused");
+        }
+        for case in 0..cases(2_000) {
+            let mut rng = Rng::for_case(0xBA4D, case);
+            let raw = if rng.below(3) == 0 {
+                rng.bytes(40)
+            } else {
+                let seeds: &[&[u8]] = &[
+                    b"barkd/wallet/state.db",
+                    b"../evil",
+                    b"a//b",
+                    b"a/./b",
+                    b"ebp.sqlite3",
+                ];
+                let seed = seeds[rng.below(seeds.len() as u64) as usize];
+                rng.mutate(seed)
+            };
+            let s = String::from_utf8_lossy(&raw);
+            if valid_name(&s) {
+                assert!(!s.is_empty() && s.len() <= 200 && !s.starts_with('/'));
+                assert!(s
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/')));
+                assert!(s.split('/').all(|c| !c.is_empty() && c != "." && c != ".."));
+            }
+        }
+    }
+
+    #[test]
+    fn restore_to_refuses_unsafe_names_and_never_writes_outside_dest() {
+        let base = tmpdir("restore-safe");
+        let dest = base.join("out");
+        let escaped = base.join("evil.txt");
+        let bad = vec![
+            Entry {
+                name: "../evil.txt".into(),
+                data: b"escape".to_vec(),
+            },
+            Entry {
+                name: "ok.sqlite3".into(),
+                data: b"ok".to_vec(),
+            },
+        ];
+        assert!(restore_to(&bad, &dest).is_err());
+        assert!(
+            !escaped.exists(),
+            "a traversal entry was written outside dest"
+        );
+
+        let good = vec![Entry {
+            name: "sub/data.bin".into(),
+            data: vec![1, 2, 3],
+        }];
+        let dest2 = base.join("good");
+        restore_to(&good, &dest2).unwrap();
+        assert_eq!(
+            std::fs::read(dest2.join("sub/data.bin")).unwrap(),
+            vec![1, 2, 3]
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dest2.join("sub/data.bin"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
 }

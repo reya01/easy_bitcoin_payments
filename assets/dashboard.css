@@ -62,7 +62,7 @@ button:disabled{opacity:.5}
 button.danger{background:var(--bad);color:var(--on-bad);font-weight:700}
 #po-now,#po-pending{overflow-wrap:anywhere}
 nav{position:fixed;left:0;right:0;bottom:0;display:flex;justify-content:center;gap:4px;background:var(--card);border-top:2px solid var(--line);padding:6px 6px calc(6px + env(safe-area-inset-bottom))}
-nav button{position:relative;flex:1 1 0;max-width:112px;min-width:0;flex-direction:column;gap:3px;border:1.5px solid var(--soft);border-radius:14px;min-height:56px;padding:6px 2px;background:var(--bg);font-size:11px;font-weight:600;color:var(--muted);line-height:1.1}
+nav button{position:relative;flex:1 1 0;max-width:76px;min-width:0;flex-direction:column;gap:3px;border:1.5px solid var(--soft);border-radius:14px;min-height:56px;padding:6px 2px;background:var(--bg);font-size:11px;font-weight:600;color:var(--muted);line-height:1.1;white-space:nowrap}
 nav button::before{content:"";display:block;width:22px;height:22px;margin:0;flex:none;background:currentColor;-webkit-mask:var(--ic) center/contain no-repeat;mask:var(--ic) center/contain no-repeat}
 nav button .badge{position:absolute;top:4px;right:6px;margin:0}
 nav button[data-v="home"]{--ic:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 11l9-8 9 8v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z'/%3E%3C/svg%3E")}
@@ -73,7 +73,8 @@ nav button[data-v="inv"]{--ic:url("data:image/svg+xml,%3Csvg xmlns='http://www.w
 nav button[data-v="help"]{--ic:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M9.5 9.5a2.5 2.5 0 0 1 5 0c0 1.5-2.5 2-2.5 3.5M12 17v.5'/%3E%3C/svg%3E")}
 nav button[data-v="set"]{--ic:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 7h8'/%3E%3Cpath d='M18 7h2'/%3E%3Ccircle cx='15' cy='7' r='2.5'/%3E%3Cpath d='M4 17h2'/%3E%3Cpath d='M12 17h8'/%3E%3Ccircle cx='9' cy='17' r='2.5'/%3E%3C/svg%3E")}
 nav button.on{background:var(--tab-on);color:var(--fg);border-color:var(--line);font-weight:700}
-@media (max-width:420px){nav{gap:3px;padding-left:4px;padding-right:4px}nav button{font-size:10px;padding:6px 1px}}
+@media (max-width:420px){nav{gap:2px;padding-left:3px;padding-right:3px}nav button{font-size:9.5px;letter-spacing:-.02em;padding:5px 1px;border-radius:12px}nav button::before{width:20px;height:20px}}
+@media (max-width:350px){nav button{font-size:8.5px}}
 .pill{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;border:1.5px solid var(--line);color:var(--muted)}
 .codes{white-space:pre-line;font-size:16px}
 .qrbox img{width:200px;height:200px;max-width:100%;background:#fff;border-radius:12px;border:2px solid var(--line)}

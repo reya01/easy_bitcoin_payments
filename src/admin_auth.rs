@@ -266,8 +266,20 @@ pub fn create_session(conn: &Connection) -> Result<Session, AppError> {
     Ok(Session { token, csrf })
 }
 
+/// Session tokens are 32 random bytes as lower-case hex (64 chars). Reject
+/// anything else before hashing/querying so fake cookies cannot flood SQLite.
+fn looks_like_session_token(token: &str) -> bool {
+    token.len() == 64
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// The CSRF token of a live session, refreshing its idle timer.
 pub fn lookup_session(conn: &Connection, token: &str) -> Result<Option<String>, AppError> {
+    if !looks_like_session_token(token) {
+        return Ok(None);
+    }
     let now = now_unix();
     let h = hash_secret(token);
     let csrf: Option<String> = conn

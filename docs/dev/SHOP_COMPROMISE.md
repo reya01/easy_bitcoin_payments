@@ -18,13 +18,13 @@ in `src/shopkey.rs` and `src/auth.rs` point back here.
 
 | An attacker who controls the shop can... | Today |
 |---|---|
-| Move money out of the EBP server | **No.** Payout address, sweeps and the wallet need the admin password (and a phone code if two-step sign-in is on). A payout change waits a day. |
+| Move money out of the EBP server | **No.** Payout address, sweeps and the wallet need the admin password and phone code/passkey when two-step sign-in is on (or a one-tap passkey approval in opt-in Passkey-first mode, with password + app code as fallback). A payout change waits a day. |
 | Reach the EBP server, wallet or recovery words | **No**, if EBP runs on its own server (the recommended setup). Never put WordPress or any PHP on the EBP server. |
 | Steal the shop's API key and signing secret | Yes (they are in the shop). |
 | Use the API key to change where shop notifications go, replace the key, or mark late payments handled | **No longer.** These now need the owner's admin session. |
 | Use the API key to create, read or cancel payment requests | Yes (that is the shop's job), but only up to the server's size limit per request (default 1 BTC) and 60 new requests a minute. |
 | Use the API key to read the payout address, security activity, notification log or late-payment list | **No longer.** These need the owner's admin session. |
-| Show customers a fake payment page or address (money goes to the attacker, never touching EBP) | **Yes.** The most dangerous case. Detected by the owner's wallet check and, if turned on, the daily payment summary. |
+| Show customers a fake payment page or address (money goes to the attacker, never touching EBP) | **Yes.** The most dangerous case. Detected by the owner's wallet check and, if turned on, the daily payment summary. The opt-in Branta wallet checkmark can also warn customers in Branta-aware wallets, but it is not a guarantee. |
 | Mark orders paid without payment (free goods) | Yes. EBP funds are not lost; the loss is stock. |
 
 ## What exists now
@@ -45,6 +45,7 @@ in `src/shopkey.rs` and `src/auth.rs` point back here.
 - **Optional payment summary** on the phone alerts: once a day (only on days with
   payments), every payment, or not at all. Counts only, never amounts. Includes a
   reminder to compare with your own wallet. Alerts themselves stay opt-in.
+- **Optional wallet checkmark (Branta)** (Settings): registers invoice addresses with Branta so Branta-aware customer wallets can show your shop name and warn about unknown or tampered addresses. Off by default, a separate paid third-party service, and it never decides payments or protects a compromised server. See [BRANTA.md](BRANTA.md).
 - **Written steps** for a hacked or exposed shop:
   [IF_SOMETHING_LOOKS_WRONG.md](../IF_SOMETHING_LOOKS_WRONG.md), section 6.
 
@@ -56,10 +57,9 @@ in `src/shopkey.rs` and `src/auth.rs` point back here.
    volume).
 4. **Plugin hardening:** keep it small; no file writes; secrets in `wp-config.php`
    rather than the database; signed plugin releases.
-5. **Customer-side address check** (for example [Branta](BRANTA.md)), the only
-   thing that directly weakens the fake-payment-page attack.
-6. **A WordPress care page:** managed hosting, automatic PHP and WordPress updates,
-   few plugins, two-step sign-in on WordPress, a firewall.
+5. **A WordPress care page:** managed hosting, automatic PHP and WordPress updates,
+   few plugins, two-step sign-in on WordPress, a firewall. (The customer-side address
+   check is now implemented as the opt-in Branta wallet checkmark; see above.)
 
 ## Open questions
 

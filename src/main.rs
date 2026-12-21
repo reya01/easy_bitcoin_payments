@@ -202,7 +202,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 
     // Optional Branta Guardrail v2 outbox worker. Idle (zero outbound calls)
     // unless the merchant turned it on and saved an API key in Settings.
-    tokio::spawn(easy_bitcoin_payments::branta::run(db.clone()));
+    tokio::spawn(easy_bitcoin_payments::branta::run(
+        db.clone(),
+        easy_bitcoin_payments::branta::environment_for_mode(&state.config.mode),
+    ));
 
     // Durable webhook outbox dispatcher (beta hardening): delivers events the
     // watcher queued in `webhook_deliveries`, with backoff, surviving

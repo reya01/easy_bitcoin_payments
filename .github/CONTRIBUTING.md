@@ -155,10 +155,11 @@ it against the Rust server in CI.
   supported and issues about them will be closed; pull requests that break Chrome or Brave
   are the ones that matter.
 - **Doc precedence.** For current status and operations, `README.md`,
-  `docs/dev/HANDOFF.md`, and the close-out block in `docs/dev/archive/PHASE1_PLAN.md` are
-  authoritative. `spec.md` is the product intent; when the build supersedes a
-  spec claim, update the spec in the same PR rather than treating the stale
-  claim as a requirement.
+  `docs/dev/HANDOFF.md`, `docs/dev/TECHNICAL.md`, `docs/ROADMAP.md` and
+  `docs/KNOWN_ISSUES.md` are authoritative. `docs/dev/spec.md` is the original
+  product intent, kept for history (its own header says where it differs from what
+  was built, TECHNICAL and the roadmap win); do not treat a stale spec claim as a
+  requirement.
 - **Phase 0 is done; Phase 1 is code-complete.** The wallet layer is a real
   barkd client, live-verified on signet (docs/dev/HANDOFF.md is the status/ops
   entry point and records the drills). The EXPERIMENTAL / signet-only banner

@@ -21,10 +21,18 @@ use easy_bitcoin_payments::branta;
 use easy_bitcoin_payments::db::Db;
 use easy_bitcoin_payments::util::now_unix;
 
+#[derive(Clone)]
+struct CapturedRequest {
+    auth: String,
+    sdk: String,
+    body: String,
+    sig: Option<String>,
+}
+
 #[derive(Clone, Default)]
 struct MockState {
     mode: Arc<Mutex<MockMode>>,
-    requests: Arc<Mutex<Vec<(String, String, String, Option<String>)>>>,
+    requests: Arc<Mutex<Vec<CapturedRequest>>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -64,10 +72,12 @@ async fn mock_post_payment(
         .get("x-hmac-signature")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    st.requests
-        .lock()
-        .unwrap()
-        .push((auth, sdk, body.clone(), sig));
+    st.requests.lock().unwrap().push(CapturedRequest {
+        auth,
+        sdk,
+        body: body.clone(),
+        sig,
+    });
 
     match *st.mode.lock().unwrap() {
         MockMode::Ok => (StatusCode::OK, body),
@@ -156,14 +166,14 @@ async fn branta_worker_respects_disabled_encrypts_rails_enforces_cap_and_halts_o
     {
         let reqs = mock.requests.lock().unwrap();
         assert_eq!(reqs.len(), 1);
-        let (auth, sdk, body, sig) = &reqs[0];
-        assert_eq!(auth, "Bearer branta_test_key_9876");
-        assert!(sdk.starts_with("ebp/"));
-        assert!(sig.as_deref().is_some_and(|s| s.len() == 64));
+        let req = &reqs[0];
+        assert_eq!(req.auth, "Bearer branta_test_key_9876");
+        assert!(req.sdk.starts_with("ebp/"));
+        assert!(req.sig.as_deref().is_some_and(|s| s.len() == 64));
         // Plaintext Ark address and BOLT11 must never appear in the wire body.
-        assert!(!body.contains(ark1));
-        assert!(!body.contains(ln1));
-        let v: Value = serde_json::from_str(body).unwrap();
+        assert!(!req.body.contains(ark1));
+        assert!(!req.body.contains(ln1));
+        let v: Value = serde_json::from_str(&req.body).unwrap();
         assert_eq!(v["ttl"], 900);
         let dests = v["destinations"].as_array().unwrap();
         assert_eq!(dests.len(), 2);

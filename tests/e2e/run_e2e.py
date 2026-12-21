@@ -758,8 +758,10 @@ def main():
                     # (Valid JSON in the wrong shape is read leniently for now: see KNOWN_ISSUES,
                     # "Defensive parsing". The money checks above and below still apply to it.)
                     if kind in ("html", "truncated", "empty", "binary", "error_html", "slow_error"):
-                        code, h = http("GET", f"{BASE}/api/v1/health", timeout=15)
-                        assert code == 200 and h.get("status") != "ok", (kind, "health claims all is well", h)
+                        def _health_degraded():
+                            c, body = http("GET", f"{BASE}/api/v1/health", timeout=15)
+                            return c == 200 and body.get("status") != "ok"
+                        wait_for(_health_degraded, f"health reports degraded for garbage={kind}", timeout=6)
             finally:
                 ctl(action="set", key="garbage", value="")
             # Recovered: the payment that arrived meanwhile is credited exactly once.

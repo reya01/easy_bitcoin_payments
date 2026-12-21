@@ -56,9 +56,9 @@ pub const SETUP_GLOBAL_PER_MINUTE: u32 = 120;
 /// All public checkout/pay pages together, on top of the per-client limit.
 pub const PUBLIC_CHECKOUT_GLOBAL_PER_MINUTE: u32 = 600;
 /// Non-braked admin and API routes: protects the single SQLite connection from
-/// fake-key/fake-cookie floods while staying well above normal owner use.
-pub const ADMIN_API_PER_IP_PER_MINUTE: u32 = 600;
-pub const ADMIN_API_GLOBAL_PER_MINUTE: u32 = 1_800;
+/// fake-key/fake-cookie floods while staying well above normal owner and shop-burst use.
+pub const ADMIN_API_PER_IP_PER_MINUTE: u32 = 1_200;
+pub const ADMIN_API_GLOBAL_PER_MINUTE: u32 = 3_600;
 
 fn overflow_shard_key(state: &RandomState, key: &str) -> String {
     let shard = (state.hash_one(key) as usize) % OVERFLOW_SHARDS;

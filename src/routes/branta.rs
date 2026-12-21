@@ -19,7 +19,11 @@ use crate::routes::AppState;
 
 async fn view(state: &AppState) -> Result<Json<Value>, AppError> {
     let st = state.db.call(|c| br::status(c)).await?;
-    Ok(Json(json!(st)))
+    let mut v = json!(st);
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("test_mode".into(), json!(state.config.mode != "live"));
+    }
+    Ok(Json(v))
 }
 
 /// `POST /admin/branta/status` — POST so the CSRF header check applies.
@@ -41,7 +45,8 @@ pub struct SaveRequest {
     /// Also register Pay Page invoices (off by default to prevent public abuse).
     #[serde(default)]
     pub pay_pages: bool,
-    /// Monthly safety cap on Branta registrations (1..=100_000, default 500).
+    /// Monthly safety cap on billable Branta destination registrations
+    /// (1..=100_000, default 500).
     #[serde(default)]
     pub monthly_cap: Option<i64>,
     /// Optional 2FA code or passkey step-up token when changing key or turning on.
@@ -72,12 +77,12 @@ pub async fn save(
     // Verify a newly supplied key against Branta before saving it so typos are
     // caught right away instead of failing silently in the background.
     if let Some(ref key) = new_key {
-        let base = br::base_url();
-        match br::check_api_key(&base, key).await {
+        let environment = br::environment_for_mode(&state.config.mode);
+        match br::check_api_key(environment, key).await {
             br::KeyCheck::Valid => {}
             br::KeyCheck::Invalid => {
                 return Err(AppError::BadRequest(
-                    "Branta did not accept that API key. Double-check the key in your Branta account and try again.".into(),
+                    "Branta did not accept that API key. Double-check the key for this server's Branta environment (staging on play-money servers, production on real-money servers) and try again.".into(),
                 ));
             }
             br::KeyCheck::Unreachable(reason) => {

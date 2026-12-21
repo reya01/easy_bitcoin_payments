@@ -518,7 +518,8 @@ pub async fn change_password(
     require_session(&state, &headers).await?;
     aa::validate_password(&req.new)?;
     let iters = state.config.password_hash_iterations;
-    let (current, new) = (req.current, req.new);
+    let current = req.current;
+    let new = zeroize::Zeroizing::new(req.new);
     if current.len() > 1024 {
         return Err(AppError::BadRequest(
             "That is not your current password.".into(),

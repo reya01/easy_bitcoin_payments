@@ -317,10 +317,10 @@ def main():
                 "keywords": ["domain", "cloudflare", "dns"],
                 "cause": "Using your own domain only works when the domain's DNS points at this server.",
                 "steps": [
-                    {"place": "On your payment server", "text": "Open Settings → Use your own address (in testing)."},
+                    {"place": "On your payment server", "text": "Open Settings → Use your own address."},
                     {"place": "At your domain company's website", "text": "Add an A record with DNS only, then press Check on your payment server."},
                 ],
-                "existing_action": "On your payment server: Settings → Use your own address (in testing) → Check.",
+                "existing_action": "On your payment server: Settings → Use your own address → Check.",
                 "details": "Cloudflare's orange proxy must be off for the padlock certificate to work.",
                 "related": ["backup"],
                 "source": "EBP guide: docs/OWN_DOMAIN.md",

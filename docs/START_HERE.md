@@ -228,6 +228,8 @@ page always wins.)
 
 ## Glossary
 
+The full list is in [GLOSSARY.md](GLOSSARY.md) and in the **Help** tab of your payment server.
+
 - **Signet:** a practice Bitcoin network with worthless coins.
 - **Mainnet:** real Bitcoin. A server set to `EBP_MODE=live` uses it.
 - **Till:** the small wallet on your server that receives payments. EBP moves its

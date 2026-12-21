@@ -1077,6 +1077,28 @@ pub const TOPICS: &[Topic] = &[
         related: &["payout-address"],
         source: "EBP guide: docs/KNOWN_ISSUES.md",
     },
+    Topic {
+        id: "glossary",
+        title: "What do these words mean? (glossary)",
+        questions: &[
+            "What does till mean?",
+            "What is a sweep?",
+            "What is signet?",
+            "What does sats mean?",
+        ],
+        keywords: &[
+            "glossary", "meaning", "till", "sweep", "signet", "mainnet", "sats",
+        ],
+        cause: "Short plain-English meanings. Till: the small wallet on your server that receives payments. Sweep: EBP's automatic move of your money from the till to your own payout address. Sats: the small unit amounts are shown in (100,000,000 sats = 1 bitcoin). Signet: a practice network with worthless coins; mainnet is real Bitcoin. The full list, with more words, is in the details below.",
+        steps: &[
+            step(SERVER, "Open the Help tab and type the word you are unsure about in the search box."),
+            step(SERVER, "If a word is not listed, search for what you are trying to do, for example 'get paid' or 'backup'."),
+        ],
+        existing_action: None,
+        details: "The full alphabetical list is docs/GLOSSARY.md in the EBP repository.",
+        related: &["invoices", "payout-address", "two-step-sign-in"],
+        source: "EBP guide: docs/GLOSSARY.md",
+    },
 ];
 
 pub const WARNINGS: &[WarningHelp] = &[
@@ -1777,6 +1799,8 @@ mod tests {
             ("How do I make an invoice?", "invoices"),
             ("Which wallet app should I use?", "wallet-apps"),
             ("How do I change my shop name or logo?", "shop-brand"),
+            ("What does till mean?", "glossary"),
+            ("What is a sweep?", "glossary"),
         ];
         for (q, expected) in sheet {
             let hits = search(q);

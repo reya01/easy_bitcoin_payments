@@ -66,14 +66,8 @@ Checkout pages are rate-limited ([REVIEWING.md](REVIEWING.md)). The sign-in pass
 5 wrong tries a minute and 30 an hour per device, 20 a minute for everyone not signed in
 (`ratelimit::limit_failed_tries`); a test fails the build if a route that checks the password is
 outside the braked group (`tests/password_brake_guard.rs`). The admin password must be 16
-characters or more and not on a small block list (`admin_auth.rs`, `weak_password.rs`). New
-password hashes use Argon2id (OWASP 19 MiB / t=2 / p=1); older PBKDF2-HMAC-SHA256 600k hashes
-still verify. Argon2id is memory-hard, so every guess must spend RAM as well as CPU, making
-GPU/ASIC cracking expensive and limiting parallel quantum speed-ups; quantum brute force would
-still halve the work per guess (Grover's algorithm), so strong passwords, rate limits and two-step
-sign-in still matter. Brief summary of
-[OnlineHashCrack's Argon2 explainer](https://www.onlinehashcrack.com/guides/post-quantum-crypto/post-quantum-password-hashes-argon2-fate.php).
-Setup needs a one-time setup code and refuses plain http away from localhost. The pages carry a
+characters or more and not on a small block list (`admin_auth.rs`, `weak_password.rs`). Setup
+needs a one-time setup code and refuses plain http away from localhost. The pages carry a
 Content-Security-Policy with no inline code, and no route accepts an upload
 ([TECHNICAL.md](TECHNICAL.md), "Security notes"). The container is read-only, drops Linux
 powers and cannot gain more (`docker-compose.yml`); EBP's own port is bound to the server's local
@@ -177,9 +171,9 @@ owner controls the address they typed.
   not at Bark.
 - **Second's Ark server is online most of the time and not malicious.** What happens if it is not
   is the emergency withdrawal and the 12 words, both only lightly tested on real money.
-- **Standard cryptography is used correctly by the libraries we pick** (`ring`, `argon2`,
-  ChaCha20-Poly1305, PBKDF2, HMAC-SHA256, WebAuthn ES256). We do not write our own, except the QR
-  code maker, which is our own code.
+- **Standard cryptography is used correctly by the libraries we pick** (`ring`, ChaCha20-Poly1305,
+  PBKDF2, HMAC-SHA256, WebAuthn ES256). We do not write our own, except the QR code maker, which
+  is our own code.
 - **The server's clock is right** (signed notices, Lightning expiry, the late-payment window).
 - **The host's hypervisor is not hostile.** If it is, see attacker E.
 

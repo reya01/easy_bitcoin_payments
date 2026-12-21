@@ -74,9 +74,9 @@ services:
     security_opt:
       - no-new-privileges:true
     # Resource caps keep a request flood from starving the host/SSH; EBP and
-    # barkd share this container.
+    # barkd share this container. Do not set `cpus` > 1 because Docker rejects
+    # it on the 1-vCPU DigitalOcean droplet we recommend for beginners.
     mem_limit: 1536m
-    cpus: 1.5
     pids_limit: 512
     restart: unless-stopped
 

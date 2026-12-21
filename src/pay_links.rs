@@ -31,8 +31,14 @@ pub const MIN_AMOUNT_SATS: i64 = 1_000;
 pub const CREATE_PER_IP_PER_MINUTE: u32 = 5;
 /// Per-IP hourly rate limit for `POST /pay/{slug}`.
 pub const CREATE_PER_IP_PER_HOUR: u32 = 20;
+/// Per-IP cap for invoice creations in one open-invoice window (15 minutes):
+/// one client cannot fill the shared pool of open payment requests.
+pub const CREATE_PER_IP_PER_WINDOW: u32 = 3;
 /// Global rate limit across ALL visitors combined for `POST /pay/{slug}`.
 pub const CREATE_GLOBAL_PER_MINUTE: u32 = 30;
+/// One payment link may hold at most this many open invoices at once; it keeps
+/// a single link from consuming the shared open-invoice pool.
+pub const MAX_OPEN_INVOICES_PER_LINK: i64 = 20;
 
 const MAX_SLUG_LEN: usize = 48;
 const MAX_TITLE_LEN: usize = 80;
@@ -509,6 +515,24 @@ pub fn count_open_invoices(conn: &Connection, now: i64) -> Result<i64, AppError>
         "SELECT COUNT(*) FROM invoices
          WHERE source = 'pay_link' AND status IN ('pending', 'underpaid') AND expires_at > ?1",
         params![now],
+        |r| r.get(0),
+    )?;
+    Ok(n)
+}
+
+/// Open invoices created from one payment link. The link id is stored in the
+/// invoice metadata (`pay_link_id`) when the invoice is created.
+pub fn count_open_invoices_for_link(
+    conn: &Connection,
+    link_id: &str,
+    now: i64,
+) -> Result<i64, AppError> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM invoices
+         WHERE source = 'pay_link' AND status IN ('pending', 'underpaid') AND expires_at > ?1
+           AND json_valid(metadata_json)
+           AND json_extract(metadata_json, '$.pay_link_id') = ?2",
+        params![now, link_id],
         |r| r.get(0),
     )?;
     Ok(n)

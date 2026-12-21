@@ -29,7 +29,8 @@ pub mod twofa;
 pub mod unmatched;
 pub mod update_helper;
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
@@ -119,6 +120,58 @@ async fn signed_in_only(
     }
 }
 
+/// Hard cap on concurrent requests being handled at once. Keeps a flood from
+/// piling up unbounded tasks; excess callers get a fast 503 with Retry-After.
+const MAX_CONCURRENT_REQUESTS: usize = 128;
+/// Upload routes and backup checks may legitimately take longer than normal
+/// requests; everything else is bounded too.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const UPLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+static REQUEST_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)));
+
+fn request_timeout(path: &str) -> Duration {
+    if matches!(
+        path,
+        "/setup/restore-backup"
+            | "/admin/backup/check"
+            | "/admin/payout/pool/upload"
+            | "/admin/brand/logo"
+    ) {
+        UPLOAD_REQUEST_TIMEOUT
+    } else {
+        DEFAULT_REQUEST_TIMEOUT
+    }
+}
+
+/// Global admission control: bounded concurrency plus a wall-clock timeout
+/// around the whole request (headers and body reads included).
+async fn admission(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+
+    let Ok(_slot) = REQUEST_SLOTS.clone().try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+            "the server is busy; please try again in a moment",
+        )
+            .into_response();
+    };
+    let timeout = request_timeout(request.uri().path());
+    match tokio::time::timeout(timeout, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => (
+            StatusCode::REQUEST_TIMEOUT,
+            "the request took too long and was cancelled",
+        )
+            .into_response(),
+    }
+}
+
 pub fn router(state: AppState) -> Router {
     use axum::middleware;
 
@@ -189,6 +242,7 @@ pub fn router(state: AppState) -> Router {
     // strict per-IP (minute + hour) and global caps.
     let public_pay_submit = Router::new()
         .route("/pay/{slug}", post(pay_links::public_submit))
+        .layer(DefaultBodyLimit::max(4 * 1024))
         .layer(middleware::from_fn_with_state(
             Arc::new(crate::ratelimit::RateLimiter::new_global(
                 crate::pay_links::CREATE_GLOBAL_PER_MINUTE,
@@ -199,6 +253,14 @@ pub fn router(state: AppState) -> Router {
             Arc::new(crate::ratelimit::RateLimiter::with_window(
                 crate::pay_links::CREATE_PER_IP_PER_HOUR,
                 3_600,
+                state.config.trust_proxy_headers,
+            )),
+            crate::ratelimit::limit,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::RateLimiter::with_window(
+                crate::pay_links::CREATE_PER_IP_PER_WINDOW,
+                crate::pay_links::OPEN_SECS,
                 state.config.trust_proxy_headers,
             )),
             crate::ratelimit::limit,
@@ -505,6 +567,7 @@ pub fn router(state: AppState) -> Router {
         )
         .merge(setup)
         .merge(gated)
+        .layer(middleware::from_fn(admission))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(TraceLayer::new_for_http())
         .layer(middleware::from_fn(security_headers))

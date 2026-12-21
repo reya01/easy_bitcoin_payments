@@ -1,6 +1,9 @@
 //! HTTP routes for opt-in public Payment Links (`/pay`, `/pay/{slug}`) and
 //! their owner-authenticated admin API (`/api/v1/admin/pay-links/...`).
 
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
 use axum::extract::{Form, Path, Request, State};
 use axum::http::{
     header::{CACHE_CONTROL, REFERRER_POLICY},
@@ -19,6 +22,13 @@ use crate::routes::manual_invoices::issue_lightning;
 use crate::routes::AppState;
 use crate::store;
 use crate::util::{new_id, now_unix};
+use tokio::sync::Semaphore;
+
+/// How many public Pay Page invoice creations may talk to the wallet at once.
+/// Bounds blocking-pool/wallet work even if many clients arrive in one burst.
+const PUBLIC_CREATE_SLOTS: usize = 4;
+static CREATE_SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(PUBLIC_CREATE_SLOTS)));
 
 #[derive(Debug, Deserialize)]
 pub struct PaySubmit {
@@ -364,28 +374,51 @@ pub async fn public_submit(
     }
     let is_test = state.config.mode == "test";
     let now = now_unix();
-    let (enabled, store_opt, link_opt, brand, paused, open_count, has_other_active) = state
-        .db
-        .call(move |conn| {
-            let enabled = pay_links::is_enabled(conn)?;
-            if !enabled {
-                return Ok((false, None, None, serde_json::Value::Null, false, 0, false));
-            }
-            let link = pay_links::get_by_slug(conn, &slug)?;
-            let s = match &link {
-                Some(l) => store::get(conn, &l.store_id)?,
-                None => store::first(conn)?,
-            };
-            let brand = crate::brand::view(conn)?;
-            let paused = crate::shopkey::is_paused(conn)?;
-            let open = pay_links::count_open_invoices(conn, now)?;
-            let has_other_active = match &s {
-                Some(st) => !pay_links::list_active_public(conn, &st.id)?.is_empty(),
-                None => false,
-            };
-            Ok((true, s, link, brand, paused, open, has_other_active))
-        })
-        .await?;
+    let (enabled, store_opt, link_opt, brand, paused, open_count, has_other_active, open_for_link) =
+        state
+            .db
+            .call(move |conn| {
+                let enabled = pay_links::is_enabled(conn)?;
+                if !enabled {
+                    return Ok((
+                        false,
+                        None,
+                        None,
+                        serde_json::Value::Null,
+                        false,
+                        0,
+                        false,
+                        0,
+                    ));
+                }
+                let link = pay_links::get_by_slug(conn, &slug)?;
+                let s = match &link {
+                    Some(l) => store::get(conn, &l.store_id)?,
+                    None => store::first(conn)?,
+                };
+                let brand = crate::brand::view(conn)?;
+                let paused = crate::shopkey::is_paused(conn)?;
+                let open = pay_links::count_open_invoices(conn, now)?;
+                let open_for_link = match &link {
+                    Some(l) => pay_links::count_open_invoices_for_link(conn, &l.id, now)?,
+                    None => 0,
+                };
+                let has_other_active = match &s {
+                    Some(st) => !pay_links::list_active_public(conn, &st.id)?.is_empty(),
+                    None => false,
+                };
+                Ok((
+                    true,
+                    s,
+                    link,
+                    brand,
+                    paused,
+                    open,
+                    has_other_active,
+                    open_for_link,
+                ))
+            })
+            .await?;
 
     if !enabled {
         return Ok(html_response(
@@ -474,6 +507,12 @@ pub async fn public_submit(
             "Too many open payments right now. Please try again in a few minutes.",
         ));
     }
+    if open_for_link >= pay_links::MAX_OPEN_INVOICES_PER_LINK {
+        return Ok(render_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "This payment page has too many open payments right now. Please try again in a few minutes.",
+        ));
+    }
 
     let quote = if link.currency == "SATS" {
         None
@@ -548,6 +587,21 @@ pub async fn public_submit(
     }
     let metadata_json = serde_json::Value::Object(metadata).to_string();
 
+    let _slot = match tokio::time::timeout(
+        Duration::from_millis(500),
+        CREATE_SLOTS.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(slot)) => slot,
+        _ => {
+            return Ok(render_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The payment server is busy right now. Please try again in a moment.",
+            ))
+        }
+    };
+
     let fresh_address = || {
         let wallet = state.wallet.clone();
         let id = invoice_id.clone();
@@ -591,6 +645,7 @@ pub async fn public_submit(
         };
         let store_id = s.id.clone();
         let note_for_db = note.clone().or_else(|| Some(link.title.clone()));
+        let link_id_for_cap = link.id.clone();
         let res = state
             .db
             .call(move |conn| {
@@ -598,6 +653,14 @@ pub async fn public_submit(
                 if pay_links::count_open_invoices(&tx, now)? >= pay_links::MAX_OPEN_INVOICES {
                     return Err(AppError::TooManyRequests(
                         "Too many open payments right now. Please try again in a few minutes."
+                            .into(),
+                    ));
+                }
+                if pay_links::count_open_invoices_for_link(&tx, &link_id_for_cap, now)?
+                    >= pay_links::MAX_OPEN_INVOICES_PER_LINK
+                {
+                    return Err(AppError::TooManyRequests(
+                        "This payment page has too many open payments right now. Please try again in a few minutes."
                             .into(),
                     ));
                 }
@@ -660,6 +723,7 @@ pub async fn public_submit(
         pay_links::OPEN_SECS,
     )
     .await;
+    drop(_slot);
 
     let inv_id_for_branta = invoice_id.clone();
     let store_id_for_branta = s.id.clone();

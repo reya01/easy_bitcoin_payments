@@ -451,7 +451,7 @@ jobs:
         with:
           tool: cargo-deny
       - name: Crate sources and bans (cargo deny)
-        run: cargo deny --locked check -c .github/deny.toml sources bans
+        run: cargo deny --locked -c .github/deny.toml check sources bans
 
   shellcheck:
     name: shellcheck (scripts)

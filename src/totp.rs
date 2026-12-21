@@ -227,8 +227,11 @@ pub fn begin_setup(conn: &Connection) -> Result<String, AppError> {
 }
 
 fn key_of(enc: &str) -> Result<Vec<u8>, AppError> {
-    let b32 = crate::secrets::get().decrypt(enc, AAD)?;
-    base32_decode(&b32).ok_or_else(|| AppError::Internal("stored sign-in secret is damaged".into()))
+    let mut b32 = crate::secrets::get().decrypt(enc, AAD)?;
+    let key = base32_decode(&b32)
+        .ok_or_else(|| AppError::Internal("stored sign-in secret is damaged".into()));
+    zeroize::Zeroize::zeroize(&mut b32);
+    key
 }
 
 fn setting_number(conn: &Connection, key: &str) -> Result<i64, AppError> {
@@ -360,7 +363,7 @@ pub fn verify(
     }
     let cleaned: String = typed.chars().filter(|c| !c.is_whitespace()).collect();
     if cleaned.len() == DIGITS as usize && cleaned.chars().all(|c| c.is_ascii_digit()) {
-        let key = key_of(&enc)?;
+        let key = zeroize::Zeroizing::new(key_of(&enc)?);
         let min = if allow_same_step {
             // A code that already approved an action is spent.
             last_step.max(setting_number(conn, ACTION_STEP_KEY)? + 1)
@@ -421,7 +424,7 @@ pub fn confirm(conn: &Connection, typed: &str, now: i64) -> Result<Vec<String>, 
     if locked_until > now {
         return Err(AppError::BadRequest(locked_message(conn, now)?));
     }
-    let key = key_of(&enc)?;
+    let key = zeroize::Zeroizing::new(key_of(&enc)?);
     match matching_step(&key, typed, now, 0) {
         Some(step) => {
             // All or nothing: never "on" without the recovery codes made.

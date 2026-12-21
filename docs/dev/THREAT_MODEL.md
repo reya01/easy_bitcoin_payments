@@ -40,7 +40,7 @@ In order of how bad it is to lose:
 | **The Ark server** (`ark.second.tech` on real money) | Second | Being online for fast payments and coin renewals; Bark's own security assumptions | Not assumed honest forever: the emergency withdrawal exists for when it is unavailable |
 | **The host company** (DigitalOcean and similar) | A company | Running the machine | It can see the disk: the till, the database, the `.env` file ([OTHER_HOSTS.md](../OTHER_HOSTS.md)) |
 | **GitHub, the release workflow, Sigstore** | GitHub, the project | Building and signing releases; telling the server a newer release exists | The update is only applied after a signature and commit check (section 6) |
-| **Outside websites the server calls** | Third parties | Price quotes (five public sites); update check (GitHub API); phone alerts (ntfy.sh, or the owner's own ntfy server, opt-in); Branta Guardrail (`guardrail.branta.pro` on real-money servers; `staging.guardrail.branta.pro` on play-money servers; opt-in, off by default, receives only derived-key encrypted Ark/Lightning destinations + TTL with zero customer PII); the server's own IP (ipify.org, ifconfig.me, only when `start.sh` runs) | Any of their answers deciding money (a price needs two sources to agree; an alert carries no amounts; Branta runs strictly in the background and never affects checkout or settlement). **Branta scope note:** Branta helps customer wallets spot fake or tampered checkout pages and address-swapping attacks outside EBP, but it does **not** protect against a compromised EBP server itself (which holds the Branta API key). |
+| **Outside websites the server calls** | Third parties | Price quotes (five public sites by default; owner-configurable, at least two); update check (GitHub API); phone alerts (ntfy.sh, or the owner's own ntfy server, opt-in); Branta Guardrail (`guardrail.branta.pro` on real-money servers; `staging.guardrail.branta.pro` on play-money servers; opt-in, off by default, receives only derived-key encrypted Ark/Lightning destinations + TTL with zero customer PII); the server's own IP (ipify.org, ifconfig.me, only when `start.sh` runs) | Any of their answers deciding money (a price needs two sources to agree; an alert carries no amounts; Branta runs strictly in the background and never affects checkout or settlement). **Branta scope note:** Branta helps customer wallets spot fake or tampered checkout pages and address-swapping attacks outside EBP, but it does **not** protect against a compromised EBP server itself (which holds the Branta API key). |
 
 What the server sends out, and to whom, is deliberately short. There is no analytics, no error
 reporting and no phone-home beyond the lines above.
@@ -62,14 +62,21 @@ reporting and no phone-home beyond the lines above.
 ## 4. What stops each one today
 
 **A, anyone on the internet.**
-Checkout pages are rate-limited ([REVIEWING.md](REVIEWING.md)). The sign-in password has a brake:
+Checkout pages and public Pay Pages are rate-limited ([REVIEWING.md](REVIEWING.md)). The sign-in password has a brake:
 5 wrong tries a minute and 30 an hour per device, 20 a minute for everyone not signed in
 (`ratelimit::limit_failed_tries`); a test fails the build if a route that checks the password is
 outside the braked group (`tests/password_brake_guard.rs`). The admin password must be 16
-characters or more and not on a small block list (`admin_auth.rs`, `weak_password.rs`). Setup
-needs a one-time setup code and refuses plain http away from localhost. The pages carry a
-Content-Security-Policy with no inline code, and no route accepts an upload
-([TECHNICAL.md](TECHNICAL.md), "Security notes"). The container is read-only, drops Linux
+characters or more and not on a small block list (`admin_auth.rs`, `weak_password.rs`). New
+password hashes use Argon2id (OWASP 19 MiB / t=2 / p=1); older PBKDF2-HMAC-SHA256 600k hashes
+still verify. Argon2id is memory-hard, so every guess must spend RAM as well as CPU, making
+GPU/ASIC cracking expensive and limiting parallel quantum speed-ups; quantum brute force would
+still halve the work per guess (Grover's algorithm), so strong passwords, rate limits and two-step
+sign-in still matter. Brief summary of
+[OnlineHashCrack's Argon2 explainer](https://www.onlinehashcrack.com/guides/post-quantum-crypto/post-quantum-password-hashes-argon2-fate.php).
+Setup needs a one-time setup code and refuses plain http away from localhost. The pages carry a
+Content-Security-Policy with no inline code, and public pages accept no uploads; the limited
+admin/setup uploads (shop logo, payout CSV, backup check/restore) are authenticated and
+size-capped ([TECHNICAL.md](TECHNICAL.md), "Security notes"). The container is read-only, drops Linux
 powers and cannot gain more (`docker-compose.yml`); EBP's own port is bound to the server's local
 address, and Caddy is the only thing facing the internet.
 *Left:* the code itself. This is what the independent review is for.
@@ -93,12 +100,14 @@ Written out in [SHOP_COMPROMISE.md](SHOP_COMPROMISE.md). In short: it cannot mov
 the payout address, sign in or reach the EBP server (if EBP is on its own server, which the guides
 require), and its key is limited in size and rate. It *can* show customers a fake payment page, and
 that is the one case EBP cannot prevent; the owner's own-wallet check is what catches it.
-*Left:* the fake-payment-page attack (planned: a customer-side address check); free goods.
+*Left:* the fake-payment-page attack (partly mitigated by the opt-in Branta wallet checkmark for Branta-aware wallets, which is not a guarantee and does not protect a compromised server); free goods.
 
 **D, a thief of the owner's sign-in.**
 A session cookie is not enough for the risky actions: changing the payout address, an emergency
 withdrawal and turning risky settings on also need the admin password and the authenticator code
-or a passkey (`check_second_step`); every change needs the CSRF header. A payout-address change
+or passkey approval (`check_second_step`). In the opt-in Passkey-first mode a one-tap passkey
+approval with WebAuthn User Verification satisfies the second step, with password + app code kept
+as the fallback. Every change needs the CSRF header. A payout-address change
 waits 24 hours (`EBP_PAYOUT_CHANGE_DELAY_SECS`, server setting, never taken from a request; on a real-money server never shorter than 24 hours, a shorter value is ignored), queues a
 phone notice and can be cancelled. The 12 recovery words are shown for 60 seconds, never kept
 by the page or the server, and the owner must prove they saved them (checked by the server).
@@ -171,9 +180,9 @@ owner controls the address they typed.
   not at Bark.
 - **Second's Ark server is online most of the time and not malicious.** What happens if it is not
   is the emergency withdrawal and the 12 words, both only lightly tested on real money.
-- **Standard cryptography is used correctly by the libraries we pick** (`ring`, ChaCha20-Poly1305,
-  PBKDF2, HMAC-SHA256, WebAuthn ES256). We do not write our own, except the QR code maker, which
-  is our own code.
+- **Standard cryptography is used correctly by the libraries we pick** (`ring`, `argon2`,
+  ChaCha20-Poly1305, PBKDF2, HMAC-SHA256, WebAuthn ES256). We do not write our own, except the QR
+  code maker, which is our own code.
 - **The server's clock is right** (signed notices, Lightning expiry, the late-payment window).
 - **The host's hypervisor is not hostile.** If it is, see attacker E.
 
@@ -188,10 +197,9 @@ The reviewer chooses, but if time is short these are where a bug costs the most:
    rules), `invoice.rs`. Two ways a payment could count twice, or an unpaid order count as paid.
 3. **Sign-in and risky actions:** `admin_auth.rs`, `routes/admin_session.rs`, `totp.rs`,
    `passkey.rs`, `routes/twofa.rs`. Anything that skips the password or second step.
-4. **The root helper and the update scripts:** `scripts/update-helper.sh`, `scripts/update.sh`,
-   `scripts/install-update-helper.sh`. The one place where a request written by the unprivileged
-   server leads to a command run as root. (The 0.3.4 release candidate adds a second root helper
-   that applies address changes; it is not in `main` yet.)
+4. **The root helpers and update scripts:** `scripts/update-helper.sh`, `scripts/update.sh`,
+   `scripts/install-update-helper.sh`, and `scripts/address-helper.sh` (the own-domain helper).
+   The places where requests written by the unprivileged server lead to commands run as root.
 5. **The outgoing webhook guard:** `webhook.rs` (private addresses, DNS changes between check and use).
 6. **Backups and secrets:** `backup.rs`, `secrets.rs`, `aead.rs`. What a backup file reveals and
    what a restore trusts.

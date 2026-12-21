@@ -7,7 +7,7 @@ a test cannot show: real wallets, real fees, real phones, the real Ark server.
 An invoice from the Invoices tab is an ordinary row in `invoices` with `source = 'manual'`
 (`src/manual_invoice.rs`). Every rule that counts money (counted once, part payments, the top-up
 window, the 3-hour late window, cancelled invoices) is the same code as for shop orders, and is
-machine-checked in `src/credit_rule.rs` (Kani, `proofs/`). So a shop-order test of one of those
+machine-checked in `src/credit_rule.rs` (Kani, `tests/proofs/`). So a shop-order test of one of those
 rules covers Invoices-tab invoices too.
 
 Kinds of test: **Rust** (`cargo test`, unit and watcher tests), **API** (`tests/api_flows.rs`, the

@@ -180,9 +180,9 @@ async fn wizard_mode(state: &AppState) -> Result<String, AppError> {
 // The runtime token override
 // ---------------------------------------------------------------------------
 
-static RUNTIME_BARKD_TOKEN: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+static RUNTIME_BARKD_TOKEN: OnceLock<RwLock<Option<zeroize::Zeroizing<String>>>> = OnceLock::new();
 
-fn runtime_token_cell() -> &'static RwLock<Option<String>> {
+fn runtime_token_cell() -> &'static RwLock<Option<zeroize::Zeroizing<String>>> {
     RUNTIME_BARKD_TOKEN.get_or_init(|| RwLock::new(None))
 }
 
@@ -192,7 +192,7 @@ pub fn effective_barkd_token(config: &crate::config::Config) -> Option<String> {
     if let Some(token) = runtime_token_cell()
         .read()
         .ok()
-        .and_then(|cell| cell.clone())
+        .and_then(|cell| cell.as_ref().map(|t| t.as_str().to_string()))
     {
         return Some(token);
     }
@@ -204,7 +204,7 @@ pub fn effective_barkd_token(config: &crate::config::Config) -> Option<String> {
 /// from the environment after the documented restart. Not persisted.
 pub fn set_runtime_barkd_token(token: &str) {
     if let Ok(mut cell) = runtime_token_cell().write() {
-        *cell = Some(token.to_string());
+        *cell = Some(zeroize::Zeroizing::new(token.to_string()));
     }
 }
 
@@ -1602,7 +1602,7 @@ pub async fn create_store(
                     .into(),
             )),
         };
-    let admin_password = req.admin_password.clone();
+    let admin_password = req.admin_password.map(zeroize::Zeroizing::new);
     let mode = wizard;
     let iterations = state.config.password_hash_iterations;
     let (created, setup_complete) = state
@@ -1622,9 +1622,9 @@ pub async fn create_store(
                     crate::payout::set_initial(conn, &payout_address, &mode)?;
                 }
             }
-            if let Some(pw) = admin_password.as_deref() {
+            if let Some(pw) = admin_password.as_ref() {
                 if fresh || !crate::admin_auth::password_is_set(conn)? {
-                    crate::admin_auth::set_password(conn, pw, iterations)?;
+                    crate::admin_auth::set_password(conn, pw.as_str(), iterations)?;
                 }
             }
             let complete = recompute_setup_complete(conn)?;
@@ -1710,12 +1710,7 @@ async fn restore_backup_inner(
             "Restore your wallet from its 12 recovery words first (the step before this one). The backup file brings back orders and settings; the money always comes back from the words.".into(),
         ));
     }
-    if state
-        .config
-        .key_encryption_key
-        .as_deref()
-        .is_some_and(|k| !k.trim().is_empty())
-    {
+    if state.config.key_encryption_key_configured {
         return Err(AppError::BadRequest(
             "This server keeps its encryption key in EBP_KEY_ENCRYPTION_KEY, so the key inside the backup could not take effect. Remove that setting (or set it to the key you used before) and try again.".into(),
         ));

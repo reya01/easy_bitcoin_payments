@@ -27,6 +27,7 @@
 use std::path::{Path, PathBuf};
 
 use rand::RngCore;
+use zeroize::Zeroize;
 
 use crate::error::AppError;
 
@@ -147,7 +148,7 @@ pub fn seal(entries: &[Entry], password: &str) -> Result<Vec<u8>, AppError> {
 }
 
 pub fn seal_with(entries: &[Entry], password: &str, iterations: u32) -> Result<Vec<u8>, AppError> {
-    let plain = encode(entries)?;
+    let mut plain = encode(entries)?;
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut salt);
@@ -157,12 +158,10 @@ pub fn seal_with(entries: &[Entry], password: &str, iterations: u32) -> Result<V
     out.extend_from_slice(&iterations.to_be_bytes());
     out.extend_from_slice(&salt);
     out.extend_from_slice(&nonce);
-    let ct = crate::aead::seal(
-        &derive_key(password, &salt, iterations),
-        &nonce,
-        &out[..HEADER_LEN],
-        &plain,
-    );
+    let mut key = derive_key(password, &salt, iterations);
+    let ct = crate::aead::seal(&key, &nonce, &out[..HEADER_LEN], &plain);
+    key.zeroize();
+    plain.zeroize();
     out.extend_from_slice(&ct);
     Ok(out)
 }
@@ -170,7 +169,10 @@ pub fn seal_with(entries: &[Entry], password: &str, iterations: u32) -> Result<V
 /// Decrypt and parse a bundle. A wrong password and a damaged file look the
 /// same on purpose (the cipher cannot tell them apart).
 pub fn open(bytes: &[u8], password: &str) -> Result<Vec<Entry>, AppError> {
-    decode(&decrypt(bytes, password)?)
+    let mut plain = decrypt(bytes, password)?;
+    let parsed = decode(&plain);
+    plain.zeroize();
+    parsed
 }
 
 /// Check the header and decrypt; the plaintext is the encoded entry list.
@@ -187,13 +189,10 @@ fn decrypt(bytes: &[u8], password: &str) -> Result<Vec<u8>, AppError> {
     let salt = &bytes[12..28];
     let nonce = &bytes[28..40];
     let nonce: [u8; 12] = nonce.try_into().map_err(|_| corrupt())?;
-    let plain = crate::aead::open(
-        &derive_key(password, salt, iterations),
-        &nonce,
-        &bytes[..HEADER_LEN],
-        &bytes[HEADER_LEN..],
-    )
-    .ok_or_else(|| {
+    let mut key = derive_key(password, salt, iterations);
+    let opened = crate::aead::open(&key, &nonce, &bytes[..HEADER_LEN], &bytes[HEADER_LEN..]);
+    key.zeroize();
+    let plain = opened.ok_or_else(|| {
         AppError::BadRequest(
             "could not open the backup: wrong backup password, or the file is damaged".into(),
         )
@@ -204,32 +203,36 @@ fn decrypt(bytes: &[u8], password: &str) -> Result<Vec<u8>, AppError> {
 /// Open a bundle and list what it holds (names and sizes) without copying
 /// the files out: for the admin page's "Check a backup".
 pub fn inspect(bytes: &[u8], password: &str) -> Result<Vec<(String, usize)>, AppError> {
-    let plain = decrypt(bytes, password)?;
-    let mut buf: &[u8] = &plain;
-    let count = u32::from_be_bytes(take(&mut buf, 4)?.try_into().unwrap()) as usize;
-    if count > MAX_ENTRIES {
-        return Err(corrupt());
-    }
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let nl = u16::from_be_bytes(take(&mut buf, 2)?.try_into().unwrap()) as usize;
-        let name = std::str::from_utf8(take(&mut buf, nl)?)
-            .map_err(|_| corrupt())?
-            .to_string();
-        if !valid_name(&name) {
-            return Err(AppError::BadRequest(
-                "this backup contains an unsafe file name and was not opened".into(),
-            ));
+    let mut plain = decrypt(bytes, password)?;
+    let result = (|| {
+        let mut buf: &[u8] = &plain;
+        let count = u32::from_be_bytes(take(&mut buf, 4)?.try_into().unwrap()) as usize;
+        if count > MAX_ENTRIES {
+            return Err(corrupt());
         }
-        let dl = u64::from_be_bytes(take(&mut buf, 8)?.try_into().unwrap());
-        let dl = usize::try_from(dl).map_err(|_| corrupt())?;
-        take(&mut buf, dl)?;
-        out.push((name, dl));
-    }
-    if !buf.is_empty() {
-        return Err(corrupt());
-    }
-    Ok(out)
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let nl = u16::from_be_bytes(take(&mut buf, 2)?.try_into().unwrap()) as usize;
+            let name = std::str::from_utf8(take(&mut buf, nl)?)
+                .map_err(|_| corrupt())?
+                .to_string();
+            if !valid_name(&name) {
+                return Err(AppError::BadRequest(
+                    "this backup contains an unsafe file name and was not opened".into(),
+                ));
+            }
+            let dl = u64::from_be_bytes(take(&mut buf, 8)?.try_into().unwrap());
+            let dl = usize::try_from(dl).map_err(|_| corrupt())?;
+            take(&mut buf, dl)?;
+            out.push((name, dl));
+        }
+        if !buf.is_empty() {
+            return Err(corrupt());
+        }
+        Ok(out)
+    })();
+    plain.zeroize();
+    result
 }
 
 /// Files a restore does not need: lock files (they belong to a running

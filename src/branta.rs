@@ -118,11 +118,11 @@ pub fn key_error(conn: &Connection) -> Result<Option<String>, AppError> {
     Ok(settings::get(conn, KEY_ERROR)?.filter(|s| !s.trim().is_empty()))
 }
 
-pub fn load_api_key(conn: &Connection) -> Result<Option<String>, AppError> {
+pub fn load_api_key(conn: &Connection) -> Result<Option<zeroize::Zeroizing<String>>, AppError> {
     let Some(enc) = settings::get(conn, KEY_API_KEY_ENC)?.filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let plain = crate::secrets::get().decrypt(&enc, API_KEY_AAD)?;
+    let plain = zeroize::Zeroizing::new(crate::secrets::get().decrypt(&enc, API_KEY_AAD)?);
     if plain.trim().is_empty() {
         Ok(None)
     } else {
@@ -225,7 +225,7 @@ pub fn status(conn: &Connection) -> Result<BrantaStatus, AppError> {
     let enabled = is_enabled(conn)?;
     let key = load_api_key(conn).ok().flatten();
     let has_key = key.is_some();
-    let key_masked = key.as_deref().map(mask_key);
+    let key_masked = key.as_ref().map(|k| mask_key(k.as_str()));
     let pay_pages = pay_pages_enabled(conn)?;
     let monthly_cap = monthly_cap(conn)?;
     let used_this_month = used_this_month(conn, now)?;
@@ -458,7 +458,7 @@ pub async fn process_once(
     let now = now_unix();
 
     // Gate 1: check config + prune expired/closed rows inside a short DB call.
-    let batch: Option<(String, i64, i64, Vec<OutboxRow>)> = db
+    let batch: Option<(zeroize::Zeroizing<String>, i64, i64, Vec<OutboxRow>)> = db
         .call(move |conn| {
             if !is_enabled(conn)? || key_error(conn)?.is_some() {
                 return Ok(None);
@@ -526,7 +526,7 @@ pub async fn process_once(
         return Ok(0);
     }
 
-    let service = sdk_service(environment, &api_key, hmac_secret);
+    let service = sdk_service(environment, api_key.as_str(), hmac_secret);
     let mut registered = 0usize;
 
     for row in rows {

@@ -56,6 +56,10 @@ pub async fn check(
                               // copies of it in memory.
     let entries = aa::run_slow(move || {
         let (password, file) = split_check_body(&body)?;
+        let password = zeroize::Zeroizing::new(password.as_bytes().to_vec());
+        let password = std::str::from_utf8(&password).map_err(|_| {
+            AppError::BadRequest("that upload was not understood; try again".into())
+        })?;
         crate::backup::inspect(file, password)
     })
     .await??;
@@ -101,15 +105,19 @@ pub async fn download(
     let _busy = Busy;
 
     // Re-check the admin password (slow hash, off the database thread).
+    let BackupRequest {
+        admin_password,
+        code,
+    } = req;
+    let admin_password = zeroize::Zeroizing::new(admin_password);
     let stored = state.db.call(|c| aa::stored_hash(c)).await?;
-    let admin_pw = req.admin_password.clone();
-    let ok = aa::verify_login_slow(stored, admin_pw).await?;
+    let ok = aa::verify_login_slow(stored, admin_password.to_string()).await?;
     if !ok {
         return Err(AppError::BadRequest(
             "that admin password isn't right".into(),
         ));
     }
-    crate::routes::admin_session::check_second_step(&state, &headers, req.code.clone()).await?;
+    crate::routes::admin_session::check_second_step(&state, &headers, code).await?;
 
     // Consistent database snapshot, plus the wallet folder in managed mode.
     let db_entry = state.db.call(|c| crate::backup::database_entry(c)).await?;
@@ -127,7 +135,7 @@ pub async fn download(
     };
     let count = entries.len();
 
-    let pw = req.admin_password.clone();
+    let pw = admin_password;
     let sealed = tokio::task::spawn_blocking(move || crate::backup::seal(&entries, &pw))
         .await
         .map_err(|_| AppError::Internal("backup task failed".into()))??;

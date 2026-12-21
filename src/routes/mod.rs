@@ -197,6 +197,13 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             setup::setup_token_guard,
         ))
+        // Whole-wizard cap across all clients, before the per-client cap.
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::RateLimiter::new_global(
+                crate::ratelimit::SETUP_GLOBAL_PER_MINUTE,
+            )),
+            crate::ratelimit::limit,
+        ))
         // Brute-force brake on the setup code: per-client request cap on the
         // whole wizard (60/min is far above real use and far below guessing a
         // 59-bit code).
@@ -232,8 +239,36 @@ pub fn router(state: AppState) -> Router {
         .route("/pay", get(pay_links::public_directory))
         .route("/pay/{slug}", get(pay_links::public_link))
         .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::RateLimiter::new_global(
+                crate::ratelimit::PUBLIC_CHECKOUT_GLOBAL_PER_MINUTE,
+            )),
+            crate::ratelimit::limit,
+        ))
+        .layer(middleware::from_fn_with_state(
             limiter,
             crate::ratelimit::limit_smooth,
+        ));
+
+    // Public probes: health and own-domain verification. Cache-friendly health
+    // plus per-client/global caps keeps a flood away from barkd and SQLite.
+    let probes = Router::new()
+        .route("/api/v1/health", get(health::health))
+        .route(
+            "/.well-known/ebp-check/{token}",
+            get(own_domain::check_page),
+        )
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::RateLimiter::new_global(
+                crate::ratelimit::PROBE_GLOBAL_PER_MINUTE,
+            )),
+            crate::ratelimit::limit,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::RateLimiter::new(
+                crate::ratelimit::PROBE_PER_IP_PER_MINUTE,
+                state.config.trust_proxy_headers,
+            )),
+            crate::ratelimit::limit,
         ));
 
     // Public Payment Link invoice creation (POST /pay/{slug}): reject
@@ -560,14 +595,24 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/setup.js", get(page_assets::setup_js))
         .route("/assets/setup.css", get(page_assets::setup_css))
         .route("/assets/mascot/{name}", get(checkout::mascot))
-        .route("/api/v1/health", get(health::health))
-        .route(
-            "/.well-known/ebp-check/{token}",
-            get(own_domain::check_page),
-        )
+        .merge(probes)
         .merge(setup)
         .merge(gated)
         .layer(middleware::from_fn(admission))
+        // Caps `/admin` and `/api/` families (fake keys/cookies included); the
+        // stricter password and public limiters run inside this one.
+        .layer(middleware::from_fn_with_state(
+            (
+                Arc::new(crate::ratelimit::RateLimiter::new(
+                    crate::ratelimit::ADMIN_API_PER_IP_PER_MINUTE,
+                    state.config.trust_proxy_headers,
+                )),
+                Arc::new(crate::ratelimit::RateLimiter::new_global(
+                    crate::ratelimit::ADMIN_API_GLOBAL_PER_MINUTE,
+                )),
+            ),
+            crate::ratelimit::limit_admin_and_api,
+        ))
         // A panic inside a handler must become a clean 500, not a dropped
         // connection or a poisoned worker; security headers are applied outside.
         .layer(tower_http::catch_panic::CatchPanicLayer::new())
@@ -617,10 +662,6 @@ async fn security_headers(
         // calls are not browsers. Gap-filling like the others: a handler's own value wins.
         ("cross-origin-opener-policy", "same-origin"),
         ("cross-origin-resource-policy", "same-origin"),
-        (
-            "permissions-policy",
-            "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
-        ),
         (
             "content-security-policy",
             "default-src 'none'; script-src 'self'; \

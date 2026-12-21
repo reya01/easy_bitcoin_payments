@@ -64,6 +64,18 @@ pub fn normalize_setup_code(s: &str) -> String {
         .collect()
 }
 
+/// A syntactically valid store API key (`ebp_sk_` + 64 lowercase hex chars).
+/// Rejecting malformed bearers before hashing/querying keeps floods of junk
+/// Authorization headers off the single SQLite connection.
+fn looks_like_api_key(token: &str) -> bool {
+    token.strip_prefix("ebp_sk_").is_some_and(|rest| {
+        rest.len() == 64
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 /// Extractor that authenticates a store from `Authorization: Bearer <api key>`.
 pub struct StoreAuth {
     pub store: Store,
@@ -90,6 +102,9 @@ impl FromRequestParts<AppState> for StoreAuth {
             .map(str::trim)
             .filter(|token| !token.is_empty())
             .ok_or(AppError::Unauthorized)?;
+        if !looks_like_api_key(token) {
+            return Err(AppError::Unauthorized);
+        }
 
         // Optional lock: shop keys only work from the addresses the owner
         // listed. A stolen key is then useless anywhere else (a hardening step
@@ -245,9 +260,15 @@ mod tests {
     #[test]
     fn generated_keys_have_expected_shape() {
         let key = generate_api_key();
-        assert!(key.starts_with("ebp_sk_"));
+        assert!(looks_like_api_key(&key));
         assert_eq!(key.len(), "ebp_sk_".len() + 64);
         assert_ne!(key, generate_api_key());
+        for bad in ["", "ebp_sk_", "Bearer x", "junkkey", &format!("{key}0")] {
+            assert!(
+                !looks_like_api_key(bad),
+                "{bad:?} must not reach the database"
+            );
+        }
 
         let secret = generate_webhook_secret();
         assert!(secret.starts_with("whsec_"));

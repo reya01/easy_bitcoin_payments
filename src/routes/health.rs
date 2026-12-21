@@ -1,3 +1,6 @@
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
 use axum::extract::State;
 use axum::Json;
 use serde::Serialize;
@@ -5,17 +8,25 @@ use serde::Serialize;
 use crate::routes::AppState;
 use crate::wallet::AspStatus;
 
+/// How long the public health answer is reused before asking barkd again.
+///
+/// A flood of health requests must not turn into a flood of blocking wallet
+/// calls (and a hung barkd would otherwise pin blocking threads for many
+/// seconds per request). One refresh every couple of seconds is plenty for
+/// Docker/Render probes and the dashboard.
+const CACHE_TTL: Duration = Duration::from_secs(2);
+
 /// How long the public health endpoint waits for the wallet before reporting
 /// it unreachable. Shorter than the Docker healthcheck timeout (5 s).
 const HEALTH_WALLET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct WalletHealthView {
     pub reachable: bool,
     pub detail: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct HealthResponse {
     pub status: &'static str,
     pub version: &'static str,
@@ -28,7 +39,33 @@ pub struct HealthResponse {
     pub watcher_last_tick_age_secs: Option<i64>,
 }
 
+struct Cached {
+    at: Instant,
+    response: HealthResponse,
+}
+
+/// Serializes refreshes: the first caller after the TTL recomputes, while
+/// concurrent callers wait briefly for that same fresh answer instead of each
+/// running their own wallet health check.
+static CACHE: LazyLock<tokio::sync::Mutex<Option<Cached>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(None));
+
 pub async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+    let mut cache = CACHE.lock().await;
+    if let Some(cached) = cache.as_ref() {
+        if cached.at.elapsed() < CACHE_TTL {
+            return Json(cached.response.clone());
+        }
+    }
+    let response = compute(&state).await;
+    *cache = Some(Cached {
+        at: Instant::now(),
+        response: response.clone(),
+    });
+    Json(response)
+}
+
+async fn compute(state: &AppState) -> HealthResponse {
     let db_ok = state
         .db
         .call(|conn| Ok(conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))?))
@@ -72,7 +109,7 @@ pub async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     let last_tick = crate::watcher::LAST_TICK_UNIX.load(std::sync::atomic::Ordering::Relaxed);
     let watcher_last_tick_age_secs = (last_tick > 0).then(|| crate::util::now_unix() - last_tick);
 
-    Json(HealthResponse {
+    HealthResponse {
         watcher_last_tick_age_secs,
         status: overall,
         version: crate::VERSION,
@@ -92,5 +129,5 @@ pub async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
             AspStatus::Down => "down",
             AspStatus::Unknown => "unknown",
         },
-    })
+    }
 }

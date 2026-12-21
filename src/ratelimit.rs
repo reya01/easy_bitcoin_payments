@@ -50,6 +50,19 @@ pub const PASSWORD_TRIES_PER_HOUR: u32 = 30;
 /// who is who). Requests from a signed-in owner are not counted.
 pub const PASSWORD_TRIES_ALL_CLIENTS_PER_MINUTE: u32 = 20;
 
+/// Public health-check and own-domain verification probes: cheap individually,
+/// but expensive when used to keep the server busy.
+pub const PROBE_PER_IP_PER_MINUTE: u32 = 60;
+pub const PROBE_GLOBAL_PER_MINUTE: u32 = 120;
+/// Whole setup wizard, all clients together (the per-client limit stays 60/min).
+pub const SETUP_GLOBAL_PER_MINUTE: u32 = 120;
+/// All public checkout/pay pages together, on top of the per-client limit.
+pub const PUBLIC_CHECKOUT_GLOBAL_PER_MINUTE: u32 = 600;
+/// Non-braked admin and API routes: protects the single SQLite connection from
+/// fake-key/fake-cookie floods while staying well above normal owner and shop-burst use.
+pub const ADMIN_API_PER_IP_PER_MINUTE: u32 = 1_200;
+pub const ADMIN_API_GLOBAL_PER_MINUTE: u32 = 3_600;
+
 fn overflow_shard_key(state: &RandomState, key: &str) -> String {
     let shard = (state.hash_one(key) as usize) % OVERFLOW_SHARDS;
     format!("overflow:{shard}")
@@ -335,6 +348,34 @@ pub async fn limit(State(limiter): State<Arc<RateLimiter>>, req: Request, next: 
         )
             .into_response()
     }
+}
+
+/// Per-IP and global request caps for the admin and API route families.
+///
+/// These routes were previously only limited when they happened to be in the
+/// password-braked group or a public checkout group. A flood of fake bearer
+/// tokens or fake session cookies could therefore queue unlimited SQLite work
+/// on the single database connection. This middleware applies to `/admin` and
+/// `/api/` paths; the stricter route-specific limiters still run inside it.
+pub async fn limit_admin_and_api(
+    State((per_ip, global)): State<(Arc<RateLimiter>, Arc<RateLimiter>)>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    if path.starts_with("/admin") || path.starts_with("/api/") {
+        let key = per_ip.client_key(&req);
+        let now = now_unix();
+        if !per_ip.allow(&key, now) || !global.allow("global", now) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, per_ip.window_secs.to_string())],
+                "rate limit exceeded",
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
 }
 
 /// The password brake's middleware: it counts a try, and gives it back when the request

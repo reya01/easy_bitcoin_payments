@@ -7,14 +7,15 @@
 #
 # Slow (hours), so it is split into shards and only runs when started by hand:
 # Actions -> mutants -> Run workflow. Results: the "mutants-*" artifacts (missed.txt, caught.txt).
+# The default file list comes from scripts/money_code_files.txt.
 name: mutants
 
 on:
   workflow_dispatch:
     inputs:
       files:
-        description: "Space-separated files to mutate"
-        default: "src/admin_auth.rs src/credit_rule.rs src/payout_rule.rs src/invoice.rs src/manual_invoice.rs src/pay_links.rs src/payout.rs src/rates.rs src/reconcile.rs src/watcher.rs src/emergency_exit.rs src/host_helper.rs src/brand.rs src/qr.rs src/display.rs src/routes/pay_links.rs src/own_domain.rs src/ratelimit.rs"
+        description: "Space-separated files to mutate (default: all money code in scripts/money_code_files.txt)"
+        default: ""
 
 permissions:
   contents: read
@@ -42,7 +43,22 @@ jobs:
         run: |
           set -u
           args=()
-          for f in $FILES; do args+=(--file "$f"); done
+          if [ -n "${FILES// /}" ]; then
+            read -r -a entries <<< "$FILES"
+          else
+            mapfile -t entries < <(grep -vE '^[[:space:]]*(#|$)' scripts/money_code_files.txt)
+          fi
+          if [ "${#entries[@]}" -eq 0 ]; then
+            echo "No money code files found" >&2
+            exit 1
+          fi
+          for f in "${entries[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "Money code file not found: $f" >&2
+              exit 1
+            fi
+            args+=(--file "$f")
+          done
           # Exit code 2 means "some mutants were missed": that is a result, not a failure.
           cargo mutants --no-shuffle --shard "${{ matrix.shard }}/8" "${args[@]}" || code=$?
           code=${code:-0}

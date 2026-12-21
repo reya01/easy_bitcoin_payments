@@ -117,6 +117,11 @@ One at a time, only when WooCommerce and invoices are solid:
 
 Already shipped in 0.3.x/0.4.0 and no longer future work: Pay Pages (a public "pay me" page with fresh invoices), the shareable doctor report, accounting exports (QuickBooks, Xero, monthly statement) and Branta wallet address checks (opt-in).
 
+## Ideas for later (not yet scheduled)
+
+- **Pirate Ship shipping integration.** A specific integration with [Pirate Ship](https://www.pirateship.com/) for shipping labels/tracking alongside WooCommerce orders, kept separate from payment secrets and requiring its own privacy and third-party review before implementation.
+- **One-time "Pair WooCommerce" code.** Replace copying the Server address, API key and signing secret into the plugin with a short-lived one-time pairing code that the WooCommerce plugin exchanges for the connection details; keep the existing manual setup working alongside it.
+
 ## What is not promised
 
 Shopify before 1.0, refunds (bitcoin payments are final), more than two hosts before 1.0, browsers other than Chrome and Brave, and big balances: the server keeps only a small till by design.

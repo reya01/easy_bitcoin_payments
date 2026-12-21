@@ -25,6 +25,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use rand::RngCore;
+use zeroize::Zeroize;
 
 use crate::error::AppError;
 
@@ -35,6 +36,12 @@ const NONCE_LEN: usize = 12;
 
 pub struct SecretBox {
     key: [u8; 32],
+}
+
+impl Drop for SecretBox {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
 }
 
 impl SecretBox {
@@ -77,17 +84,23 @@ impl SecretBox {
 
 /// Parse a 64-hex-character key.
 pub fn parse_key_hex(s: &str) -> Result<[u8; 32], String> {
-    let raw = hex::decode(s.trim())
+    let mut raw = hex::decode(s.trim())
         .map_err(|_| "key_encryption_key must be 64 hex characters (32 bytes)".to_string())?;
-    <[u8; 32]>::try_from(raw.as_slice())
-        .map_err(|_| "key_encryption_key must be exactly 32 bytes (64 hex characters)".to_string())
+    let parsed = <[u8; 32]>::try_from(raw.as_slice())
+        .map_err(|_| "key_encryption_key must be exactly 32 bytes (64 hex characters)".to_string());
+    raw.zeroize();
+    parsed
 }
 
 /// Read the key file at `path`, creating it (mode 0600, random key) if it
 /// does not exist. Returns the key and whether it was newly created.
 pub fn load_or_create_key_file(path: &Path) -> Result<([u8; 32], bool), String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => Ok((parse_key_hex(&text)?, false)),
+        Ok(mut text) => {
+            let parsed = parse_key_hex(&text).map(|key| (key, false));
+            text.zeroize();
+            parsed
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut key = [0u8; 32];
             rand::rngs::OsRng.fill_bytes(&mut key);
@@ -110,8 +123,12 @@ pub fn load_or_create_key_file(path: &Path) -> Result<([u8; 32], bool), String> 
             let mut f = opts
                 .open(path)
                 .map_err(|e| format!("cannot create key file {}: {e}", path.display()))?;
-            f.write_all(hex::encode(key).as_bytes())
-                .map_err(|e| format!("cannot write key file: {e}"))?;
+            let mut encoded = hex::encode(key);
+            let written = f
+                .write_all(encoded.as_bytes())
+                .map_err(|e| format!("cannot write key file: {e}"));
+            encoded.zeroize();
+            written?;
             Ok((key, true))
         }
         Err(e) => Err(format!("cannot read key file {}: {e}", path.display())),

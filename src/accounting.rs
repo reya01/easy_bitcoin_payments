@@ -1033,6 +1033,127 @@ mod tests {
     }
 
     #[test]
+    fn fuzz_cents_parses_only_plain_decimals_and_rounds_half_up() {
+        use crate::fuzz::{cases, Rng};
+
+        let seeds = [
+            "0",
+            "25",
+            "25.5",
+            "0.005",
+            "999999999999999999999999.99",
+            "-1",
+            "1e3",
+            "1.2.3",
+        ];
+        for case in 0..cases(3_000) {
+            let mut rng = Rng::for_case(0xCE275, case);
+            let raw = match rng.below(4) {
+                0 => rng.bytes(40),
+                1 => {
+                    let seed = seeds[rng.below(seeds.len() as u64) as usize];
+                    rng.mutate(seed.as_bytes())
+                }
+                2 => {
+                    // A valid plain decimal with a known expected value (half up).
+                    let whole_len = rng.below(26) as usize;
+                    let frac_len = rng.below(6) as usize;
+                    let mut s = String::new();
+                    for _ in 0..whole_len {
+                        s.push((b'0' + (rng.below(10) as u8)) as char);
+                    }
+                    s.push('.');
+                    let mut frac = Vec::new();
+                    for _ in 0..frac_len {
+                        let d = rng.below(10) as u8;
+                        frac.push(d);
+                        s.push((b'0' + d) as char);
+                    }
+                    if rng.below(2) == 0 {
+                        s.push(' ');
+                    }
+                    let expected = if whole_len > 24 || (whole_len == 0 && frac_len == 0) {
+                        None
+                    } else {
+                        let w: i128 = if whole_len == 0 {
+                            0
+                        } else {
+                            s.trim().split('.').next().unwrap().parse().unwrap()
+                        };
+                        let digit = |i: usize| frac.get(i).map(|&d| i128::from(d)).unwrap_or(0);
+                        let mut c = w * 100 + digit(0) * 10 + digit(1);
+                        if digit(2) >= 5 {
+                            c += 1;
+                        }
+                        Some(c)
+                    };
+                    assert_eq!(cents(&s), expected, "case {case}: {s:?}");
+                    continue;
+                }
+                _ => rng.bytes(20),
+            };
+            let s = String::from_utf8_lossy(&raw);
+            if let Some(c) = cents(&s) {
+                assert!(c >= 0, "case {case}: {s:?}");
+                let t = s.trim();
+                assert!(!t.is_empty() && t != ".", "case {case}: {s:?}");
+                let mut parts = t.split('.');
+                let whole = parts.next().unwrap();
+                let frac = parts.next().unwrap_or("");
+                assert!(parts.next().is_none(), "case {case}: {s:?}");
+                assert!(whole.len() <= 24, "case {case}: {s:?}");
+                assert!(
+                    whole
+                        .bytes()
+                        .chain(frac.bytes())
+                        .all(|b| b.is_ascii_digit()),
+                    "case {case}: {s:?}"
+                );
+            }
+        }
+        for case in 0..cases(1_000) {
+            let mut rng = Rng::for_case(0xCE276, case);
+            let c = (rng.next() % 1_000_000_000_000_000_000) as i128;
+            let text = fmt_cents(c);
+            assert_eq!(cents(&text), Some(c), "case {case}: {text}");
+            if c > 0 {
+                assert_eq!(fmt_cents(-c), format!("-{text}"));
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_dates_never_panic_and_stay_in_calendar_range() {
+        use crate::fuzz::{cases, Rng};
+
+        for case in 0..cases(2_000) {
+            let mut rng = Rng::for_case(0xDA7E, case);
+            let ts = match rng.below(5) {
+                0 => i64::MIN,
+                1 => i64::MAX,
+                2 => -(rng.next() as i64),
+                3 => rng.next() as i64,
+                _ => (rng.below(4_000_000_000) as i64) - 1_000_000_000,
+            };
+            let tz = match rng.below(6) {
+                0 => i64::MIN,
+                1 => i64::MAX,
+                2 => -14 * 60,
+                3 => 14 * 60,
+                _ => rng.next() as i64,
+            };
+            let (y, m, d) = local_date(ts, tz);
+            assert!((1..=12).contains(&m), "case {case}");
+            assert!((1..=31).contains(&d), "case {case}");
+            assert_eq!(
+                fmt_date(ts, tz, DateStyle::Iso),
+                format!("{y:04}-{m:02}-{d:02}")
+            );
+            assert_eq!(month_key(ts, tz), format!("{y:04}-{m:02}"));
+        }
+    }
+
+    #[test]
     fn dates_can_be_limited_and_currencies_are_listed_most_used_first() {
         let l = sample();
         let tz = 0;

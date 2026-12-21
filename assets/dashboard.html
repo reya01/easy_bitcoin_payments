@@ -18,6 +18,12 @@
   <div class="card">
     <p class="msg hidden" id="nopw">No admin password has been set yet. Finish the setup page, or reset it from your payment server's Console: <code>cd /opt/ebp &amp;&amp; docker compose exec ebp ebp admin set-password</code> (<a class="docs-link" data-doc="forgot" target="_blank" rel="noopener noreferrer">step-by-step guide</a>)</p>
     <p class="msg ok hidden" id="login-note" role="status"></p>
+    <div class="hidden" id="login-pk-first">
+      <p class="msg warn hidden" id="login-pk-first-moved"></p>
+      <p class="muted">Passkey-first sign-in is on. Tap below to sign in with your fingerprint, face, or device PIN.</p>
+      <div class="btns"><button class="primary" type="button" id="login-pk-first-btn">Sign in with a passkey</button></div>
+      <div class="btns"><button class="small" type="button" id="login-pw-toggle">Or sign in with password instead</button></div>
+    </div>
     <form id="login-form">
       <label for="pw">Admin password</label>
       <input type="password" id="pw" autocomplete="current-password">

@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use crate::admin_auth as aa;
 use crate::error::AppError;
-use crate::routes::admin_session::{check_second_step, require_session};
+use crate::routes::admin_session::{require_password_and_second_step, require_session};
 use crate::routes::AppState;
 use crate::totp;
 
@@ -98,6 +98,7 @@ pub async fn confirm(
 
 #[derive(Deserialize)]
 pub struct DisableRequest {
+    #[serde(default)]
     pub admin_password: String,
     #[serde(default)]
     pub code: Option<String>,
@@ -117,8 +118,7 @@ pub async fn disable(
             "Turn off your passkeys first. Passkeys need the app code to be set up, so the app code can only be turned off once there are no passkeys.".into(),
         ));
     }
-    password_ok(&state, req.admin_password).await?;
-    check_second_step(&state, &headers, req.code).await?;
+    require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
     state
         .db
         .call(|c| {

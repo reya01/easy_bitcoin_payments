@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Passkey-first sign-in & approvals (opt-in, `src/passkey.rs`, `src/routes/passkeys.rs`, `src/routes/admin_session.rs`, `assets/dashboard.html`, `assets/dashboard.js`, `assets/dashboard.css`, `tests/e2e/passkey_first.py`):** added an opt-in **Passkey-first sign-in & approvals** setting under **Settings → Safety → Two-step sign-in (2FA)** (available once two-step sign-in and at least one passkey are set up, off by default). When turned on, signing in and approving protected actions only require your passkey with WebAuthn User Verification (fingerprint, face, or device PIN) via one-tap `POST /admin/login/passkey/begin|finish` and `pkf:` step-up tickets, while keeping password + authenticator app code available behind a quiet fallback toggle so you can never lock yourself out (for example on a new device or after switching to a custom domain). Encrypted backup downloads (`POST /admin/backup`) and password changes (`POST /admin/password`) still ask for your admin password (to encrypt the `.ebpbackup` file and verify your current password, respectively), and removing your last passkey automatically turns passkey-first mode off. No breaking changes and no database schema change.
+
 ## 0.3.7-rc2 — Built-in Help tab, Get Paid default, framed logos & Shop name, fun animations, and security/reliability fixes (20 December 2026)
 
 No breaking changes and no database schema change (stays at schema `19`). Update the WooCommerce plugin too: the zip (`ebp-bitcoin-woocommerce.zip`) is attached to the release (in the plugin, only the version number changed: `0.3.7-rc1` → `0.3.7-rc2`).

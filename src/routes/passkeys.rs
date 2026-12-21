@@ -19,10 +19,9 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::admin_auth as aa;
 use crate::error::AppError;
 use crate::passkey::{self, Purpose, StoredPasskey};
-use crate::routes::admin_session::{check_second_step, require_session};
+use crate::routes::admin_session::{require_password_and_second_step, require_session};
 use crate::routes::twofa::audit;
 use crate::routes::AppState;
 use crate::util::now_unix;
@@ -38,25 +37,13 @@ pub(crate) const LOGIN_BINDING: &str = "login";
 pub(crate) fn ticket_binding(session_token: &str) -> String {
     format!("ticket:{session_token}")
 }
-/// A protected action's code box takes `pk:` + a ticket instead of a 6-digit code.
+/// A protected action's code box takes `pk:` + a ticket instead of a 6-digit code
+/// (still paired with the admin password).
 pub(crate) const TICKET_PREFIX: &str = "pk:";
-
-/// Re-check the admin password (slow hash, off the database thread).
-async fn password_ok(state: &AppState, password: String) -> Result<(), AppError> {
-    if password.len() > 1024 {
-        return Err(AppError::BadRequest(
-            "that admin password isn't right".into(),
-        ));
-    }
-    let stored = state.db.call(|c| aa::stored_hash(c)).await?;
-    if aa::verify_login_slow(stored, password).await? {
-        Ok(())
-    } else {
-        Err(AppError::BadRequest(
-            "that admin password isn't right".into(),
-        ))
-    }
-}
+/// A passkey-first approval ticket (requires `passkey_first` mode + WebAuthn UV).
+/// Stands in for both the admin password and the second-step code on protected actions
+/// that do not need the password to encrypt a file or verify a password change.
+pub(crate) const TICKET_PREFIX_FIRST: &str = "pkf:";
 
 fn view(p: &StoredPasskey) -> Value {
     json!({
@@ -79,9 +66,15 @@ pub async fn status(
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     require_session(&state, &headers).await?;
-    let (two_step_on, keys) = state
+    let (two_step_on, keys, passkey_first) = state
         .db
-        .call(|c| Ok((crate::totp::is_enabled(c)?, passkey::list(c)?)))
+        .call(|c| {
+            Ok((
+                crate::totp::is_enabled(c)?,
+                passkey::list(c)?,
+                passkey::is_passkey_first(c)?,
+            ))
+        })
         .await?;
     let unavailable = passkey::rp_from_base_url(&state.config.public_base_url)
         .err()
@@ -89,6 +82,7 @@ pub async fn status(
     Ok(Json(json!({
         "two_step_on": two_step_on,
         "passkeys": views(&keys),
+        "passkey_first": passkey_first,
         "max": passkey::MAX_PASSKEYS,
         "unavailable": unavailable,
     })))
@@ -96,6 +90,7 @@ pub async fn status(
 
 #[derive(Deserialize)]
 pub struct BeginRequest {
+    #[serde(default)]
     pub admin_password: String,
     #[serde(default)]
     pub code: Option<String>,
@@ -122,8 +117,7 @@ pub async fn begin(
             passkey::MAX_PASSKEYS
         )));
     }
-    password_ok(&state, req.admin_password).await?;
-    check_second_step(&state, &headers, req.code).await?;
+    require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
     let (handle, account, existing) = state
         .db
         .call(|c| {
@@ -192,6 +186,7 @@ pub async fn finish(
 
 #[derive(Deserialize)]
 pub struct RemoveRequest {
+    #[serde(default)]
     pub admin_password: String,
     #[serde(default)]
     pub code: Option<String>,
@@ -205,24 +200,27 @@ pub async fn remove(
     Json(req): Json<RemoveRequest>,
 ) -> Result<Json<Value>, AppError> {
     require_session(&state, &headers).await?;
-    password_ok(&state, req.admin_password).await?;
-    check_second_step(&state, &headers, req.code).await?;
+    require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
     let id = req.id;
-    let keys = state
+    let (keys, passkey_first) = state
         .db
         .call(move |c| {
             if !passkey::remove(c, id)? {
                 return Err(AppError::BadRequest("That passkey is already gone.".into()));
             }
             audit(c, "admin.passkey_removed", "passkey removed");
-            passkey::list(c)
+            Ok((passkey::list(c)?, passkey::is_passkey_first(c)?))
         })
         .await?;
-    Ok(Json(json!({ "passkeys": views(&keys) })))
+    Ok(Json(json!({
+        "passkeys": views(&keys),
+        "passkey_first": passkey_first,
+    })))
 }
 
 #[derive(Deserialize)]
 pub struct DisableRequest {
+    #[serde(default)]
     pub admin_password: String,
     #[serde(default)]
     pub code: Option<String>,
@@ -235,8 +233,7 @@ pub async fn disable(
     Json(req): Json<DisableRequest>,
 ) -> Result<Json<Value>, AppError> {
     require_session(&state, &headers).await?;
-    password_ok(&state, req.admin_password).await?;
-    check_second_step(&state, &headers, req.code).await?;
+    require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
     state
         .db
         .call(|c| {
@@ -245,7 +242,47 @@ pub async fn disable(
             Ok(())
         })
         .await?;
-    Ok(Json(json!({ "passkeys": Vec::<Value>::new() })))
+    Ok(Json(json!({
+        "passkeys": Vec::<Value>::new(),
+        "passkey_first": false,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ModeRequest {
+    pub passkey_first: bool,
+    #[serde(default)]
+    pub admin_password: String,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+/// `POST /admin/passkeys/mode` — turn passkey-first sign-in & approvals on or off.
+pub async fn set_mode(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ModeRequest>,
+) -> Result<Json<Value>, AppError> {
+    require_session(&state, &headers).await?;
+    require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
+    let on = req.passkey_first;
+    let active = state
+        .db
+        .call(move |c| {
+            passkey::set_passkey_first(c, on)?;
+            audit(
+                c,
+                "admin.passkey_first_changed",
+                if on {
+                    "passkey-first sign-in turned on"
+                } else {
+                    "passkey-first sign-in turned off"
+                },
+            );
+            passkey::is_passkey_first(c)
+        })
+        .await?;
+    Ok(Json(json!({ "passkey_first": active })))
 }
 
 /// What the browser sends back after `navigator.credentials.get`.
@@ -282,6 +319,7 @@ pub(crate) async fn check_answer(
     state: &AppState,
     purpose: Purpose,
     binding: &str,
+    require_uv: bool,
     a: AssertionBody,
 ) -> Result<(), AppError> {
     let rp = passkey::rp_for_answer(
@@ -302,7 +340,7 @@ pub(crate) async fn check_answer(
             match passkey::verify_assertion(
                 &rp,
                 &challenge,
-                false,
+                require_uv,
                 &stored,
                 &a.client_data_json,
                 &a.authenticator_data,
@@ -328,34 +366,51 @@ pub async fn stepup_begin(
 ) -> Result<Json<Value>, AppError> {
     let token = require_session(&state, &headers).await?;
     let rp = rp_for_request(&state, &headers)?;
-    let ids = state
+    let (ids, passkey_first) = state
         .db
         .call(|c| {
-            Ok(passkey::list(c)?
+            let ids = passkey::list(c)?
                 .into_iter()
                 .map(|p| p.credential_id)
-                .collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            Ok((ids, passkey::is_passkey_first(c)?))
         })
         .await?;
     if ids.is_empty() {
         return Err(AppError::BadRequest("No passkeys are set up.".into()));
     }
-    let challenge = passkey::challenges().issue(Purpose::StepUp, &token, now_unix());
+    let purpose = if passkey_first {
+        Purpose::PasswordlessStepUp
+    } else {
+        Purpose::StepUp
+    };
+    let challenge = passkey::challenges().issue(purpose, &token, now_unix());
     Ok(Json(json!({
-        "options": passkey::assertion_options(&rp, &challenge, &ids),
+        "options": passkey::assertion_options_with_uv(&rp, &challenge, &ids, passkey_first),
+        "passkey_first": passkey_first,
     })))
 }
 
 /// `POST /admin/passkeys/stepup/finish` — the passkey's answer in; a one-use ticket out
-/// (two minutes). The action's own request hands it back as `pk:<ticket>` in its code
-/// field, together with the admin password as always.
+/// (two minutes). When passkey-first mode is on, requires User Verification (`UV`) and
+/// returns prefix `pkf:` (which stands in for both password and second-step code).
+/// Otherwise returns prefix `pk:` (paired with the admin password as usual).
 pub async fn stepup_finish(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(a): Json<AssertionBody>,
 ) -> Result<Json<Value>, AppError> {
     let token = require_session(&state, &headers).await?;
-    check_answer(&state, Purpose::StepUp, &token, a).await?;
-    let ticket = passkey::challenges().issue(Purpose::StepUp, &ticket_binding(&token), now_unix());
-    Ok(Json(json!({ "ticket": passkey::b64url_encode(&ticket) })))
+    let passkey_first = state.db.call(|c| passkey::is_passkey_first(c)).await?;
+    let (purpose, prefix) = if passkey_first {
+        (Purpose::PasswordlessStepUp, TICKET_PREFIX_FIRST)
+    } else {
+        (Purpose::StepUp, TICKET_PREFIX)
+    };
+    check_answer(&state, purpose, &token, passkey_first, a).await?;
+    let ticket = passkey::challenges().issue(purpose, &ticket_binding(&token), now_unix());
+    Ok(Json(json!({
+        "ticket": passkey::b64url_encode(&ticket),
+        "prefix": prefix,
+    })))
 }

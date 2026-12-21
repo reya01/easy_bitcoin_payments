@@ -16,7 +16,12 @@ use std::fs;
 use std::path::PathBuf;
 
 /// Calls that check the admin password itself.
-const PASSWORD_CHECKS: &[&str] = &["verify_login_slow(", "check_password(", "verify_login("];
+const PASSWORD_CHECKS: &[&str] = &[
+    "verify_login_slow(",
+    "check_password(",
+    "verify_login(",
+    "require_password_and_second_step(",
+];
 
 /// (function name, its text) for each top-level function of a file, test module left out.
 fn functions(src: &str) -> Vec<(String, String)> {

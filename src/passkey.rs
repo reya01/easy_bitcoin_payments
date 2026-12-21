@@ -36,6 +36,7 @@ const CHALLENGE_SECS: i64 = 120;
 /// Most challenges waiting at once (a flood cannot grow memory).
 const MAX_PENDING: usize = 32;
 const USER_HANDLE_KEY: &str = "passkey_user_handle";
+const PASSKEY_FIRST_KEY: &str = "passkey_first";
 const MAX_CBOR_DEPTH: u32 = 8;
 
 const FLAG_UP: u8 = 0x01;
@@ -343,13 +344,25 @@ pub fn registration_options(
     })
 }
 
-/// Options for `navigator.credentials.get`.
+/// Options for `navigator.credentials.get` (user verification preferred, for 2FA second step).
 pub fn assertion_options(rp: &Rp, challenge: &[u8], allow_ids: &[String]) -> Value {
+    assertion_options_with_uv(rp, challenge, allow_ids, false)
+}
+
+/// Options for `navigator.credentials.get` with explicit user-verification requirement.
+/// Passkey-first sign-in and approvals set `require_uv = true` so the device checks
+/// fingerprint, face, or PIN instead of accepting a bare touch.
+pub fn assertion_options_with_uv(
+    rp: &Rp,
+    challenge: &[u8],
+    allow_ids: &[String],
+    require_uv: bool,
+) -> Value {
     json!({
         "challenge": b64url_encode(challenge),
         "rpId": rp.id,
         "timeout": 120_000,
-        "userVerification": "preferred",
+        "userVerification": if require_uv { "required" } else { "preferred" },
         "allowCredentials": credential_list(allow_ids),
     })
 }
@@ -593,8 +606,12 @@ pub enum Purpose {
     Register,
     /// Signing in after the password was right.
     SignIn,
-    /// Approving a protected action.
+    /// Approving a protected action (second step, paired with password).
     StepUp,
+    /// Signing in with a passkey only (passkey-first mode, requires UV).
+    PasswordlessSignIn,
+    /// Approving a protected action with a passkey only (passkey-first mode, requires UV).
+    PasswordlessStepUp,
 }
 
 struct Pending {
@@ -781,13 +798,47 @@ pub fn record_use(
 }
 
 /// Remove one passkey. `true` if there was one.
+/// If removing it leaves zero passkeys, passkey-first mode is turned off automatically.
 pub fn remove(conn: &Connection, id: i64) -> Result<bool, AppError> {
-    Ok(conn.execute("DELETE FROM admin_passkeys WHERE id = ?1", params![id])? > 0)
+    let removed = conn.execute("DELETE FROM admin_passkeys WHERE id = ?1", params![id])? > 0;
+    if removed && !any(conn)? {
+        let _ = crate::settings::set(conn, PASSKEY_FIRST_KEY, "false");
+    }
+    Ok(removed)
 }
 
 /// Remove every passkey (turning two-step sign-in off from the console, or a restore).
+/// Also turns passkey-first mode off.
 pub fn remove_all(conn: &Connection) -> Result<usize, AppError> {
-    Ok(conn.execute("DELETE FROM admin_passkeys", [])?)
+    let n = conn.execute("DELETE FROM admin_passkeys", [])?;
+    let _ = crate::settings::set(conn, PASSKEY_FIRST_KEY, "false");
+    Ok(n)
+}
+
+/// Is passkey-first mode active? Only ever true when the setting is on AND
+/// two-step sign-in is enabled AND at least one passkey is saved.
+pub fn is_passkey_first(conn: &Connection) -> Result<bool, AppError> {
+    let on = crate::settings::get(conn, PASSKEY_FIRST_KEY)?.as_deref() == Some("true");
+    Ok(on && crate::totp::is_enabled(conn)? && any(conn)?)
+}
+
+/// Turn passkey-first mode on or off. Turning it on requires two-step sign-in
+/// and at least one saved passkey.
+pub fn set_passkey_first(conn: &Connection, on: bool) -> Result<(), AppError> {
+    if on {
+        if !crate::totp::is_enabled(conn)? {
+            return Err(bad(
+                "Turn on two-step sign-in with an app code first before turning on passkey-first sign-in.",
+            ));
+        }
+        if !any(conn)? {
+            return Err(bad(
+                "Add at least one passkey before turning on passkey-first sign-in.",
+            ));
+        }
+    }
+    crate::settings::set(conn, PASSKEY_FIRST_KEY, if on { "true" } else { "false" })?;
+    Ok(())
 }
 
 /// The stable opaque id WebAuthn wants for the one admin account (made once).

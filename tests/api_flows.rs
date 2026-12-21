@@ -2923,12 +2923,26 @@ impl SoftKey {
     /// What a browser sends back after `navigator.credentials.get` (a synced passkey:
     /// counter 0), with the challenge included.
     fn assertion(&self, challenge_b64: &str, rp_id: &str, origin: &str) -> serde_json::Value {
+        self.assertion_uv(challenge_b64, rp_id, origin, false)
+    }
+
+    fn assertion_uv(
+        &self,
+        challenge_b64: &str,
+        rp_id: &str,
+        origin: &str,
+        uv: bool,
+    ) -> serde_json::Value {
         use easy_bitcoin_payments::passkey::b64url_encode as b64;
         let rng = ring::rand::SystemRandom::new();
         let mut auth = ring::digest::digest(&ring::digest::SHA256, rp_id.as_bytes())
             .as_ref()
             .to_vec();
-        auth.push(0x01 | 0x08 | 0x10); // present, synced
+        let mut flags = 0x01 | 0x08 | 0x10; // present, synced
+        if uv {
+            flags |= 0x04; // user verified
+        }
+        auth.push(flags);
         auth.extend_from_slice(&[0, 0, 0, 0]);
         let client = format!(
             r#"{{"type":"webauthn.get","challenge":"{challenge_b64}","origin":"{origin}","crossOrigin":false}}"#
@@ -7658,4 +7672,342 @@ async fn owner_can_rename_store_in_brand_settings() {
         .await
         .unwrap();
     assert_eq!(ck["store_name"], "Joe's Roastery");
+}
+
+#[tokio::test]
+async fn passkey_first_sign_in_and_approvals_require_uv_keep_fallback_and_keep_backup_password() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const RP: &str = "pay.example.com";
+    const ORIGIN: &str = "https://pay.example.com";
+    let step0 = now_unix() / 30;
+    let config = Config {
+        password_hash_iterations: 1_000,
+        trust_proxy_headers: true,
+        public_base_url: ORIGIN.to_string(),
+        ..Config::default()
+    };
+    let (base, state, _store_id, _key) = serve_with(config).await;
+    let pw = "a good long password";
+    state
+        .db
+        .call(move |c| easy_bitcoin_payments::admin_auth::set_password(c, pw, 1_000))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let n = AtomicU32::new(1);
+    let send = |path: &str, session: Option<(&str, &str)>, body: serde_json::Value| {
+        let mut r = client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header(
+                "x-forwarded-for",
+                format!("10.9.0.{}", n.fetch_add(1, Ordering::SeqCst)),
+            )
+            .json(&body);
+        if let Some((cookie, csrf)) = session {
+            r = r.header("cookie", cookie).header("x-ebp-csrf", csrf);
+        }
+        r.send()
+    };
+    let json = |r: reqwest::Response| async move { r.json::<serde_json::Value>().await.unwrap() };
+    let cookie_of = |r: &reqwest::Response| {
+        r.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+
+    // 1. Sign in, turn on 2FA, add a passkey.
+    let login = send("/admin/login", None, serde_json::json!({"password": pw}))
+        .await
+        .unwrap();
+    let cookie = cookie_of(&login);
+    let csrf = json(login).await["csrf"].as_str().unwrap().to_string();
+    let sess = Some((cookie.as_str(), csrf.as_str()));
+    let started = json(
+        send(
+            "/admin/2fa/start",
+            sess,
+            serde_json::json!({"admin_password": pw}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let secret = started["secret"].as_str().unwrap().to_string();
+    let done = json(
+        send(
+            "/admin/2fa/confirm",
+            sess,
+            serde_json::json!({"code": app_code(&secret, step0)}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let codes: Vec<String> = done["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect();
+    let key = SoftKey::new();
+    let begun = json(
+        send(
+            "/admin/passkeys/begin",
+            sess,
+            serde_json::json!({"admin_password": pw, "code": codes[0]}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let challenge = begun["options"]["challenge"].as_str().unwrap().to_string();
+    let mut reg = key.registration(&challenge, RP, ORIGIN);
+    reg["challenge"] = serde_json::json!(challenge);
+    reg["name"] = serde_json::json!("Phone");
+    assert_eq!(
+        send("/admin/passkeys/finish", sess, reg)
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // 2. While passkey-first is off (default), passwordless sign-in is refused.
+    let st_off = json(
+        client
+            .get(format!("{base}/admin/session"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_off["passkey_first"], false);
+    assert_eq!(st_off["passkey_first_login"], false);
+    assert_eq!(
+        send("/admin/login/passkey/begin", None, serde_json::json!({}))
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        400
+    );
+
+    // 3. Turn passkey-first on.
+    let mode_on = send(
+        "/admin/passkeys/mode",
+        sess,
+        serde_json::json!({"passkey_first": true, "admin_password": pw, "code": codes[1]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mode_on.status().as_u16(), 200);
+    assert_eq!(json(mode_on).await["passkey_first"], true);
+
+    // Unauthenticated /admin/session now advertises passkey_first_login: true.
+    let st_unauth = json(
+        client
+            .get(format!("{base}/admin/session"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_unauth["authenticated"], false);
+    assert_eq!(st_unauth["passkey_first"], false);
+    assert_eq!(st_unauth["passkey_first_login"], true);
+
+    // 4. Passwordless sign-in: requires UV=1, rejects UV=0, and rejects replay.
+    let b1 = json(
+        send("/admin/login/passkey/begin", None, serde_json::json!({}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(b1["options"]["userVerification"], "required");
+    let ch1 = b1["options"]["challenge"].as_str().unwrap().to_string();
+    // UV=0 must be rejected.
+    let r_no_uv = send(
+        "/admin/login/passkey/finish",
+        None,
+        key.assertion_uv(&ch1, RP, ORIGIN, false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_no_uv.status().as_u16(), 400);
+
+    // Fresh challenge + UV=1 signs in without a password.
+    let b2 = json(
+        send("/admin/login/passkey/begin", None, serde_json::json!({}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let ch2 = b2["options"]["challenge"].as_str().unwrap().to_string();
+    let ans2 = key.assertion_uv(&ch2, RP, ORIGIN, true);
+    let r_ok = send("/admin/login/passkey/finish", None, ans2.clone())
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status().as_u16(), 200);
+    let cookie2 = cookie_of(&r_ok);
+    let csrf2 = json(r_ok).await["csrf"].as_str().unwrap().to_string();
+    let sess2 = Some((cookie2.as_str(), csrf2.as_str()));
+    // Replay of the same challenge is rejected.
+    assert_eq!(
+        send("/admin/login/passkey/finish", None, ans2)
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        400
+    );
+
+    // 5. Passwordless step-up (`pkf:`): requires UV=1, approves /admin/payout without password.
+    let sb1 = json(
+        send("/admin/passkeys/stepup/begin", sess2, serde_json::json!({}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sb1["passkey_first"], true);
+    assert_eq!(sb1["options"]["userVerification"], "required");
+    let sch1 = sb1["options"]["challenge"].as_str().unwrap().to_string();
+    // UV=0 rejected.
+    assert_eq!(
+        send(
+            "/admin/passkeys/stepup/finish",
+            sess2,
+            key.assertion_uv(&sch1, RP, ORIGIN, false),
+        )
+        .await
+        .unwrap()
+        .status()
+        .as_u16(),
+        400
+    );
+
+    // Fresh step-up with UV=1 -> `pkf:` ticket.
+    let get_pkf_ticket = || async {
+        let sb = json(
+            send("/admin/passkeys/stepup/begin", sess2, serde_json::json!({}))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let sch = sb["options"]["challenge"].as_str().unwrap().to_string();
+        let sf = json(
+            send(
+                "/admin/passkeys/stepup/finish",
+                sess2,
+                key.assertion_uv(&sch, RP, ORIGIN, true),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(sf["prefix"], "pkf:");
+        format!("pkf:{}", sf["ticket"].as_str().unwrap())
+    };
+
+    let t_payout = get_pkf_ticket().await;
+    let r_po = send(
+        "/admin/payout",
+        sess2,
+        serde_json::json!({
+            "address": "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "admin_password": "",
+            "code": t_payout,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_po.status().as_u16(), 200);
+    // Replaying the spent `pkf:` ticket is rejected.
+    assert_eq!(
+        send(
+            "/admin/payout",
+            sess2,
+            serde_json::json!({
+                "address": "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+                "admin_password": "",
+                "code": t_payout,
+            }),
+        )
+        .await
+        .unwrap()
+        .status()
+        .as_u16(),
+        400
+    );
+
+    // 6. Backup download STILL requires the admin password (encryption key), even with `pkf:`.
+    {
+        let _one_backup_at_a_time = BACKUP_LOCK.lock().await;
+        let t_bk1 = get_pkf_ticket().await;
+        assert_eq!(
+            send(
+                "/admin/backup",
+                sess2,
+                serde_json::json!({"admin_password": "", "code": t_bk1}),
+            )
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+            400
+        );
+        // With the real password + `pkf:` ticket, backup download succeeds.
+        let t_bk2 = get_pkf_ticket().await;
+        assert_eq!(
+            send(
+                "/admin/backup",
+                sess2,
+                serde_json::json!({"admin_password": pw, "code": t_bk2}),
+            )
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+            200
+        );
+    }
+
+    // 7. Option A fallback: password + recovery code still signs in while passkey-first is on.
+    let r_fb = send(
+        "/admin/login",
+        None,
+        serde_json::json!({"password": pw, "code": codes[2]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_fb.status().as_u16(), 200);
+
+    // 8. Disabling all passkeys (using a `pkf:` ticket!) automatically turns passkey-first off.
+    let t_off = get_pkf_ticket().await;
+    let r_dis = send(
+        "/admin/passkeys/disable",
+        sess2,
+        serde_json::json!({"admin_password": "", "code": t_off}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_dis.status().as_u16(), 200);
+    assert_eq!(json(r_dis).await["passkey_first"], false);
+    let st_after = json(
+        client
+            .get(format!("{base}/admin/session"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_after["passkey_first_login"], false);
 }

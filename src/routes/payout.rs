@@ -14,10 +14,9 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::admin_auth as aa;
 use crate::auth::OwnerAuth;
 use crate::error::AppError;
-use crate::routes::admin_session::require_session;
+use crate::routes::admin_session::{require_password_and_second_step, require_session};
 use crate::routes::AppState;
 
 fn view(s: &crate::payout::Status, config: &crate::config::Config) -> Value {
@@ -69,8 +68,9 @@ pub async fn get(State(state): State<AppState>, _auth: OwnerAuth) -> Result<Json
 #[derive(Deserialize)]
 pub struct ChangeRequest {
     pub address: String,
+    #[serde(default)]
     pub admin_password: String,
-    /// Authenticator code, needed only when two-step sign-in is on.
+    /// Authenticator code (or passkey approval), needed only when two-step sign-in is on.
     #[serde(default)]
     pub code: Option<String>,
 }
@@ -99,15 +99,7 @@ pub async fn change(
         }
     }
 
-    let stored = state.db.call(|c| aa::stored_hash(c)).await?;
-    let pw = req.admin_password;
-    let ok = aa::verify_login_slow(stored, pw).await?;
-    if !ok {
-        return Err(AppError::BadRequest(
-            "that admin password isn't right".into(),
-        ));
-    }
-    crate::routes::admin_session::check_second_step(&state, &headers, req.code).await?;
+    require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
 
     let delay = state.config.payout_delay_secs();
     let cfg = state.config.settlement_destination.clone();
@@ -133,6 +125,7 @@ pub struct MinRequest {
     /// floor). Absent or null = go back to the default (the floor).
     #[serde(default)]
     pub min_sats: Option<i64>,
+    #[serde(default)]
     pub admin_password: String,
     /// Authenticator code (or passkey approval), needed only when two-step sign-in is on.
     #[serde(default)]
@@ -156,14 +149,7 @@ pub async fn change_min(
     if let Some(v) = req.min_sats {
         crate::payout::check_min(rail, v)?;
     }
-    let stored = state.db.call(|c| aa::stored_hash(c)).await?;
-    let ok = aa::verify_login_slow(stored, req.admin_password).await?;
-    if !ok {
-        return Err(AppError::BadRequest(
-            "that admin password isn't right".into(),
-        ));
-    }
-    crate::routes::admin_session::check_second_step(&state, &headers, req.code).await?;
+    require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
 
     let cfg = state.config.settlement_destination.clone();
     let mode = state.config.mode.clone();

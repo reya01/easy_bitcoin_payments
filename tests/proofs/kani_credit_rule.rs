@@ -2,7 +2,7 @@
 //!
 //! Run by the Kani model checker (`.github/workflows/kani.yml`), never by `cargo build`:
 //!
-//!     kani proofs/kani_credit_rule.rs
+//!     kani tests/proofs/kani_credit_rule.rs
 //!
 //! Kani does not try examples. It checks each statement below for EVERY possible value of
 //! the numbers (all 2^64 of each), so a rule that fails for one odd input is found. The file
@@ -11,7 +11,7 @@
 //! Where a statement needs a real invoice, it assumes only what the server already
 //! guarantees: the amount due is above zero and sats received are never negative.
 
-#[path = "../src/credit_rule.rs"]
+#[path = "../../src/credit_rule.rs"]
 mod credit_rule;
 
 use credit_rule::*;

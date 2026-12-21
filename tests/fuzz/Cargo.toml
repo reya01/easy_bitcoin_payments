@@ -1,6 +1,6 @@
 # Fuzz tests (cargo-fuzz / libFuzzer): millions of random and malformed inputs against the code
 # that reads data from outside. A separate crate with its own workspace, so the server's
-# dependencies and Cargo.lock are untouched. Run by the `fuzz` workflow; see fuzz/README.md.
+# dependencies and Cargo.lock are untouched. Run by the `fuzz` workflow; see tests/fuzz/README.md.
 [package]
 name = "ebp-fuzz"
 version = "0.0.0"
@@ -13,7 +13,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 serde_json = "1"
-easy-bitcoin-payments = { path = ".." }
+easy-bitcoin-payments = { path = "../.." }
 
 [workspace]
 members = ["."]

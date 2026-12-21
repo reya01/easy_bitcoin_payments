@@ -31,4 +31,4 @@ Because the review pipeline reads untrusted repository content (issues, pull req
 
 - Automated review is a strong backstop, not a guarantee. It can miss bugs, and human review still matters.
 - Easy Bitcoin Payments is experimental software and has not had an independent third-party security audit. Keep only small amounts on a server.
-- See [SECURITY.md](../SECURITY.md) to report a vulnerability, [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for known limitations, and [dev/THREAT_MODEL.md](dev/THREAT_MODEL.md) for the threat model.
+- See [.github/SECURITY.md](../.github/SECURITY.md) to report a vulnerability, [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for known limitations, and [dev/THREAT_MODEL.md](dev/THREAT_MODEL.md) for the threat model.

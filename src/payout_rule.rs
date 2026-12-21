@@ -2,7 +2,7 @@
 //! address, and what a send's journal line may become, written as plain arithmetic on plain
 //! numbers.
 //!
-//! This file has NO dependencies on purpose. The Kani prover (`proofs/kani_payout_rule.rs`,
+//! This file has NO dependencies on purpose. The Kani prover (`tests/proofs/kani_payout_rule.rs`,
 //! run by `.github/workflows/kani.yml`) reads this exact file and checks the rules for EVERY
 //! possible input, not a sample. The server calls the step functions below
 //! (`wallet::settlement::SettlementEngine::cycle`, `payout::min_override`, `payout::sweep_min`),

@@ -6,7 +6,7 @@ independent review. It says what we are protecting, who we think might attack it
 them today, and what is left. If the code and this page disagree, the code wins, and please tell
 us: that is a finding too. [REVIEWING.md](REVIEWING.md) lists what the code already guards;
 [KNOWN_ISSUES.md](../KNOWN_ISSUES.md) lists the limits we have decided to live with; report
-anything serious privately ([SECURITY.md](../../SECURITY.md)).
+anything serious privately ([.github/SECURITY.md](../../.github/SECURITY.md)).
 
 Read this page for the **why**. Every claim that is about code names where it lives.
 
@@ -132,7 +132,7 @@ ordinary user, can only drop a request file into one folder, and the helper acce
 number, a digest and an id that match strict patterns, then runs the same `update.sh`. Nothing
 updates by itself. The `ebp` binary and the download can be rebuilt byte for byte
 ([REPRODUCIBLE_BUILDS.md](REPRODUCIBLE_BUILDS.md)); dependencies are pinned by `Cargo.lock`, audited
-for known vulnerabilities in CI (`cargo audit`), and `cargo deny` checks where crates come from and bans some (`deny.toml`).
+for known vulnerabilities in CI (`cargo audit`), and `cargo deny` checks where crates come from and bans some (`.github/deny.toml`).
 *Left:* the single point of trust is the GitHub account and the release workflow; the signature
 proves "this project's workflow built it", not that a named person vouches for it. Planned (0.5): an
 outside rebuild and a maintainer-held signing key. The update check and the installer talk to

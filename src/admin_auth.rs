@@ -4,10 +4,11 @@
 //! to CREATE the password is the setup wizard (protected by the one-time setup
 //! code) or the `ebp admin set-password` command on the server, so a stranger
 //! who finds an installed server cannot claim it. Login is rate limited, the
-//! hash is slow (PBKDF2-HMAC-SHA256, 600k rounds by default, OWASP guidance),
-//! the session cookie is HttpOnly + SameSite=Strict (+ Secure on https), the
-//! server stores only a hash of the session token, and every state-changing
-//! request must carry the session's CSRF token in a header.
+//! hash is slow and memory-hard (new passwords use Argon2id with OWASP's
+//! 19 MiB / t=2 / p=1 settings; old PBKDF2-HMAC-SHA256 600k-round hashes are
+//! still verified), the session cookie is HttpOnly + SameSite=Strict (+ Secure
+//! on https), the server stores only a hash of the session token, and every
+//! state-changing request must carry the session's CSRF token in a header.
 
 use std::num::NonZeroU32;
 
@@ -79,6 +80,14 @@ pub fn validate_password(password: &str) -> Result<(), AppError> {
 }
 
 /// Argon2id cost parameters for new password hashes (OWASP's 19 MiB / t=2 / p=1).
+///
+/// Why Argon2id: it is memory-hard, so every guess must spend RAM as well as
+/// CPU, which makes GPU/ASIC cracking expensive. Its hybrid design ("id")
+/// resists side channels and GPUs, and it is OWASP's recommended default.
+/// Quantum computers would only halve the work per guess (Grover) while
+/// memory-hardness still limits parallel speed-ups. Brief summary of
+/// <https://www.onlinehashcrack.com/guides/post-quantum-crypto/post-quantum-password-hashes-argon2-fate.php>.
+///
 /// Verification reads the parameters from each stored PHC hash, so these can be
 /// raised later without invalidating existing passwords.
 const ARGON2_MEMORY_KIB: u32 = 19_456;
@@ -176,8 +185,8 @@ pub fn stored_hash(conn: &Connection) -> Result<Option<String>, AppError> {
         .optional()?)
 }
 
-/// The slow part of a login check (PBKDF2). Does the work even when no
-/// password is set, so timing does not reveal that. Pure CPU: run it on a
+/// The slow part of a login check (Argon2id, or legacy PBKDF2). Does the work
+/// even when no password is set, so timing does not reveal that. Run it on a
 /// blocking thread, never while holding the database.
 pub fn verify_login(stored: Option<&str>, password: &str) -> bool {
     match stored {
@@ -194,9 +203,9 @@ pub fn verify_login(stored: Option<&str>, password: &str) -> bool {
     }
 }
 
-/// At most this many slow password checks (PBKDF2) run at once. Each takes
-/// a good fraction of a second of CPU on purpose; without a limit a flood of
-/// guesses could keep a one-CPU server busy and slow down checkout.
+/// At most this many slow password checks (Argon2id / legacy PBKDF2) run at
+/// once. Each takes a good fraction of a second on purpose; without a limit a
+/// flood of guesses could keep a one-CPU server busy and slow down checkout.
 const SLOW_CHECK_SLOTS: usize = 2;
 /// How long a check waits for a free slot before giving up.
 const SLOW_CHECK_WAIT_SECS: u64 = 10;

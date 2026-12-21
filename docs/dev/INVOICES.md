@@ -1,12 +1,12 @@
-# Invoices: get paid outside a shop checkout (in testing)
+# Invoices: get paid outside a shop checkout
 
 **Time limits (owner decision, 24 November 2026):** no "stays open" choice. Every invoice can be paid for 24 hours, with Lightning or Ark, then it shows Expired. Each Lightning invoice is asked for the time left; the Ark server may shorten it (its `invoice_expiry`, 48 hours by default in Bark 0.8.1+; Second's play-money server gave 3 hours on 15 November 2026, its real-money server gave the full 24 hours on 24 November 2026), and the end time shown is read from the invoice itself, never later than the 24-hour deadline. Later payments still land in the wallet and show under Alerts.
 
 **Money after an invoice closed (owner decision, 25 November 2026):** the 24 hours stay the rule, with one grace period (owner decision, 28 November 2026): a valid payment that covers the **whole** amount and arrives within 3 hours after the deadline still counts, and the invoice shows **Paid**, the same rule as shop orders. Money that reaches an invoice any other way later (a part payment after the deadline, anything after those 3 hours, paid twice, paid after it was cancelled, a top-up too late) is never left unexplained. It lands in the wallet, is written to the late-payment list with the invoice's id (Alerts, naming the invoice), and the invoice shows it too: both pills (**Expired** and **Paid late**), a line saying what arrived, the payment in "What happened", `late_sats` and `late_at` in the CSV, and one phone notice. That money is not counted toward the invoice automatically.
 
-**Shortcuts on the tab (25 November 2026, still behind the switch on the Get Paid tab until 0.4):** an open invoice on screen holds a question to the server (up to 15 seconds, answered at once when the invoice changes; 29 November 2026) and turns Paid by itself, with the time left shown; the page asks "is this right?" before an invoice of about $500 or more, or over 10 times the largest so far; an expired part-paid invoice offers to fill the form for the rest; a late payment can be marked handled on the invoice; a paid invoice offers a receipt (no customer name, no addresses); and "Invoice again" fills the form from any invoice. Filling the form never makes an invoice by itself.
+**Shortcuts on the tab (25 November 2026, behind the opt-in switch on the Get Paid tab):** an open invoice on screen holds a question to the server (up to 15 seconds, answered at once when the invoice changes; 29 November 2026) and turns Paid by itself, with the time left shown; the page asks "is this right?" before an invoice of about $500 or more, or over 10 times the largest so far; an expired part-paid invoice offers to fill the form for the rest; a late payment can be marked handled on the invoice; a paid invoice offers a receipt (no customer name, no addresses); and "Invoice again" fills the form from any invoice. Filling the form never makes an invoice by itself.
 
-**Status: the Invoices tab is built and in testing (off until the owner turns it on in the Get Paid tab). Paid on real money by Lightning and by Ark on 24 November 2026 (the CSV matched); the rest of the real-money drill (phase 4) is still to do: a Lightning payment after expiry, a fresh Lightning invoice, a part payment, and a payment to a cancelled invoice.** Where the owner had not decided an open question, the build follows the recommendation below it.
+**Status: the Invoices tab is built and graduated out of testing (20 December 2026); it stays off until the owner turns it on in the Get Paid tab. Paid on real money by Lightning and by Ark on 24 November 2026 (the CSV matched); the rest of the real-money drill (phase 4) is still to do: a Lightning payment after expiry, a part payment, and a payment to a cancelled invoice (the fresh Lightning invoice is play-money only because the live server gives the full 24-hour Lightning window).** Where the owner had not decided an open question, the build follows the recommendation below it.
 Written 22 November 2026, revised the same day: no payment link (see "Why no link"). Nothing here is a promise of dates.
 
 ## The idea
@@ -70,8 +70,8 @@ matching and payment rules would be unchanged; only a front door would be added.
     customer has many invoices, and the name is what groups them in a spreadsheet. The form
     suggests names used before so one customer is spelled the same way each time.
   - Both are kept only in the server's database and its encrypted backups; never in logs, the
-    repository, or phone alerts (an alert says "Invoice 14 paid: 25,000 sats", without the
-    customer name, because alerts pass through a push service).
+    repository, or phone alerts (alerts never carry amounts or the customer name — a paid-invoice
+    alert says "An invoice was paid" — because they pass through a push service).
   - Both appear in the Invoices list (search by either), in the canned message (the invoice
     number only, as a reference the customer can quote), and as the first columns of the
     invoices CSV: `invoice_number, customer_name, created_at, paid_at, status, amount_sats,
@@ -140,19 +140,19 @@ matching and payment rules would be unchanged; only a front door would be added.
 
 | Version | What |
 | --- | --- |
-| 0.3.3 to 0.3.4 | Invoices in testing (off until turned on) and the own-address move. Done or in progress. |
-| **0.4** | **Steady shops and invoices.** Invoices drilled on real money and out of "in testing"; WooCommerce tested on current WordPress and WooCommerce. |
-| 0.5 | Invoice polish (duplicate an invoice, print or save as PDF), a signed "paid" event for people who connect their own tools, and the independent review. |
+| 0.3.3 to 0.3.4 | Invoices built (off until turned on) and the own-address move. Done. |
+| **0.4** | **Steady shops and invoices.** Remaining invoice drill rows on real money; WooCommerce tested on current WordPress and WooCommerce. |
+| 0.5 | A signed "paid" event for people who connect their own tools, and the independent review. (Duplicate invoice and Print / Save PDF shipped in 0.3.6.) |
 | 0.6 to 0.9 | Release candidates for 1.0. See [../ROADMAP.md](../ROADMAP.md). |
 | **1.0** | Declared after the above has run on real money for a while. WooCommerce and invoices. |
-| After 1.0 | Shopify, Branta address checks, Lightning and silent-payment payouts, refunds, automatic updates. |
+| After 1.0 | Shopify, Lightning and silent-payment payouts, refunds, automatic updates. |
 
 ## Phases for 0.4
 
 1. Design sign-off by the owner (this page).
 2. Database: an invoice "source" (shop or manual), note, `invoice_number` (unique index) and
    `customer_name` (these two, their checks, the counting default and the two CSV columns are
-   built: migration 0015 and `src/invoice_ident.rs`; nothing sets them until the Invoices tab exists); each Lightning invoice made for an invoice is recorded (the existing
+   built: migration 0015 and `src/invoice_ident.rs`; the Invoices tab now sets them); each Lightning invoice made for an invoice is recorded (the existing
    `ln_invoices` already maps a BOLT11 to an invoice). The next-number counter is derived from
    the stored numbers, not kept separately, so a restore from a backup cannot reuse a number.
 3. API and the Invoices tab with copy and share, the picture to paste and the warning; browser

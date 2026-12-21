@@ -129,6 +129,7 @@ jobs:
           grep -qx "commit:  $GITHUB_SHA" "$info"
           grep -qx "binary:  $(sha256sum x/ebp | cut -d' ' -f1)" "$info"
           cat "$info"
+          python3 scripts/check_release_artifacts.py --dist dist --expected-commit "$GITHUB_SHA"
 
       - name: Keep the dry-run files for inspection
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}

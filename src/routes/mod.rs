@@ -51,6 +51,8 @@ pub struct AppState {
     pub rates: Arc<RateService>,
     pub wallet: Arc<dyn WalletAdapter>,
     pub webhooks: Arc<WebhookEmitter>,
+    /// Per-server progressive PoW attempt tracking for public Pay Pages.
+    pub pow: crate::pow::PowTracker,
 }
 
 impl AppState {
@@ -239,6 +241,10 @@ pub fn router(state: AppState) -> Router {
         .route("/pay", get(pay_links::public_directory))
         .route("/pay/{slug}", get(pay_links::public_link))
         .layer(middleware::from_fn_with_state(
+            state.clone(),
+            pay_links::stamp_client_ip,
+        ))
+        .layer(middleware::from_fn_with_state(
             Arc::new(crate::ratelimit::RateLimiter::new_global(
                 crate::ratelimit::PUBLIC_CHECKOUT_GLOBAL_PER_MINUTE,
             )),
@@ -306,6 +312,10 @@ pub fn router(state: AppState) -> Router {
                 state.config.trust_proxy_headers,
             )),
             crate::ratelimit::limit_smooth,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            pay_links::stamp_client_ip,
         ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -592,6 +602,7 @@ pub fn router(state: AppState) -> Router {
             get(page_assets::invoice_print_css),
         )
         .route("/assets/pay.css", get(page_assets::pay_css))
+        .route("/assets/pay-pow.js", get(page_assets::pay_pow_js))
         .route("/assets/setup.js", get(page_assets::setup_js))
         .route("/assets/setup.css", get(page_assets::setup_css))
         .route("/assets/mascot/{name}", get(checkout::mascot))

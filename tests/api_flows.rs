@@ -85,6 +85,7 @@ async fn serve_with_rates(
         rates: Arc::new(rates),
         wallet: Arc::new(StubWallet::new()),
         webhooks: Arc::new(WebhookEmitter::new(5)),
+        pow: easy_bitcoin_payments::pow::PowTracker::new(),
     };
     let app = router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5531,6 +5532,7 @@ async fn serve_fresh_setup(barkd_url: String, tried_before: bool) -> (String, Ap
         rates: Arc::new(RateService::new()),
         wallet: Arc::new(StubWallet::new()),
         webhooks: Arc::new(WebhookEmitter::new(5)),
+        pow: easy_bitcoin_payments::pow::PowTracker::new(),
     };
     let app = router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

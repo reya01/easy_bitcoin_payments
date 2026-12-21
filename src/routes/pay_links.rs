@@ -38,6 +38,30 @@ pub struct PaySubmit {
     pub amount: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default)]
+    pub pow_challenge: Option<String>,
+    #[serde(default)]
+    pub pow_nonce: Option<String>,
+}
+
+/// The rate-limit client key carried from middleware to the Pay Page handlers.
+#[derive(Clone)]
+pub struct ClientIp(pub String);
+
+/// Stamp every public Pay Page request with its client IP so the progressive
+/// PoW decision uses the same address as the rate limiter.
+pub async fn stamp_client_ip(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let ip = crate::ratelimit::client_ip(
+        req.headers(),
+        req.extensions(),
+        state.config.trust_proxy_headers,
+    );
+    req.extensions_mut().insert(ClientIp(ip));
+    next.run(req).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,14 +180,16 @@ pub async fn public_directory(State(state): State<AppState>) -> Result<Response,
 pub async fn public_link(
     State(state): State<AppState>,
     Path(slug): Path<String>,
+    axum::Extension(ClientIp(ip)): axum::Extension<ClientIp>,
 ) -> Result<Response, AppError> {
     let is_test = state.config.mode == "test";
-    let (enabled, store_opt, link_opt, brand, paused, has_other_active) = state
+    let now = now_unix();
+    let (enabled, store_opt, link_opt, brand, paused, has_other_active, open_count) = state
         .db
         .call(move |conn| {
             let enabled = pay_links::is_enabled(conn)?;
             if !enabled {
-                return Ok((false, None, None, serde_json::Value::Null, false, false));
+                return Ok((false, None, None, serde_json::Value::Null, false, false, 0));
             }
             let link = pay_links::get_by_slug(conn, &slug)?;
             let s = match &link {
@@ -172,11 +198,12 @@ pub async fn public_link(
             };
             let brand = crate::brand::view(conn)?;
             let paused = crate::shopkey::is_paused(conn)?;
+            let open_count = pay_links::count_open_invoices(conn, now)?;
             let has_other_active = match &s {
                 Some(st) => !pay_links::list_active_public(conn, &st.id)?.is_empty(),
                 None => false,
             };
-            Ok((true, s, link, brand, paused, has_other_active))
+            Ok((true, s, link, brand, paused, has_other_active, open_count))
         })
         .await?;
 
@@ -242,13 +269,19 @@ pub async fn public_link(
             ),
         ));
     };
-    let html = pay_links::render_link_html(
+    let challenge = if !paused && state.pow.needs_challenge(&ip, open_count, now) {
+        Some(crate::pow::issue(&link.slug, now))
+    } else {
+        None
+    };
+    let html = pay_links::render_link_html_with_pow(
         &s.name,
         brand["logo"].as_str(),
         &link,
         is_test,
         paused,
         None,
+        challenge.as_ref(),
     );
     Ok(html_response(StatusCode::OK, html))
 }
@@ -363,6 +396,7 @@ pub async fn public_submit(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path(slug): Path<String>,
+    axum::Extension(ClientIp(ip)): axum::Extension<ClientIp>,
     Form(form): Form<PaySubmit>,
 ) -> Result<Response, AppError> {
     if is_cross_site_post(&headers, &state.config.public_base_url) {
@@ -374,6 +408,7 @@ pub async fn public_submit(
     }
     let is_test = state.config.mode == "test";
     let now = now_unix();
+    state.pow.note_attempt(&ip, now);
     let (enabled, store_opt, link_opt, brand, paused, open_count, has_other_active, open_for_link) =
         state
             .db
@@ -512,6 +547,18 @@ pub async fn public_submit(
             StatusCode::TOO_MANY_REQUESTS,
             "This payment page has too many open payments right now. Please try again in a few minutes.",
         ));
+    }
+    if state.pow.needs_challenge(&ip, open_count, now) {
+        let ok = match (form.pow_challenge.as_deref(), form.pow_nonce.as_deref()) {
+            (Some(challenge), Some(nonce)) => crate::pow::verify(&link.slug, challenge, nonce, now),
+            _ => false,
+        };
+        if !ok {
+            return Ok(render_err(
+                StatusCode::BAD_REQUEST,
+                "The quick anti-spam check did not finish. Reload this page and try again.",
+            ));
+        }
     }
 
     let quote = if link.currency == "SATS" {

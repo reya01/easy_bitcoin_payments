@@ -3,7 +3,7 @@
 EBP is free, open-source software (MIT — see `LICENSE`). Contributions are
 welcome: code, docs, testing, and especially feedback from non-technical
 merchants. If you are an AI assistant (or you set one to work on this repo), read
-[AGENTS.md](AGENTS.md) first.
+[AGENTS.md](../AGENTS.md) first.
 
 ## Design principle: say what and why, keep how in the background
 
@@ -169,6 +169,9 @@ it against the Rust server in CI.
 - **No secrets in logs, ever.** API keys, webhook secrets, and seeds must
   never appear in log lines, error messages, or test output. If a change
   touches secret handling, call it out in the PR description.
+- **No hand-rolled cryptography or custom third-party protocol clients.** Use
+  vetted crypto crates and official SDKs (such as `branta`) rather than
+  reimplementing encryption, signing, or wire formats by hand.
 - **UX gates are real.** No feature ships until a non-technical tester
   completes its flow unassisted; PRs touching user-facing flows should note
   how that will be tested.

@@ -414,7 +414,7 @@ jobs:
           test "$(docker run --rm --entrypoint id easy-bitcoin-payments:smoke -u)" = 10001
 
       - name: Image contains only the expected application binaries and no build files or secrets
-        run: scripts/check_image_hygiene.sh easy-bitcoin-payments:smoke
+        run: bash scripts/check_image_hygiene.sh easy-bitcoin-payments:smoke
 
   dependency-audit:
     name: dependency vulnerabilities (cargo audit)

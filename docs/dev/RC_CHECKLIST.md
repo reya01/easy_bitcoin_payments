@@ -48,7 +48,7 @@ that release's cut checklist on the test server. Still open:
       someone else registers the old name). Commits made so far also carry the
       old name inside the saved author address; hiding that needs a history
       rewrite or a fresh repository. The owner chose to leave the existing history as it is; decide the name before 1.0.
-- [ ] **Repository settings:** private vulnerability reporting (Settings, Code security; `SECURITY.md` points to
+- [ ] **Repository settings:** private vulnerability reporting (Settings, Code security; `.github/SECURITY.md` points to
       it), secret scanning and push protection, a ruleset for `main`, protected `v*` tags, commit signing,
       and the README comparison-table wording.
 - [ ] Delete stale branches, especially `mut-test` (never merge it).
@@ -98,10 +98,10 @@ that release's cut checklist on the test server. Still open:
    command, and the verify command works on your machine.
 6. Install that release on a fresh server exactly as `START_HERE.md` says, using
    the digest-pinned image.
-7. Only then tell testers. The final release (`v0.3.2`, the number the latest candidate is
+7. Only then tell testers. The final release (`v0.3.7`, the number the latest candidate is
    a candidate for) comes after the checklist in
    section 2 is fully ticked; the dashboard will tell rc users when it exists.
 
-Release notes for each candidate are written in plain words from the `CHANGELOG.md` section, kept next to the
-cut checklist (the project docs in Claude hold the latest one). Say plainly what is new, what is tried with real
-money and what is not, and link `docs/KNOWN_ISSUES.md`.
+Release notes for each candidate are written in plain words from the `CHANGELOG.md` section and saved
+under `docs/dev/release-notes/` (the latest cut checklist is in the project docs). Say plainly what is
+new, what is tried with real money and what is not, and link `docs/KNOWN_ISSUES.md`.

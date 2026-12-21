@@ -20,6 +20,9 @@
 //!   `crate::payout::check` before sending, and marks the row used only once a
 //!   real offboard begins (skipped/refused/fee-waiting cycles never burn an
 //!   address).
+//! * Addresses are encrypted at rest with `crate::secrets::SecretBox` (the
+//!   same key as webhook/TOTP secrets), bound to their batch and position;
+//!   legacy plaintext rows are encrypted at server startup.
 
 use std::collections::HashSet;
 
@@ -30,7 +33,7 @@ use crate::error::AppError;
 use crate::payout::{self, Rail};
 use crate::util::{new_id, now_unix};
 
-/// Maximum CSV upload size (512 KiB — enough for ~5,000 addresses with metadata).
+/// Maximum CSV upload size (512 KiB â€” enough for ~5,000 addresses with metadata).
 pub const MAX_CSV_BYTES: usize = 512 * 1024;
 /// Maximum unique addresses accepted in a single CSV upload.
 pub const MAX_POOL_ADDRESSES: usize = 5_000;
@@ -196,6 +199,46 @@ pub fn parse_csv_addresses(raw: &str, mode: &str) -> Result<ParsedCsv, AppError>
     })
 }
 
+fn pool_aad(batch_id: &str, position: i64) -> String {
+    format!("payout_pool:{batch_id}:{position}")
+}
+
+fn decrypt_stored_address(stored: &str, batch_id: &str, position: i64) -> Result<String, AppError> {
+    if stored.starts_with(crate::secrets::PREFIX) {
+        crate::secrets::get().decrypt(stored, &pool_aad(batch_id, position))
+    } else {
+        // Legacy plaintext row, accepted until the startup migration runs.
+        Ok(stored.to_string())
+    }
+}
+
+/// Encrypt any addresses written by older EBP versions in plaintext. Runs
+/// once at server startup (idempotent; encrypted rows are left untouched).
+pub fn encrypt_legacy_addresses(conn: &Connection) -> Result<usize, AppError> {
+    let rows: Vec<(i64, String, i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, batch_id, position, address
+             FROM payout_address_pool
+             WHERE address NOT LIKE 'enc:v1:%'",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.unchecked_transaction()?;
+    for (id, batch_id, position, address) in &rows {
+        let encrypted = crate::secrets::get().encrypt(address, &pool_aad(batch_id, *position))?;
+        tx.execute(
+            "UPDATE payout_address_pool SET address = ?1 WHERE id = ?2",
+            params![encrypted, id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(rows.len())
+}
+
 fn log_audit(conn: &Connection, action: &str, detail: &str) {
     if let Ok(Some(store)) = crate::store::first(conn) {
         let _ = crate::audit::record(conn, &store.id, action, Some(detail));
@@ -284,10 +327,12 @@ pub fn stage_upload(
          ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6)",
     )?;
     for (idx, addr) in addresses.iter().enumerate() {
+        let position = idx as i64;
+        let encrypted = crate::secrets::get().encrypt(addr, &pool_aad(&batch_id, position))?;
         stmt.execute(params![
             batch_id,
-            idx as i64,
-            addr,
+            position,
+            encrypted,
             state,
             effective_at,
             now
@@ -341,16 +386,23 @@ pub fn clear_all(conn: &Connection) -> Result<usize, AppError> {
 /// batch first). Does NOT mark it used yet.
 pub fn peek_next(conn: &Connection, now: i64) -> Result<Option<(i64, String)>, AppError> {
     promote_due(conn, now)?;
-    conn.query_row(
-        "SELECT id, address FROM payout_address_pool
-         WHERE state = 'active' AND used_at IS NULL
-         ORDER BY position ASC, id ASC
-         LIMIT 1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .optional()
-    .map_err(Into::into)
+    let row: Option<(i64, String, String, i64)> = conn
+        .query_row(
+            "SELECT id, address, batch_id, position FROM payout_address_pool
+             WHERE state = 'active' AND used_at IS NULL
+             ORDER BY position ASC, id ASC
+             LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    match row {
+        Some((id, stored, batch_id, position)) => Ok(Some((
+            id,
+            decrypt_stored_address(&stored, &batch_id, position)?,
+        ))),
+        None => Ok(None),
+    }
 }
 
 /// Mark a pooled address as consumed by a sweep settlement.
@@ -385,16 +437,22 @@ pub fn status(conn: &Connection) -> Result<PoolStatus, AppError> {
         |r| r.get(0),
     )?;
     let active_used = (active_total - active_remaining).max(0);
-    let next_address: Option<String> = conn
+    let next_stored: Option<(String, String, i64)> = conn
         .query_row(
-            "SELECT address FROM payout_address_pool
+            "SELECT address, batch_id, position FROM payout_address_pool
              WHERE state = 'active' AND used_at IS NULL
              ORDER BY position ASC, id ASC
              LIMIT 1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
+    let next_address = match next_stored {
+        Some((stored, batch_id, position)) => {
+            Some(decrypt_stored_address(&stored, &batch_id, position)?)
+        }
+        None => None,
+    };
 
     let (pending_count, pending_effective_at): (i64, Option<i64>) = conn.query_row(
         "SELECT COUNT(*), MIN(effective_at) FROM payout_address_pool WHERE state = 'pending'",
@@ -538,6 +596,46 @@ mod tests {
             assert!(st.exhausted);
             assert!(!st.low);
         });
+    }
+
+    #[test]
+    fn addresses_are_encrypted_at_rest_and_legacy_rows_migrate() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../migrations/0021_payout_address_pool.sql"))
+            .unwrap();
+
+        // A new upload stores ciphertext, not the address.
+        stage_upload(&conn, &[TB1_A.to_string()], 0, false, "test").unwrap();
+        let stored: String = conn
+            .query_row("SELECT address FROM payout_address_pool", [], |r| r.get(0))
+            .unwrap();
+        assert!(stored.starts_with(crate::secrets::PREFIX), "{stored}");
+        assert!(!stored.contains(TB1_A));
+        assert_eq!(
+            peek_next(&conn, now_unix()).unwrap().unwrap().1,
+            TB1_A.to_string()
+        );
+
+        // A row written by the old plaintext version is migrated once and still works.
+        conn.execute("DELETE FROM payout_address_pool", []).unwrap();
+        conn.execute(
+            "INSERT INTO payout_address_pool
+                (batch_id, position, address, state, effective_at, used_at, settlement_id, created_at)
+             VALUES ('old', 0, ?1, 'active', 0, NULL, NULL, 0)",
+            params![TB1_B],
+        )
+        .unwrap();
+        assert_eq!(encrypt_legacy_addresses(&conn).unwrap(), 1);
+        let stored: String = conn
+            .query_row("SELECT address FROM payout_address_pool", [], |r| r.get(0))
+            .unwrap();
+        assert!(stored.starts_with(crate::secrets::PREFIX), "{stored}");
+        assert_eq!(encrypt_legacy_addresses(&conn).unwrap(), 0, "idempotent");
+        assert_eq!(
+            peek_next(&conn, now_unix()).unwrap().unwrap().1,
+            TB1_B.to_string()
+        );
+        assert_eq!(status(&conn).unwrap().next_address.as_deref(), Some(TB1_B));
     }
 
     #[test]

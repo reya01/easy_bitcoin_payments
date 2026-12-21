@@ -568,6 +568,9 @@ pub fn router(state: AppState) -> Router {
         .merge(setup)
         .merge(gated)
         .layer(middleware::from_fn(admission))
+        // A panic inside a handler must become a clean 500, not a dropped
+        // connection or a poisoned worker; security headers are applied outside.
+        .layer(tower_http::catch_panic::CatchPanicLayer::new())
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(TraceLayer::new_for_http())
         .layer(middleware::from_fn(security_headers))

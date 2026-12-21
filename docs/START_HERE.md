@@ -210,7 +210,7 @@ page always wins.)
   so it changes if you rebuild the server: reserve the IP in DigitalOcean (**Networking →
   Reserved IPs**) to keep it. Once you are comfortable with EBP, you can move to your own
   domain, like `pay.myshop.com`, with the old address kept as a backup:
-  [OWN_DOMAIN.md](OWN_DOMAIN.md) (in testing; Cloudflare is the easy path).
+  [OWN_DOMAIN.md](OWN_DOMAIN.md) (Cloudflare is the easy path).
 - **Updating.** Nothing updates itself. The admin Home page tells you when a new
   version exists: [UPGRADING.md](UPGRADING.md).
 - **Something looks wrong:** [IF_SOMETHING_LOOKS_WRONG.md](IF_SOMETHING_LOOKS_WRONG.md)
@@ -223,7 +223,7 @@ page always wins.)
 - **Comfortable with a terminal, on another VPS:** [START_HERE_ADVANCED.md](START_HERE_ADVANCED.md).
 - **Another hosting company, Render, or your own computer:** [OTHER_HOSTS.md](OTHER_HOSTS.md).
 - **Shopify:** not supported. WooCommerce comes first; Shopify is planned for a much later release. [Notes](dev/SHOPIFY.md).
-- **Optional:** wallet-side payment-address verification with Branta can be turned on in Settings (off by default). [Notes](dev/BRANTA.md).
+- **Optional:** wallet-side payment-address verification with Branta can be turned on in Settings (off by default; a separate paid Branta account and approval are required). [Notes](dev/BRANTA.md).
 - **Developers:** [dev/TECHNICAL.md](dev/TECHNICAL.md).
 
 ## Glossary
@@ -235,7 +235,7 @@ The full list is in [GLOSSARY.md](GLOSSARY.md) and in the **Help** tab of your p
 - **Till:** the small wallet on your server that receives payments. EBP moves its
   contents to your own wallet automatically.
 - **Two-step sign-in:** a second lock on the admin page: your password plus a
-  6-digit code from an app on your phone.
+  6-digit code from an app on your phone or a passkey approval.
 - **Recovery words:** 12 words that can rebuild the till wallet.
 - **Ark:** the payment technology EBP uses. Leave its server at the default.
 - **API key:** the password your shop uses to ask EBP for payments.

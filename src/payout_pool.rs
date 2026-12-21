@@ -449,7 +449,16 @@ pub fn status(conn: &Connection) -> Result<PoolStatus, AppError> {
         .optional()?;
     let next_address = match next_stored {
         Some((stored, batch_id, position)) => {
-            Some(decrypt_stored_address(&stored, &batch_id, position)?)
+            match decrypt_stored_address(&stored, &batch_id, position) {
+                Ok(addr) => Some(addr),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "payout_pool: could not decrypt next address; returning none so settings remains usable for clear/re-upload"
+                    );
+                    None
+                }
+            }
         }
         None => None,
     };
@@ -636,6 +645,19 @@ mod tests {
             TB1_B.to_string()
         );
         assert_eq!(status(&conn).unwrap().next_address.as_deref(), Some(TB1_B));
+
+        // A corrupted or wrong-key ciphertext must fail closed in peek_next
+        // (never sweep to a bad row) while status() still succeeds with
+        // next_address = None so the owner can clear or re-upload in Settings.
+        conn.execute(
+            "UPDATE payout_address_pool SET address = 'enc:v1:deadbeef'",
+            [],
+        )
+        .unwrap();
+        assert!(peek_next(&conn, now_unix()).is_err());
+        let st = status(&conn).unwrap();
+        assert_eq!(st.active_remaining, 1);
+        assert_eq!(st.next_address, None);
     }
 
     #[test]

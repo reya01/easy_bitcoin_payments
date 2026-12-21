@@ -43,6 +43,7 @@ pub mod pay_links;
 pub mod payout;
 pub mod payout_pool;
 pub mod payout_rule;
+pub mod pow;
 pub mod qr;
 pub mod ratelimit;
 pub mod rates;

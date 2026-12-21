@@ -970,6 +970,49 @@ pub fn render_link_html(
     paused: bool,
     error_msg: Option<&str>,
 ) -> String {
+    render_link_html_inner(
+        store_name,
+        logo_url,
+        link,
+        is_test_mode,
+        paused,
+        error_msg,
+        None,
+    )
+}
+
+/// Same page, with a progressive proof-of-work challenge (loads the
+/// self-hosted browser WebCrypto solver). Used only when the pool is under pressure
+/// or the client has already created several invoices.
+pub fn render_link_html_with_pow(
+    store_name: &str,
+    logo_url: Option<&str>,
+    link: &PayLink,
+    is_test_mode: bool,
+    paused: bool,
+    error_msg: Option<&str>,
+    pow: Option<&crate::pow::PowChallenge>,
+) -> String {
+    render_link_html_inner(
+        store_name,
+        logo_url,
+        link,
+        is_test_mode,
+        paused,
+        error_msg,
+        pow,
+    )
+}
+
+fn render_link_html_inner(
+    store_name: &str,
+    logo_url: Option<&str>,
+    link: &PayLink,
+    is_test_mode: bool,
+    paused: bool,
+    error_msg: Option<&str>,
+    pow: Option<&crate::pow::PowChallenge>,
+) -> String {
     let safe_store = escape_html(store_name);
     let safe_slug = escape_html(&link.slug);
     let safe_title = escape_html(&link.title);
@@ -996,7 +1039,20 @@ pub fn render_link_html(
         "<div class=\"err\">Payments are paused right now. Please try again later.</div>"
             .to_string()
     } else {
-        let mut body = format!("<form method=\"post\" action=\"/pay/{safe_slug}\">\n");
+        let pow_attr = match pow {
+            Some(c) => format!(" data-pow-bits=\"{}\"", c.difficulty),
+            None => String::new(),
+        };
+        let mut body = format!("<form method=\"post\" action=\"/pay/{safe_slug}\"{pow_attr}>\n");
+        if let Some(c) = pow {
+            body.push_str(&format!(
+                "<input type=\"hidden\" name=\"pow_challenge\" value=\"{}\">\n\
+<input type=\"hidden\" name=\"pow_nonce\" id=\"pow-nonce\" value=\"\">\n\
+<p class=\"muted\" id=\"pow-status\" role=\"status\" aria-live=\"polite\">Quick anti-spam check…</p>\n\
+<noscript><div class=\"err\">This payment page needs JavaScript for a quick anti-spam check. Enable JavaScript and reload.</div></noscript>\n",
+                escape_html(&c.token)
+            ));
+        }
         if link.fixed_amount.is_none() && link.allow_custom {
             // HTML forms submit via their first submit button on Enter; put a
             // visually-hidden default button first so pressing Enter in the
@@ -1060,6 +1116,11 @@ pub fn render_link_html(
         body
     };
 
+    let pow_script = if pow.is_some() {
+        "<script src=\"/assets/pay-pow.js\" defer></script>\n"
+    } else {
+        ""
+    };
     format!(
         "<!doctype html>\n\
 <html lang=\"en\">\n\
@@ -1082,6 +1143,7 @@ pub fn render_link_html(
 <footer><span>Bitcoin payments cannot be reversed. No account or tracking.</span><span>Easy Bitcoin Payments</span></footer>\n\
 </article>\n\
 </main>\n\
+{pow_script}\
 </body>\n\
 </html>"
     )

@@ -1,8 +1,9 @@
 # 0.4.0: release notes (DRAFT, not released)
 
-Draft started 4 December 2026. It covers everything since 0.3.3 (the 0.3.4 release candidates and
-what is on `main` after 0.3.4-rc5). Fill in the parts marked **TODO** at the cut, and check every
-claim again against `git diff v0.3.4-rc5..main` (RC checklist step 3a). Do not cut 0.4.0 until its
+Draft started 4 December 2026 for 0.4.0. It covers the 0.3.4 release candidates through 0.3.4-rc5;
+changes from 0.3.5–0.3.7-rc2 and later `main` commits still need to be added before cutting. Fill in
+the parts marked **TODO** at the cut, and check every claim again against the last tag before
+cutting (currently `git diff v0.3.7-rc2..main`, RC checklist step 3a). Do not cut 0.4.0 until its
 gate in `docs/ROADMAP.md` passes:
 
 - [ ] 30 days of real use on the owner's shop with no lost funds (owner: time already run counts).
@@ -17,10 +18,14 @@ gate in `docs/ROADMAP.md` passes:
 and took **TODO** sats through it. EBP is still experimental: signet (play money) is the default,
 and real money is for small amounts.
 
-**No breaking changes and no database change for the payment server. One step for some shops:**
-the WooCommerce plugin now needs **WordPress 6.8, PHP 8.1 and WooCommerce 10.6** or newer (see
-"Before you update"). The Update button never goes back to an older version, on purpose. If you ever
-need to, restore the backup you took before updating (`docs/UPGRADING.md`, "The safety net").
+**Draft check at cut:** confirm the exact migration/breaking-change list; since the 0.3.3 baseline
+for this draft, additive migrations were added for unexplained money, Pay Pages, Pay Pages return
+URLs, the Branta outbox and the payout address pool (current `main` is schema 21). They apply
+automatically with no owner step. **One step
+for some shops:** the WooCommerce plugin now needs **WordPress 6.8, PHP 8.1 and WooCommerce 10.6**
+or newer (see "Before you update"). The Update button never goes back to an older version, on
+purpose. If you ever need to, restore the backup you took before updating (`docs/UPGRADING.md`,
+"The safety net").
 
 ### Before you update (your WooCommerce site)
 
@@ -51,13 +56,13 @@ plugin and say which version it needs. The plugin you already have keeps working
 - The Alerts tab hides your topic name until you press "Show topic name", folds its parts into three
   rows, and has a button to make a new topic name if the old one got out.
 
-**Invoices (in testing)**
+**Invoices**
 - A faster Invoices tab, and Lightning payments labelled as Lightning.
 - Tests now prove most invoice paths on every change (paid twice, paid after cancelling, paid late,
   part paid, paused, tab turned off), so only a short list needs real money.
 
-**Your own address (in testing)**
-- Use your own address (for example `pay.myshop.com`) instead of the free one, behind a Settings switch.
+**Your own address**
+- Use your own address (for example `pay.myshop.com`) instead of the free one, behind a Settings switch. Out of testing since 20 December 2026.
 
 **Updates and checks**
 - The Update button works from every earlier version and writes the version and digest it checked
@@ -66,7 +71,12 @@ plugin and say which version it needs. The plugin you already have keeps working
 - Two more browser safety headers on every page.
 - `scripts/install.sh` with no version finds the newest release even when GitHub limits its API.
 
-**TODO at the cut:** anything merged after this draft.
+**Changes after this draft was started (0.3.5–0.3.7-rc2 and `main`): TODO at the cut** — summarize
+from `CHANGELOG.md`: built-in Help tab, Get Paid tab always visible with Invoices/Pay Pages
+switches, larger framed logos and Shop name, mascot animations, Settings price-source picker,
+styled PDF receipts and Duplicate, own-domain flow, opt-in Branta wallet checkmark (official SDK),
+passkey-first sign-in/approvals, advanced CSV payout address pool, Argon2id password hashing,
+request admission/Pay Page quotas and checkout caching.
 
 ### Tested
 
@@ -93,7 +103,7 @@ settings are kept.
 
 - **TODO:** copy the current list from the last release notes and `docs/KNOWN_ISSUES.md` at the cut.
 - Estimated values in the bookkeeping files are estimates. Please check them.
-- Use your own address and Invoices are in testing.
+- Use your own address, Invoices and Pay Pages graduated out of testing on 20 December 2026; they remain opt-in switches (off until turned on).
 - Emergency withdrawal is lightly tested on real money.
 
 ## Test sheet

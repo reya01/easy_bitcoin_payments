@@ -54,7 +54,7 @@ def main():
         p.route(ORIGIN + "/**", handler)
         p.goto(ORIGIN + "/admin"); p.wait_for_timeout(600)
         p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(400)
-        p.click("#fold-payout summary"); p.wait_for_timeout(300)
+        p.click("#fold-payout > summary"); p.wait_for_timeout(300)
 
         if p.inner_text("#po-kind-pill").strip() != "Ark": problems.append("the current address needs an 'Ark' pill")
         chunks = p.eval_on_selector_all("#po-now .chunk", "cs => cs.map(c => c.textContent)")

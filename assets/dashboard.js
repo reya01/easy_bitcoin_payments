@@ -2239,7 +2239,11 @@ function loadPayout() {
       kp.classList.add("hidden");
     }
     PO.live = !!p.live;
+    PO.savedKind = p.kind || "";
+    PO.locked = !!p.set_by_server_config;
+    PO.pool = p.pool || null;
     renderPoKinds();
+    renderPoPool();
     $("sweep-box").classList.toggle("hidden", !p.address);
     $("min-box").classList.toggle("hidden", !p.address);
     $("fold-when").classList.toggle("hidden", !p.address);
@@ -2269,7 +2273,60 @@ function loadPayout() {
 }
 // Step 1 of the payout form: two cards, Ark or on-chain. Pasting an address picks the
 // matching card by itself, so the card shown can never disagree with the address.
-var PO = { kind: "ark", live: false };
+var PO = { kind: "ark", live: false, savedKind: "", locked: false, pool: null, csvText: "" };
+function shortAddr(a) {
+  var s = String(a || "");
+  return s.length > 16 ? s.slice(0, 8) + "\u2026" + s.slice(-6) : s;
+}
+function renderPoPool() {
+  var fold = $("po-pool-fold"), banner = $("po-pool-banner"), detail = $("po-pool-detail"), clearBtn = $("po-pool-clear");
+  if (!fold) return;
+  var pool = PO.pool || { active_total: 0, active_remaining: 0, active_used: 0, pending_count: 0 };
+  var hasPool = (pool.active_total > 0) || (pool.pending_count > 0);
+  var showAdvanced = !PO.locked && (PO.kind === "onchain" || PO.savedKind === "onchain" || hasPool);
+  fold.classList.toggle("hidden", !showAdvanced);
+  if (clearBtn) clearBtn.classList.toggle("hidden", !hasPool);
+
+  if (banner) {
+    clear(banner);
+    if (!hasPool) {
+      banner.className = "hidden";
+    } else {
+      banner.className = "";
+      if (pool.exhausted) {
+        var ex = el("p", "Fresh address list used up (0 of " + pool.active_total + " left). On-chain payouts are using your fallback address above until you upload a new CSV.", "msg warn");
+        banner.appendChild(ex);
+      } else if (pool.low) {
+        var lw = el("p", "Fresh address list running low: " + pool.active_remaining + " of " + pool.active_total + " left" + (pool.next_address ? " (next: " + shortAddr(pool.next_address) + ")" : "") + ". Upload a new CSV soon.", "msg warn");
+        banner.appendChild(lw);
+      } else if (pool.active_total > 0) {
+        var ok = el("p", "Fresh address list active: " + pool.active_remaining + " of " + pool.active_total + " unused" + (pool.next_address ? " · next payout: " + shortAddr(pool.next_address) : "") + ".", "muted");
+        banner.appendChild(ok);
+      }
+      if (pool.pending_count > 0) {
+        var pm = el("p", "A new list of " + pool.pending_count + " fresh addresses takes effect " + when(pool.pending_effective_at * 1000) + ".", "msg bad");
+        banner.appendChild(pm);
+        var cb = el("button", "Cancel pending address list", "small"); cb.type = "button"; cb.id = "po-pool-cancel";
+        cb.addEventListener("click", function () {
+          cb.disabled = true;
+          api("POST", "/admin/payout/pool/cancel", {}).then(function () {
+            say("po-pool-msg", "Cancelled the pending address list.");
+            loadPayout();
+          }).catch(function (e) { cb.disabled = false; say("po-pool-msg", e.message, true); });
+        });
+        var cwrap = el("div", "", "btns"); cwrap.appendChild(cb);
+        banner.appendChild(cwrap);
+      }
+    }
+  }
+  if (detail) {
+    if (pool.active_total > 0) {
+      detail.textContent = "Currently loaded: " + pool.active_remaining + " unused of " + pool.active_total + " (" + pool.active_used + " used). Uploading a new CSV replaces this list after the safety delay.";
+    } else {
+      detail.textContent = "No address list uploaded yet.";
+    }
+  }
+}
 function poKindOf(addr) {
   var a = String(addr || "").trim().toLowerCase();
   if (/^t?ark1/.test(a)) return "ark";
@@ -2280,7 +2337,7 @@ function renderPoKinds() {
   var box = $("po-kinds"); clear(box);
   var cards = [
     ["ark", "Ark", "Recommended", ["Instant and almost free.", "Only a little is kept on this server.", PO.live ? "Needs an Ark wallet set to ark.second.tech, such as Noah or Ark\u00e9." : "On this play-money server: an Ark wallet on signet."]],
-    ["onchain", "On-chain Bitcoin", "", ["Works with any Bitcoin wallet.", "Waits for network fees to be low; each send is at least 50,000 sats.", "Every payout goes to this same address, so outsiders can link your payouts together (a privacy trade-off)."]]
+    ["onchain", "On-chain Bitcoin", "", ["Works with any Bitcoin wallet.", "Waits for network fees to be low; each send is at least 50,000 sats.", "By default every payout goes to one address; for better privacy you can upload a CSV of fresh addresses below."]]
   ];
   cards.forEach(function (c) {
     var on = PO.kind === c[0], b = el("button", "", "po-kind" + (on ? " on" : ""));
@@ -2289,7 +2346,7 @@ function renderPoKinds() {
     if (c[2]) t.appendChild(el("span", c[2], "pk-rec"));
     b.appendChild(t);
     var ul = el("ul", "", "pk-list"); c[3].forEach(function (x) { ul.appendChild(el("li", x)); }); b.appendChild(ul);
-    b.addEventListener("click", function () { PO.kind = c[0]; $("po-switched").className = "msg hidden"; renderPoKinds(); });
+    b.addEventListener("click", function () { PO.kind = c[0]; $("po-switched").className = "msg hidden"; renderPoKinds(); renderPoPool(); });
     box.appendChild(b);
   });
   var ex = PO.kind === "ark" ? (PO.live ? "ark1" : "tark1") : (PO.live ? "bc1 (older wallets: 1 or 3)" : "tb1");
@@ -2300,11 +2357,77 @@ function renderPoKinds() {
 $("po-addr").addEventListener("input", function () {
   var k = poKindOf($("po-addr").value), m = $("po-switched");
   if (k && k !== PO.kind) {
-    PO.kind = k; renderPoKinds();
+    PO.kind = k; renderPoKinds(); renderPoPool();
     m.textContent = k === "ark" ? "This is an Ark address, so Ark is now selected." : "This is an on-chain Bitcoin address, so On-chain Bitcoin is now selected.";
     m.className = "msg warn";
   } else if (!k) { m.className = "msg hidden"; }
 });
+if ($("po-pool-file")) {
+  $("po-pool-file").addEventListener("change", function () {
+    var f = this.files && this.files[0];
+    PO.csvText = "";
+    if (!f) { $("po-pool-file-info").textContent = ""; return; }
+    if (f.size > 512 * 1024) {
+      $("po-pool-file-info").textContent = "";
+      say("po-pool-msg", "That file is larger than 512 KB. Split it into smaller batches.", true);
+      return;
+    }
+    var reader = new FileReader();
+    reader.onload = function () {
+      PO.csvText = String(reader.result || "");
+      $("po-pool-file-info").textContent = "Selected: " + f.name + " (" + Math.max(1, Math.round(f.size / 1024)) + " KB)";
+      $("po-pool-msg").className = "msg hidden";
+    };
+    reader.onerror = function () {
+      say("po-pool-msg", "Could not read that file.", true);
+    };
+    reader.readAsText(f);
+  });
+}
+if ($("po-pool-go")) {
+  $("po-pool-go").addEventListener("click", function () {
+    if (!PO.csvText.trim()) { say("po-pool-msg", "Choose a CSV file of Bitcoin addresses first.", true); return; }
+    var btn = $("po-pool-go"); btn.disabled = true;
+    say("po-pool-msg", "Checking every address…");
+    api("POST", "/admin/payout/pool/upload", {
+      csv: PO.csvText,
+      admin_password: $("po-pool-pw").value,
+      code: $("po-pool-code").value
+    }).then(function (r) {
+      PO.csvText = "";
+      if ($("po-pool-file")) $("po-pool-file").value = "";
+      $("po-pool-file-info").textContent = "";
+      $("po-pool-pw").value = ""; $("po-pool-code").value = "";
+      var dup = r.duplicates_skipped ? " (" + r.duplicates_skipped + " duplicate" + (r.duplicates_skipped === 1 ? "" : "s") + " skipped)" : "";
+      say("po-pool-msg", r.applied_now
+        ? "Loaded " + r.uploaded + " fresh on-chain address" + (r.uploaded === 1 ? "" : "es") + dup + ". Each on-chain payout will use the next one."
+        : "Queued " + r.uploaded + " fresh on-chain address" + (r.uploaded === 1 ? "" : "es") + dup + ". For safety it takes effect in about " + r.change_delay_hours + " hours; you can cancel until then.");
+      loadPayout();
+    }).catch(function (e) { say("po-pool-msg", e.message, true); }).then(function () { btn.disabled = false; });
+  });
+}
+if ($("po-pool-clear")) {
+  $("po-pool-clear").addEventListener("click", function () {
+    if (!$("po-pool-pw").value) { say("po-pool-msg", "Type your admin password above first to remove the address list.", true); return; }
+    askConfirm({
+      title: "Remove on-chain address list?",
+      body: "Future on-chain payouts will go back to your single saved payout address.",
+      cancel: "Keep list",
+      ok: "Remove list"
+    }).then(function (yes) {
+      if (!yes) return;
+      var btn = $("po-pool-clear"); btn.disabled = true;
+      api("POST", "/admin/payout/pool/clear", {
+        admin_password: $("po-pool-pw").value,
+        code: $("po-pool-code").value
+      }).then(function () {
+        $("po-pool-pw").value = ""; $("po-pool-code").value = "";
+        say("po-pool-msg", "Address list removed. Payouts will use your single saved address.");
+        loadPayout();
+      }).catch(function (e) { say("po-pool-msg", e.message, true); }).then(function () { btn.disabled = false; });
+    });
+  });
+}
 $("po-go").addEventListener("click", function () {
   var b = $("po-go"); b.disabled = true;
   api("POST", "/admin/payout", { address: $("po-addr").value, admin_password: $("po-pw").value, code: $("po-code").value }).then(function (r) {

@@ -35,6 +35,7 @@ TASKS = [
     ("Cross-origin headers", ["tests/e2e/cross_origin_headers.py"], None),
     ("Payout form", ["tests/e2e/payout_form.py"], None),
     ("Branta settings", ["tests/e2e/branta_settings.py"], None),
+    ("Payout CSV pool", ["tests/e2e/payout_pool.py"], None),
 ]
 
 EXPECTED_SHARDS = {

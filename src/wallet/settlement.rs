@@ -761,13 +761,34 @@ impl SettlementEngine {
 
         // Sweep: move the free balance to the merchant's own wallet. Requires
         // a configured destination; an unset/blank one means sweeping stays off.
+        // When the payout address is on-chain (and not locked by server config),
+        // an opt-in pre-generated CSV address list supplies the next fresh
+        // address; if the list is empty or exhausted, we fall back to the single
+        // saved payout address so sweeps never stall.
         let cfg_destination = self.config.settlement_destination.clone();
+        let cfg_locked = cfg_destination
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         let mode = self.config.mode.clone();
-        let Some(destination) = self
+        let Some((destination, pool_row_id)) = self
             .db
-            .call(move |conn| crate::payout::effective(conn, cfg_destination.as_deref(), &mode))
+            .call(move |conn| {
+                let Some(single) =
+                    crate::payout::effective(conn, cfg_destination.as_deref(), &mode)?
+                        .filter(|d| !d.trim().is_empty())
+                else {
+                    return Ok(None);
+                };
+                if !cfg_locked && crate::payout::Rail::of(&single) == crate::payout::Rail::Onchain {
+                    if let Some((row_id, pool_addr)) =
+                        crate::payout_pool::peek_next(conn, now_unix())?
+                    {
+                        return Ok(Some((pool_addr, Some(row_id))));
+                    }
+                }
+                Ok(Some((single, None)))
+            })
             .await?
-            .filter(|d| !d.trim().is_empty())
         else {
             return Ok(report);
         };
@@ -1025,6 +1046,16 @@ impl SettlementEngine {
             }
             self.forget_refusal();
             let send_id = self.begin_send(kind, total, &destination, &ids).await?;
+            if let Some(row_id) = pool_row_id {
+                let sid = send_id.clone();
+                if let Err(err) = self
+                    .db
+                    .call(move |conn| crate::payout_pool::mark_used(conn, row_id, &sid, now_unix()))
+                    .await
+                {
+                    tracing::warn!(error = %err, "settlement: could not mark pooled payout address used");
+                }
+            }
             (
                 total,
                 send_id,

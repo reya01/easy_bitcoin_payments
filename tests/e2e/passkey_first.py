@@ -265,7 +265,7 @@ def main():
                 pr.append("button should switch to Turn off passkey-first once enabled")
 
             # Payout form: password & code hidden, Approve with passkey visible, submits pkf: with empty password.
-            p.locator("#fold-payout summary").click()
+            p.locator("#fold-payout > summary").click()
             p.wait_for_timeout(300)
             if p.is_visible("#po-pw"):
                 pr.append("#po-pw should be hidden by default when passkey-first is on")

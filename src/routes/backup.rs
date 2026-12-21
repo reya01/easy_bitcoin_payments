@@ -127,7 +127,7 @@ pub async fn download(
     };
     let count = entries.len();
 
-    let pw = req.admin_password.clone();
+    let pw = zeroize::Zeroizing::new(req.admin_password.clone());
     let sealed = tokio::task::spawn_blocking(move || crate::backup::seal(&entries, &pw))
         .await
         .map_err(|_| AppError::Internal("backup task failed".into()))??;

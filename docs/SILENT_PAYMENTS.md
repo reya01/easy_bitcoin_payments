@@ -10,7 +10,7 @@ A silent payment address lets many people (or many payments) pay one static
 address while every payment lands on a fresh, unlinkable on-chain address. For a
 shop that sweeps to a single fixed address, it would remove the main privacy
 cost of the payout design ("every withdrawal goes to the same address",
-see [CHOOSING_A_HOST.md](OTHER_HOSTS.md)).
+see [OTHER_HOSTS.md](OTHER_HOSTS.md)).
 
 ## Why EBP cannot send to one
 
@@ -42,7 +42,10 @@ Use a regular Bitcoin address, or an Ark address (cheap, and the till stays
 small). To limit address reuse with a regular address, keep the payout limit
 sensible so withdrawals are infrequent, and use a wallet that gives you a fresh
 receiving address you can paste when you change it (changing it takes a day and
-needs your admin password).
+needs your admin password). Advanced users can also upload a CSV of
+pre-generated on-chain addresses in **Settings → Where your money goes**; EBP
+then uses the next fresh address for each on-chain sweep (falling back to the
+single saved address when the list runs out).
 
 A possible future alternative with a similar privacy benefit, not built: pay out
 to a new address derived from a public key you export from your wallet, one

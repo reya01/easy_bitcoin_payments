@@ -365,9 +365,8 @@ impl PollingWatcher {
             match self.handle_payment(payment).await {
                 Ok(true) => {
                     applied += 1;
-                    // Checkout pages waiting for this invoice, and the shop
-                    // notification, go out now rather than on their timers.
-                    crate::wake::invoice_changed();
+                    // handle_payment woke only this invoice's waiters and the
+                    // webhook outbox (see invoice_changed_for).
                     // How long from the wallet's own timestamp to credited (for
                     // measuring checkout speed; whole seconds, wallet clock).
                     tracing::info!(
@@ -669,6 +668,7 @@ impl PollingWatcher {
 
         self.emit_invoice_event(&store_id, &updated, status, true)
             .await;
+        crate::wake::invoice_changed_for(&updated.id);
         Ok(true)
     }
 

@@ -2,6 +2,10 @@
 //! pay: Lightning (the default) and Ark. EBP takes no regular (on-chain)
 //! Bitcoin payments and shows no combined "one code" link.
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue},
@@ -439,6 +443,33 @@ pub async fn page(
     )
 }
 
+/// Bounded cache of generated QR SVGs. An invoice's addresses/invoice string
+/// do not change, so repeated page loads and `/json` fetches reuse the SVG
+/// instead of re-running the encoder for every request.
+const QR_CACHE_MAX: usize = 512;
+const QR_CACHE_TTL: Duration = Duration::from_secs(300);
+static QR_CACHE: LazyLock<Mutex<HashMap<String, (Instant, String)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn qr_svg_cached(key: String, payload: &str) -> Result<String, AppError> {
+    {
+        let cache = QR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, svg)) = cache.get(&key) {
+            if at.elapsed() < QR_CACHE_TTL {
+                return Ok(svg.clone());
+            }
+        }
+    }
+    let svg = crate::qr::svg(payload).map_err(|e| AppError::Internal(e.into()))?;
+    let mut cache = QR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|_, (at, _)| at.elapsed() < QR_CACHE_TTL);
+    if cache.len() >= QR_CACHE_MAX {
+        cache.clear();
+    }
+    cache.insert(key, (Instant::now(), svg.clone()));
+    Ok(svg)
+}
+
 /// Pure-Rust SVG QR endpoint (`GET /i/{id}/qr/ln.svg` or `/i/{id}/qr/ark.svg`).
 /// Only serves QR codes while the invoice is actively payable, and refuses
 /// Lightning QRs during a part-paid top-up (where paying BOLT11 would overpay).
@@ -493,7 +524,7 @@ pub async fn qr_svg(
     if payload.is_empty() {
         return Err(AppError::NotFound);
     }
-    let svg = crate::qr::svg(&payload).map_err(|e| AppError::Internal(e.into()))?;
+    let svg = qr_svg_cached(format!("{}:{rail}", inv.id), &payload)?;
     Ok(respond_dynamic(
         &headers,
         "image/svg+xml; charset=utf-8",
@@ -548,11 +579,11 @@ pub async fn invoice_json(
         ""
     };
     let ark_qr_svg = (payable && !inv.ark_address.is_empty())
-        .then(|| crate::qr::svg(&inv.ark_address).ok())
+        .then(|| qr_svg_cached(format!("{}:ark.svg", inv.id), &inv.ark_address).ok())
         .flatten();
     let lightning = if payable && !is_underpaid {
         bolt11.map(|b| {
-            let qr_svg = crate::qr::svg(&b).ok();
+            let qr_svg = qr_svg_cached(format!("{}:ln.svg", inv.id), &b).ok();
             serde_json::json!({ "bolt11": b, "fee_estimate_sat": fee, "qr_svg": qr_svg })
         })
     } else {
@@ -592,7 +623,7 @@ pub struct StatusWait {
 const MAX_WAIT_SECS: u64 = 25;
 /// At most this many requests are held at once; beyond that they are answered
 /// at once (the page then simply asks again a second later, as before).
-const MAX_WAITERS: usize = 500;
+const MAX_WAITERS: usize = 128;
 
 pub(crate) static WAITERS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_WAITERS)));
@@ -615,7 +646,10 @@ pub async fn status(
     State(app): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     // Listen before the first read, so a change in between is not missed.
-    let mut changes = crate::wake::invoices();
+    let mut changes = crate::wake::invoice_watch(&id);
+    // The all-invoices signal is kept for older callers/tests that call
+    // wake::invoice_changed(); normal watcher updates use the per-invoice one.
+    let mut all_changes = crate::wake::invoices();
     let mut stopping = crate::wake::shutdown();
     let mut body = status_body(&app, id.clone()).await?;
     // Terminal invoices can never change again: answer immediately without
@@ -638,15 +672,15 @@ pub async fn status(
     };
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
     loop {
-        tokio::select! {
-            changed = tokio::time::timeout_at(deadline, changes.changed()) => {
-                body = status_body(&app, id.clone()).await?;
-                // Timed out, or some invoice changed and it is this one: answer.
-                if !matches!(changed, Ok(Ok(()))) || !unchanged(&body, &q) {
-                    break;
-                }
-            }
+        let changed = tokio::select! {
+            changed = tokio::time::timeout_at(deadline, changes.changed()) => changed,
+            changed = tokio::time::timeout_at(deadline, all_changes.changed()) => changed,
             _ = stopping.changed() => break,
+        };
+        body = status_body(&app, id.clone()).await?;
+        // Timed out, or this invoice changed: answer.
+        if !matches!(changed, Ok(Ok(()))) || !unchanged(&body, &q) {
+            break;
         }
     }
     Ok(Json(body))

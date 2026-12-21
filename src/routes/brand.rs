@@ -8,8 +8,8 @@
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::HeaderMap;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
@@ -20,15 +20,37 @@ use crate::error::AppError;
 use crate::routes::admin_session::require_session;
 use crate::routes::AppState;
 
-pub async fn logo(State(state): State<AppState>) -> Result<Response, AppError> {
+pub async fn logo(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, AppError> {
     let (ty, bytes) = state
         .db
         .call(|c| brand::logo(c))
         .await?
         .ok_or(AppError::NotFound)?;
     // The address carries the picture's fingerprint, so it can be kept for a day.
+    let etag = crate::routes::page_assets::etag_header(&bytes);
+    let etag_str = etag.to_str().unwrap_or("");
+    if crate::routes::page_assets::if_none_match(&headers, etag_str) {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (
+                    CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("public, max-age=86400"),
+                ),
+                (ETAG, etag),
+            ],
+        )
+            .into_response());
+    }
     Ok((
-        [(CONTENT_TYPE, ty), (CACHE_CONTROL, "public, max-age=86400")],
+        [
+            (CONTENT_TYPE, axum::http::HeaderValue::from_static(ty)),
+            (
+                CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("public, max-age=86400"),
+            ),
+            (ETAG, etag),
+        ],
         bytes,
     )
         .into_response())

@@ -100,6 +100,8 @@ def run(b, name, steps, clock=False):
         if path == "/api/v1/admin/status":
             return route.fulfill(status=200, content_type="application/json", body=json.dumps(
                 {"checks": [], "counters": {}, "wallet": {}, "mode": "test", "usd_per_btc": 67000}))
+        if path == "/api/v1/admin/pay-links" and req.method == "GET":
+            return route.fulfill(status=200, content_type="application/json", body=json.dumps(state.get("pay_links") or {"enabled": False, "links": []}))
         if path.startswith("/api/v1/invoices") or path.startswith("/api/v1/admin/settlements") or path.startswith("/api/v1/audit-log"):
             return route.fulfill(status=200, content_type="application/json", body="[]")
         return route.fulfill(status=200, content_type="application/json", body="{}")
@@ -489,6 +491,63 @@ def main():
                 pr.append("Duplicate in the invoice list pre-fills the new-invoice form")
             if SHOTS: p.locator("#inv-out").screenshot(path=os.path.join(SHOTS, "invoice-receipt.png"))
         ok &= run(pw, "a paid invoice offers a receipt (text and picture), Print/Save PDF, and Duplicate", s_receipt)
+
+        def s_native_share(p, pr, st, posts):
+            st["enabled"] = True
+            st["list"] = [inv(9)]
+            st["pay_links"] = {
+                "enabled": True,
+                "public_base": "https://pay.myshop.com",
+                "links": [
+                    {"id": "pl_1", "slug": "coffee", "title": "Buy me a coffee", "currency": "USD", "fixed_amount": "5", "presets": [], "allow_custom": False, "active": True},
+                    {"id": "pl_2", "slug": "old", "title": "Old promo", "currency": "USD", "fixed_amount": "10", "presets": [], "allow_custom": False, "active": False},
+                ],
+            }
+            p.add_init_script("""
+                window.__shares = [];
+                window.__shareMode = 'ok';
+                navigator.share = function(data) {
+                    window.__shares.push({ title: data.title || '', text: data.text || '', url: data.url || '', hasFiles: !!(data.files && data.files.length) });
+                    if (window.__shareMode === 'abort') {
+                        var err = new Error('cancelled'); err.name = 'AbortError';
+                        return Promise.reject(err);
+                    }
+                    return Promise.resolve();
+                };
+            """)
+            p.reload(); p.wait_for_timeout(600)
+            p.click("#tab-inv"); p.wait_for_timeout(400)
+            p.evaluate("var f = document.getElementById('fold-inv-links'); if (f) f.open = true;")
+            p.wait_for_timeout(200)
+            # Active Pay Page has Share button; paused Pay Page does not; main /pay has Share main link.
+            if p.locator("#inv-links-body button", has_text="Share main link").count() != 1:
+                pr.append("Pay Pages should show Share main link when navigator.share is available")
+            share_btns = p.locator("#pl-list-wrap .pl-item button", has_text="Share")
+            if share_btns.count() != 1:
+                pr.append(f"expected 1 Share button (active Pay Page only), saw {share_btns.count()}")
+            p.locator("#inv-links-body button", has_text="Share main link").click(); p.wait_for_timeout(150)
+            share_btns.first.click(); p.wait_for_timeout(150)
+            # Cancelled share (AbortError) must not show an error message.
+            p.evaluate("window.__shareMode = 'abort'")
+            share_btns.first.click(); p.wait_for_timeout(150)
+            if p.is_visible("#pl-msg") and p.inner_text("#pl-msg").strip():
+                pr.append("cancelling the native share sheet must stay silent")
+            p.evaluate("window.__shareMode = 'ok'")
+            # Open invoice Share passes title + text.
+            p.evaluate("var f = document.getElementById('fold-manual-inv'); if (f) f.open = true;")
+            p.click("#inv-list .inv-row"); p.wait_for_timeout(300)
+            p.locator("#inv-out button", has_text="Share").first.click(); p.wait_for_timeout(200)
+            shares = p.evaluate("window.__shares")
+            if len(shares) != 4:
+                pr.append(f"expected 4 share calls, saw {len(shares)}: {shares}")
+            else:
+                if shares[0]["url"] != "https://pay.myshop.com/pay":
+                    pr.append(f"main link share URL mismatch: {shares[0]}")
+                if shares[1]["url"] != "https://pay.myshop.com/pay/coffee" or shares[1]["title"] != "Buy me a coffee":
+                    pr.append(f"Pay Page share mismatch: {shares[1]}")
+                if shares[3]["title"] != "Invoice 9" or "25,000 sats" not in shares[3]["text"]:
+                    pr.append(f"Invoice share mismatch: {shares[3]}")
+        ok &= run(pw, "native Share button (navigator.share) works on Pay Pages and Invoices", s_native_share)
     sys.exit(0 if ok else 1)
 
 

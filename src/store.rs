@@ -160,11 +160,15 @@ pub fn rotate_api_key(conn: &Connection, store_id: &str) -> Result<String, AppEr
 
 /// The store's webhook signing secret in plaintext (decrypted on demand;
 /// the column and `Store.webhook_secret` hold ciphertext). Never log it.
-pub fn webhook_secret_plain(store: &Store) -> Result<Option<String>, AppError> {
+pub fn webhook_secret_plain(store: &Store) -> Result<Option<zeroize::Zeroizing<String>>, AppError> {
     store
         .webhook_secret
         .as_deref()
-        .map(|enc| crate::secrets::get().decrypt(enc, &store.id))
+        .map(|enc| {
+            crate::secrets::get()
+                .decrypt(enc, &store.id)
+                .map(zeroize::Zeroizing::new)
+        })
         .transpose()
 }
 
@@ -277,6 +281,9 @@ mod tests {
             .unwrap();
         assert!(stored.starts_with("enc:v1:"));
         assert!(!stored.contains(&plain));
-        assert_eq!(webhook_secret_plain(&store).unwrap().unwrap(), plain);
+        assert_eq!(
+            webhook_secret_plain(&store).unwrap().unwrap().as_str(),
+            plain
+        );
     }
 }

@@ -263,6 +263,92 @@ mod lightning_fee_tests {
     }
 
     #[test]
+    fn fuzz_fee_estimate_never_panics_and_never_returns_negative_fee() {
+        use crate::fuzz::{cases, Rng};
+        use serde_json::{Map, Number, Value};
+
+        fn random_value(rng: &mut Rng, depth: u32) -> Value {
+            let kind = rng.below(if depth > 0 { 8 } else { 6 });
+            match kind {
+                0 => Value::Null,
+                1 => Value::Bool(rng.below(2) == 0),
+                2 => Value::Number(match rng.below(5) {
+                    0 => 0.into(),
+                    1 => i64::MIN.into(),
+                    2 => i64::MAX.into(),
+                    3 => u64::MAX.into(),
+                    _ => (rng.next() as i64).into(),
+                }),
+                3 => Value::Number(
+                    Number::from_f64(match rng.below(5) {
+                        0 => 0.0,
+                        1 => -1.0,
+                        2 => f64::MAX,
+                        3 => f64::MIN_POSITIVE,
+                        _ => (rng.next() % 10_000_000) as f64 / 100.0,
+                    })
+                    .unwrap(),
+                ),
+                4 => Value::String(match rng.below(4) {
+                    0 => "fee_sat".into(),
+                    1 => "fees".into(),
+                    2 => "fee_percent".into(),
+                    _ => String::from_utf8_lossy(&rng.bytes(8)).to_string(),
+                }),
+                5 => Value::Array(
+                    (0..rng.below(3))
+                        .map(|_| random_value(rng, depth.saturating_sub(1)))
+                        .collect(),
+                ),
+                _ => {
+                    let mut m = Map::new();
+                    let keys = [
+                        "fee_sat",
+                        "fee_sats",
+                        "fee",
+                        "fees",
+                        "receive",
+                        "fee_percent",
+                    ];
+                    for _ in 0..rng.below(5) {
+                        let k = keys[rng.below(keys.len() as u64) as usize];
+                        m.insert(k.into(), random_value(rng, depth - 1));
+                    }
+                    Value::Object(m)
+                }
+            }
+        }
+
+        for case in 0..cases(3_000) {
+            let mut rng = Rng::for_case(0xFEE, case);
+            let value = random_value(&mut rng, 2);
+            let amount = match rng.below(6) {
+                0 => i64::MIN,
+                1 => -1,
+                2 => 0,
+                3 => 1,
+                4 => i64::MAX,
+                _ => rng.next() as i64,
+            };
+            if let Some(fee) = parse_lightning_fee_estimate(&value, amount) {
+                assert!(fee >= 0, "case {case}: value={value} amount={amount}");
+            }
+        }
+        // Explicit percent edges: invalid shapes and overflow leave no estimate.
+        let neg = serde_json::json!({"fee_percent": 1.0});
+        assert_eq!(parse_lightning_fee_estimate(&neg, -1_000), None);
+        assert!(parse_lightning_fee_estimate(&neg, i64::MAX).unwrap() >= 0);
+        assert_eq!(
+            parse_lightning_fee_estimate(&serde_json::json!({"fee_percent": -0.0}), 1_000),
+            Some(0)
+        );
+        assert_eq!(
+            parse_lightning_fee_estimate(&serde_json::json!({"fee_sat": -5}), 1_000),
+            Some(0)
+        );
+    }
+
+    #[test]
     fn fee_estimate_is_none_for_unknown_shapes() {
         for body in [
             r#"{}"#,
@@ -931,6 +1017,66 @@ mod csv_tests {
             assert!(csv_cell(f).trim_matches('"').starts_with('\''), "{f:?}");
         }
         assert_eq!(csv_cell(""), "");
+    }
+
+    #[test]
+    fn fuzz_csv_cell_quotes_and_defuses_every_string() {
+        use crate::fuzz::{cases, Rng};
+
+        fn unquote(out: &str) -> String {
+            if out.len() >= 2 && out.starts_with('"') && out.ends_with('"') {
+                out[1..out.len() - 1].replace("\"\"", "\"")
+            } else {
+                out.to_string()
+            }
+        }
+        let seeds = [
+            "paid",
+            "a,b",
+            "say \"hi\"",
+            "line\nbreak",
+            "=1+1",
+            "+1",
+            "\tx",
+        ];
+        for case in 0..cases(3_000) {
+            let mut rng = Rng::for_case(0xC5C, case);
+            let raw = match rng.below(3) {
+                0 => String::from_utf8_lossy(&rng.bytes(48)).to_string(),
+                1 => {
+                    let seed = seeds[rng.below(seeds.len() as u64) as usize];
+                    String::from_utf8_lossy(&rng.mutate(seed.as_bytes())).to_string()
+                }
+                _ => {
+                    let alphabet = [
+                        '=', '+', '-', '@', '\'', '\t', '\r', '\n', ',', '"', 'a', '0', ' ', 'é',
+                    ];
+                    (0..rng.below(24))
+                        .map(|_| alphabet[rng.below(alphabet.len() as u64) as usize])
+                        .collect()
+                }
+            };
+            let out = csv_cell(&raw);
+            let expected = if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+                format!("'{raw}")
+            } else {
+                raw.clone()
+            };
+            assert_eq!(
+                unquote(&out),
+                expected,
+                "case {case}: raw={raw:?} out={out:?}"
+            );
+            let needs_quotes = raw.contains([',', '"', '\n', '\r']);
+            if needs_quotes {
+                assert!(
+                    out.starts_with('"') && out.ends_with('"') && out.len() >= 2,
+                    "case {case}: raw={raw:?} out={out:?}"
+                );
+            } else {
+                assert_eq!(out, expected, "case {case}: raw={raw:?} out={out:?}");
+            }
+        }
     }
 }
 

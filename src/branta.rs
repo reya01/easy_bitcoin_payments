@@ -206,14 +206,18 @@ pub fn month_start_unix(now: i64) -> i64 {
         .unwrap_or(0)
 }
 
-/// Count billable Branta destination registrations that succeeded in the
-/// current UTC month. A single outbox row can hold two destinations (Ark +
-/// BOLT11), and Branta prices per destination, so count destinations — not rows.
+/// Count billable Branta destination registrations in the current UTC month.
+/// A single outbox row can hold two destinations (Ark + BOLT11), and Branta
+/// prices per destination, so count destinations — not rows. `sending` rows
+/// are counted conservatively too: the request may have been accepted even if
+/// the local update failed (there is no idempotency key to check).
 pub fn used_this_month(conn: &Connection, now: i64) -> Result<i64, AppError> {
     let start = month_start_unix(now);
     let count: i64 = conn.query_row(
         "SELECT COALESCE(SUM((ark_address IS NOT NULL) + (bolt11 IS NOT NULL)), 0)
-         FROM branta_outbox WHERE status = 'registered' AND registered_at >= ?1",
+         FROM branta_outbox
+         WHERE (status = 'registered' AND registered_at >= ?1)
+            OR (status = 'sending' AND updated_at >= ?1)",
         params![start],
         |r| r.get(0),
     )?;
@@ -550,10 +554,25 @@ pub async fn process_once(
                 let Some((status, expires_at, invoice_status)) = found else {
                     return Ok(RowGate::SkipRow);
                 };
-                if status != "pending" || expires_at <= now_unix() {
+                let now = now_unix();
+                if status != "pending" || expires_at <= now {
                     return Ok(RowGate::SkipRow);
                 }
                 if invoice_status.is_some_and(|s| s != "pending") {
+                    return Ok(RowGate::SkipRow);
+                }
+                // Claim the row BEFORE the HTTP POST. Branta has no
+                // idempotency key, so a crash, timeout or failed local DB
+                // update after this point must leave it in `sending` and never
+                // let a later tick POST it again. Definite failures are put
+                // back to `pending`/`failed` by the outcome handlers below.
+                let claimed = conn.execute(
+                    "UPDATE branta_outbox
+                     SET status = 'sending', updated_at = ?2
+                     WHERE id = ?1 AND status = 'pending' AND expires_at > ?2",
+                    params![id, now],
+                )?;
+                if claimed == 0 {
                     return Ok(RowGate::SkipRow);
                 }
                 Ok(RowGate::Send)
@@ -602,8 +621,10 @@ pub async fn process_once(
             Ok(_) => {
                 registered += 1;
                 used += destination_count;
-                // Retry a transient DB update error a few times; if it still
-                // fails, stop the tick so the row is not silently re-posted.
+                // Retry a transient DB update error a few times. If it still
+                // fails, the row is already `sending` and is never re-POSTed
+                // automatically (Branta has no idempotency key); stop the tick
+                // and report the error instead of risking a duplicate charge.
                 let mut saved = false;
                 let mut last_err = None;
                 for _ in 0..3 {

@@ -38,6 +38,10 @@ pub struct Config {
     /// created next to the database. Prefer setting it from outside the data
     /// volume (env `EBP_KEY_ENCRYPTION_KEY`).
     pub key_encryption_key: Option<String>,
+    /// Whether the key was configured from outside the data volume. Kept
+    /// after `key_encryption_key` itself is wiped so restore still refuses to
+    /// override an operator-supplied key.
+    pub key_encryption_key_configured: bool,
     pub admin_token: Option<String>,
     /// Base URL of the barkd sidecar REST API (loopback / internal only).
     pub barkd_url: String,
@@ -118,6 +122,7 @@ impl Default for Config {
             webhook_timeout_secs: 10,
             log_level: "info,tower_http=info".to_string(),
             key_encryption_key: None,
+            key_encryption_key_configured: false,
             admin_token: None,
             barkd_url: "http://127.0.0.1:3000/api/v1".to_string(),
             barkd_token: None,

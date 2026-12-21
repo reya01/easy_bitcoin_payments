@@ -11,7 +11,8 @@
 //! - [`invoices`]: an invoice just changed, so checkout pages waiting on
 //!   `/i/{id}/status?wait=…` answer now.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use tokio::sync::{watch, Notify};
 
@@ -35,6 +36,36 @@ fn invoices_tx() -> &'static watch::Sender<u64> {
 /// A receiver that sees every later [`invoice_changed`] (it starts "seen").
 pub fn invoices() -> watch::Receiver<u64> {
     invoices_tx().subscribe()
+}
+
+fn per_invoice() -> &'static Mutex<HashMap<String, watch::Sender<u64>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, watch::Sender<u64>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A receiver that only wakes when THIS invoice changes. Used by the checkout
+/// and invoice-tab long polls so one payment does not wake every waiter.
+pub fn invoice_watch(id: &str) -> watch::Receiver<u64> {
+    let mut map = per_invoice().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, tx| tx.receiver_count() > 0);
+    if map.len() >= 4_096 {
+        map.clear();
+    }
+    map.entry(id.to_string())
+        .or_insert_with(|| watch::channel(0u64).0)
+        .subscribe()
+}
+
+/// Wake waiters for one invoice, plus the webhook outbox. Other invoices'
+/// waiters stay asleep.
+pub fn invoice_changed_for(id: &str) {
+    {
+        let map = per_invoice().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = map.get(id) {
+            tx.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+    outbox().notify_one();
 }
 
 fn shutdown_tx() -> &'static watch::Sender<bool> {
@@ -88,5 +119,20 @@ mod tests {
             .await
             .expect("the outbox is woken")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn per_invoice_wake_does_not_wake_other_invoices() {
+        let a = invoice_watch("inv_a");
+        let mut b = invoice_watch("inv_b");
+        invoice_changed_for("inv_a");
+        assert!(a.has_changed().unwrap());
+        assert!(
+            !b.has_changed().unwrap(),
+            "another invoice's waiter must stay asleep"
+        );
+        tokio::time::timeout(Duration::from_millis(100), b.changed())
+            .await
+            .expect_err("b must not wake for a");
     }
 }

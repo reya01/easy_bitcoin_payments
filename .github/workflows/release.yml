@@ -1,6 +1,6 @@
 # Release plumbing (Phase 1 close-out): a v* tag push builds the release
 # binaries, checksums them, publishes the GitHub release, and pushes the
-# multi-arch Docker image to ghcr.io — the URLs that scripts/install.sh,
+# amd64 Docker image to ghcr.io — the URLs that scripts/install.sh,
 # scripts/release.sh, and docs/START_HERE.md resolve.
 #
 # Everything authenticates with the workflow's own GITHUB_TOKEN
@@ -174,7 +174,7 @@ jobs:
           fail_on_unmatched_files: true
 
   docker:
-    name: push, sign and attest the multi-arch image
+    name: push, sign and attest the amd64 image
     runs-on: ubuntu-latest
     permissions:
       contents: read

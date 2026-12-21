@@ -78,7 +78,14 @@ impl SecretBox {
         let (nonce, ct) = raw.split_at(NONCE_LEN);
         let nonce: [u8; NONCE_LEN] = nonce.try_into().map_err(|_| bad())?;
         let pt = crate::aead::open(&self.key, &nonce, aad.as_bytes(), ct).ok_or_else(bad)?;
-        String::from_utf8(pt).map_err(|_| bad())
+        match String::from_utf8(pt) {
+            Ok(text) => Ok(text),
+            Err(err) => {
+                let mut bytes = err.into_bytes();
+                bytes.zeroize();
+                Err(bad())
+            }
+        }
     }
 }
 

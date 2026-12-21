@@ -324,6 +324,7 @@ fn generate_recovery_codes(conn: &Connection) -> Result<Vec<String>, AppError> {
         let mut raw = [0u8; 7];
         rand::rngs::OsRng.fill_bytes(&mut raw);
         let s = base32_encode(&raw).to_ascii_lowercase();
+        zeroize::Zeroize::zeroize(&mut raw);
         let code = format!("{}-{}", &s[..5], &s[5..10]);
         conn.execute(
             "INSERT OR IGNORE INTO admin_recovery_codes (code_hash, used_at) VALUES (?1, NULL)",

@@ -1099,6 +1099,29 @@ pub const TOPICS: &[Topic] = &[
         related: &["invoices", "payout-address", "two-step-sign-in"],
         source: "EBP guide: docs/GLOSSARY.md",
     },
+    Topic {
+        id: "connections-privacy",
+        title: "What outside services does my payment server contact?",
+        questions: &[
+            "What does my payment server connect to?",
+            "Does EBP track me?",
+            "What data leaves this server?",
+            "Where can I see what outside services are on?",
+        ],
+        keywords: &[
+            "privacy", "connections", "outside services", "tracking", "telemetry",
+            "outbound", "what does it connect to", "data leaves",
+        ],
+        cause: "EBP has no telemetry or analytics and loads no outside scripts, fonts or images. The only outside services it may contact are the Bitcoin price sources you choose, the update check (if on), your phone-alert service (if on), Branta (if on), and your own shop's notification address. It never sends your passwords, API keys, recovery words or customer data.",
+        steps: &[
+            step(SERVER, "Open Settings → Get help and press Make the report."),
+            step(SERVER, "Look at the Connections and privacy section: it lists the price sources, update check, phone alerts, Branta and shop notices, and says when each is off."),
+        ],
+        existing_action: Some("On your payment server: Settings → Get help → Make the report → Connections and privacy."),
+        details: "The doctor report is read-only and nothing is sent anywhere. Bitcoin price lookups are needed for fiat prices; if none answers, sats payments still work. Branta receives only encrypted payment destinations and a numeric expiry time. Phone alerts use ntfy (the default service or a server you set) and never carry amounts or addresses. The update check makes one cached anonymous request to the public releases page and never updates anything.",
+        related: &["branta-checkmark", "phone-alerts", "bitcoin-price", "shop-not-connected"],
+        source: "EBP guides: docs/dev/THREAT_MODEL.md and docs/dev/TECHNICAL.md",
+    },
 ];
 
 pub const WARNINGS: &[WarningHelp] = &[

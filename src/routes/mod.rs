@@ -260,7 +260,7 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(
             Arc::new(crate::ratelimit::SmoothLimiter::with_window(
                 crate::pay_links::CREATE_PER_IP_PER_WINDOW,
-                crate::pay_links::OPEN_SECS,
+                crate::pay_links::OPEN_SECS as u64,
                 state.config.trust_proxy_headers,
             )),
             crate::ratelimit::limit_smooth,

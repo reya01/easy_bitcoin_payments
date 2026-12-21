@@ -2,9 +2,12 @@
 
 **Status: implemented (off by default, zero outbound calls when off).**
 Gate 0 was signed off by the owner on 20 December 2026:
-- **Rails & sources:** Both Ark (`ark_address`) and Lightning (`bolt11`) on WooCommerce shop orders and manual invoices, with Pay Pages opt-in (off by default) and a default monthly safety cap of **500** registrations/month.
+- **Rails & sources:** Both Ark (`ark_address`) and Lightning (`bolt11`) on WooCommerce shop orders and manual invoices, with Pay Pages opt-in (off by default) and a default monthly safety cap of **500 billable destination codes/month** (Ark + Lightning each count as one code, and usage is counted in those same billable units).
 - **Checkout page:** Wallet-side only — Customer Checkout stays 100% unchanged with zero external links or scripts.
-- **Dependencies:** Implemented directly in [`src/branta.rs`](../../src/branta.rs) using EBP's existing `reqwest 0.12`, `ring`, `hmac`, and `sha2` crates (zero new crates) with Guardrail v2 derived-key AES-256-GCM encryption verified against Branta's cross-SDK test vectors.
+- **Dependencies:** Uses the official [`branta`](https://github.com/BrantaOps/branta-rust) Rust SDK (v4.8.0) for destination encryption, wire format, health checks, and HMAC signing; there is no custom crypto in EBP. EBP's own `reqwest` dependency is 0.13 so the SDK does not pull a second HTTP/TLS stack.
+- **Environments:** Play-money (`test`) servers use Branta Staging (`https://staging.guardrail.branta.pro`, the sandbox); real-money (`live`) servers use Production (`https://guardrail.branta.pro`).
+- **Safe retries:** The outbox retries only HTTP 429 or connection errors before a request was sent. Timeouts, 5xx responses, and malformed success responses mark the row failed instead of risking a duplicate registration/charge (the Branta API has no idempotency key).
+- **Optional HMAC:** `EBP_BRANTA_HMAC_SECRET` (passed through `docker-compose.yml`) enables SDK request signing when the platform has Require HMAC turned on.
 
 
 ## What it is, and why we want it
@@ -32,9 +35,9 @@ Why it fits EBP:
 - **Privacy / encryption:** Branta's `add_payment` encrypts destinations by
   default (zero-knowledge lookup) and carries no amount field. EBP must never
   send customer names, invoice notes, order IDs, or personal data.
-- **Pricing (paid per destination — never say "free"):**
+- **Pricing (paid per destination — never describe it as no-cost):**
   - Branta's receive side is **paid per API call** (send-side wallet lookups are
-    free). As of December 2026, Branta's Trial plan is **$0.02 per API call**
+    not charged). As of December 2026, Branta's Trial plan is **$0.02 per API call**
     with no monthly fee; Growth/Standard plans are custom-quoted.
   - Each registered destination counts as one call — registering both an Ark
     address and a BOLT11 invoice costs **2 calls (~$0.04/invoice on Trial)**.
@@ -46,9 +49,8 @@ Why it fits EBP:
   recommended wallets (Noah, Arké) support Branta before mentioning them in UI
   copy.
 - **SDK / dependency footprint:** The official `branta` crate (v4.8.0, MIT, MSRV
-  1.75) pulls `reqwest 0.13` alongside EBP's current `reqwest 0.12` (plus
-  `aes-gcm`, `uuid`, etc.). Before adding it, upgrade EBP to `reqwest 0.13` (or
-  check the latest `branta` crate) so we do not bundle two HTTP/TLS stacks.
+  1.75) is used directly. EBP's `reqwest` was moved to 0.13 at the same time
+  (with the `query` feature) so only one HTTP/TLS stack is compiled.
 - **Existing EBP building blocks already in place:**
   - Public `/brand/logo` endpoint and editable **Shop name** (`src/brand.rs`).
   - Authenticated encryption at rest for readable secrets (`SecretBox`,
@@ -86,7 +88,7 @@ Why it fits EBP:
    addresses, **not** against a compromised payment server. State this plainly.
 8. **No hand-rolled cryptography.** Use the official SDK or audited crates only.
 
-## Gate 0 — Must complete before writing code
+## Gate 0 — Owner sign-off checklist (completed 20 December 2026)
 
 1. **Owner approval + pricing confirmation:** Re-check Branta's current pricing
    and terms for self-hosted merchants (including whether Branta offers a
@@ -117,48 +119,19 @@ Why it fits EBP:
      (zero external scripts/resources)?
    - **Final UI name & wording** for the Settings card.
 
-## Planned architecture (after Gate 0 sign-off)
+## Architecture as built
 
-- **Module (`src/branta.rs`):** Reads encrypted settings; completely disabled
-  (zero outbound calls) when off or unconfigured. Production default; staging
-  endpoint and HMAC (if optional) stay env/developer-only, never beginner UI
-  toggles.
-- **Database (new add-only migration):** Tracks per-invoice registration state
-  (`none` / `pending` / `registered` / `failed` / `skipped`), `branta_payment_id`,
-  `branta_verify_url`, attempt count, next-retry timestamp, safe last-error
-  summary, and encrypted `branta_secret` only if Gate 0 requires it. Update
-  `tests/upgrade/run_upgrade.py` alongside the migration.
-- **Background outbox worker:**
-  - Enqueues asynchronously after invoice commit — never inline on create or
-    `GET` status/page requests.
-  - Covers **every rail-issuing path**: WooCommerce/API invoices
-    (`src/routes/invoices.rs`), manual invoices
-    (`src/routes/manual_invoices.rs`), Pay Pages (`src/pay_links.rs`, if
-    enabled), and **fresh Lightning invoices** (`issue_lightning` /
-    `POST /api/v1/admin/invoices/{id}/lightning`) whenever a new BOLT11 is
-    minted.
-  - Persisted retries with exponential backoff, max-attempt cap, registration
-    rate/budget cap, and expiry/cancel deadline. An invalid API key halts
-    retries immediately and surfaces one quiet Settings status line (no Home red
-    banner, no phone alert, no payment impact).
-- **Settings card:** Off by default. Turning on walks through 3 plain steps:
-  1. Create a Branta account (opens Guardrail).
-  2. Request store approval (opens Platform Request with pre-filled shop name
-     and site).
-  3. Paste the key (password input + Save, verified via `is_api_key_valid`).
-  States: Connected, Waiting for approval, Key problem.
-- **Tests required before shipping:**
-  - Disabled/unconfigured: zero outbound calls; identical checkout behavior.
-  - Slow/unreachable Branta stub: invoice creation latency and checkout
-    unaffected; outbox retries with backoff/cap/deadline.
-  - Fresh Lightning invoice re-registration, expiry/cancel handling, and
-    budget/rate cap enforcement.
-  - Secret handling (encrypted at rest, never in logs/API responses/CSV/Doctor)
-    plus `upgrade + backup/restore` coverage.
-  - Mocked Playwright browser tests (`tests/e2e/`) for every Settings card state
-    and Checkout (if the quiet link option is chosen).
-  - Full CI green (`cargo audit`, `cargo deny`, reproducible builds, E2E,
-    WooCommerce).
+- **Module (`src/branta.rs`):** Encrypted settings; the official `branta` SDK builds/encrypts payments (`PaymentBuilder` + `BrantaService::add_payment`), checks the API key (`is_api_key_valid`), and signs POSTs with HMAC when configured. Disabled by default with zero outbound calls when off or unconfigured. Play-money servers use Branta Staging; real-money servers use Production.
+- **Database (`migrations/0020_branta_outbox.sql`):** `branta_outbox` holds one row per invoice registration attempt: invoice id, source, Ark address/BOLT11, dedup key, TTL/expiry, status, attempt count, next-retry timestamp, safe last-error summary, and timestamps. `used_this_month` counts billable destinations (Ark and BOLT11 each count as one) for registered rows, and the cap checks a row's destination count before sending it. Rows older than 40 days are pruned.
+- **Background worker (`branta::run`, spawned in `main.rs`):** Polls every 3 seconds. Invoice creation only inserts a SQLite row; SDK HTTP calls happen in the background after commit. Covers WooCommerce/API invoices, manual invoices, fresh Lightning invoices, and Pay Pages (opt-in). Before each send it re-checks that Branta is still enabled with a key and the invoice is still pending. It retries only HTTP 429 or connection errors (definitely not accepted); ambiguous transport/5xx failures are marked failed and not retried so they cannot double-register or double-bill. HTTP 401/403 records one Settings key/signing problem and halts retries until fixed.
+- **Settings card (`assets/dashboard.html`, `assets/dashboard.js`, `src/routes/branta.rs`):** Off by default. Shows connected/usage state, masked key, recent failed registrations, Pay Pages opt-in, monthly safety cap, and a 3-step guide (staging dashboard on play-money servers, production on real-money). Turning on or changing the key requires the existing second step; the API key is encrypted at rest with `SecretBox` (`aad = "branta:api_key"`), never returned raw, logged, or put in backups in plaintext. On play-money servers the card says staging is used.
+- **Environment config:** `EBP_BRANTA_HMAC_SECRET` (optional, HMAC signing; passed through `docker-compose.yml` and documented there). Branta staging vs production follows EBP's persisted `test`/`live` mode; there is no custom base-URL override.
+
+## Tests
+
+- Unit tests in `src/branta.rs`: environment selection, disabled-by-default no-op, encrypted key round-trip, Pay Pages opt-in, and monthly usage counting billable destinations rather than rows.
+- `tests/branta_flows.rs`: drives the official SDK against a local mock on the SDK's Localhost environment: health check, disabled = 0 calls, per-destination cap enforcement, encrypted Ark+BOLT11 payload with zero PII, HMAC headers, 401 halt, and no raw key exposure.
+- `tests/e2e/branta_settings.py`: Settings card states at phone width (off, save/connected, cap, turn off, remove key, key/signing error), no external requests, no CSP errors or horizontal overflow. Customer Checkout is unchanged.
 
 ## Sources
 

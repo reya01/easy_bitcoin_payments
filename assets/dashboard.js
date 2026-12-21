@@ -4668,7 +4668,7 @@ function renderBranta(d) {
   var sub = $("branta-sub");
   if (sub) {
     if (d.key_error) {
-      sub.textContent = "Key problem — open to fix.";
+      sub.textContent = "Key or signing problem — open to fix.";
     } else if (d.enabled) {
       sub.textContent = "On · " + (d.used_this_month || 0) + " / " + (d.monthly_cap || 500) + " used this month.";
     } else {
@@ -4681,15 +4681,16 @@ function renderBranta(d) {
     "When turned on, this server quietly registers each new Ark and Lightning payment address with Branta so compatible Bitcoin wallets can show your customer a verified checkmark before they pay. Your checkout page stays unchanged.",
     "muted"
   ));
+  var brantaStaging = typeof d.test_mode === "boolean" ? d.test_mode : (EBP_MODE === "test");
   box.appendChild(el(
     "p",
-    "Branta is a separate paid service (not part of Easy Bitcoin Payments). It requires store approval and charges per verification (around $0.02 per code on their Trial tier). When off, nothing is sent to Branta.",
+    "Branta is a separate paid service (not part of Easy Bitcoin Payments). It requires store approval and charges per payment code registered (around $0.02 per code on their Trial tier). When off, nothing is sent to Branta." + (brantaStaging ? " This play-money server uses Branta's staging sandbox." : ""),
     "muted"
   ));
 
   if (d.key_error) {
     var warn = el("div", "", "notice warn");
-    warn.appendChild(el("strong", "Branta API key problem"));
+    warn.appendChild(el("strong", "Branta key or signing problem"));
     warn.appendChild(el("p", d.key_error));
     box.appendChild(warn);
   } else if (d.enabled) {
@@ -4697,10 +4698,11 @@ function renderBranta(d) {
     var cap = d.monthly_cap || 500;
     var st = el("div", "", used >= cap ? "notice warn" : "notice ok");
     st.appendChild(el("strong", used >= cap ? "Monthly safety cap reached" : "Connected to Branta"));
-    var detail = used + " of " + cap + " registrations used this month";
+    var detail = used + " of " + cap + " codes registered this month";
     if (d.key_masked) detail += " · Saved key: " + d.key_masked;
     if (used >= cap) detail += ". New payments will skip Branta until next month (or until you raise the cap).";
     st.appendChild(el("p", detail));
+    if (d.failed_count > 0) st.appendChild(el("p", d.failed_count + " registration" + (d.failed_count === 1 ? "" : "s") + " failed in the last 24 hours. Check the server log if this keeps happening.", "muted"));
     box.appendChild(st);
   } else {
     var offMsg = "Currently off. Nothing is sent to Branta.";
@@ -4713,11 +4715,15 @@ function renderBranta(d) {
   guide.appendChild(el("summary", "How to set up Branta (3 steps)"));
   var ol = document.createElement("ol");
   ol.className = "muted";
-  [
+  (brantaStaging ? [
+    "Create a Branta staging account at staging.guardrail.branta.pro (the sandbox for play-money servers) and request approval for your store.",
+    "Copy your Guardrail staging API key from the staging dashboard.",
+    "Paste the key below and click Save and turn on. EBP checks the key right away."
+  ] : [
     "Create a Branta account at branta.pro and get your store approved.",
     "Copy your Guardrail API key from your Branta dashboard.",
     "Paste the key below and click Save and turn on. EBP checks the key right away."
-  ].forEach(function (step) {
+  ]).forEach(function (step) {
     var li = document.createElement("li");
     li.textContent = step;
     ol.appendChild(li);
@@ -4757,7 +4763,7 @@ function renderBranta(d) {
   box.appendChild(capInp);
   box.appendChild(el(
     "p",
-    "Stops registering new payments once this many succeed in a calendar month so you never get a surprise bill.",
+    "Stops registering new payment codes once this many succeed in a calendar month so you never get a surprise bill. Ark and Lightning each count as one code.",
     "muted"
   ));
 

@@ -33,6 +33,7 @@ def base_branta():
         "key_error": None,
         "pending_count": 0,
         "failed_count": 0,
+        "test_mode": False,
     }
 
 
@@ -131,7 +132,7 @@ def main():
         assert posts[-1][1]["monthly_cap"] == 250
         card_text = p.locator("#branta-card").inner_text()
         assert "Connected to Branta" in card_text, card_text
-        assert "12 of 250 registrations used this month" in card_text, card_text
+        assert "12 of 250 codes registered this month" in card_text, card_text
         assert "••••••••9876" in card_text, card_text
         assert "branta_live_demo_9876" not in card_text
         print("PASS branta_save_and_connected")
@@ -156,13 +157,13 @@ def main():
             "enabled": True,
             "has_key": True,
             "key_masked": "••••••••1111",
-            "key_error": "Branta rejected the API key (HTTP 401).",
+            "key_error": "Branta rejected the request (HTTP 401). Check or replace your API key in Settings.",
         })
         ctx, p, errs, _ = open_settings(browser, bad)
         card_text = p.locator("#branta-card").inner_text()
-        assert "Branta API key problem" in card_text, card_text
+        assert "Branta key or signing problem" in card_text, card_text
         assert "HTTP 401" in card_text, card_text
-        assert "Key problem" in p.locator("#branta-sub").inner_text()
+        assert "Key or signing problem" in p.locator("#branta-sub").inner_text()
         assert not errs, f"errors: {errs}"
         print("PASS branta_key_error_state")
         ctx.close()

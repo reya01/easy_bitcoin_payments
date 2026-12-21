@@ -14,40 +14,37 @@
 //!   Ark address / BOLT11 invoice and a numeric TTL are sent — never customer
 //!   names, emails, order IDs, amounts, or notes.
 //! * Bill-shock protection. Pay Pages are off by default (opt-in), and a
-//!   configurable monthly safety cap (default 500 registrations/month) stops
-//!   further API calls once reached.
-//! * No hand-rolled crypto. Derived-key encryption uses `ring::aead::AES_256_GCM`,
-//!   `sha2::Sha256`, and `hmac::Hmac<Sha256>`; at-rest API key encryption uses
-//!   `crate::secrets::SecretBox`.
+//!   configurable monthly safety cap (default 500 billable destination codes)
+//!   stops further API calls once reached.
+//! * Uses the official `branta` Rust SDK (Guardrail v2) for zero-knowledge
+//!   destination encryption, the wire format, health checks, and HMAC signing;
+//!   there is no custom crypto implementation here. Play-money (`test`)
+//!   servers use Branta Staging; real-money (`live`) servers use Production.
+//! * At-rest API key encryption uses `crate::secrets::SecretBox`.
 
 use std::time::Duration;
 
+use branta::{
+    BrantaApiOptions, BrantaEnvironment, BrantaError, BrantaService, DestinationType,
+    PaymentBuilder,
+};
 use chrono::{Datelike, TimeZone, Utc};
-use hmac::digest::KeyInit;
-use hmac::{Hmac, Mac};
-use rand::RngCore;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use crate::db::Db;
 use crate::error::AppError;
 use crate::settings;
 use crate::util::now_unix;
 
-/// Production Branta Guardrail v2 base URL (no trailing slash).
-pub const DEFAULT_BASE_URL: &str = "https://guardrail.branta.pro";
-/// Default monthly safety cap on Branta registrations.
+/// Default monthly safety cap on Branta billable destination registrations.
 pub const DEFAULT_MONTHLY_CAP: i64 = 500;
 /// Minimum allowed monthly cap.
 pub const MIN_MONTHLY_CAP: i64 = 1;
 /// Maximum allowed monthly cap.
 pub const MAX_MONTHLY_CAP: i64 = 100_000;
-/// Maximum delivery attempts before a queued registration is marked failed.
+/// Maximum delivery attempts for retryable failures (connection refused / HTTP 429).
 const MAX_ATTEMPTS: i64 = 6;
-/// HTTP timeout for every Branta API call.
-const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Polling interval for the background outbox worker.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// AAD binding for the encrypted API key stored in `settings`.
@@ -59,19 +56,18 @@ const KEY_PAY_PAGES: &str = "branta_pay_pages";
 const KEY_MONTHLY_CAP: &str = "branta_monthly_cap";
 const KEY_ERROR: &str = "branta_key_error";
 
-type HmacSha256 = Hmac<Sha256>;
-
-/// Base URL for Branta Guardrail v2. Uses `EBP_BRANTA_BASE_URL` when set
-/// (for staging or local tests), otherwise production.
-pub fn base_url() -> String {
-    std::env::var("EBP_BRANTA_BASE_URL")
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+/// Branta environment for the server's mode: play-money (`test`) servers use
+/// the free staging sandbox; real-money (`live`) servers use production.
+pub fn environment_for_mode(mode: &str) -> BrantaEnvironment {
+    if mode == "live" {
+        BrantaEnvironment::Production
+    } else {
+        BrantaEnvironment::Staging
+    }
 }
 
-/// Optional HMAC secret from `EBP_BRANTA_HMAC_SECRET` for signing POST requests.
+/// Optional HMAC secret from `EBP_BRANTA_HMAC_SECRET` for signing POST requests
+/// (needed when the Branta platform has Require HMAC turned on).
 pub fn hmac_secret() -> Option<String> {
     std::env::var("EBP_BRANTA_HMAC_SECRET")
         .ok()
@@ -210,11 +206,14 @@ pub fn month_start_unix(now: i64) -> i64 {
         .unwrap_or(0)
 }
 
-/// Count how many registrations succeeded in the current UTC month.
+/// Count billable Branta destination registrations that succeeded in the
+/// current UTC month. A single outbox row can hold two destinations (Ark +
+/// BOLT11), and Branta prices per destination, so count destinations — not rows.
 pub fn used_this_month(conn: &Connection, now: i64) -> Result<i64, AppError> {
     let start = month_start_unix(now);
     let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM branta_outbox WHERE status = 'registered' AND registered_at >= ?1",
+        "SELECT COALESCE(SUM((ark_address IS NOT NULL) + (bolt11 IS NOT NULL)), 0)
+         FROM branta_outbox WHERE status = 'registered' AND registered_at >= ?1",
         params![start],
         |r| r.get(0),
     )?;
@@ -350,177 +349,57 @@ pub async fn enqueue_best_effort(
 }
 
 // ---------------------------------------------------------------------------
-// Branta Guardrail v2 wire format & derived-key zero-knowledge encryption
+// Official Branta Rust SDK integration
 // ---------------------------------------------------------------------------
 
-/// SHA-256 of the lowercased value as 64-char uppercase hex.
-/// Matches `branta-rust::extensions::to_normalized_hash`.
-pub fn to_normalized_hash(value: &str) -> String {
-    let digest = Sha256::digest(value.to_lowercase().as_bytes());
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        out.push_str(&format!("{byte:02X}"));
-    }
-    out
+fn sdk_service(
+    environment: BrantaEnvironment,
+    api_key: &str,
+    hmac_secret: Option<&str>,
+) -> BrantaService {
+    let mut options = BrantaApiOptions::new(environment);
+    options.api_key = Some(api_key.trim().to_string());
+    options.hmac_secret = hmac_secret
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    BrantaService::new(options)
 }
 
-/// Standard Base64 (RFC 4648 with `=` padding).
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-/// Generate a random RFC 4122 UUID v4 string using `OsRng`.
-fn random_uuid_v4() -> String {
-    let mut b = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut b);
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
-    )
-}
-
-/// Branta Guardrail v2 deterministic AES-256-GCM encryption (`zk: true`).
-///
-/// Uses `ring::aead::AES_256_GCM`, `sha2::Sha256`, and `hmac::Hmac<Sha256>`.
-/// Matches `BrantaOps/branta-rust::v2::encryption::encrypt(value, secret, true)`.
-pub fn encrypt_deterministic(value: &str, secret: &str) -> Result<String, AppError> {
-    let key_data = Sha256::digest(secret.as_bytes());
-    let mut mac = HmacSha256::new_from_slice(&key_data)
-        .map_err(|e| AppError::Internal(format!("branta hmac init failed: {e}")))?;
-    mac.update(value.as_bytes());
-    let derived = mac.finalize().into_bytes();
-    let mut iv = [0u8; 12];
-    iv.copy_from_slice(&derived[..12]);
-
-    let unbound = UnboundKey::new(&AES_256_GCM, &key_data)
-        .map_err(|_| AppError::Internal("branta aes key init failed".into()))?;
-    let key = LessSafeKey::new(unbound);
-    let nonce = Nonce::assume_unique_for_key(iv);
-    let mut buf = value.as_bytes().to_vec();
-    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut buf)
-        .map_err(|_| AppError::Internal("branta aes seal failed".into()))?;
-
-    let mut combined = Vec::with_capacity(12 + buf.len());
-    combined.extend_from_slice(&iv);
-    combined.extend_from_slice(&buf);
-    Ok(base64_encode(&combined))
-}
-
-/// Encrypt an Ark address or BOLT11 invoice using Branta's derived-key scheme.
-pub fn encrypt_derived_destination(value: &str) -> Result<String, AppError> {
-    let normalized = value.trim().to_lowercase();
-    let key = to_normalized_hash(&normalized);
-    encrypt_deterministic(&normalized, &key)
-}
-
-/// Compute `X-HMAC-Signature` for Branta's optional request HMAC auth.
-pub fn sign_hmac(secret: &str, method: &str, url: &str, body: &str, timestamp: &str) -> String {
-    let message = format!("{method}|{url}|{body}|{timestamp}");
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-        .expect("HMAC-SHA256 accepts keys of any length");
-    mac.update(message.as_bytes());
-    hex::encode(mac.finalize().into_bytes())
-}
-
-#[derive(Serialize)]
-struct WireDestination {
-    value: String,
-    primary: bool,
-    zk: bool,
-    #[serde(rename = "type")]
-    dest_type: &'static str,
-    zk_id: String,
-}
-
-#[derive(Serialize)]
-struct WirePayment {
-    destinations: Vec<WireDestination>,
-    ttl: i32,
-}
-
-fn build_payment_json(
+/// Build a Branta payment with the official SDK builder. The SDK encrypts each
+/// derived-key destination and chooses the wire shape itself.
+fn build_payment(
     ark_address: Option<&str>,
     bolt11: Option<&str>,
     ttl_secs: i64,
-) -> Result<Option<String>, AppError> {
-    let mut destinations = Vec::new();
+) -> Option<branta::Payment> {
+    let mut builder = PaymentBuilder::new();
+    let mut any = false;
     if let Some(ark) = ark_address.filter(|s| is_valid_ark(s)) {
-        destinations.push(WireDestination {
-            value: encrypt_derived_destination(ark)?,
-            primary: true,
-            zk: true,
-            dest_type: "ark_address",
-            zk_id: random_uuid_v4(),
-        });
+        builder = builder.add_destination(ark, Some(DestinationType::ArkAddress));
+        any = true;
     }
     if let Some(ln) = bolt11.filter(|s| is_valid_bolt11(s)) {
-        destinations.push(WireDestination {
-            value: encrypt_derived_destination(ln)?,
-            primary: destinations.is_empty(),
-            zk: true,
-            dest_type: "bolt11",
-            zk_id: random_uuid_v4(),
-        });
+        builder = builder.add_destination(ln, Some(DestinationType::Bolt11));
+        any = true;
     }
-    if destinations.is_empty() {
-        return Ok(None);
+    if !any {
+        return None;
     }
     let ttl = ttl_secs.clamp(60, 86_400) as i32;
-    let payload = WirePayment { destinations, ttl };
-    let body = serde_json::to_string(&payload)
-        .map_err(|e| AppError::Internal(format!("branta json serialize failed: {e}")))?;
-    Ok(Some(body))
+    Some(builder.set_ttl(ttl).build())
 }
 
-fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-}
-
-/// Check an API key against `GET {base_url}/v2/api-keys/health-check`.
-pub async fn check_api_key(base_url: &str, api_key: &str) -> KeyCheck {
-    let client = http_client();
-    let url = format!(
-        "{}/v2/api-keys/health-check",
-        base_url.trim_end_matches('/')
-    );
-    let resp = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {}", api_key.trim()))
-        .header("X-Branta-SDK", format!("ebp/{}", crate::VERSION))
-        .send()
-        .await;
-    match resp {
-        Ok(r) if r.status().is_success() => KeyCheck::Valid,
-        Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => KeyCheck::Invalid,
-        Ok(r) => KeyCheck::Unreachable(format!("Branta returned HTTP {}", r.status().as_u16())),
-        Err(err) => KeyCheck::Unreachable(format!("Could not reach Branta ({err})")),
+/// Check an API key through the official SDK's `is_api_key_valid` call.
+pub async fn check_api_key(environment: BrantaEnvironment, api_key: &str) -> KeyCheck {
+    let service = sdk_service(environment, api_key, None);
+    match service.is_api_key_valid(None).await {
+        Ok(true) => KeyCheck::Valid,
+        Ok(false) | Err(BrantaError::Unauthorized) => KeyCheck::Invalid,
+        Err(BrantaError::Transport(err)) => {
+            KeyCheck::Unreachable(format!("Could not reach Branta ({err})"))
+        }
+        Err(err) => KeyCheck::Unreachable(err.to_string()),
     }
 }
 
@@ -530,6 +409,12 @@ struct OutboxRow {
     bolt11: Option<String>,
     ttl_secs: i64,
     attempts: i64,
+}
+
+enum RowGate {
+    StopBatch,
+    SkipRow,
+    Send,
 }
 
 fn backoff_secs(attempts: i64) -> i64 {
@@ -542,13 +427,32 @@ fn backoff_secs(attempts: i64) -> i64 {
     }
 }
 
+async fn mark_skipped_cap(db: &Db, id: i64, ts: i64) {
+    let _ = db
+        .call(move |conn| {
+            conn.execute(
+                "UPDATE branta_outbox
+                 SET status = 'skipped_cap', last_error = 'Monthly safety cap reached', updated_at = ?2
+                 WHERE id = ?1",
+                params![id, ts],
+            )?;
+            Ok(())
+        })
+        .await;
+}
+
 /// Process due outbox rows once. Returns the number of rows registered with
-/// Branta in this pass. Exposed publicly so tests can drive the worker
-/// deterministically against a local mock server.
+/// Branta in this pass (one row can register one or two billable destinations).
+/// Exposed publicly so tests can drive the worker deterministically.
+///
+/// Retry policy: the Branta API exposes no idempotency key, so only failures
+/// where the request was definitely not accepted are retried (HTTP 429, or a
+/// connection error before sending). Timeouts, 5xx responses, and malformed
+/// success responses mark the row failed instead of risking a duplicate
+/// registration and duplicate charge.
 pub async fn process_once(
     db: &Db,
-    client: &reqwest::Client,
-    base_url: &str,
+    environment: BrantaEnvironment,
     hmac_secret: Option<&str>,
 ) -> Result<usize, AppError> {
     let now = now_unix();
@@ -622,179 +526,198 @@ pub async fn process_once(
         return Ok(0);
     }
 
-    let url = format!("{}/v2/payments", base_url.trim_end_matches('/'));
+    let service = sdk_service(environment, &api_key, hmac_secret);
     let mut registered = 0usize;
 
     for row in rows {
+        // Re-check before every send so turning Branta off, clearing the key,
+        // or closing the invoice stops the rest of a batch loaded moments ago.
+        let id = row.id;
+        let gate = db
+            .call(move |conn| -> Result<RowGate, AppError> {
+                if !is_enabled(conn)? || key_error(conn)?.is_some() || !has_api_key(conn)? {
+                    return Ok(RowGate::StopBatch);
+                }
+                let found: Option<(String, i64, Option<String>)> = conn
+                    .query_row(
+                        "SELECT o.status, o.expires_at,
+                                (SELECT i.status FROM invoices i WHERE i.id = o.invoice_id)
+                         FROM branta_outbox o WHERE o.id = ?1",
+                        params![id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((status, expires_at, invoice_status)) = found else {
+                    return Ok(RowGate::SkipRow);
+                };
+                if status != "pending" || expires_at <= now_unix() {
+                    return Ok(RowGate::SkipRow);
+                }
+                if invoice_status.is_some_and(|s| s != "pending") {
+                    return Ok(RowGate::SkipRow);
+                }
+                Ok(RowGate::Send)
+            })
+            .await?;
+        match gate {
+            RowGate::StopBatch => break,
+            RowGate::SkipRow => continue,
+            RowGate::Send => {}
+        }
+
         if used >= cap {
+            mark_skipped_cap(db, row.id, now_unix()).await;
+            continue;
+        }
+
+        let Some(payment) = build_payment(
+            row.ark_address.as_deref(),
+            row.bolt11.as_deref(),
+            row.ttl_secs,
+        ) else {
             let id = row.id;
             let ts = now_unix();
             let _ = db
                 .call(move |conn| {
                     conn.execute(
-                        "UPDATE branta_outbox
-                         SET status = 'skipped_cap', last_error = 'Monthly safety cap reached', updated_at = ?2
-                         WHERE id = ?1",
+                        "UPDATE branta_outbox SET status = 'failed', last_error = 'no valid destination', updated_at = ?2 WHERE id = ?1",
                         params![id, ts],
                     )?;
                     Ok(())
                 })
                 .await;
             continue;
+        };
+        let destination_count = payment.destinations.len() as i64;
+        if used + destination_count > cap {
+            mark_skipped_cap(db, row.id, now_unix()).await;
+            continue;
         }
 
-        let body = match build_payment_json(
-            row.ark_address.as_deref(),
-            row.bolt11.as_deref(),
-            row.ttl_secs,
-        ) {
-            Ok(Some(b)) => b,
-            Ok(None) => {
-                let id = row.id;
-                let ts = now_unix();
-                let _ = db
-                    .call(move |conn| {
+        let outcome = service.add_payment(&payment, None).await;
+        let ts = now_unix();
+        let id = row.id;
+
+        match outcome {
+            Ok(_) => {
+                registered += 1;
+                used += destination_count;
+                // Retry a transient DB update error a few times; if it still
+                // fails, stop the tick so the row is not silently re-posted.
+                let mut saved = false;
+                let mut last_err = None;
+                for _ in 0..3 {
+                    let res = db
+                        .call(move |conn| {
+                            conn.execute(
+                                "UPDATE branta_outbox
+                                 SET status = 'registered', attempts = attempts + 1, last_error = NULL,
+                                     registered_at = ?2, updated_at = ?2
+                                 WHERE id = ?1",
+                                params![id, ts],
+                            )?;
+                            Ok(())
+                        })
+                        .await;
+                    match res {
+                        Ok(()) => {
+                            saved = true;
+                            break;
+                        }
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+                if !saved {
+                    return Err(last_err.unwrap_or_else(|| {
+                        AppError::Internal("branta outbox update failed".into())
+                    }));
+                }
+            }
+            Err(err) => {
+                if let BrantaError::RequestFailed { status } = &err {
+                    if *status == 401 || *status == 403 {
+                        let code = *status;
+                        let msg = format!(
+                            "Branta rejected the request (HTTP {code}). Check or replace your API key in Settings; if your Branta platform requires HMAC signing, also make sure the Branta signing secret is set on the server."
+                        );
+                        tracing::warn!(
+                            status = code,
+                            "branta: request rejected; pausing background registration"
+                        );
+                        db.call(move |conn| {
+                            settings::set(conn, KEY_ERROR, &msg)?;
+                            conn.execute(
+                                "UPDATE branta_outbox
+                                 SET status = 'failed_auth', attempts = attempts + 1, last_error = ?2, updated_at = ?3
+                                 WHERE id = ?1",
+                                params![id, msg, ts],
+                            )?;
+                            Ok(())
+                        })
+                        .await?;
+                        break;
+                    }
+                }
+
+                // Only retry when Branta clearly did not accept the publish:
+                // HTTP 429, or a connection error before the request was sent.
+                let retryable = match &err {
+                    BrantaError::RequestFailed { status } => *status == 429,
+                    BrantaError::Transport(e) => e.is_connect(),
+                    _ => false,
+                };
+
+                if retryable {
+                    let next_attempts = row.attempts + 1;
+                    let (new_status, next_at) = if next_attempts >= MAX_ATTEMPTS {
+                        ("failed", ts)
+                    } else {
+                        ("pending", ts + backoff_secs(next_attempts))
+                    };
+                    let msg = match &err {
+                        BrantaError::RequestFailed { status } => {
+                            format!("Branta returned HTTP {status}")
+                        }
+                        BrantaError::Transport(e) => format!("Connection error: {e}"),
+                        other => other.to_string(),
+                    };
+                    tracing::warn!(
+                        error = %msg,
+                        attempts = next_attempts,
+                        "branta: retryable error"
+                    );
+                    db.call(move |conn| {
                         conn.execute(
-                            "UPDATE branta_outbox SET status = 'failed', last_error = 'no valid destination', updated_at = ?2 WHERE id = ?1",
-                            params![id, ts],
+                            "UPDATE branta_outbox
+                             SET status = ?2, attempts = ?3, next_attempt_at = ?4, last_error = ?5, updated_at = ?6
+                             WHERE id = ?1",
+                            params![id, new_status, next_attempts, next_at, msg, ts],
                         )?;
                         Ok(())
                     })
-                    .await;
-                continue;
-            }
-            Err(err) => {
-                let id = row.id;
-                let ts = now_unix();
-                let msg = err.to_string();
-                let _ = db
-                    .call(move |conn| {
+                    .await?;
+                } else {
+                    let msg = match &err {
+                        BrantaError::RequestFailed { status } if *status >= 500 => format!(
+                            "Branta returned HTTP {status}; not retried to avoid a duplicate registration"
+                        ),
+                        BrantaError::Transport(e) => format!(
+                            "Network error before a confirmed response ({e}); not retried to avoid a duplicate registration"
+                        ),
+                        other => other.to_string(),
+                    };
+                    tracing::warn!(error = %msg, "branta: registration failed (not retried)");
+                    db.call(move |conn| {
                         conn.execute(
-                            "UPDATE branta_outbox SET status = 'failed', last_error = ?2, updated_at = ?3 WHERE id = ?1",
+                            "UPDATE branta_outbox
+                             SET status = 'failed', attempts = attempts + 1, last_error = ?2, updated_at = ?3
+                             WHERE id = ?1",
                             params![id, msg, ts],
                         )?;
                         Ok(())
                     })
-                    .await;
-                continue;
-            }
-        };
-
-        let mut req = client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", api_key.trim()))
-            .header("Content-Type", "application/json; charset=utf-8")
-            .header("X-Branta-SDK", format!("ebp/{}", crate::VERSION));
-
-        if let Some(secret) = hmac_secret {
-            let ts_str = now_unix().to_string();
-            let sig = sign_hmac(secret, "POST", &url, &body, &ts_str);
-            req = req
-                .header("X-HMAC-Signature", sig)
-                .header("X-HMAC-Timestamp", ts_str);
-        }
-
-        let resp = req.body(body).send().await;
-        let ts = now_unix();
-        let id = row.id;
-
-        match resp {
-            Ok(r) if r.status().is_success() => {
-                registered += 1;
-                used += 1;
-                db.call(move |conn| {
-                    conn.execute(
-                        "UPDATE branta_outbox
-                         SET status = 'registered', attempts = attempts + 1, last_error = NULL,
-                             registered_at = ?2, updated_at = ?2
-                         WHERE id = ?1",
-                        params![id, ts],
-                    )?;
-                    Ok(())
-                })
-                .await?;
-            }
-            Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => {
-                let code = r.status().as_u16();
-                let msg = format!(
-                    "Branta rejected the API key (HTTP {code}). Check or replace your key in Settings."
-                );
-                tracing::warn!(
-                    status = code,
-                    "branta: API key rejected; pausing background registration"
-                );
-                db.call(move |conn| {
-                    settings::set(conn, KEY_ERROR, &msg)?;
-                    conn.execute(
-                        "UPDATE branta_outbox
-                         SET status = 'failed_auth', attempts = attempts + 1, last_error = ?2, updated_at = ?3
-                         WHERE id = ?1",
-                        params![id, msg, ts],
-                    )?;
-                    Ok(())
-                })
-                .await?;
-                break;
-            }
-            Ok(r) if r.status().is_client_error() && r.status().as_u16() != 429 => {
-                let code = r.status().as_u16();
-                let msg = format!("Branta returned HTTP {code}");
-                tracing::warn!(status = code, "branta: non-retryable client error");
-                db.call(move |conn| {
-                    conn.execute(
-                        "UPDATE branta_outbox
-                         SET status = 'failed', attempts = attempts + 1, last_error = ?2, updated_at = ?3
-                         WHERE id = ?1",
-                        params![id, msg, ts],
-                    )?;
-                    Ok(())
-                })
-                .await?;
-            }
-            Ok(r) => {
-                let code = r.status().as_u16();
-                let msg = format!("Branta returned HTTP {code}");
-                let next_attempts = row.attempts + 1;
-                let (new_status, next_at) = if next_attempts >= MAX_ATTEMPTS {
-                    ("failed", ts)
-                } else {
-                    ("pending", ts + backoff_secs(next_attempts))
-                };
-                tracing::warn!(
-                    status = code,
-                    attempts = next_attempts,
-                    "branta: transient error"
-                );
-                db.call(move |conn| {
-                    conn.execute(
-                        "UPDATE branta_outbox
-                         SET status = ?2, attempts = ?3, next_attempt_at = ?4, last_error = ?5, updated_at = ?6
-                         WHERE id = ?1",
-                        params![id, new_status, next_attempts, next_at, msg, ts],
-                    )?;
-                    Ok(())
-                })
-                .await?;
-            }
-            Err(err) => {
-                let msg = format!("Network error: {err}");
-                let next_attempts = row.attempts + 1;
-                let (new_status, next_at) = if next_attempts >= MAX_ATTEMPTS {
-                    ("failed", ts)
-                } else {
-                    ("pending", ts + backoff_secs(next_attempts))
-                };
-                tracing::warn!(error = %err, attempts = next_attempts, "branta: network error");
-                db.call(move |conn| {
-                    conn.execute(
-                        "UPDATE branta_outbox
-                         SET status = ?2, attempts = ?3, next_attempt_at = ?4, last_error = ?5, updated_at = ?6
-                         WHERE id = ?1",
-                        params![id, new_status, next_attempts, next_at, msg, ts],
-                    )?;
-                    Ok(())
-                })
-                .await?;
+                    .await?;
+                }
             }
         }
     }
@@ -815,15 +738,13 @@ pub fn prune_old(conn: &Connection, now: i64) -> Result<usize, AppError> {
 
 /// Background worker loop spawned in `main.rs`. Completely idle when Branta is
 /// disabled.
-pub async fn run(db: Db) {
-    let client = http_client();
+pub async fn run(db: Db, environment: BrantaEnvironment) {
     let mut stopping = crate::wake::shutdown();
     let mut last_prune = now_unix();
 
     loop {
-        let base = base_url();
         let hmac = hmac_secret();
-        if let Err(err) = process_once(&db, &client, &base, hmac.as_deref()).await {
+        if let Err(err) = process_once(&db, environment, hmac.as_deref()).await {
             tracing::warn!(error = %err, "branta worker tick failed");
         }
 
@@ -853,33 +774,18 @@ mod tests {
         Db::open(":memory:").unwrap()
     }
 
-    /// Cross-SDK fixed test vector from `BrantaOps/branta-rust/src/v2/encryption.rs`.
     #[test]
-    fn deterministic_encryption_matches_branta_cross_sdk_vector() {
-        let expected = "mPIKHc3ywVlsBHf3Lv2Rwpz2+fKE0kgUePq2m4fPIUidMuGEHVIB";
-        let got = encrypt_deterministic("hello world", "my-secret").unwrap();
-        assert_eq!(got, expected);
-    }
-
-    /// Derived-key fixed test vector from `BrantaOps/branta-rust/src/v2/encryption.rs`.
-    #[test]
-    fn derived_key_bolt11_matches_branta_cross_sdk_vector() {
-        let invoice = "LNBC10U1PTestInvoice";
+    fn environment_follows_server_mode() {
+        assert_eq!(environment_for_mode("test"), BrantaEnvironment::Staging);
+        assert_eq!(environment_for_mode("live"), BrantaEnvironment::Production);
         assert_eq!(
-            to_normalized_hash(invoice),
-            "261D7974DC0541402A222AC17973D3FF412878C1C179FCD4D866094D610B4496"
+            environment_for_mode("anything-else"),
+            BrantaEnvironment::Staging
         );
-        let expected = "WywBRexAiHTi2mnHK/W1DIN79bF1XVhU3BdC3DWpUsdhs5NMbdyZyzWsdjfuFgIV";
-        assert_eq!(encrypt_derived_destination(invoice).unwrap(), expected);
     }
 
     #[test]
     fn disabled_by_default_and_enqueues_nothing() {
-        let db = test_db();
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        let _ = db; // keep helper used
-        drop(conn);
-
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let db = test_db();
@@ -988,23 +894,46 @@ mod tests {
     }
 
     #[test]
-    fn hmac_signature_is_64_hex_chars_and_deterministic() {
-        let a = sign_hmac(
-            "sec",
-            "POST",
-            "https://guardrail.branta.pro/v2/payments",
-            "{}",
-            "1700000000",
-        );
-        let b = sign_hmac(
-            "sec",
-            "POST",
-            "https://guardrail.branta.pro/v2/payments",
-            "{}",
-            "1700000000",
-        );
-        assert_eq!(a, b);
-        assert_eq!(a.len(), 64);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    fn used_this_month_counts_billable_destinations_not_rows() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let db = test_db();
+            let now = now_unix();
+            db.call(move |c| {
+                let insert = |dedup: &str, ark: Option<&str>, ln: Option<&str>, status: &str| {
+                    c.execute(
+                        "INSERT INTO branta_outbox (
+                            invoice_id, source, ark_address, bolt11, dedup_key,
+                            ttl_secs, expires_at, status, attempts, next_attempt_at,
+                            registered_at, created_at, updated_at
+                        ) VALUES (?1, 'shop', ?2, ?3, ?4, 900, ?5, ?6, 1, 0, ?7, ?7, ?7)",
+                        params![dedup, ark, ln, dedup, now + 900, status, now],
+                    )
+                    .unwrap();
+                };
+                insert(
+                    "inv_one_row_two_dests",
+                    Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq"),
+                    Some("lnbc100n1ptestinvoice0000000000"),
+                    "registered",
+                );
+                insert(
+                    "inv_one_row_one_dest",
+                    None,
+                    Some("lnbc100n1ptestinvoice1111111111"),
+                    "registered",
+                );
+                insert(
+                    "inv_failed_not_counted",
+                    Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq"),
+                    Some("lnbc100n1ptestinvoice2222222222"),
+                    "failed",
+                );
+                assert_eq!(used_this_month(c, now)?, 3, "2 + 1 billable destinations");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        });
     }
 }

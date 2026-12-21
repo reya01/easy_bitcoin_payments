@@ -43,7 +43,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 fn print_help() {
     println!(
-        "ebp {version} — Easy Bitcoin Payments\n\
+        "ebp {version} â€” Easy Bitcoin Payments\n\
          \n\
          USAGE:\n\
          \x20 ebp serve                       Start the payments server\n\
@@ -94,6 +94,18 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 
     let db =
         Db::open(&config.database_path).map_err(|e| format!("could not open the database: {e}"))?;
+    match db
+        .call(|conn| easy_bitcoin_payments::payout_pool::encrypt_legacy_addresses(conn))
+        .await
+    {
+        Ok(n) if n > 0 => {
+            tracing::info!(count = n, "encrypted legacy payout pool addresses at rest")
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "could not encrypt legacy payout pool addresses")
+        }
+    }
 
     // The configured encryption key has been copied into SecretBox; wipe the
     // temporary hex string now. Remember that it was configured (setup restore
@@ -175,7 +187,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // BARK INTEGRATION (Phase 1): the wallet layer is a client of the barkd
     // sidecar's REST API (bearer token from `barkd secret show`, passed via
     // EBP_BARKD_TOKEN). Without a token the server still boots on the stub
-    // wallet — no payments are observed, nothing can move.
+    // wallet â€” no payments are observed, nothing can move.
     let wallet: Arc<dyn easy_bitcoin_payments::wallet::WalletAdapter> =
         match easy_bitcoin_payments::wallet::barkd::BarkdWallet::from_app_config(&config) {
             Ok(barkd) => Arc::new(barkd),
@@ -381,11 +393,11 @@ async fn store_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     println!("Store created: {}", store.name);
     println!("  store id: {}", store.id);
     println!();
-    println!("  API key (shown once — store it now):");
+    println!("  API key (shown once â€” store it now):");
     println!("    {api_key}");
     if let Some(secret) = webhook_secret {
         println!();
-        println!("  Webhook signing secret (shown once — store it now):");
+        println!("  Webhook signing secret (shown once â€” store it now):");
         println!("    {secret}");
     }
     println!();
@@ -393,7 +405,7 @@ async fn store_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-/// `ebp store list` — ids and names only (no secrets).
+/// `ebp store list` â€” ids and names only (no secrets).
 async fn store_list() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::load()?;
     let db = Db::open(&config.database_path)?;
@@ -415,7 +427,7 @@ async fn store_list() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// `ebp store rotate-key [--store ID]` — lost-key recovery. Revokes every
+/// `ebp store rotate-key [--store ID]` â€” lost-key recovery. Revokes every
 /// active key of the store and prints one new key, once. With exactly one
 /// store the id may be omitted (the beginner case).
 async fn store_rotate_key(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -474,7 +486,7 @@ async fn store_rotate_key(args: &[String]) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-/// `ebp admin set-password` — set or reset the admin-page password on the
+/// `ebp admin set-password` â€” set or reset the admin-page password on the
 /// server itself (the recovery path; there is deliberately no way to do this
 /// remotely). Reads the password from one line of standard input.
 async fn admin_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {

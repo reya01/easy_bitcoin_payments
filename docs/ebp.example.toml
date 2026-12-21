@@ -7,6 +7,12 @@
 # The barkd bearer token is deliberately NOT a file key: it is env-only
 # (EBP_BARKD_TOKEN), set in your deployment environment, never in a file
 # that might get committed or backed up.
+#
+# Some settings are environment-only; the full list with defaults and meanings
+# is in docs/dev/TECHNICAL.md ("Configuration"): EBP_BARKD_TOKEN, EBP_ADMIN_TOKEN,
+# EBP_PAYOUT_CHANGE_DELAY_SECS, EBP_MAX_INVOICE_SATS,
+# EBP_INVOICE_RATE_LIMIT_PER_MIN, EBP_PUBLIC_ALIASES, EBP_BRANTA_HMAC_SECRET,
+# EBP_ALERTS_SERVER, EBP_WEBHOOK_ALLOW_PRIVATE, EBP_BARKD_BIN, EBP_UPDATES_DIR.
 
 # Where the server listens. Keep it behind a reverse proxy with TLS.
 bind_addr = "0.0.0.0:8080"
@@ -64,14 +70,16 @@ webhook_timeout_secs = 10
 # Log level (RUST_LOG syntax).
 log_level = "info,tower_http=info"
 
-# 64 hex characters (32 bytes): key that encrypts webhook secrets at rest.
+# 64 hex characters (32 bytes): key that encrypts stored secrets at rest
+# (webhook secrets, TOTP secrets, the Branta API key).
 # Generate with `openssl rand -hex 32`. Unset = a 0600 key file `ebp.key` is
 # created next to the database (protects the SQLite file alone, not the whole
 # volume). Prefer the env var EBP_KEY_ENCRYPTION_KEY, set from outside the
 # data volume, and back the key up separately from the database.
 # key_encryption_key = "…"
 
-# Admin token for the dashboard session, if you use one.
+# Optional static bearer token for operator-only endpoints (for example
+# GET /api/v1/admin/status). It does not sign in to the admin page.
 # admin_token = "…"
 
 # The barkd sidecar REST API. Loopback / internal container network only —
@@ -91,9 +99,8 @@ checkout_accent_color = "#f7931a"
 # How often the settlement engine runs.
 settlement_interval_secs = 300
 
-# The earliest EBP refreshes a coin before its expiry. EBP also reads the Ark
-# server's coin lifetime and free-refresh window and waits for the free window
-# (refreshing late is cheaper); this value is used as is if those cannot be read.
+# Lead time before a VTXO's expiry for EBP's expiry-warning queue. Coin renewals
+# themselves are handled by barkd.
 renewal_lead_time_secs = 604800
 
 # Create a Lightning invoice (ASP gateway) for each checkout invoice.
@@ -107,6 +114,14 @@ public_rate_limit_per_min = 120
 # behind a reverse proxy you control that overwrites the header; otherwise
 # every client behind the proxy shares one address (and one limit).
 trust_proxy_headers = false
+
+# Run barkd as a child process of EBP (single-container install). The default
+# Docker image sets EBP_MANAGED_BARKD=true.
+# managed_barkd = false
+
+# Let the admin page check GitHub for a newer release (one anonymous request,
+# cached). EBP never updates itself.
+# update_check = true
 
 # Optional FIXED setup code for the first-run wizard (automation). Leave unset
 # for normal use: until setup is finished the server generates a one-time

@@ -76,6 +76,16 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
   backups, and secrets, and be verified with published test vectors (RFC/NIST) and fuzz equivalence
   tests.
 
+**Reproducible builds only**
+- **Builds must remain byte-for-byte reproducible.** Every release artifact and every executable
+  asset shipped by EBP must be built deterministically from human-readable source in CI and verified
+  by the `reproducible-build` workflow (`ubuntu-22.04` and `ubuntu-24.04` must produce identical
+  outputs).
+- **Never commit prebuilt binaries, compiled blobs, or opaque generated executables** (such as
+  precompiled `.wasm`, base64-encoded binaries, or minified/bundled blobs without an audited source
+  build step in CI) into the repository. If an artifact cannot be rebuilt reproducibly from source
+  inside CI and checked byte-for-byte, do not ship it.
+
 **Do not break existing users (marked BREAKING, tested, or not done)**
 - **Do not make breaking changes.** Breaking changes are an **absolute last resort**, considered only
   after every non-breaking option (additive migrations, compatibility shims, automatic fallbacks,

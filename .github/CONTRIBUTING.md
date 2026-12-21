@@ -172,6 +172,9 @@ it against the Rust server in CI.
 - **No hand-rolled cryptography or custom third-party protocol clients.** Use
   vetted crypto crates and official SDKs (such as `branta`) rather than
   reimplementing encryption, signing, or wire formats by hand.
+- **Reproducible builds only.** Never commit prebuilt binaries or compiled blobs
+  (such as `.wasm` or base64-encoded executables). Every shipped executable must
+  rebuild byte-for-byte from source in CI.
 - **UX gates are real.** No feature ships until a non-technical tester
   completes its flow unassisted; PRs touching user-facing flows should note
   how that will be tested.

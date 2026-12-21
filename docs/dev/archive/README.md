@@ -33,5 +33,6 @@ the signet smoke workflow names it, and `BARKD_0_9_0_UPGRADE.md` because it is t
 | [EMERGENCY_EXIT_2026-11-15.md](EMERGENCY_EXIT_2026-11-15.md) | The real-money emergency-exit drill: what worked, what got stuck, what it cost. |
 | [MAINNET_CODE_PATHS.md](MAINNET_CODE_PATHS.md) | A reading of the real-money code paths before the first real-money test (a snapshot; [TECHNICAL.md](../TECHNICAL.md) is the current description). |
 | [BARK_0_9_REVIEW.md](BARK_0_9_REVIEW.md) | The Bark 0.9 review of 19 November 2026 and the decision that v0.3 runs Bark 0.9 (done in 0.3.0-rc1). |
+| [ARM_RESTART_LOOP_2026-11-03.md](ARM_RESTART_LOOP_2026-11-03.md) | The earlier ARM tester's restart loop, fixed before ARM builds were dropped (see KNOWN_ISSUES.md). |
 | [BARK_AUDIT.md](BARK_AUDIT.md), [bark-reference-0.8/](bark-reference-0.8/), [barkd-endpoints-0.8.txt](barkd-endpoints-0.8.txt) | The audit of 5 November 2026 against barkd 0.8.0, with the copy of Bark's docs and the endpoint list it used. The current API snapshot is `docs/barkd-openapi.json`. |
 | [RC_CHECKLIST_HISTORY.md](RC_CHECKLIST_HISTORY.md) | The signet-era to-do lists and the draft notes for 0.2.2-rc1, moved out of the release checklist. |

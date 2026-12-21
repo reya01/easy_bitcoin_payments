@@ -87,7 +87,7 @@ print the IP. If your company offers a proxy ("orange cloud" and similar), turn 
 ## 4. Get the code, at a release
 
 Pick a release from the [Releases page](https://github.com/reya01/easy_bitcoin_payments/releases)
-(these steps say `VERSION`; an example is `0.3.7-rc1`). Release candidates are
+(these steps say `VERSION`; an example is `0.3.7-rc2`). Release candidates are
 marked pre-release.
 
 ```
@@ -147,9 +147,11 @@ To update from the **Home** tab instead of the terminal, run once as root:
 sudo ./scripts/install-update-helper.sh
 ```
 
-It installs two small systemd units that act only when you press **Update**
-(twice, after seeing the signature result). Nothing updates by itself. Remove it
-with `sudo ./scripts/install-update-helper.sh --uninstall`.
+It installs small systemd units for the update helper (which acts only when you
+press **Update**, twice, after seeing the signature result) and the own-domain
+address helper (which acts only on own-domain changes you start in Settings).
+Nothing updates by itself. Remove them with
+`sudo ./scripts/install-update-helper.sh --uninstall`.
 
 ## 7. Everyday commands
 

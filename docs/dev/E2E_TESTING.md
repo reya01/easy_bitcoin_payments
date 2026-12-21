@@ -18,15 +18,22 @@ What it covers:
 - Failures: barkd down (red checklist, nothing credited, credited after it
   returns) and a server restart (data and the signed-in session survive).
 
-Besides this walk-through, CI runs smaller browser tests that load one page with
-pretend answers from the server (no real server needed): `checkout_states.py`
-(waiting, paid, expired, the Ark box), `setup_wizard_states.py`, `dashboard_states.py`
-(Home, Settings and Alerts states, including the send-minimum box,
-the emergency withdrawal on and off, and the send-back button), `mainnet_screens.py`
-(the real-money wording), `update_card.py` (the Home update card), `page_assets.py`
-and `startup_errors.py`. They run at phone size and fail on anything the page's
-Content-Security-Policy blocks. The pretend answers are written by hand, so when a
-route's answer changes, change the matching test page too.
+Besides this walk-through, CI runs smaller mocked browser tests that load one page
+with pretend answers from the server (no real server needed), in parallel through
+`tests/e2e/run_mocked_parallel.py`: `dashboard_states.py` (Home, Settings, Alerts and
+Help states, including the send-minimum box, emergency withdrawal on/off and the
+send-back button), `checkout_states.py` (waiting, paid, expired, the Ark box),
+`setup_wizard_states.py`, `mainnet_screens.py` (the real-money wording),
+`update_card.py` (the Home update card), `invoices_tab.py`, `own_address.py`,
+`payment_cheer.py`, `fun_animations.py`, `passkey_first.py`, `cross_origin_headers.py`,
+`payout_form.py`, `branta_settings.py` and `payout_pool.py`. They run at phone size and
+fail on anything the page's Content-Security-Policy blocks. `page_assets.py` is a shared
+helper, not a suite. The pretend answers are written by hand, so when a route's answer
+changes, change the matching test page too.
+
+The browser job also runs the real compiled binary for CLI/config startup errors
+(`startup_errors.py`), and a second job repeats the main browser flow with an emulated
+iPhone viewport (`EBP_E2E_DEVICE=iPhone 13`).
 
 The fake barkd (`tests/e2e/fake_barkd.py`) checks every request EBP sends and
 every response it returns against the pinned OpenAPI spec
@@ -34,11 +41,12 @@ every response it returns against the pinned OpenAPI spec
 drift from the documented API.
 
 What it does NOT prove: that the real barkd behaves like its OpenAPI spec, the
-managed-barkd process handoff, real money, HTTPS termination, or phones. Those
-are what `docs/dev/SIGNET_DRILL.md` is for.
+managed-barkd process handoff, real money, HTTPS termination, or real physical
+phones. Those are what `docs/dev/SIGNET_DRILL.md` is for.
 
 Run it yourself (needs Python 3, `pip install playwright jsonschema`,
 `playwright install chromium`, and a built binary):
 
     cargo build --release
     python3 tests/e2e/run_e2e.py target/release/ebp
+    python3 tests/e2e/run_mocked_parallel.py

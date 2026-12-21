@@ -1,7 +1,7 @@
 //! The rule that decides whether a payment is credited to an invoice, and what the
 //! invoice becomes, written as plain arithmetic on plain numbers.
 //!
-//! This file has NO dependencies on purpose. The Kani prover (`proofs/kani_credit_rule.rs`,
+//! This file has NO dependencies on purpose. The Kani prover (`tests/proofs/kani_credit_rule.rs`,
 //! run by `.github/workflows/kani.yml`) reads this exact file and checks the rules for
 //! EVERY possible input, not a sample. The server uses these same functions
 //! (`invoice::record_payment`, `models::InvoiceStatus`), so what is proved is what runs.

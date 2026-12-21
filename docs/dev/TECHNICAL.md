@@ -43,7 +43,7 @@ For developers (this folder):
 - Security and wallet: [THREAT_MODEL.md](THREAT_MODEL.md) (who might attack, what stops them, where to look first), [REVIEWING.md](REVIEWING.md) (what the code already guards), [SHOP_COMPROMISE.md](SHOP_COMPROMISE.md) (what a hacked shop can and cannot do).
 - Plans and design notes: [SHOPIFY.md](SHOPIFY.md), [BRANTA.md](BRANTA.md), [spec.md](spec.md) (the original spec).
 - [archive/](archive/README.md): finished plans, reviews, drills and test notes, kept for history (the mainnet plan, the Bark audit and 0.9 review, the emergency-exit drill, the old checklists).
-- [CONTRIBUTING.md](../../CONTRIBUTING.md), [ebp.example.toml](../../ebp.example.toml) (every config key), [LICENSE](../../LICENSE).
+- [.github/CONTRIBUTING.md](../../.github/CONTRIBUTING.md), [docs/ebp.example.toml](../ebp.example.toml) (every config key), [LICENSE](../../LICENSE).
 
 ---
 
@@ -266,7 +266,7 @@ the delivery log, and one-tap re-send are future work.
 ## Configuration
 
 Resolution order: built-in defaults → optional TOML → `EBP_*` environment
-variables. See [`ebp.example.toml`](../../ebp.example.toml) for every key.
+variables. See [`docs/ebp.example.toml`](../ebp.example.toml) for every key.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -285,7 +285,7 @@ variables. See [`ebp.example.toml`](../../ebp.example.toml) for every key.
 | `EBP_BARKD_TOKEN` | unset | barkd bearer token (`barkd secret show`); env-only |
 | `EBP_SETTLEMENT_DESTINATION` | unset | Merchant's Ark or on-chain sweep destination. Checked at startup like any saved address: a typo or an address for the wrong network (mainnet on a test server, or the reverse) stops the server from starting |
 | `EBP_SETTLEMENT_INTERVAL_SECS` | `300` | Settlement engine cadence |
-| `EBP_CONFIG` | unset | Path to an extra TOML config file (see `ebp.example.toml`) |
+| `EBP_CONFIG` | unset | Path to an extra TOML config file (see `docs/ebp.example.toml`) |
 | `EBP_RENEWAL_LEAD_TIME_SECS` | `604800` | The earliest EBP refreshes a coin before it expires. EBP also reads the Ark server's coin lifetime and its free-refresh window (`GET /wallet/ark-info`) and waits until the coin is inside the free window, but never later than a few hours before expiry; if the server's terms cannot be read this value is used as is |
 | `EBP_LIGHTNING_RECEIVE_ENABLED` | `true` | LN invoice per checkout invoice |
 | `EBP_MODE` | `test` | The setup page's default network: `test` (signet, play money) or `live` (mainnet, real money, experimental). The owner chooses on the setup page; once the wallet exists that choice is saved (`server_mode` setting) and always wins over `EBP_MODE`, because a wallet belongs to one network for good. |

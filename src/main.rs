@@ -62,7 +62,7 @@ fn print_help() {
          \n\
          CONFIGURATION:\n\
          \x20 Environment variables (EBP_*) and an optional TOML file at ./ebp.toml\n\
-         \x20 (or the path in EBP_CONFIG). See ebp.example.toml.\n",
+         \x20 (or the path in EBP_CONFIG). See docs/ebp.example.toml.\n",
         version = easy_bitcoin_payments::VERSION
     );
 }

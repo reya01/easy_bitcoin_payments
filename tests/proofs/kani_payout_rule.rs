@@ -2,7 +2,7 @@
 //!
 //! Run by the Kani model checker (`.github/workflows/kani.yml`), never by `cargo build`:
 //!
-//!     kani proofs/kani_payout_rule.rs
+//!     kani tests/proofs/kani_payout_rule.rs
 //!
 //! Kani does not try examples. It checks each statement below for EVERY possible value of
 //! the numbers (all 2^64 of each), so a rule that fails for one odd input is found. The file
@@ -11,7 +11,7 @@
 //! Where a statement needs real money, it assumes only what the server already guarantees:
 //! sats the wallet holds and sats in locked coins are never negative.
 
-#[path = "../src/payout_rule.rs"]
+#[path = "../../src/payout_rule.rs"]
 mod payout_rule;
 
 use payout_rule::*;

@@ -13,7 +13,7 @@ while IFS= read -r name || [ -n "$name" ]; do
   [ -n "$name" ] || continue
   seen=1
   case "$name" in
-    README.md | CHANGELOG.md | CONTRIBUTING.md | SECURITY.md | AGENTS.md | LICENSE) ;;
+    README.md | CHANGELOG.md | .github/CONTRIBUTING.md | .github/SECURITY.md | AGENTS.md | LICENSE) ;;
     docs/*.md)
       # Only plain names: no ".." parts and no quotes or backslashes git adds to odd names.
       case "$name" in

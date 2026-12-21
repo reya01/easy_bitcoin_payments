@@ -13,7 +13,7 @@ expect_full() { if docs_only "$1"; then fail "should run the full checks: $1"; f
 expect_docs 'README.md\n'
 expect_docs 'CHANGELOG.md\nAGENTS.md\n'
 expect_docs 'docs/START_HERE.md\ndocs/dev/HANDOFF.md\ndocs/dev/archive/PHASE1_PLAN.md\n'
-expect_docs 'LICENSE\nSECURITY.md\nCONTRIBUTING.md\n'
+expect_docs 'LICENSE\n.github/SECURITY.md\n.github/CONTRIBUTING.md\n'
 expect_docs 'docs/dev/HANDOFF.md'
 
 expect_full ''                                     # nothing listed: do not guess
@@ -29,7 +29,7 @@ expect_full 'Cargo.toml\n'
 expect_full 'Cargo.lock\n'
 expect_full 'integrations/woocommerce/ebp-bitcoin/readme.txt\n'
 expect_full 'integrations/woocommerce/README.md\n' # only the root documents and docs/ count
-expect_full 'fuzz/README.md\n'
+expect_full 'tests/fuzz/README.md\n'
 expect_full 'docs/../src/lib.rs.md\n'              # no path tricks
 expect_full '"docs/odd name.md"\n'                 # git quotes unusual names: unreadable, so full checks
 expect_full 'docs/a\\b.md\n'

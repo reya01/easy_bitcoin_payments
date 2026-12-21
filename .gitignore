@@ -29,9 +29,9 @@ __pycache__/
 dist-repro/
 /updates/
 
-# Fuzzing (fuzz/README.md)
-/fuzz/target
-/fuzz/corpus
-/fuzz/artifacts
-/fuzz/coverage
-/fuzz/Cargo.lock
+# Fuzzing (tests/fuzz/README.md)
+/tests/fuzz/target
+/tests/fuzz/corpus
+/tests/fuzz/artifacts
+/tests/fuzz/coverage
+/tests/fuzz/Cargo.lock

@@ -1,6 +1,6 @@
 # AGENTS.md: working on Easy Bitcoin Payments (EBP)
 
-For any AI that writes code, tests, reviews or docs for EBP. Read this first, then `CONTRIBUTING.md`
+For any AI that writes code, tests, reviews or docs for EBP. Read this first, then `.github/CONTRIBUTING.md`
 (the human-facing rules, which win if they ever disagree with this page), `docs/dev/HANDOFF.md`
 (where things stand), `docs/dev/TECHNICAL.md` and `docs/dev/REVIEWING.md`.
 
@@ -55,7 +55,7 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
 - The rule for "does an invoice take this payment, and what does it become" lives in
   `src/credit_rule.rs`, and the rules for what is sent to the owner (the whole-balance send, the
   owner's minimum, what the send journal may hold) in `src/payout_rule.rs`. Both have no dependencies
-  and are machine-checked by Kani in `proofs/`. Change a rule there, not in `invoice.rs` or
+  and are machine-checked by Kani in `tests/proofs/`. Change a rule there, not in `invoice.rs` or
   `settlement.rs`, and add or adjust a proof statement with it.
 
 **No hand-rolled cryptography**
@@ -169,7 +169,7 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
 
 Test layers, from fastest: unit and property tests (`src/money_properties.rs`), fuzz tests (`fuzz_*`,
 fixed seeds so a failure repeats; `EBP_FUZZ_CASES` for long runs; weekly `fuzz` workflow), the
-whole-server simulator (`src/watcher/simulation.rs`), Kani proofs (`proofs/`), mutation testing
+whole-server simulator (`src/watcher/simulation.rs`), Kani proofs (`tests/proofs/`), mutation testing
 (`mutants-pr` on changed money lines, full `mutants` before a release), browser state tests
 (`tests/e2e/*.py`), the real WordPress run (`tests/woo/`), the upgrade test (`tests/upgrade/`), and the
 signet drills (`docs/dev/SIGNET_DRILL.md`, `INVOICE_DRILL.md`). Real-money drills are the owner's.
@@ -217,7 +217,7 @@ what the code already guards.
 - **Validate before you report.** Reproduce it against the real code path, name the file and line,
   say who the attacker is and what they need first. A finding that needs root on the server, or a
   changed server setting, is not an attack: server configuration (`EBP_*`) is trusted input.
-- **Report serious security findings privately** (see `SECURITY.md`), not in a public issue or PR.
+- **Report serious security findings privately** (see `.github/SECURITY.md`), not in a public issue or PR.
   Never test against anyone's real server or real funds.
 - **Do not report these, they are decided:**
   - A plain HTTP 500 answer to a send counts as "not sent".
@@ -262,7 +262,7 @@ what the code already guards.
 | Pages | `assets/` (design only) |
 | Shop plugin | `integrations/woocommerce/ebp-bitcoin/` |
 | Migrations | `migrations/` (add only) |
-| Tests | `src/*` (unit, property, fuzz, simulator), `tests/` (api, e2e, woo, upgrade, signet), `proofs/` |
+| Tests | `src/*` (unit, property, fuzz, simulator), `tests/` (api, e2e, woo, upgrade, signet, fuzz, proofs) |
 | Release and update scripts | `scripts/` (`update.sh`, `verify-release.sh`, `get-cosign.sh`) |
 | Status, releases, drills | `docs/dev/` (`HANDOFF.md`, `RC_CHECKLIST.md`, drill sheets, release notes) |
 | For users | `README.md`, `docs/START_HERE.md`, `docs/UPGRADING.md`, `docs/KNOWN_ISSUES.md` |

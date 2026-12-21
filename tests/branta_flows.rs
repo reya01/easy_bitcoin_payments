@@ -318,4 +318,81 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
     assert_eq!(mock.requests.lock().unwrap().len(), 1);
     let st = db.call(|c| br::status(c)).await.unwrap();
     assert!(st.key_error.as_deref().is_some_and(|e| e.contains("401")));
+
+    // 7. A local DB failure after a successful POST must not cause a second
+    // POST/charge: the row was claimed as `sending` before the request and is
+    // never auto-retried, even if recording the success fails.
+    db.call(|c| br::save_settings(c, true, None, false, 10))
+        .await
+        .unwrap(); // clears key_error
+    *mock.mode.lock().unwrap() = MockMode::Ok;
+    mock.requests.lock().unwrap().clear();
+    // Discard inv_4, which the 401 halt left pending and never sent.
+    db.call(|c| {
+        c.execute_batch(
+            "UPDATE branta_outbox SET status = 'skipped_test' WHERE status = 'pending';
+             CREATE TRIGGER fail_registered
+             BEFORE UPDATE OF status ON branta_outbox
+             WHEN NEW.status = 'registered'
+             BEGIN SELECT RAISE(ABORT, 'simulated DB failure'); END;",
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.call(move |c| {
+        assert!(br::enqueue_for_invoice(
+            c,
+            "inv_db_failure",
+            "shop",
+            Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq6666"),
+            None,
+            900,
+            exp
+        )?);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let used_before = db
+        .call(|c| br::used_this_month(c, now_unix()))
+        .await
+        .unwrap();
+    let err = br::process_once(&db, env, None).await;
+    assert!(err.is_err(), "the failed local update must be reported");
+    assert_eq!(
+        mock.requests.lock().unwrap().len(),
+        1,
+        "successful POST must happen exactly once"
+    );
+    let claim_status: String = db
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT status FROM branta_outbox WHERE invoice_id = 'inv_db_failure'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        claim_status, "sending",
+        "ambiguous post-send row stays claimed, never back to pending"
+    );
+    let used_after = db
+        .call(|c| br::used_this_month(c, now_unix()))
+        .await
+        .unwrap();
+    assert_eq!(
+        used_after,
+        used_before + 1,
+        "an ambiguous sending row still counts toward the monthly safety cap"
+    );
+    // Another worker tick must not pick it up again.
+    assert_eq!(br::process_once(&db, env, None).await.unwrap(), 0);
+    assert_eq!(
+        mock.requests.lock().unwrap().len(),
+        1,
+        "the claimed row must never be re-posted automatically"
+    );
 }

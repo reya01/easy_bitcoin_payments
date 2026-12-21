@@ -6,7 +6,7 @@ Gate 0 was signed off by the owner on 20 December 2026:
 - **Checkout page:** Wallet-side only — Customer Checkout stays 100% unchanged with zero external links or scripts.
 - **Dependencies:** Uses the official [`branta`](https://github.com/BrantaOps/branta-rust) Rust SDK (v4.8.0) for destination encryption, wire format, health checks, and HMAC signing; there is no custom crypto in EBP. EBP's own `reqwest` dependency is 0.13 so the SDK does not pull a second HTTP/TLS stack.
 - **Environments:** Play-money (`test`) servers use Branta Staging (`https://staging.guardrail.branta.pro`, the sandbox); real-money (`live`) servers use Production (`https://guardrail.branta.pro`).
-- **Safe retries:** The outbox retries only HTTP 429 or connection errors before a request was sent. Timeouts, 5xx responses, and malformed success responses mark the row failed instead of risking a duplicate registration/charge (the Branta API has no idempotency key).
+- **Safe retries:** The outbox claims each row as `sending` before POSTing. It retries only HTTP 429 or connection errors before a request was sent. Timeouts, 5xx responses, malformed success responses, and any post-send local update failure stay non-retryable (failed or `sending`) instead of risking a duplicate registration/charge (the Branta API has no idempotency key). `sending` rows count conservatively toward the monthly safety cap.
 - **Optional HMAC:** `EBP_BRANTA_HMAC_SECRET` (passed through `docker-compose.yml`) enables SDK request signing when the platform has Require HMAC turned on.
 
 
@@ -130,7 +130,8 @@ Why it fits EBP:
 ## Tests
 
 - Unit tests in `src/branta.rs`: environment selection, disabled-by-default no-op, encrypted key round-trip, Pay Pages opt-in, and monthly usage counting billable destinations rather than rows.
-- `tests/branta_flows.rs`: drives the official SDK against a local mock on the SDK's Localhost environment: health check, disabled = 0 calls, per-destination cap enforcement, encrypted Ark+BOLT11 payload with zero PII, HMAC headers, 401 halt, and no raw key exposure.
+- `tests/branta_flows.rs`: drives the official SDK against a local mock on the SDK's Localhost environment: health check, disabled = 0 calls, per-destination cap enforcement, encrypted Ark+BOLT11 payload with zero PII, HMAC headers, 401 halt, no raw key exposure, and no duplicate POST when the local update fails after a successful Branta request.
+- `tests/branta_enqueue_paths.rs`: route-level checks that shop invoices, manual invoices, fresh Lightning invoices, and opted-in Pay Pages enqueue the expected destinations (Pay Pages stay skipped while off).
 - `tests/e2e/branta_settings.py`: Settings card states at phone width (off, save/connected, cap, turn off, remove key, key/signing error), no external requests, no CSP errors or horizontal overflow. Customer Checkout is unchanged.
 
 ## Sources

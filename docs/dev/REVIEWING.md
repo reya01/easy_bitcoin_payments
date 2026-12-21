@@ -12,9 +12,9 @@ would look first, read [THREAT_MODEL.md](THREAT_MODEL.md).
 |---|---|---|
 | Whoever runs the server | Root on the machine: the `.env` file, Docker, the database | Everything. Server configuration (`EBP_*` settings) is trusted input, not attacker input. |
 | The owner, signed in | Admin session cookie plus the CSRF header on every change (`require_session`, `src/routes/admin_session.rs`) | Use the admin page. |
-| The owner, for risky actions | The above, plus the admin password, plus the authenticator code or a passkey when two-step sign-in is on (`check_second_step`) | Change the payout address, start an emergency withdrawal, turn risky settings on. |
+| The owner, for risky actions | The above, plus the admin password and the authenticator code or passkey when two-step sign-in is on (`check_second_step`); in opt-in Passkey-first mode, a one-tap passkey approval with WebAuthn UV (password + app code remain the fallback) | Change the payout address, start an emergency withdrawal, turn risky settings on. |
 | The shop (WooCommerce plugin) | The store API key | Create and read invoices for its orders. It cannot sign in, change the payout address or move money: those routes take only the admin session. |
-| Anyone | Nothing | Checkout pages (rate-limited) and `/api/v1/health`. |
+| Anyone | Nothing | Checkout pages, public Pay Pages (`/pay`, `/pay/{slug}`), `/brand/logo`, `/.well-known/ebp-check/{token}`, static assets, `/api/v1/health`, and the setup wizard before setup is complete (all rate-limited where applicable). |
 
 ## Where money can leave the server
 
@@ -45,8 +45,9 @@ Only two ways:
   (`payout::effective_delay`): a shorter setting is ignored, logged at start-up and shown on Home.
   On a test (signet) server `0` still means at once, because the signet drill and the automated
   tests switch addresses mid-run; whoever can set it already controls the server.
-- A change needs password and second step, queues a phone notice, and can be cancelled during
-  the wait.
+- A change needs the admin password and second step (or a one-tap passkey approval in opt-in
+  Passkey-first mode, with password + app code as the fallback), queues a phone notice, and can
+  be cancelled during the wait.
 - Only the setup wizard sets a first address at once, behind the setup code.
 
 ## Incoming payments

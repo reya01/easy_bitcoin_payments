@@ -413,6 +413,9 @@ jobs:
           docker run --rm --entrypoint barkd easy-bitcoin-payments:smoke --version
           test "$(docker run --rm --entrypoint id easy-bitcoin-payments:smoke -u)" = 10001
 
+      - name: Image contains only the expected application binaries and no build files or secrets
+        run: scripts/check_image_hygiene.sh easy-bitcoin-payments:smoke
+
   dependency-audit:
     name: dependency vulnerabilities (cargo audit)
     needs: changes
@@ -479,6 +482,8 @@ jobs:
         run: bash scripts/test_host_helper_install.sh
       - name: The docs-only rule skips only plain documents
         run: bash scripts/test_is_docs_only.sh
+      - name: Release artifact hygiene checker self-test
+        run: python3 scripts/test_release_artifacts.py
       - name: The pinned cosign (if any) still matches its fingerprint
         run: bash scripts/get-cosign.sh --check
       - name: install.sh pins the same cosign as get-cosign.sh

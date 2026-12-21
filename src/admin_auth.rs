@@ -196,7 +196,9 @@ pub async fn run_slow<T: Send + 'static>(
 }
 
 /// [`verify_login`] through [`run_slow`]: what every route uses.
+/// The submitted password is wiped when the check finishes (success or not).
 pub async fn verify_login_slow(stored: Option<String>, password: String) -> Result<bool, AppError> {
+    let password = zeroize::Zeroizing::new(password);
     run_slow(move || verify_login(stored.as_deref(), &password)).await
 }
 

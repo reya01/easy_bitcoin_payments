@@ -80,7 +80,7 @@ Every click is spelled out in **[docs/START_HERE.md](docs/START_HERE.md)**.
 ## Other ways to run it
 
 Another hosting company, or your own computer: [docs/OTHER_HOSTS.md](docs/OTHER_HOSTS.md). On a VPS from the command line: [docs/START_HERE_ADVANCED.md](docs/START_HERE_ADVANCED.md).
-WooCommerce is the supported, first-class shop. Invoices for customers outside your shop (send them as text or a picture, paid by Lightning or Ark) are in testing on the Get Paid tab, off until you turn them on. Shopify comes after version 1.0 ([roadmap](docs/ROADMAP.md), [Shopify notes](docs/dev/SHOPIFY.md)). Optional wallet-side payment-address verification with Branta can be turned on in Settings (off by default; [notes](docs/dev/BRANTA.md)).
+WooCommerce is the supported, first-class shop. Invoices for customers outside your shop (send them as text or a picture, paid by Lightning or Ark) and Pay Pages (shareable pages for tips, donations, or fixed prices) are on the **Get Paid** tab; both are off until you turn them on there. Shopify comes after version 1.0 ([roadmap](docs/ROADMAP.md), [Shopify notes](docs/dev/SHOPIFY.md)). Optional wallet-side payment-address verification with Branta can be turned on in Settings (off by default; a separate paid Branta account/approval is required; [notes](docs/dev/BRANTA.md)).
 
 ## How it compares to BTCPay Server
 
@@ -98,7 +98,7 @@ the keys, no middleman) but aims at a different merchant.
 | Money on the server | Lightning keys and channel funds | A small "till", sent whole to your wallet automatically |
 | Setup | Sysadmin-grade | Paste one block of text, no terminal |
 | Lightning trust | No third party on the payment path | Depends on the Ark server |
-| Features | POS, crowdfunding, pay buttons, plugins | Invoice API, checkout page, WooCommerce plugin, Get Paid tab (invoices and pay pages, in testing) |
+| Features | POS, crowdfunding, pay buttons, plugins | Invoice API, checkout page, WooCommerce plugin, Get Paid tab (invoices and pay pages) |
 | Maturity | Thousands of merchants in production | Pre-release, unaudited |
 | Managed from | Desktop first | Phone friendly |
 
@@ -134,7 +134,7 @@ grows, more of it sits in colder storage. The full, blunt comparison:
 - [docs/UPGRADING.md](docs/UPGRADING.md): updating
 - [docs/IF_SOMETHING_LOOKS_WRONG.md](docs/IF_SOMETHING_LOOKS_WRONG.md) and [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)
 - [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md): how this repository is continuously reviewed for security problems
-- [SECURITY.md](SECURITY.md): reporting a vulnerability
-- **Developers:** [docs/dev/TECHNICAL.md](docs/dev/TECHNICAL.md) (architecture, API, configuration), [CONTRIBUTING.md](CONTRIBUTING.md)
+- [.github/SECURITY.md](.github/SECURITY.md): reporting a vulnerability
+- **Developers:** [docs/dev/TECHNICAL.md](docs/dev/TECHNICAL.md) (architecture, API, configuration), [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md)
 
 MIT licensed ([LICENSE](LICENSE)).

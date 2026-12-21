@@ -95,11 +95,22 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let db =
         Db::open(&config.database_path).map_err(|e| format!("could not open the database: {e}"))?;
 
+    // The configured encryption key has been copied into SecretBox; wipe the
+    // temporary hex string now. Remember that it was configured (setup restore
+    // must still refuse to replace an operator-supplied key).
+    let mut config = config;
+    config.key_encryption_key_configured = config
+        .key_encryption_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    if let Some(mut key) = config.key_encryption_key.take() {
+        zeroize::Zeroize::zeroize(&mut key);
+    }
+
     // R9: no technical setup needed to keep strangers out of the first-run
     // wizard. If the operator did not choose a setup token and setup is not
     // finished, make a one-time, human-typable SETUP CODE for this run and
     // show it where the operator started the server. Never stored.
-    let mut config = config;
     // The network chosen on the setup page (saved with the wallet) is the
     // server's mode for good; EBP_MODE only sets the default before that.
     if let Some(saved) = db
@@ -350,13 +361,16 @@ async fn store_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         easy_bitcoin_payments::webhook::validate_webhook_url(url, allow_private)
             .map_err(|e| format!("--webhook-url rejected: {e}"))?;
     }
-    let config = Config::load()?;
+    let mut config = Config::load()?;
     // R10: the secret created below is stored encrypted, so this command must
     // use the SAME key as the server (never the ephemeral test key).
     easy_bitcoin_payments::secrets::init(
         config.key_encryption_key.as_deref(),
         &config.database_path,
     )?;
+    if let Some(mut key) = config.key_encryption_key.take() {
+        zeroize::Zeroize::zeroize(&mut key);
+    }
     let db = Db::open(&config.database_path)?;
 
     let (store, api_key, webhook_secret) = db
@@ -470,7 +484,7 @@ async fn admin_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         );
         std::process::exit(2);
     }
-    let config = Config::load()?;
+    let mut config = Config::load()?;
     // Turning 2FA off does not need the encryption key, so a lost or broken key
     // can never block the lost-phone recovery.
     if sub != Some("reset-2fa") {
@@ -478,6 +492,9 @@ async fn admin_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             config.key_encryption_key.as_deref(),
             &config.database_path,
         )?;
+        if let Some(mut key) = config.key_encryption_key.take() {
+            zeroize::Zeroize::zeroize(&mut key);
+        }
     }
     let db = Db::open(&config.database_path)?;
     if sub == Some("reset-2fa") {

@@ -505,7 +505,7 @@ async fn admin_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     eprintln!("New admin password (at least 16 characters; it will be visible as you type):");
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
-    let password = line.trim_end_matches(['\r', '\n']).to_string();
+    let password = zeroize::Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_string());
     let iterations = config.password_hash_iterations;
     db.call(move |conn| {
         easy_bitcoin_payments::admin_auth::set_password(conn, &password, iterations)?;
@@ -557,7 +557,7 @@ fn backup_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         _ => usage(),
     };
     let bytes = std::fs::read(file).map_err(|e| format!("could not read {file}: {e}"))?;
-    let password = read_secret_line("Backup password: ")?;
+    let password = zeroize::Zeroizing::new(read_secret_line("Backup password: ")?);
     let entries = backup::open(&bytes, &password)?;
     match sub {
         "verify" => {

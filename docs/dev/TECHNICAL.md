@@ -432,6 +432,13 @@ conversion, database migrations, and the watcher's payment application path.
   longer needed.
 - **No customer PII is required.** An invoice needs an amount and an opaque
   order reference.
+- **Transparent outside connections.** `Settings → Get help` produces the
+  read-only doctor report, whose **Connections and privacy** section lists the
+  configured Bitcoin price sources and whether they answered, the update check,
+  shop notifications, phone alerts and Branta (off, staging or production), and
+  states that no other outside services are contacted (no telemetry, analytics,
+  outside scripts, fonts or images). The same summary is additive under
+  `connections` in `GET /api/v1/admin/status`.
 - **Custody (Level 0).** barkd holds the keys on the server; the server's
   bearer token can spend what the till holds but cannot touch anything already
   sent to your wallet. The whole balance goes out automatically once it reaches

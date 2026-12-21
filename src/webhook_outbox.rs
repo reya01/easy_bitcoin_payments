@@ -342,4 +342,178 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn claim_due_orders_pending_due_rows_and_honours_the_batch_limit() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../migrations/0006_webhook_outbox.sql"))
+            .unwrap();
+        let insert = |id: &str, status: &str, next: i64| {
+            db.execute(
+                "INSERT INTO webhook_deliveries
+                    (id, store_id, invoice_id, event, idempotency_key, payload_json,
+                     status, attempts, next_attempt_at, created_at)
+                 VALUES (?1, 's', 'inv', 'invoice.paid', ?2, '{}', ?3, 0, ?4, ?4)",
+                rusqlite::params![id, id, status, next],
+            )
+            .unwrap();
+        };
+        let now = 2_000_000;
+        // 25 pending rows are already due, with distinct times oldest first.
+        for i in 0..25 {
+            insert(&format!("due_{i:02}"), "pending", now - 25 + i);
+        }
+        // One exactly at `now` (claimed), plus future and already-finished rows (skipped).
+        insert("boundary", "pending", now);
+        insert("future", "pending", now + 1);
+        insert("delivered", "delivered", now - 100);
+        insert("failed", "failed", now - 100);
+
+        let first = claim_due(&db, now).unwrap();
+        assert_eq!(first.len(), BATCH as usize);
+        let ids: Vec<&str> = first.iter().map(|d| d.id.as_str()).collect();
+        let want: Vec<String> = (0..20).map(|i| format!("due_{i:02}")).collect();
+        assert_eq!(ids, want);
+        assert!(first
+            .iter()
+            .all(|d| d.attempts == 0 && d.payload_json == "{}"));
+
+        // Simulate delivering the first batch; the remaining due rows include the
+        // exact-boundary row, still ordered by next_attempt_at.
+        for d in &first {
+            record_attempt(&db, &d.id, d.attempts, &Ok(())).unwrap();
+        }
+        let rest = claim_due(&db, now).unwrap();
+        let ids: Vec<&str> = rest.iter().map(|d| d.id.as_str()).collect();
+        let mut want: Vec<String> = (20..25).map(|i| format!("due_{i:02}")).collect();
+        want.push("boundary".into());
+        assert_eq!(ids, want);
+        assert!(
+            !ids.contains(&"future") && !ids.contains(&"delivered") && !ids.contains(&"failed")
+        );
+
+        for d in &rest {
+            record_attempt(&db, &d.id, d.attempts, &Ok(())).unwrap();
+        }
+        assert!(claim_due(&db, now).unwrap().is_empty());
+    }
+
+    #[test]
+    fn record_attempt_walks_the_backoff_ladder_and_stops_at_max_attempts() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../migrations/0006_webhook_outbox.sql"))
+            .unwrap();
+        enqueue(
+            &db,
+            "s",
+            "inv_1",
+            "invoice.paid",
+            "ladder",
+            &serde_json::json!({}),
+        )
+        .unwrap();
+        let id: String = db
+            .query_row(
+                "SELECT id FROM webhook_deliveries WHERE idempotency_key='ladder'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let fail: Result<(), (String, bool)> = Err(("HTTP 500".into(), false));
+        for attempt in 0..MAX_ATTEMPTS - 1 {
+            let before = now_unix();
+            record_attempt(&db, &id, attempt, &fail).unwrap();
+            let after = now_unix();
+            let (status, attempts, next, last_error, delivered): (
+                String,
+                i64,
+                i64,
+                Option<String>,
+                Option<i64>,
+            ) = db
+                .query_row(
+                    "SELECT status, attempts, next_attempt_at, last_error, delivered_at
+                     FROM webhook_deliveries WHERE id = ?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .unwrap();
+            assert_eq!(status, "pending", "attempt {attempt}");
+            assert_eq!(attempts, attempt + 1);
+            assert_eq!(last_error.as_deref(), Some("HTTP 500"));
+            assert!(delivered.is_none());
+            let backoff = BACKOFF_SECS[(attempt as usize).min(BACKOFF_SECS.len() - 1)];
+            assert!(next >= before + backoff, "attempt {attempt}");
+            assert!(next <= after + backoff, "attempt {attempt}");
+        }
+        record_attempt(&db, &id, MAX_ATTEMPTS - 1, &fail).unwrap();
+        let (status, attempts, delivered): (String, i64, Option<i64>) = db
+            .query_row(
+                "SELECT status, attempts, delivered_at FROM webhook_deliveries WHERE id = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (status.as_str(), attempts, delivered),
+            ("failed", MAX_ATTEMPTS, None)
+        );
+
+        // A permanent failure stops at once, at any attempt count.
+        enqueue(
+            &db,
+            "s",
+            "inv_3",
+            "invoice.paid",
+            "permanent",
+            &serde_json::json!({}),
+        )
+        .unwrap();
+        let id3: String = db
+            .query_row(
+                "SELECT id FROM webhook_deliveries WHERE idempotency_key='permanent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        record_attempt(&db, &id3, 0, &Err(("bad url".into(), true))).unwrap();
+        assert_eq!(
+            count(
+                &db,
+                "idempotency_key='permanent' AND status='failed' AND attempts=1"
+            ),
+            1
+        );
+
+        // A late success marks delivered, clears last_error and records attempts.
+        enqueue(
+            &db,
+            "s",
+            "inv_2",
+            "invoice.paid",
+            "eventual",
+            &serde_json::json!({}),
+        )
+        .unwrap();
+        let id2: String = db
+            .query_row(
+                "SELECT id FROM webhook_deliveries WHERE idempotency_key='eventual'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        record_attempt(&db, &id2, 0, &fail).unwrap();
+        record_attempt(&db, &id2, 1, &Ok(())).unwrap();
+        let (status, attempts, last_error): (String, i64, Option<String>) = db
+            .query_row(
+                "SELECT status, attempts, last_error FROM webhook_deliveries WHERE id=?1",
+                [&id2],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (status.as_str(), attempts, last_error.as_deref()),
+            ("delivered", 2, None)
+        );
+    }
 }

@@ -497,4 +497,263 @@ mod tests {
             assert!(!valid_version(bad), "{bad}");
         }
     }
+
+    #[test]
+    fn fuzz_version_parsing_and_comparison_never_panic_and_order_consistently() {
+        use crate::fuzz::{cases, Rng};
+
+        let seeds = [
+            "0.2.1",
+            "v0.2.1-rc1",
+            "1.0.0",
+            "0.10.0-rc.10",
+            "0.2.0+build5",
+            "garbage",
+            "1.2",
+            "1.2.3.4",
+            "999999999999999999999999.1.1",
+        ];
+        fn gen(rng: &mut Rng, seeds: &[&str]) -> String {
+            match rng.below(4) {
+                0 => seeds[rng.below(seeds.len() as u64) as usize].to_string(),
+                1 => {
+                    let seed = seeds[rng.below(seeds.len() as u64) as usize];
+                    String::from_utf8_lossy(&rng.mutate(seed.as_bytes())).to_string()
+                }
+                2 => {
+                    let suffix = ["", "-rc1", "-rc.2", "-rc10", "+build5"];
+                    format!(
+                        "{}{}.{}.{}{}",
+                        if rng.below(2) == 0 { "v" } else { "" },
+                        rng.below(100),
+                        rng.below(100),
+                        rng.below(100),
+                        suffix[rng.below(suffix.len() as u64) as usize]
+                    )
+                }
+                _ => String::from_utf8_lossy(&rng.bytes(32)).to_string(),
+            }
+        }
+        for case in 0..cases(3_000) {
+            let mut rng = Rng::for_case(0x7E55, case);
+            let a = gen(&mut rng, &seeds);
+            let b = gen(&mut rng, &seeds);
+            let _ = parse_version(&a);
+            let _ = valid_version(&a);
+            assert!(!is_newer(&a, &a), "case {case}: {a:?}");
+            assert!(!is_newer(&b, &b), "case {case}: {b:?}");
+            if let Some(ord) = compare_versions(&a, &b) {
+                assert!(valid_version(&a) && valid_version(&b), "case {case}");
+                assert_eq!(
+                    compare_versions(&b, &a),
+                    Some(ord.reverse()),
+                    "case {case}: {a:?} vs {b:?}"
+                );
+                assert_eq!(is_newer(&a, &b), ord == Ordering::Greater, "case {case}");
+            }
+        }
+        // A final release is always newer than its own release candidates.
+        for case in 0..cases(500) {
+            let mut rng = Rng::for_case(0x7E56, case);
+            let final_v = format!("{}.{}.{}", rng.below(50), rng.below(50), rng.below(50));
+            let rc = format!(
+                "{final_v}-rc{}{}",
+                rng.below(100),
+                if rng.below(2) == 0 { "" } else { ".1" }
+            );
+            assert!(valid_version(&final_v) && valid_version(&rc));
+            assert!(is_newer(&final_v, &rc), "case {case}: {rc}");
+            assert!(!is_newer(&rc, &final_v), "case {case}: {rc}");
+        }
+    }
+
+    #[test]
+    fn fuzz_release_and_helper_json_parsers_never_panic_and_keep_only_safe_fields() {
+        use crate::fuzz::{cases, Rng};
+        use serde_json::{Map, Number, Value};
+
+        fn hex(s: &str) -> bool {
+            s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+        fn check_release(l: &Latest, case: u64) {
+            assert!(valid_version(&l.version), "case {case}: {:?}", l.version);
+            assert!(
+                l.url.starts_with("https://github.com/"),
+                "case {case}: {:?}",
+                l.url
+            );
+        }
+        fn check_status(s: &HelperStatus, allowed: &[&str], case: u64) {
+            assert!(allowed.contains(&s.state.as_str()), "case {case}");
+            assert!(
+                s.code.is_empty()
+                    || (s.code.len() <= 40
+                        && s.code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')),
+                "case {case}: {:?}",
+                s.code
+            );
+            assert!(
+                s.request_id.is_empty()
+                    || ((16..=64).contains(&s.request_id.len()) && hex(&s.request_id)),
+                "case {case}: {:?}",
+                s.request_id
+            );
+            for v in [&s.running, &s.version] {
+                assert!(v.is_empty() || valid_version(v), "case {case}: {v:?}");
+            }
+            assert!(
+                s.digest.is_empty()
+                    || s.digest
+                        .strip_prefix("sha256:")
+                        .is_some_and(|h| h.len() == 64 && hex(h)),
+                "case {case}: {:?}",
+                s.digest
+            );
+            assert!(
+                s.commit.is_empty() || (s.commit.len() == 40 && hex(&s.commit)),
+                "case {case}: {:?}",
+                s.commit
+            );
+            assert!(
+                s.run_url.is_empty()
+                    || s.run_url
+                        .strip_prefix(&format!("{REPO_URL}/actions/runs/"))
+                        .is_some_and(|rest| {
+                            !rest.is_empty()
+                                && rest.bytes().all(|b| {
+                                    b.is_ascii_digit() || b == b'/' || b.is_ascii_lowercase()
+                                })
+                        }),
+                "case {case}: {:?}",
+                s.run_url
+            );
+        }
+        fn random_string(rng: &mut Rng) -> String {
+            match rng.below(6) {
+                0 => String::new(),
+                1 => "ok".into(),
+                2 => "v1.2.3-rc1".into(),
+                3 => "a".repeat(rng.below(80) as usize),
+                4 => "0123456789abcdef".repeat(rng.below(5) as usize),
+                _ => String::from_utf8_lossy(&rng.bytes(48)).to_string(),
+            }
+        }
+        fn random_value(rng: &mut Rng, depth: u32) -> Value {
+            let kind = rng.below(if depth > 0 { 8 } else { 6 });
+            match kind {
+                0 => Value::Null,
+                1 => Value::Bool(rng.below(2) == 0),
+                2 => Value::Number(match rng.below(4) {
+                    0 => 0.into(),
+                    1 => i64::MIN.into(),
+                    2 => i64::MAX.into(),
+                    _ => (rng.next() as i64).into(),
+                }),
+                3 => Value::Number(
+                    Number::from_f64(match rng.below(3) {
+                        0 => 0.0,
+                        1 => -1.5,
+                        _ => f64::MAX,
+                    })
+                    .unwrap(),
+                ),
+                4 => Value::String(random_string(rng)),
+                5 => Value::Array(
+                    (0..rng.below(3))
+                        .map(|_| random_value(rng, depth.saturating_sub(1)))
+                        .collect(),
+                ),
+                _ => {
+                    let mut m = Map::new();
+                    let keys = [
+                        "state",
+                        "code",
+                        "request_id",
+                        "running",
+                        "version",
+                        "digest",
+                        "commit",
+                        "run_url",
+                        "tag_name",
+                        "html_url",
+                        "name",
+                        "draft",
+                        "prerelease",
+                        "at",
+                        "helper_version",
+                    ];
+                    for _ in 0..rng.below(7) {
+                        let k = keys[rng.below(keys.len() as u64) as usize];
+                        let v = if rng.below(3) == 0 {
+                            Value::String(match k {
+                                "state" => {
+                                    ["checking", "ready", "verified", "refused", "done", "pwned"]
+                                        [rng.below(6) as usize]
+                                        .into()
+                                }
+                                "tag_name" => format!(
+                                    "v{}.{}.{}-rc{}",
+                                    rng.below(5),
+                                    rng.below(5),
+                                    rng.below(5),
+                                    rng.below(20)
+                                ),
+                                "html_url" => format!("{REPO_URL}/releases/tag/v1.2.3"),
+                                "run_url" => format!(
+                                    "{REPO_URL}/actions/runs/{}/attempts/{}",
+                                    rng.below(1000),
+                                    rng.below(5)
+                                ),
+                                "digest" => format!("sha256:{}", "a".repeat(64)),
+                                "commit" => "b".repeat(40),
+                                _ => random_string(rng),
+                            })
+                        } else {
+                            random_value(rng, depth - 1)
+                        };
+                        m.insert(k.into(), v);
+                    }
+                    Value::Object(m)
+                }
+            }
+        }
+
+        let status_states = ["checking", "ready", "refused", "updating", "done", "failed"];
+        let verify_states = ["checking", "verified", "refused", "failed"];
+        for case in 0..cases(2_000) {
+            let mut rng = Rng::for_case(0x7E57, case);
+            let value = random_value(&mut rng, 2);
+            if let Some(l) = parse_release(&value) {
+                check_release(&l, case);
+            }
+            if let Some(l) = newest_release(&value) {
+                check_release(&l, case);
+            }
+            if let Some(s) = parse_status(&value) {
+                check_status(&s, &status_states, case);
+            }
+            if let Some(s) = parse_verify(&value) {
+                check_status(&s, &verify_states, case);
+            }
+            // Raw bytes as JSON are also harmless.
+            if let Ok(v) = serde_json::from_slice::<Value>(&rng.bytes(64)) {
+                let _ = parse_release(&v);
+                let _ = newest_release(&v);
+                let _ = parse_status(&v);
+                let _ = parse_verify(&v);
+            }
+        }
+        // Explicit URL/host boundaries stay refused.
+        assert!(parse_release(&json!({
+            "tag_name": "v1.2.3",
+            "html_url": "https://evil.example/https://github.com/x"
+        }))
+        .is_none());
+        assert!(parse_release(&json!({
+            "tag_name": "v1.2.3",
+            "html_url": "https://github.com.evil/x"
+        }))
+        .is_none());
+    }
 }

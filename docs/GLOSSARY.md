@@ -3,8 +3,8 @@
 Plain-English meanings, in alphabetical order. The same list is in the **Help** tab of your
 payment server (search "words" or "glossary").
 
-- **Admin page:** the private web page where you run your payment server (Home, Get Paid, Alerts,
-  Settings, Connect, Help). It is a different website from your WooCommerce site.
+- **Admin page:** the private web page where you run your payment server (Home, Payments, Alerts,
+  Connect, Get Paid, Help, Settings). It is a different website from your WooCommerce site.
 - **Alerts:** the tab that lists things that need you (for example a payment that could not be
   matched to an order) and shows your phone alerts.
 - **Ark:** the payment technology EBP's wallet uses. Customers can pay with an Ark wallet such as
@@ -23,8 +23,8 @@ payment server (search "words" or "glossary").
 - **Lightning:** fast Bitcoin payments. The default way customers pay at checkout.
 - **Mainnet:** real Bitcoin. A server set to live mode uses it.
 - **Passkey:** a sign-in lock built into your phone or computer (fingerprint, face or PIN).
-- **Pay Page:** a web page with your name on it where anyone can pay or tip you any amount. No
-  web shop needed.
+- **Pay Page:** a web page with your name on it where anyone can pay or tip you (a fixed price,
+  preset amounts, or an amount they choose). No web shop needed.
 - **Payout address:** your own wallet's address. EBP sends your money here automatically. Changes
   wait at least 24 hours on a real-money server.
 - **Plugin:** the small add-on you install on your WooCommerce site. Update it when EBP asks.

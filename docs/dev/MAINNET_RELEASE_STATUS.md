@@ -1,10 +1,10 @@
-# First real-money release: where things stand (updated 20 December 2026)
+# First real-money release: where things stand (updated 21 December 2026)
 
-This is the one page to read before deciding to cut the first release that is
-meant to be tried with real money. It replaces the signet-only wording in
-`RC_CHECKLIST.md` sections 2, 5 and 6 for that release; the rest of that file
-(release steps, name and security decisions) still applies. Nothing here
-publishes anything: tags, releases and GitHub settings stay with the owner.
+This is the one page to read before deciding to cut a release that is meant to be
+tried with real money. It replaces older signet-only wording in
+`RC_CHECKLIST.md`; the rest of that file (CI checks, release steps, name and
+security decisions) still applies. Nothing here publishes anything: tags,
+releases and GitHub settings stay with the owner.
 
 No addresses, invoices or transaction ids are recorded here or anywhere in the
 repository. Results are described in words.
@@ -27,15 +27,16 @@ repository. Results are described in words.
 | Receive fees on Lightning | Receiver pays nothing at any size; EBP's crediting rule is correct | `archive/LIGHTNING_RECEIVE_FEES_2026-11-15.md` |
 | Duplicate and late payments, stuck claims, fee ranges, board and offboard sizes | Measured; code changed to match (late full payment now completes) | `archive/SERIES2_TESTS_2026-11-15.md`, `archive/MAINNET_DRILL_RESPONSE.md` |
 | Wallet restore from the 12 words, crash recovery | Worked (about a second) | `archive/MAINNET_DRILL_2026-11-15_round2.md` |
-| Emergency exit, whole lifecycle on about 99,000 sats | Worked: claimable after about 24 hours at the predicted block; the claim paid the owner's own Bitcoin address directly; total cost about 700 sats (0.7%) | `EMERGENCY_EXIT_2026-11-15.md` |
+| Emergency exit, whole lifecycle on about 99,000 sats | Worked: claimable after about 24 hours at the predicted block; the claim paid the owner's own Bitcoin address directly; total cost about 700 sats (0.7%) | `archive/EMERGENCY_EXIT_2026-11-15.md` |
 | Custom domain switch (`Use your own address`, zero-CLI address helper) + WooCommerce update | Worked end to end: switched from sslip.io to own domain with HTTPS certificate, updated WooCommerce Server address, and completed 3 live orders | owner's run, 12–13 Dec (`v0.3.6-rc5`/`rc6`) |
 | Manual Invoices (Lightning & Ark) + styled PDF receipts + Pay Pages (`/pay/{slug}`) | Worked end to end on mainnet: paid Lightning invoice with PDF receipt, multiple Pay Page payments with auto-return and two-decimal USD formatting | owner's run, 12–20 Dec (`v0.3.6-rc5`–`v0.3.7-rc2`) |
 | `v0.3.7-rc1` & `v0.3.7-rc2` signed Home updates on `barkd 0.9.1` (117 cumulative mainnet payments, 776,857 sats, 34 sweeps) | Worked: Home update cleanly moved to `0.3.7-rc2` + WooCommerce `0.3.7-rc2`; framed logos, Get Paid tab, Help tab, mascot celebrations, fiat comma guard (`1,500` refused), 8/8 Doctor checks OK, and penny-exact reconciliation across Payments, Transfers, QuickBooks, Xero, and Monthly Statement CSVs | owner's run, 17 & 20 Dec (`v0.3.7-rc1`/`rc2`) |
 
-## 2. Built since those tests, proven by CI and browser tests only
+## 2. Built before the later live runs, checked by CI and browser tests first
 
-These have not been seen on a live server yet. Each is small, but "tested on
-mainnet" does not apply to them:
+These items were built after the first 15–16 November tests and checked by
+CI/browser tests first. Section 1 records what has since been confirmed on
+mainnet; anything not reflected there or in section 3 still needs a live check.
 
 - Emergency exit: automatic refresh before pricing, the optional "set aside
   fee money" box, the 1,500-sat floor with 5,000 to 10,000 recommended, the
@@ -66,10 +67,10 @@ server and look at the test-payment prompt on its setup page and Home (a play
 money server shows the same screens); and, when there is enough on the server,
 open the emergency-exit page.
 
-**Added in 0.2.2-rc1 (19 November 2026), CI and browser tests only; the owner's test of it is the next step:**
+**Added in 0.2.2-rc1 (19 November 2026); later live runs are recorded in section 1:**
 
 - The whole balance is sent once it reaches a minimum, and nothing is kept by default (hard floors 1,500 sats for an Ark payout address, 50,000 for an on-chain one; the owner can raise them in Settings). Open question for the live test: an Ark send of an exact whole balance, with no change coin left, and whether the wallet takes any fee on it.
-- The emergency withdrawal is opt-in. While on, 5,000 sats of regular Bitcoin stay as fee money (nothing else is kept back); **Send back what is above 5,000 sats** returns the extra (barkd `/onchain/send`). Not yet run on real money.
+- The emergency withdrawal is opt-in. While on, 5,000 sats of regular Bitcoin stay as fee money (nothing else is kept back); **Send back what is above 5,000 sats** returns the extra (barkd `/onchain/send`). The opt-in and protection have been through CI and browser tests; sending back the extra fee money has not been tried on real money.
 - Passkeys (beta): add, sign in with one, approve protected actions; the approval is tied to the signed-in session.
 - A transfer never sends coins that are waiting in a renewal round (found in the pre-release review).
 - A locked-down container, tighter password limits and a weak-password block.
@@ -103,7 +104,7 @@ open the emergency-exit page.
 **Added in 0.3.3-rc1 and rc2 (24 November 2026), CI and browser tests only:**
 
 - rc1: a refused connection says why; a per-shop limit of 300 open payment requests; invoice number and customer name columns (migration 0015); the image's program matches the reproducible build, with `scripts/verify-release.sh`.
-- rc2: the Invoices tab, in testing and off by default (migration 0016): owner-made invoices with a text and a picture to send, a send-privately warning, fresh Lightning invoice, cancel, search and CSV. Paid on real money by Lightning and by Ark (below); the rest of the drill is still to do.
+- rc2: the Invoices tab, off by default (graduated out of testing on 20 December 2026; migration 0016): owner-made invoices with a text and a picture to send, a send-privately warning, fresh Lightning invoice, cancel, search and CSV. Paid on real money by Lightning and by Ark (below); the rest of the drill is still to do.
 
 **Added in 0.3.3-rc3 and rc4 (25 November 2026):**
 
@@ -127,7 +128,7 @@ open the emergency-exit page.
 - Updating from Home asks for a fresh backup and the 12 recovery words (two boxes to tick; the server refuses without both). It first shows on the update after rc2.
 - An unclear on-chain transfer's coin list stays readable, so the wallet's history can settle it; a test guards that only the emergency-withdrawal buttons can spend the on-chain fee money.
 - The bare-binary installer uses the newest pre-release while there is no stable release.
-- Newer database library (SQLite) and Caddy 2.11; not yet seen on a live server.
+- Newer database library (SQLite) and Caddy 2.11 (later confirmed on mainnet with `v0.3.7-rc2`; see section 1).
 
 ## 3. Still open (ahead of v0.4.0 & v0.5 audit)
 
@@ -139,7 +140,8 @@ Needs a real-money check or an answer from someone else:
   custom branding/logo, own-domain settings, and two-step sign-in coming back
   off cleanly).
 - Confirm settling an unclear transfer from `barkd 0.9.1` history on a live send.
-- Test opt-in Passkey-first sign-in & approvals live once PR #566 ships.
+- Test opt-in Passkey-first sign-in & approvals live after it reaches a release (merged in #566, after `v0.3.7-rc2`).
+- Try the opt-in Branta wallet checkmark with a Branta-aware wallet, and one real on-chain sweep using the advanced CSV payout address pool (both merged after `v0.3.7-rc2`).
 - Lightning claims depend on mailbox notifications; a missed one stayed stuck
   for hours in the drills. Ask Second how claims are issued and whether a
   missed one can be retried.

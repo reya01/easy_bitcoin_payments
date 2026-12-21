@@ -3440,6 +3440,16 @@ function plCopyUrl(url) {
     say("pl-msg", "Your browser cannot copy here. Copy this address manually: " + url, true);
   }
 }
+function plShareUrl(title, text, url) {
+  if (typeof navigator.share !== "function") return plCopyUrl(url);
+  var data = { url: url };
+  if (title) data.title = title;
+  if (text) data.text = text;
+  navigator.share(data).catch(function (e) {
+    if (e && e.name === "AbortError") return;
+    plCopyUrl(url);
+  });
+}
 function plSlugify(text) {
   return String(text || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
 }
@@ -3514,6 +3524,11 @@ function renderPayLinksList() {
       item.appendChild(el("div", "/pay/" + l.slug + " · " + plPriceSummary(l), "muted"));
       if (l.return_url) item.appendChild(el("div", "Returns to " + l.return_url, "muted"));
       var acts = el("div", "", "btns");
+      if (l.active && typeof navigator.share === "function") {
+        acts.appendChild(button("Share", function () {
+          plShareUrl(l.title, l.title + " — " + plPriceSummary(l), url);
+        }, "small primary"));
+      }
       acts.appendChild(button("Copy link", function () { plCopyUrl(url); }, "small"));
       if (l.active) {
         var openBtn = plOpenLink(url, "Open");
@@ -3591,6 +3606,11 @@ function renderPayLinks() {
   }, PL.creating ? "" : "primary"));
   var dirOpen = plOpenLink(dirUrl, "Open");
   if (dirOpen) dirRow.appendChild(dirOpen);
+  if (typeof navigator.share === "function") {
+    dirRow.appendChild(button("Share main link", function () {
+      plShareUrl("Pay with Bitcoin", "Choose a payment option:", dirUrl);
+    }, "small"));
+  }
   dirRow.appendChild(button("Copy main link", function () { plCopyUrl(dirUrl); }, "small"));
   intro.appendChild(dirRow);
   var msg = el("p", PL.msg || "", "msg" + (PL.msg ? (PL.msgErr ? " bad" : " ok") : " hidden"));
@@ -4122,11 +4142,31 @@ function invSavePicture(cv, name, msgId) {
     say(msgId, "The picture is saving.");
   }, "image/png");
 }
-function invShare(text, cv, name, msgId) {
+function invShare(text, cv, name, msgId, title) {
+  var base = title ? { title: title, text: text } : { text: text };
+  var send = function (data) {
+    navigator.share(data).catch(function (e) {
+      if (e && e.name === "AbortError") return;
+      if (data.files) {
+        navigator.share(base).catch(function (e2) {
+          if (e2 && e2.name !== "AbortError") say(msgId, "Could not open sharing. Use Copy instead.", true);
+        });
+      } else {
+        say(msgId, "Could not open sharing. Use Copy instead.", true);
+      }
+    });
+  };
   cv.toBlob(function (blob) {
-    var data = { text: text };
-    try { var f = new File([blob], name, { type: "image/png" }); if (navigator.canShare && navigator.canShare({ files: [f] })) data = { text: text, files: [f] }; } catch (e) {}
-    navigator.share(data).catch(function (e) { if (e && e.name !== "AbortError") say(msgId, "Could not open sharing. Use Copy instead.", true); });
+    var data = base;
+    try {
+      if (blob) {
+        var f = new File([blob], name, { type: "image/png" });
+        if (navigator.canShare && navigator.canShare({ files: [f] })) {
+          data = title ? { title: title, text: text, files: [f] } : { text: text, files: [f] };
+        }
+      }
+    } catch (e) {}
+    send(data);
   }, "image/png");
 }
 
@@ -4304,7 +4344,7 @@ function renderInvoice(r) {
     var b1 = el("div", "", "btns");
     b1.appendChild(button("Copy text", function () { invCopyText(text, msgId); }, "primary"));
     var cv = invPicture(r);
-    if (navigator.share) b1.appendChild(button("Share", function () { invShare(text, cv, name, msgId); }));
+    if (typeof navigator.share === "function") b1.appendChild(button("Share", function () { invShare(text, cv, name, msgId, "Invoice " + (r.invoice_number || "")); }));
     box.appendChild(b1);
     var img = el("img", undefined, "inv-pic"); img.alt = "Picture of invoice " + (r.invoice_number || "") + " with its QR codes"; img.id = "inv-pic";
     try { img.src = cv.toDataURL("image/png"); } catch (e) {}
@@ -4347,7 +4387,7 @@ function renderInvoice(r) {
     rb.appendChild(button("Copy receipt", function () { invCopyText(rtext, msgId, "Receipt copied."); }, "primary"));
     rb.appendChild(button("Copy receipt picture", function () { invCopyPicture(rcv, msgId); }));
     rb.appendChild(button("Save receipt picture", function () { invSavePicture(rcv, rname, msgId); }));
-    if (navigator.share) rb.appendChild(button("Share receipt", function () { invShare(rtext, rcv, rname, msgId); }));
+    if (typeof navigator.share === "function") rb.appendChild(button("Share receipt", function () { invShare(rtext, rcv, rname, msgId, "Receipt " + (r.invoice_number || "")); }));
     box.appendChild(rb);
   }
   var b4 = el("div", "", "btns");

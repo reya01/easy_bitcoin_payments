@@ -6,6 +6,24 @@
 # while you move to your own domain (docs/OWN_DOMAIN.md), for example
 # "pay.myshop.com, 203-0-113-7.sslip.io". Each name gets its own certificate,
 # so a problem with one never takes the other down.
+#
+# Public-side hardening: short header/body timeouts and header-size cap stop
+# slowloris/header-flood connections; request bodies are capped by path so the
+# public pages stay tiny while the admin backup/upload routes still work.
+{
+	servers {
+		timeouts {
+			read_header    5s
+			read_body      5m
+			read_body_idle 30s
+			write          10m
+			write_idle     30s
+			idle           2m
+		}
+		max_header_size 32KiB
+	}
+}
+
 {$EBP_SITE_NAMES} {
 	encode gzip
 	# Tell browsers to use https only for this address (about six months), so
@@ -13,6 +31,14 @@
 	# Not sent for the local test name, where it would only get in the way.
 	@public not host localhost
 	header @public Strict-Transport-Security "max-age=15552000"
+	@uploads path /setup/restore-backup /admin/backup/check /admin/payout/pool/upload /admin/brand/logo
+	request_body @uploads {
+		max_size 260MB
+	}
+	@not_uploads not path /setup/restore-backup /admin/backup/check /admin/payout/pool/upload /admin/brand/logo
+	request_body @not_uploads {
+		max_size 64KB
+	}
 	reverse_proxy ebp:8080 {
 		# Always overwrite any client-supplied X-Forwarded-For header(s) with the
 		# real TCP peer address so no visitor can forge extra XFF lines or IPs.
@@ -27,6 +53,9 @@
 # answered by Caddy itself before this.)
 http:// {
 	handle /.well-known/ebp-check/* {
+		request_body {
+			max_size 64KB
+		}
 		reverse_proxy ebp:8080 {
 			header_up X-Forwarded-For {remote_host}
 		}

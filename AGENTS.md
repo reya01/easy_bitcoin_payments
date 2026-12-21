@@ -67,6 +67,11 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
 - Do not reimplement cryptographic loops, padding, modes, key schedules, or constant-time byte
   comparisons by hand — even when "simple" — because compilers and subtle edge cases can introduce
   timing side-channels or security bugs.
+- **Use official SDKs for external services.** When integrating a third-party service that publishes an
+  official Rust SDK (such as `branta`), use the official SDK — never reimplement its wire format,
+  payload encryption, or request signing by hand, even using audited crypto crates. If the SDK needs a
+  routine dependency bump (such as `reqwest`), bump the dependency instead of writing a custom client
+  (or ask the owner if the bump is non-trivial).
 - Every cryptographic change must keep full backwards compatibility with existing stored hashes,
   backups, and secrets, and be verified with published test vectors (RFC/NIST) and fuzz equivalence
   tests.
@@ -97,6 +102,9 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
   zero outbound calls when off).
 - Nothing outside the server may be able to slow a page or stop a payment: look it up in the
   background, store the last good answer, read the stored one when someone is waiting.
+- **Paid or non-idempotent external APIs:** never retry ambiguous failures (timeouts or `5xx`) when
+  the API lacks an idempotency key; count safety caps in the vendor's actual billable units; and
+  route `test` (signet) servers to the vendor's staging/sandbox environment automatically.
 - No auto-update, ever. Updates are started by the owner, who decides twice (start, then proceed after
   seeing version, digest and signature), and the update refuses to go to an older version.
 
@@ -180,6 +188,8 @@ signet drills (`docs/dev/SIGNET_DRILL.md`, `INVOICE_DRILL.md`). Real-money drill
   `.cargo/mutants.toml` with a one-line reason.
 - A new way for the server to fail gets a fault in the simulator. A new parser of outside input gets a
   fuzz test.
+- Any new Rust module handling money, payouts, auth, or external billing/secrets must be added to
+  `scripts/money_code_files.txt` in the same PR (read by both `mutants.yml` and `mutants-pr.yml`).
 - Money rules that cannot be proved in the pure rule (a coin counted once, only to its own invoice)
   rest on the database's unique indexes and the address lookup. Do not weaken either.
 - Display-only fixes still get a browser state test.

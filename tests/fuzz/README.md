@@ -22,6 +22,7 @@ Both kinds run in CI:
 | `host_helper` | host-helper JSON requests | never crashes; no control or shell characters; `apply` requires a sha256 digest |
 | `qr_encode` | text for a QR code | never crashes; valid matrix dimensions and finder patterns; no script markup |
 | `pay_links_url` | Pay Links return URLs, slugs and amounts | never crashes; only http(s), no control characters or credentials in the authority |
+| `payout_pool_csv` | uploaded CSV on-chain payout address lists | never crashes; every accepted entry is a unique valid on-chain address for the right network |
 
 The WooCommerce plugin is PHP and is not covered here; its checks are tested end to end in CI.
 

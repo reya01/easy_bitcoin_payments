@@ -20,7 +20,8 @@ What it does:
 * When the payment server says an invoice was paid, **asks the server again directly** before it marks the order paid (a forged notification cannot mark an order paid).
 * Marks the order paid only when the full amount arrived; keeps it on hold for a partial payment; cancels it when the invoice expires.
 * Refuses to auto-complete an order whose total changed after the invoice was made.
-* Shows up in the block-based checkout (covered by the automated test) and in the classic checkout through WooCommerce's standard payment method interface (not separately tested). Declares compatibility with high-performance order storage.
+* Finishes orders whose payment notice was lost: an hourly shop-side check asks the payment server about recent on-hold orders (last 7 days) and recently cancelled orders (last 2 days).
+* Shows up in both the block-based checkout and the classic (shortcode) checkout through WooCommerce's standard payment method interface, both covered by the automated tests. Declares compatibility with high-performance order storage.
 * Warns you if the payment server stops answering or Bitcoin orders stop getting paid (a red notice in the admin and one email a day per problem). The check runs from your shop, so it still works when the payment server is down.
 * Removes its saved settings, including the API key and signing secret, when you delete the plugin.
 
@@ -36,8 +37,10 @@ Data sent to your payment server:
 
 * When a customer chooses Bitcoin: the order number, the order total and currency, the word "woocommerce", and the "thank you" page address of the order (so the checkout page can send the customer back).
 * When you save settings: a request that asks whether the server is up, and one that checks the API key is accepted.
-* Once an hour, from WordPress cron: a request that asks whether the server is up (used for the warning described above).
+* Once an hour, from WordPress cron: a request that asks whether the server is up (used for the warning described above) and checks the invoice status of recent on-hold orders (last 7 days) and recently cancelled orders (last 2 days), so a lost payment notice still finishes the order.
 * After a payment notice arrives: a request that asks the server for that invoice's status.
+
+Every request also sends the plugin version in an `X-EBP-Plugin-Version` header (used only for the "plugin is older" notice).
 
 Stored in your WordPress database (in the plugin's settings): the server address, the API key and the signing secret. Delete the plugin to remove them.
 

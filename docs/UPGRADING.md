@@ -69,11 +69,11 @@ and run these, one at a time (the folder name may differ; `ls` shows it):
 
 ```
 cd /opt/ebp
-./scripts/update.sh --check 0.3.7-rc1
-./scripts/update.sh 0.3.7-rc1
+./scripts/update.sh --check 0.3.7-rc2
+./scripts/update.sh 0.3.7-rc2
 ```
 
-Use the version you want instead of `0.3.7-rc1`. The first command only **checks**:
+Use the version you want instead of `0.3.7-rc2`. The first command only **checks**:
 it shows which version runs now, the version you asked for, the exact image
 (its "digest") and whether the signature is genuine, and changes nothing. The second
 shows the same and then asks you to **type yes** before it changes anything.
@@ -103,8 +103,8 @@ updates use `update.sh` again (a plain `git pull` no longer applies, by design).
 
 **The signature checker is fetched for you.** The first time, `update.sh` downloads
 [cosign](https://docs.sigstore.dev/cosign/overview/) into the EBP folder and checks it against a
-fingerprint (sha256) this project has pinned, so you install nothing by hand. If you already have
-cosign installed, it uses that one.
+fingerprint (sha256) this project has pinned, so you install nothing by hand. It prefers its own
+pinned copy and uses a cosign already installed elsewhere only as a last-resort fallback.
 
 The signed image is built for x86-64 servers (most DigitalOcean droplets). On an ARM server
 use the build-from-source way below.
@@ -116,7 +116,7 @@ source on your own server:
 
 ```
 cd /opt/ebp
-./scripts/update.sh --from-source 0.3.7-rc1
+./scripts/update.sh --from-source 0.3.7-rc2
 ```
 
 It fetches that release's source, switches the folder to it, and builds the server there.
@@ -171,8 +171,9 @@ against losing the disk: see [RECIPE_BACKUP.md](RECIPE_BACKUP.md).
 - One release at a time. CI checks on every change that the previous build upgrades in
   place with your data intact and that an encrypted backup restores; it cannot check
   every jump between far-apart versions, which is why one step at a time is the rule.
-- The wallet container (barkd) is version-pinned in `docker-compose.yml`. Change it
-  only with an EBP release that says it was tested against the new version.
+- The wallet program (barkd) is built into the EBP image and version-pinned in the
+  `Dockerfile` (and `docker/barkd.Dockerfile`). Change it only with an EBP release that
+  says it was tested against the new version.
 - Download a fresh backup first (Settings), especially before a bigger change.
 
 ## Advanced
@@ -195,13 +196,13 @@ published somewhere other than GitHub, is planned for the final release.
 **Bare binary** (self-hosters without Docker):
 
 ```
-scripts/install.sh 0.1.0        # a specific release
-scripts/install.sh              # latest
+scripts/install.sh 0.3.7-rc2    # a specific release
+scripts/install.sh              # latest (newest full release, or newest pre-release while none exists)
 ```
 
-"Latest" means the newest *full* release. GitHub does not count release candidates
-such as `0.2.0-rc3`, so while only candidates exist give the exact version:
-`scripts/install.sh 0.2.0-rc3`. The installer detects the architecture, checks that
+"Latest" means the newest *full* release; while only release candidates exist, the
+installer detects that and picks the newest pre-release automatically (and says so).
+The installer detects the architecture, checks that
 `SHA256SUMS` was signed by this project's release workflow for that exact tag
 (sigstore, keyless), then checks the tarball against `SHA256SUMS`. It downloads its own
 copy of the signature checker (cosign) for this and checks that copy against a
@@ -214,5 +215,9 @@ fails it stops and installs nothing.
 the signed release: it is about 200 lines, so read it before you run it. If the GitHub account or
 the release workflow were taken over, a validly signed bad image could be published; that is why
 releases are cut by hand, nothing updates by itself, and you see the version and digest first.
-Reproducible builds, so anyone can check a published image against the source, are planned
-([dev/REPRODUCIBLE_BUILDS.md](dev/REPRODUCIBLE_BUILDS.md)).
+The `ebp` binary and the musl download are reproducible: build a tag with
+`scripts/repro-build.sh` or `scripts/repro-build-musl.sh` (the CI workflow builds them on two
+machines and requires identical bytes), or check a published release with
+`scripts/verify-release.sh VERSION`. The binary inside the published Docker image is checked
+against the same build. Making the whole Docker image byte-for-byte reproducible (layers and
+timestamps) is still to do; details are in [dev/REPRODUCIBLE_BUILDS.md](dev/REPRODUCIBLE_BUILDS.md).

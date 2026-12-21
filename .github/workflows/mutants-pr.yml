@@ -3,7 +3,7 @@
 # cargo-mutants changes those lines one at a time (`>` to `>=`, a function to `return 0`, ...)
 # and runs the tests. A "missed" mutant is a change no test noticed. For now this check only
 # REPORTS (the job summary lists any misses); it does not block the merge. See "Testing money
-# code" in CONTRIBUTING.md.
+# code" in .github/CONTRIBUTING.md.
 #
 # The money code list lives in scripts/money_code_files.txt (shared with the manual workflow).
 name: mutants-pr

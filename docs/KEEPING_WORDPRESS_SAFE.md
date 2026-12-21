@@ -63,8 +63,9 @@ and a few minutes a month.
 
 - The shop's API key cannot change where your money goes, change where
   notifications are sent, make a new key, resend notifications or mark payments
-  as handled. Those need your admin password (and your phone code, if two-step is
-  on).
+  as handled. Those need your admin password and phone code/passkey when two-step
+  sign-in is on (or the one-tap passkey approval when opt-in Passkey-first mode is
+  on, with password + app code still available as the fallback).
 - You can stop new payment requests with one switch (**Settings → Pause new
   payments**). Payments already started finish. The shop cannot undo the pause.
 - Optional: limit the API key to your shop's address (on your payment server's **Connect** tab, "Extra
@@ -72,7 +73,7 @@ and a few minutes a month.
 
 ## What it cannot do
 
-A hacked shop can still create payment requests, read a few facts (such as your
-payout address) and show your customers a fake page, because it is your shop that
-sends them to the payment page. If you think this happened, follow
+A hacked shop can still create and read payment requests for its own orders and
+show your customers a fake page, because it is your shop that sends them to the
+payment page. It cannot read your payout address or other owner-only data. If you think this happened, follow
 [IF_SOMETHING_LOOKS_WRONG.md](IF_SOMETHING_LOOKS_WRONG.md), section 6.

@@ -39,7 +39,7 @@ Do these in order. Each one is quick and none destroys anything.
    WordPress admin.
 5. **Write down what you saw** (times, amounts, screenshots without any secrets)
    and keep it. If you think the software itself is at fault, report it
-   privately as described in `SECURITY.md`.
+   privately as described in `.github/SECURITY.md`.
 
 Only after that, decide whether to rebuild: make a **new server**, restore your
 encrypted backup (see [RECIPE_BACKUP.md](RECIPE_BACKUP.md)), then create a new
@@ -147,7 +147,7 @@ that are never renewed eventually expire, so do not ignore it for more than a da
 
 ## 8. Home says "Bitcoin price" is missing or out of date
 
-The server looks up the Bitcoin price every ten minutes from five public websites. It uses
+The server looks up the Bitcoin price every ten minutes from five public websites by default (the owner can choose at least two in Settings). It uses
 the price to show dollar amounts next to sats and to turn an order priced in a currency
 (dollars, euros and so on) into sats. The server keeps working without it.
 
@@ -171,7 +171,7 @@ You hold the keys, so the money on your payment server can be taken out without 
 
 **Use an outside wallet for the address.** The final claim pays the address you typed directly (measured on real money), so the money never has to come back through this server or its wallet files. Use a regular Bitcoin address from a wallet you control and can open without this server: a hardware wallet, or a wallet app that shows an ordinary on-chain address. Arké is an Ark wallet that also shows a regular Bitcoin (on-chain) receive address (confirmed by the owner), so its on-chain address works well here. Any other Ark wallet app (Noah, say) works only if it can show an ordinary on-chain address too. Never use an Ark address (`ark1…`): this screen refuses it. Not yet tested: moving exited coins into a wallet kept on this server, which would need the wallet's database file, so avoid it.
 
-The money in your own payout wallet is not on this server: that wallet's own app is responsible for its own emergency exits. On a real-money server this option is switched on but new: it has been tried end to end once on a small amount (it worked: about a day's wait, then the money arrived at the owner's own Bitcoin address, for roughly 0.7% in fees), so keep only amounts you can afford to lose on the server, and set aside some fee money first (Settings, Emergency tells you how much).
+The money in your own payout wallet is not on this server: that wallet's own app is responsible for its own emergency exits. On a real-money server this option is available but off until you turn it on, and it is new: it has been tried end to end once on a small amount (it worked: about a day's wait, then the money arrived at the owner's own Bitcoin address, for roughly 0.7% in fees), so keep only amounts you can afford to lose on the server, and set aside some fee money first (Settings, Emergency tells you how much).
 
 ## Practise once
 

@@ -33,8 +33,8 @@ step below says which one it means:
 
 - **Your payment server** is the Easy Bitcoin Payments admin page, at your server's
   address followed by `/admin` (for example `https://pay.myshop.com/admin`).
-  Its tabs (Home, Payments, Alerts, Connect, Settings) are in a bar at the very
-  bottom of the screen.
+  Its tabs (Home, Payments, Alerts, Connect, Get Paid, Help, Settings) are in a
+  bar at the very bottom of the screen.
 - **Your WooCommerce site** is the WordPress admin of your shop (the
   WooCommerce.com or WordPress dashboard where you installed the plugin).
 
@@ -155,9 +155,9 @@ The plugin checks on its own, from your shop, every hour, even if your payment
 server is down or wrong.
 
 - **It finishes orders whose notice got lost.** For Bitcoin orders from the last 7
-  days that are still On hold, it asks your payment server whether they were paid
-  (the same check a notice uses). A paid one moves to Processing, with a note
-  saying the notice had not arrived.
+  days that are still On hold, and recently cancelled orders from the last 2 days,
+  it asks your payment server whether they were paid (the same check a notice uses).
+  A paid one moves to Processing, with a note saying the notice had not arrived.
 - **It warns you** with a red notice in the WordPress admin and one email a day per
   problem:
 
@@ -218,12 +218,14 @@ or show customers a wrong address. So:
 
 ## Known limits
 
-- After paying, the customer is not redirected automatically; the checkout
-  page shows **Done — return to <your shop>**, which opens their WooCommerce
-  order page. Order emails still go out as usual.
+- After paying, the checkout page returns the customer to your shop automatically
+  after a short countdown (6 seconds; 10 seconds for an overpaid order), with a
+  **Stay on this page** button. Without a return page it shows **Done — return to
+  <your shop>**, which opens their WooCommerce order page. Order emails still go
+  out as usual.
 - Refunds are done by hand from your own wallet.
 - Prices are converted at the moment the order is placed, using the Bitcoin price your
-  server looks up every ten minutes (a median of five public sources). An order can
+  server looks up every ten minutes (a median of the public sources; five by default, and the owner can choose at least two in Settings). An order can
   therefore be a little cheaper or more expensive than the very latest price; the customer sees
   a fixed amount in sats with a countdown.
 - Your shop's currency must be one of **USD, EUR, GBP, CHF, CAD, AUD or JPY**. With

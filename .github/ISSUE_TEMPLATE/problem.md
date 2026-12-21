@@ -20,12 +20,12 @@ leave it out.
 ## Where were you?
 - [ ] Creating the server / waiting for it
 - [ ] Setup wizard in the browser
-- [ ] Dashboard (Home / Orders / Alerts / Connect / Settings)
+- [ ] Dashboard (Home / Payments / Alerts / Connect / Get Paid / Help / Settings)
 - [ ] WooCommerce plugin
 - [ ] Paying from my wallet
 
 ## Helpful details
-- Version (the release you downloaded, for example v0.2.0-rc3):
+- Version (the release you downloaded, for example v0.3.7-rc2):
 - Hosting (DigitalOcean / other / my own computer):
 - Play-money (signet) or real money:
 - The text of the **Home** tab (the green/orange/red lines):

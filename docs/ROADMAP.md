@@ -20,8 +20,8 @@ Rules that shape every stage:
 | | |
 | --- | --- |
 | **Live: WooCommerce** | Lightning and Ark checkout, automatic payout to your own wallet, backups, one-tap updates, emergency withdrawal, releases you can rebuild and check. Still experimental: start small. |
-| **In testing: invoices** | Get paid without a web shop: make an invoice, send it as text or a picture, paid by Lightning or Ark within 24 hours. Off until you turn it on in the Get Paid tab. Plan: [docs/dev/INVOICES.md](dev/INVOICES.md). |
-| **In testing: 0.3.4 – 0.3.7** | Release candidates (latest 0.3.7-rc2, 20 December 2026: adds the built-in Help tab & deterministic warning explanations, Get Paid tab on by default with Invoices/Pay Pages switches, larger framed logos + editable Shop name, fun mascot task animations, Pay Pages fiat-comma & currency guard, watcher blank-dedupe fix, settlement fail-closed round check, `ring` constant-time auth & `OsRng`, `.co.uk` DNS hint, Doctor `host:port` scrub, and `rusqlite 0.44` / `caddy 2.11` updates; 0.3.7-rc1 upgraded the wallet to Bark `0.9.1` with native scheduled delegated refreshes, retired EBP's hand-rolled renewal scheduler, simplified coin-expiry alerts, and added Pay Pages; 0.3.6 added the Settings Bitcoin price-sources picker, CSP-safe EBP-styled PDF receipts, 72-hour payout-address change warning on Home, quieter sub-330-sat remainders, stacked/outlined bottom nav, Bull Bitcoin price source, and faster pages/leaner VPS footprint; 0.3.5 added the running-release check, Home in your own currency, money received and milestones, weekly phone summary, and checkout branding; 0.3.4 added): use your own address (for example `pay.myshop.com`) behind a Settings switch, a payout-address wait of at least 24 hours on real-money servers, bookkeeping files with every payment, phone alerts that arrive in seconds with the topic name hidden, and a reminder to turn on two-step sign-in. |
+| **Available (opt-in): Invoices, Pay Pages and your own address** | Get paid without a web shop: make an invoice to send as text or a picture (paid by Lightning or Ark within 24 hours), or share a Pay Page with your name and logo for tips, donations or fixed prices. **Use your own address** moves from the free `sslip.io` name to your own domain, keeping the old one as a backup. All three graduated out of testing on 20 December 2026 and stay off until you turn them on. Plan: [docs/dev/INVOICES.md](dev/INVOICES.md). |
+| **Release candidates: 0.3.4 – 0.3.7** | Release candidates (latest 0.3.7-rc2, 20 December 2026: adds the built-in Help tab & deterministic warning explanations, Get Paid tab on by default with Invoices/Pay Pages switches, larger framed logos + editable Shop name, fun mascot task animations, Pay Pages fiat-comma & currency guard, watcher blank-dedupe fix, settlement fail-closed round check, `ring` constant-time auth & `OsRng`, `.co.uk` DNS hint, Doctor `host:port` scrub, and `rusqlite 0.44` / `caddy 2.11` updates; 0.3.7-rc1 upgraded the wallet to Bark `0.9.1` with native scheduled delegated refreshes, retired EBP's hand-rolled renewal scheduler, simplified coin-expiry alerts, and added Pay Pages; 0.3.6 added the Settings Bitcoin price-sources picker, CSP-safe EBP-styled PDF receipts, 72-hour payout-address change warning on Home, quieter sub-330-sat remainders, stacked/outlined bottom nav, Bull Bitcoin price source, and faster pages/leaner VPS footprint; 0.3.5 added the running-release check, Home in your own currency, money received and milestones, weekly phone summary, and checkout branding; 0.3.4 added): use your own address (for example `pay.myshop.com`) behind a Settings switch, a payout-address wait of at least 24 hours on real-money servers, bookkeeping files with every payment, phone alerts that arrive in seconds with the topic name hidden, and a reminder to turn on two-step sign-in. |
 | **Next: v0.4** | Steady shops and invoices (below): 30 days of real use on the owner's shop with no lost funds, 1,000,000 sats received in total across payments and invoices, and the short real-money invoice list in [INVOICE_DRILL_COVERAGE.md](dev/INVOICE_DRILL_COVERAGE.md). |
 
 ## The way to 1.0
@@ -32,7 +32,7 @@ Rules that shape every stage:
 
 1. **Invoices at a high level of stability.**
    - Every invoice path tried on real money in small amounts: Lightning, Ark, paid late, part paid, cancelled then paid, expired then fresh. The step-by-step sheet is [docs/dev/INVOICE_DRILL.md](dev/INVOICE_DRILL.md) (the fresh Lightning invoice can only appear on a server whose Lightning window is shorter than 24 hours, so that one step is done on play money).
-   - Invoices come out of "in testing". They stay off until the owner turns them on.
+   - Invoices graduated out of "in testing" on 20 December 2026 and stay an opt-in switch (off until the owner turns them on). The 0.4 gate still needs the remaining real-money drill rows.
 2. **WooCommerce at a high level of stability.**
    - The plugin tested on current WordPress and WooCommerce, in both the block checkout and the classic checkout, with a real WordPress in the automatic checks (both checkouts are in CI since 0.3.4-rc4). The oldest versions the plugin supports (WordPress 6.8, PHP 8.1, WooCommerce 10.6) are tested weekly.
    - Orders always end up right: paid, expired, cancelled, paid late, notice lost and resent. A load test with hundreds of simulated payments (300 at once, in CI since 0.3.4-rc4).
@@ -45,7 +45,8 @@ Rules that shape every stage:
 
 1. **An independent security review** of the code that handles money, keys and sign-in, plus a current threat model ([first version](dev/THREAT_MODEL.md)). Every finding is fixed or written in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 2. **Someone else rebuilds a release** and gets the same files, and releases are also signed with a key the maintainer holds. (Releases already rebuild byte for byte on two machines inside GitHub; this adds a person outside it.)
-3. Smaller: invoice polish (duplicate an invoice, print or save as PDF) and a signed "paid" event for people who connect their own tools.
+3. Smaller: a signed "paid" event for people who connect their own tools. (Invoice duplicate and Print / Save PDF shipped in 0.3.6.)
+4. Machine-checked money logic: extend the existing fuzz, whole-server simulator and Kani proofs to prove that a coin is counted once and only to its own invoice (needs a model of the database).
 
 *Gate:* review done and findings closed; two independent rebuilds match the published image; 2,000,000 sats received in total.
 
@@ -110,13 +111,11 @@ Backups, the shop connection and the settings names keep working across 1.x. A c
 One at a time, only when WooCommerce and invoices are solid:
 
 - **Shopify.** Later than first hoped: Shopify's recent changes make outside payments harder, so it needs its own careful plan ([docs/dev/SHOPIFY.md](dev/SHOPIFY.md)).
-- Branta address checks, Silent Payments payouts, Lightning payouts, refunds, and automatic updates.
+- Silent Payments payouts, Lightning payouts, refunds, and automatic updates. (Branta address checks are already built as an opt-in setting; see [docs/dev/BRANTA.md](dev/BRANTA.md).)
 - More hosts (Render and others).
-- **A public "pay me" page.** For donations, tips and pay-what-you-want: each visitor gets a fresh invoice of their own, so nothing can be paid twice (this is not a reusable payment link).
 - **A DigitalOcean Marketplace 1-click app.** Tap "create", open the setup page on your phone, done in about 10 minutes. The server image is built and tested by the automatic checks like every release.
-- **A "doctor" report.** One button makes a diagnosis with secrets and addresses removed, ready to paste into an AI assistant or send to someone helping you. Nothing is sent anywhere unless you copy it yourself.
-- **Accounting exports.** Files QuickBooks, Xero and plain spreadsheets accept, and a monthly statement with each payment's value in your currency at the time it was paid (EBP already keeps that value).
-- **Machine-checked money logic.** Done so far: fuzz testing (0.3.4), a whole-server simulator, and computer-checked proofs of the crediting arithmetic and status rules (0.3.5, `src/credit_rule.rs`) and of the payout rules (the whole-balance send, the owner's minimum, nothing sent while a transfer is unclear; `src/payout_rule.rs`). Still to do: proofs that a coin is counted once and only to its own invoice, which need a model of the database.
+
+Already shipped in 0.3.x/0.4.0 and no longer future work: Pay Pages (a public "pay me" page with fresh invoices), the shareable doctor report, accounting exports (QuickBooks, Xero, monthly statement) and Branta wallet address checks (opt-in).
 
 ## What is not promised
 

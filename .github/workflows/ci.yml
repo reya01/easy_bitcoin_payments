@@ -106,10 +106,11 @@ jobs:
             sleep $((attempt * 30))
           done
           exit 1
-      # All 10 mocked browser UI suites (checkout, setup wizard, admin dashboard,
-      # update card, payment cheer, invoices/pay pages, own address, cross-origin
-      # headers, payout form, mainnet screens) run in parallel across 4 workers
-      # with shard-completeness verification so 100% of checks execute.
+      # All 14 mocked browser UI scripts (checkout, setup wizard, admin dashboard,
+      # update card, payment cheer, invoices/pay pages, own address, fun animations,
+      # passkey-first, cross-origin headers, payout form, mainnet screens, Branta
+      # settings, payout CSV pool) run in parallel across 4 workers with
+      # shard-completeness verification so 100% of checks execute.
       - name: Mocked browser UI suites (parallel)
         run: python3 tests/e2e/run_mocked_parallel.py
 

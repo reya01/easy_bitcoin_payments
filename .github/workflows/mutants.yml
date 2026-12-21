@@ -3,7 +3,7 @@
 # cargo-mutants changes one line of code at a time (for example `>` to `>=`, or a function to
 # `return 0`) and runs the tests. A "missed" mutant is a change the tests did not notice: either a
 # missing test or dead code. Each one is looked at by a person; see "Testing money code" in
-# CONTRIBUTING.md.
+# .github/CONTRIBUTING.md.
 #
 # Slow (hours), so it is split into shards and only runs when started by hand:
 # Actions -> mutants -> Run workflow. Results: the "mutants-*" artifacts (missed.txt, caught.txt).

@@ -1,10 +1,10 @@
-# Use your own address (in testing)
+# Use your own address
 
 Your server starts on a free address made from its IP, like `https://203-0-113-7.sslip.io`. When you are
 comfortable with EBP, you can move to your own domain, like `https://pay.myshop.com`.
 
-**Get your shop running first.** Domains are a common place for things to go wrong, so this is in testing and
-turned off until you turn it on: Settings, **Use your own address (in testing)**.
+**Get your shop running first.** Domains are a common place for things to go wrong, so this is
+off until you turn it on: Settings, **Use your own address**.
 
 Nothing changes on your server until a check passes. The old address keeps working the whole time as a backup,
 and you can go back to it with one tap.
@@ -26,7 +26,7 @@ Cloudflare password or any key.
 
 1. **Optional but recommended on DigitalOcean: keep the IP.** In DigitalOcean, open **Networking**, then
    **Reserved IPs**, and reserve your Droplet's IP. Then rebuilding the server never changes its address.
-2. On your server's admin page, open **Settings**, then **Use your own address (in testing)**, and tap **Turn
+2. On your server's admin page, open **Settings**, then **Use your own address**, and tap **Turn
    this on**.
 3. Type the name, for example `pay.myshop.com`. The page shows the one record to add, with Copy buttons.
 4. In Cloudflare: open [dash.cloudflare.com](https://dash.cloudflare.com), pick your domain, open **DNS**, then

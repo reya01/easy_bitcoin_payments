@@ -1,7 +1,8 @@
 # Security policy
 
-Easy Bitcoin Payments is **experimental software** and is not yet for real
-funds. Please still report problems; a clear report now is worth a lot.
+Easy Bitcoin Payments is **experimental software** and is not yet for production
+use; real bitcoin has only been tried with small experimental amounts. Please still
+report problems; a clear report now is worth a lot.
 
 ## How to report a vulnerability
 

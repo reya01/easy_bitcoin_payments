@@ -7,7 +7,7 @@ For any AI that writes code, tests, reviews or docs for EBP. Read this first, th
 ## What EBP is, and who it is for
 
 EBP is a free, MIT-licensed, self-hosted Bitcoin checkout for WooCommerce shops (Shopify is after
-1.0), with invoices in testing. A Rust server (`src/`) runs next to a wallet daemon (barkd, Second's
+1.0), with opt-in invoices and Pay Pages. A Rust server (`src/`) runs next to a wallet daemon (barkd, Second's
 Ark wallet) on a small cheap VPS, usually DigitalOcean. A WordPress plugin (`integrations/woocommerce/`)
 talks to it. The merchant holds their own keys. The server keeps only a small till and sweeps the rest
 to the owner's own wallet.
@@ -62,7 +62,7 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
 - **Never write custom or hand-rolled cryptography.** Always use vetted, audited, widely used
   cryptographic libraries already in `Cargo.toml` (such as `ring`, `hmac`, `sha2`, and OS CSPRNG via
   `getrandom`/`ring::rand::SystemRandom`) for every cryptographic primitive: password hashing and
-  KDFs (PBKDF2/HKDF), symmetric encryption/AEAD, MACs/HMACs, signatures, hashing, random token/key
+  KDFs (Argon2id, PBKDF2/HKDF), symmetric encryption/AEAD, MACs/HMACs, signatures, hashing, random token/key
   generation, and constant-time comparison (`ring::constant_time::verify_slices_are_equal`).
 - Do not reimplement cryptographic loops, padding, modes, key schedules, or constant-time byte
   comparisons by hand — even when "simple" — because compilers and subtle edge cases can introduce
@@ -123,7 +123,7 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
   fee money for an emergency exit. Customers pay Lightning (default) or Ark.
 - No refunds tooling, no payment link for invoices, no Shopify before 1.0, no browsers other than
   Chrome and Brave (do not open issues or PRs about others).
-- Passkeys are password **plus** passkey, never passwordless, and need two-step sign-in on first.
+- Passkeys sit on top of two-step sign-in; normal sign-in and approvals use password plus passkey or app code. The opt-in **Passkey-first** mode (one-tap passkey with WebAuthn User Verification, password + app code still available as a fallback) is off by default; never lock the owner out or make it the only way in.
 - Admin passwords: at least 16 characters, plus a small block list of weak ones.
 - Releases and CI are x86-64 only for now.
 
@@ -181,8 +181,9 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
   `SHA256SUMS` matches, build record names the tagged commit, the workflow's signing steps passed, CI's
   rebuild of the download matches. Say plainly anything you could not check yourself (for example a
   signature, if the sandbox cannot reach the signing service).
-- Version bumps touch `Cargo.toml`, `Cargo.lock`, the plugin header and constant, `readme.txt` and the
-  upgrade docs together; `scripts/check_release_version.sh vX.Y.Z` checks they agree.
+- Version bumps touch `Cargo.toml`, `Cargo.lock`, the plugin header and constant, `readme.txt` and
+  the `CHANGELOG.md` version heading together; `scripts/check_release_version.sh vX.Y.Z` checks
+  those exact places agree.
 
 ## Testing
 
@@ -247,7 +248,7 @@ what the code already guards.
     server it cannot be under 24 hours.
   - The emergency withdrawal's Settings switch is a setup choice, not a lock; its checks are the
     protection.
-  - EBP accepts no on-chain payments, no refunds, no payment links, no Shopify yet.
+  - EBP accepts no on-chain payments, no refunds, no payment link attached to individual invoices (Pay Pages are separate), no Shopify yet.
   - Only Chrome and Brave are supported.
   - Signet and test-mode behaviour that differs from mainnet only in network.
   - Anything already listed in `docs/KNOWN_ISSUES.md`.

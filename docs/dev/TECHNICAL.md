@@ -6,7 +6,7 @@ Easy Bitcoin Payments (EBP) is a single Rust binary plus SQLite that sits betwee
 your store and Bitcoin. No custodian, no middleman, no software fees. Your keys,
 your coins, your server.
 
-This repository is at **v0.3.7-rc1** (a release candidate, 17 December 2026) and remains
+This repository is at **v0.3.7-rc2** (a release candidate, 20 December 2026) and remains
 **EXPERIMENTAL**: signet (play money) by default; mainnet is opt-in (`EBP_MODE=live`) for
 small test amounts only. It has been tried end to end with small real-money amounts (see
 [MAINNET_RELEASE_STATUS.md](MAINNET_RELEASE_STATUS.md)) but is not for production. CI is the
@@ -31,19 +31,18 @@ For shop owners: [START_HERE.md](../START_HERE.md), [WOOCOMMERCE.md](../WOOCOMME
 [KEEPING_WORDPRESS_SAFE.md](../KEEPING_WORDPRESS_SAFE.md), [OTHER_HOSTS.md](../OTHER_HOSTS.md),
 [RECIPE_BACKUP.md](../RECIPE_BACKUP.md), [RESTORE_DRILL.md](../RESTORE_DRILL.md),
 [UPGRADING.md](../UPGRADING.md), [IF_SOMETHING_LOOKS_WRONG.md](../IF_SOMETHING_LOOKS_WRONG.md),
-[KNOWN_ISSUES.md](../KNOWN_ISSUES.md), [SILENT_PAYMENTS.md](../SILENT_PAYMENTS.md).
+[KNOWN_ISSUES.md](../KNOWN_ISSUES.md), [SILENT_PAYMENTS.md](../SILENT_PAYMENTS.md), [GLOSSARY.md](../GLOSSARY.md).
 
 For developers (this folder):
 
 - [HANDOFF.md](HANDOFF.md): one-stop context for a new developer or agent. Start here.
 - Where things stand: [MAINNET_RELEASE_STATUS.md](MAINNET_RELEASE_STATUS.md) (what is proven on real money and what is not),
   [BARKD_0_9_0_UPGRADE.md](BARKD_0_9_0_UPGRADE.md) (the recipe for moving to a new barkd).
-- Release and testing: [RC_CHECKLIST.md](RC_CHECKLIST.md), [INVOICE_DRILL.md](INVOICE_DRILL.md) (the real-money invoice checks for 0.4), [SIGNET_DRILL.md](SIGNET_DRILL.md) (the live checks CI cannot do; older test-day sheets are in [archive/](archive/README.md)),
-  [SIGNET_DRILL.md](SIGNET_DRILL.md), [E2E_TESTING.md](E2E_TESTING.md), [REPRODUCIBLE_BUILDS.md](REPRODUCIBLE_BUILDS.md).
+- Release and testing: [RC_CHECKLIST.md](RC_CHECKLIST.md), [INVOICE_DRILL.md](INVOICE_DRILL.md) (the real-money invoice checks for 0.4), [SIGNET_DRILL.md](SIGNET_DRILL.md) (the live checks CI cannot do; older test-day sheets are in [archive/](archive/README.md)), [E2E_TESTING.md](E2E_TESTING.md), [REPRODUCIBLE_BUILDS.md](REPRODUCIBLE_BUILDS.md).
 - Security and wallet: [THREAT_MODEL.md](THREAT_MODEL.md) (who might attack, what stops them, where to look first), [REVIEWING.md](REVIEWING.md) (what the code already guards), [SHOP_COMPROMISE.md](SHOP_COMPROMISE.md) (what a hacked shop can and cannot do).
 - Plans and design notes: [SHOPIFY.md](SHOPIFY.md), [BRANTA.md](BRANTA.md), [spec.md](spec.md) (the original spec).
 - [archive/](archive/README.md): finished plans, reviews, drills and test notes, kept for history (the mainnet plan, the Bark audit and 0.9 review, the emergency-exit drill, the old checklists).
-- [.github/CONTRIBUTING.md](../../.github/CONTRIBUTING.md), [docs/ebp.example.toml](../ebp.example.toml) (every config key), [LICENSE](../../LICENSE).
+- [.github/CONTRIBUTING.md](../../.github/CONTRIBUTING.md), [docs/ebp.example.toml](../ebp.example.toml) (TOML config keys), [LICENSE](../../LICENSE).
 
 ---
 
@@ -52,13 +51,15 @@ For developers (this folder):
 - **Rust server** — axum 0.8 + SQLite (rusqlite, bundled), single binary, MIT licensed, CI on main and pull requests.
 - **Invoice API** — create / get / list / cancel, authenticated with per-store API keys (hashed at rest); the shop's key can do only what a shop needs (see [SHOP_COMPROMISE.md](SHOP_COMPROMISE.md)).
 - **Hosted checkout page** — static, mobile-first, live status polling, plain-language states. Lightning is the default; one box switches to Ark. Dollar amounts come from one stored Bitcoin price.
-- **Payment watcher** — polls barkd's wallet history with a persisted cursor; address matching, idempotent payment recording, per-coin expiry queue, late and unmatched payments listed for the owner.
-- **Signed webhooks** — `X-EBP-Signature: t=<unix>,v1=<HMAC_SHA256>` with a replay window, a durable delivery queue with a Resend button, and an hourly shop-side check that finishes orders whose notice was lost.
-- **Payouts** — the whole balance goes to the owner's own wallet once it reaches a minimum (hard floor per kind of address); a payout-address change waits a day; "Move my money now" by hand; coins that are renewing are never sent.
+- **Invoices and Pay Pages** — an opt-in Invoices tab for making one-off payment requests (text, picture, 24-hour expiry) and public Pay Pages (`/pay`, `/pay/{slug}`) for tips, donations or fixed prices. Both are owner-enabled switches on the Get Paid tab; Pay Page visitor invoices are rate-limited and bounded per link and by open-invoice quota.
+- **Payment watcher** — polls barkd's wallet history with a persisted cursor; address matching, idempotent payment recording, per-coin expiry queue, late and unmatched payments listed for the owner. A per-invoice wake path shortens checkout polling as soon as something changes.
+- **Signed webhooks** — `X-EBP-Signature: t=<unix>,v1=<HMAC_SHA256>` with a replay window, a durable delivery queue with retries and a Resend button, and an hourly shop-side check that finishes orders whose notice was lost.
+- **Payouts** — the whole balance goes to the owner's own wallet once it reaches a minimum (hard floor per kind of address); a payout-address change waits a day; "Move my money now" by hand; coins that are renewing are never sent. Advanced users can upload a CSV of pre-generated on-chain addresses so each on-chain sweep uses a fresh address (falling back to the single saved address when exhausted).
 - **Emergency withdrawal** — opt-in, started by hand, with protected fee money (see "What stays on the server" below).
-- **Admin page** at `/admin` (also `/dashboard`) — mobile-first: Home, payments, shop connection, alerts, settings, and a built-in **Help** tab (searchable answer book and deterministic warning explanations; `src/help.rs`, `GET /api/v1/admin/help`). Sign-in is the admin password plus two-step sign-in (authenticator app, recovery codes) and passkeys (beta); protected actions need the password plus a code or a passkey approval.
+- **Admin page** at `/admin` (also `/dashboard`) — mobile-first: Home, Payments, Alerts, Connect, Get Paid, Help and Settings. Built-in **Help** tab (searchable answer book and deterministic warning explanations; `src/help.rs`, `GET /api/v1/admin/help`). Sign-in is the admin password plus two-step sign-in (authenticator app, recovery codes) and passkeys (beta); protected actions need the password plus a code or a passkey approval. An opt-in **Passkey-first** mode allows one-tap passkey sign-in and approvals with WebAuthn User Verification while keeping password + app code as a fallback.
+- **Optional Branta wallet checkmark** — off by default. Registers Ark/Lightning destinations with Branta's official SDK so compatible customer wallets can verify the shop name; it never decides payments or blocks checkout. See [BRANTA.md](BRANTA.md).
 - **Backup and restore** — one encrypted backup file plus the 12 recovery words; restore on a new server at setup.
-- **Phone alerts** (ntfy) and a daily summary that never carries amounts or addresses.
+- **Phone alerts** (ntfy) with per-payment or daily summaries (counts only, never amounts or addresses) and a weekly summary.
 - **Updates from the Home tab** — a root helper outside EBP checks the signature and image and updates only after the owner confirms; `scripts/update.sh` does the same from the Console.
 - **WooCommerce plugin** (`integrations/woocommerce/`), built and tested against a real WordPress in CI.
 - **Config** — env vars plus an optional TOML file, with sane defaults.
@@ -91,7 +92,7 @@ need a running barkd.
 
 ## Quickstart
 
-Requires Rust 1.82+ (pinned in `rust-toolchain.toml`).
+Requires Rust 1.82+ to build (the exact toolchain 1.100.0 is pinned in `rust-toolchain.toml`).
 
 ```bash
 # 1. Create a store. The API key is printed once — save it.
@@ -165,7 +166,7 @@ endpoint) with a persisted cursor, and the settlement engine sends the whole bal
 
 ## API
 
-All `/api/v1/*` routes except `/health` require `Authorization: Bearer <api key>`.
+Shop API routes authenticate with `Authorization: Bearer <api key>`; `/api/v1/health` is public. Owner/admin routes use the admin session cookie (plus CSRF header for writes), or a static `EBP_ADMIN_TOKEN` bearer where the row says so.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -178,7 +179,13 @@ All `/api/v1/*` routes except `/health` require `Authorization: Bearer <api key>
 | `GET` | `/api/v1/admin/invoices/settings` | Invoices tab: on or off, next number, customer names used before, store name, open hours, default currency, the currencies with a current price, the Ark server name (real-money mode only) and test mode; `prices` (price of one bitcoin in each of those currencies), `usd_per_btc` and `largest_sats` (largest invoice so far) let the page ask "is this right?" before an unusually large invoice (about $500 or more, or over 10 times the largest so far) |
 | `POST` | `/api/v1/admin/invoices/enabled` | Turn the Invoices tab on or off (`{"enabled": true}`) |
 | `GET` | `/api/v1/admin/invoices/{id}` | One invoice from the Invoices tab as it is now (404 for a shop order). The page asks every 15 seconds while an open invoice is on screen, so it turns Paid by itself; it stops when the invoice closes or the tab changes |
-| `GET` | `/api/v1/admin/address` | Use your own address (in testing; `docs/OWN_DOMAIN.md`): the switch, main and backup addresses, the server's IP (from its sslip.io name), the suggested `pay.<shop domain>`, the record to add, the move's step, watch and backup days left, failures, and the host the shop last called with its key |
+| `GET` | `/api/v1/admin/invoices/{id}/print` | Printable invoice view (self-contained HTML + `/assets/invoice-print.css`, used by Print / Save PDF) |
+| `GET` | `/api/v1/admin/pay-links` | Pay Pages tab (owner session): list saved Pay Pages, their URL, switches and open-invoice usage |
+| `POST` | `/api/v1/admin/pay-links` | Pay Pages tab: create a Pay Page (slug, title, optional amount/currency, return URL, visitor note) |
+| `POST` | `/api/v1/admin/pay-links/enabled` | Turn the Pay Pages feature on or off (`{"enabled": bool}`) |
+| `POST` | `/api/v1/admin/pay-links/{id}/toggle` | Pause or resume one Pay Page |
+| `DELETE` | `/api/v1/admin/pay-links/{id}` | Delete one Pay Page |
+| `GET` | `/api/v1/admin/address` | Use your own address (`docs/OWN_DOMAIN.md`): the switch, main and backup addresses, the server's IP (from its sslip.io name), the suggested `pay.<shop domain>`, the record to add, the move's step, watch and backup days left, failures, and the host the shop last called with its key |
 | `POST` | `/api/v1/admin/address/enabled` | The Settings switch (`{"enabled":bool}`) |
 | `POST` | `/api/v1/admin/address/check` | `{"name"}`: does the name reach this server yet? Resolves it with the server's own resolver, spots Cloudflare's proxy, then fetches a one-time `/.well-known/ebp-check/<token>` page over plain http through the name. Changes nothing on the web server |
 | `POST` | `/api/v1/admin/address/serve` | Checks again, then asks the address helper to serve the name next to the current address (Caddy gets its certificate) |
@@ -202,29 +209,39 @@ All `/api/v1/*` routes except `/health` require `Authorization: Bearer <api key>
 | `POST` | `/api/v1/stores/webhook/test` | (**admin session only**) Send a harmless `webhook.test` notification to the store's webhook |
 | `POST` | `/api/v1/stores/rotate-key` | (**admin session only**) Revoke all API keys for the store and issue a new one (shown once) |
 | `GET` | `/api/v1/admin/status` | Operator view: counters, settlements, till (owner session or `EBP_ADMIN_TOKEN` bearer; 404 if no admin token and no session). Each `checks` row adds `help_topic` (the `src/help.rs` answer-book topic id) so Home can link a warning to its explanation; additive |
+| `GET` | `/api/v1/admin/doctor` | Shareable doctor report: diagnosis with secrets and addresses removed (**admin session only**) |
+| `GET` | `/api/v1/admin/exports/summary` | Accounting export summary: available kinds and row counts (**admin session only**) |
+| `GET` | `/api/v1/admin/exports/{kind}` | Accounting export file (QuickBooks, Xero, monthly statement, transfers; **admin session only**) |
 | `GET` | `/api/v1/admin/help` | **Built-in Help answer book** (owner session or admin token, read-only): static Rust data from `src/help.rs`, no database/network/log access and no telemetry. `?q=` searches titles/questions/keywords/cause/steps deterministically in Rust (empty/stop-word query returns all in curated order; `?topic=<id>` or `?warning=<id>` opens one article). Returns `version`, `query`, `count`, `total`, `topics`, `warnings` (every `home_check` / `phone_alert` / `phone_notice` id → topic and any existing UI action location), and `index` (`id`, `title` for related labels). Existing actions are named by their current screen/button, never duplicated |
 | `GET` | `/api/v1/admin/settlements` | Recent transfers to the owner's wallet (**admin session only**) |
 | `GET` | `/api/v1/payout` | The saved payout address and any pending change (**admin session only**) |
 | `GET` | `/api/v1/health` | Server, database, wallet, ASP reachability |
 | `GET` | `/i/{id}` | Hosted checkout page |
+| `GET` | `/i/{id}/qr/{rail}` | QR SVG for the selected rail (cached; ETag/304 supported) |
 | `GET` | `/i/{id}/json` | Full invoice JSON (fetched once by the checkout page) |
-| `GET` | `/i/{id}/status` | Checkout status JSON (polled by the page) |
+| `GET` | `/i/{id}/status` | Checkout status JSON (polled by the page; woken per invoice when something changes) |
 | `GET` | `/i/{id}/rails` | Which ways to pay this order offers (Lightning, Ark) |
+| `GET` | `/brand/logo` | Public shop logo (ETag/304 supported; 404 when no logo is uploaded) |
+| `GET` | `/pay`, `/pay/{slug}` | Public Pay Pages directory and one Pay Page (read-only, rate-limited) |
+| `POST` | `/pay/{slug}` | Create an invoice from a public Pay Page (cross-site POSTs refused; per-IP and global caps; per-link and open-invoice quotas) |
+| `GET` | `/setup`, `/setup/status` | First-run wizard page and state while setup is incomplete |
+| `POST` | `/setup/*` | Setup wizard actions (wallet create/restore, recovery-words check, store, payout check); protected by the one-time setup code and a brute-force brake |
 | `GET` | `/admin`, `/dashboard` | Merchant admin page (password login; session cookie + CSRF) |
 | `POST` | `/admin/login`, `/admin/login/passkey`, `/admin/logout`, `/admin/password` | Admin session endpoints; `GET /admin/session` reports login state |
 
 ### Admin page routes
 
-All `POST`, all need a signed-in session and the CSRF header. Anything that moves money, changes who can sign in or changes where money goes also needs the admin password and a second step (an app code, a recovery code, or `pk:<ticket>` from a passkey approval). Every route that checks the password sits behind the password brake (`tests/password_brake_guard.rs` fails the build if one does not).
+Unless noted, all are `POST` and need a signed-in session and the CSRF header. Anything that moves money, changes who can sign in or changes where money goes also needs the admin password and a second step (an app code, a recovery code, or `pk:<ticket>` from a passkey approval; in opt-in Passkey-first mode a one-tap passkey approval with WebAuthn User Verification satisfies it, with password + app code still available as the fallback). Every route that checks the password sits behind the password brake (`tests/password_brake_guard.rs` fails the build if one does not). `GET /admin/session` reports login state.
 
 | Group | Routes |
 | --- | --- |
-| Payouts | `/admin/payout` (change address, waits a day), `/admin/payout/cancel`, `/admin/payout/min` (send minimum), `/admin/sweep` ("Move my money now") |
+| Payouts | `/admin/payout` (change address, waits a day), `/admin/payout/cancel`, `/admin/payout/min` (send minimum), `/admin/sweep` ("Move my money now"), `/admin/transfer-outcome` (settle an unclear transfer); `/admin/payout/pool/upload` (CSV of on-chain addresses, max 512 KiB), `/admin/payout/pool/clear`, `/admin/payout/pool/cancel` |
 | Emergency withdrawal | `/admin/exit/status`, `/admin/exit/optin`, `/admin/exit/deposit-address`, `/admin/exit/prepare`, `/admin/exit/start`, `/admin/exit/cancel`, `/admin/exit/claim`, `/admin/exit/leftover` |
-| Sign-in | `/admin/2fa/status`, `/admin/2fa/skip`, `/admin/2fa/start`, `/admin/2fa/confirm`, `/admin/2fa/disable`; `/admin/passkeys/status`, `/begin`, `/finish`, `/remove`, `/disable`, `/stepup/begin`, `/stepup/finish` |
+| Sign-in and passkeys | `/admin/login`, `/admin/login/passkey`, `/admin/login/passkey/begin`, `/admin/login/passkey/finish`, `/admin/logout`, `/admin/password`; `/admin/2fa/status`, `/admin/2fa/skip`, `/admin/2fa/start`, `/admin/2fa/confirm`, `/admin/2fa/disable`; `/admin/passkeys/status`, `/begin`, `/finish`, `/remove`, `/disable`, `/mode`, `/stepup/begin`, `/stepup/finish` |
 | Shop | `/admin/pause`, `/admin/keylock/status`, `/admin/keylock/save` |
-| Alerts and reconcile | `/admin/alerts/status`, `/enable`, `/disable`, `/test`, `/activity`, `/new-topic`; `/admin/reconcile/status`, `/admin/reconcile/done` |
-| Backup and update | `/admin/backup`, `/admin/update/check`, `/admin/update/apply` |
+| Brand and settings | `/admin/brand/status`, `/admin/brand/name`, `/admin/brand/accent`, `/admin/brand/logo` (PNG/JPEG/WebP, max 500 KiB), `/admin/brand/logo/remove`, `/admin/display-currency`, `/admin/price-sources` |
+| Alerts, Branta and reconcile | `/admin/alerts/status`, `/enable`, `/disable`, `/test`, `/activity`, `/weekly`, `/new-topic`; `/admin/branta/status`, `/admin/branta/save`, `/admin/branta/disable`; `/admin/reconcile/status`, `/admin/reconcile/done` |
+| Backup and update | `/admin/backup`, `/admin/backup/check`, `/admin/update/check`, `/admin/update/apply`, `/admin/update/verify` |
 
 ### Built-in Help answer book (`src/help.rs`)
 
@@ -258,27 +275,30 @@ Stores must verify the HMAC with their per-store secret, reject timestamps older
 than 5 minutes, dedupe on the idempotency key, and treat
 `GET /api/v1/invoices/{id}` as the source of truth before fulfilling.
 
-The webhook emitter performs a single delivery attempt. Retries with backoff,
-the delivery log, and one-tap re-send are future work.
+Deliveries go through a durable outbox: first attempt immediately, then retries after
+30 s / 5 min / 30 min / 2 h / 12 h, up to 6 attempts total; a permanent failure stops at once.
+`GET /api/v1/webhook-deliveries` exposes the delivery log and
+`POST /api/v1/webhook-deliveries/{id}/resend` queues a one-tap re-send (same idempotency key).
 
 ---
 
 ## Configuration
 
 Resolution order: built-in defaults → optional TOML → `EBP_*` environment
-variables. See [`docs/ebp.example.toml`](../ebp.example.toml) for every key.
+variables. See [`docs/ebp.example.toml`](../ebp.example.toml) for the TOML keys; the table below lists the environment variables and defaults.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `EBP_BIND_ADDR` | `0.0.0.0:8080` | Listen address |
 | `EBP_DATABASE_PATH` | `./data/ebp.sqlite3` | SQLite file |
 | `EBP_PUBLIC_BASE_URL` | `http://localhost:8080` | Used to build checkout links |
+| `EBP_PUBLIC_ALIASES` | unset | Extra full URLs this server also answers on (comma separated), normally written automatically by the own-domain helper while the old `sslip.io` address is kept as a backup |
 | `EBP_DEFAULT_EXPIRY_MINUTES` | `20` | Rate-lock lifetime |
 | `EBP_DEFAULT_CURRENCY` | `EUR` | Fallback currency |
 | `EBP_ONCHAIN_SWEEP_MAX_FEE_SAT_VB` | `50` | An automatic on-chain withdrawal waits until network fees are at or below this (sat/vB). The manual "move my money now" button ignores it |
 | `EBP_WATCHER_INTERVAL_SECS` | `10` | Wallet poll interval: the safety net. The watcher also reads the history the moment barkd answers its `GET /notifications/wait` long-poll (`src/wallet/notifications.rs`, `src/wake.rs`), so payments are normally seen within a second |
 | `EBP_LOG_LEVEL` | `info,tower_http=info` | `tracing` filter |
-| `EBP_KEY_ENCRYPTION_KEY` | unset | 64 hex chars (32 bytes). Key that encrypts webhook secrets at rest (ChaCha20-Poly1305). Unset = a 0600 `ebp.key` file is created next to the database. Generate with `openssl rand -hex 32`; keep it OUTSIDE the data volume in production |
+| `EBP_KEY_ENCRYPTION_KEY` | unset | 64 hex chars (32 bytes). Key that encrypts stored secrets at rest (webhook secrets, TOTP secrets, the Branta API key; ChaCha20-Poly1305). Unset = a 0600 `ebp.key` file is created next to the database. Generate with `openssl rand -hex 32`; keep it OUTSIDE the data volume in production |
 | `EBP_CHECKOUT_POLICY_URL` | unset | Refund policy link on checkout |
 | `EBP_CHECKOUT_ACCENT_COLOR` | `#f7931a` | Checkout branding |
 | `EBP_BARKD_URL` | `http://127.0.0.1:3000/api/v1` | barkd sidecar REST API |
@@ -286,7 +306,7 @@ variables. See [`docs/ebp.example.toml`](../ebp.example.toml) for every key.
 | `EBP_SETTLEMENT_DESTINATION` | unset | Merchant's Ark or on-chain sweep destination. Checked at startup like any saved address: a typo or an address for the wrong network (mainnet on a test server, or the reverse) stops the server from starting |
 | `EBP_SETTLEMENT_INTERVAL_SECS` | `300` | Settlement engine cadence |
 | `EBP_CONFIG` | unset | Path to an extra TOML config file (see `docs/ebp.example.toml`) |
-| `EBP_RENEWAL_LEAD_TIME_SECS` | `604800` | The earliest EBP refreshes a coin before it expires. EBP also reads the Ark server's coin lifetime and its free-refresh window (`GET /wallet/ark-info`) and waits until the coin is inside the free window, but never later than a few hours before expiry; if the server's terms cannot be read this value is used as is |
+| `EBP_RENEWAL_LEAD_TIME_SECS` | `604800` | Lead time before a VTXO's expiry for EBP's expiry-warning queue (`vtxo_expiry.renew_by`). Coin renewals themselves are handled by `barkd 0.9.1`; EBP no longer runs a renewal scheduler |
 | `EBP_LIGHTNING_RECEIVE_ENABLED` | `true` | LN invoice per checkout invoice |
 | `EBP_MODE` | `test` | The setup page's default network: `test` (signet, play money) or `live` (mainnet, real money, experimental). The owner chooses on the setup page; once the wallet exists that choice is saved (`server_mode` setting) and always wins over `EBP_MODE`, because a wallet belongs to one network for good. |
 | `EBP_RATES_TIMEOUT_SECS` | `4` | How long each Bitcoin-price source gets to answer. The price is fetched in the background (see "The Bitcoin price" below), so this never slows a page down |
@@ -299,12 +319,13 @@ variables. See [`docs/ebp.example.toml`](../ebp.example.toml) for every key.
 | `EBP_PUBLIC_RATE_LIMIT_PER_MIN` | `120` | Per-client request limit on public `/i/*` checkout routes (`0` disables) |
 | `EBP_TRUST_PROXY_HEADERS` | `false` | Use `X-Forwarded-For` as the rate-limit client key (only behind a proxy that overwrites it) |
 | `EBP_UPDATE_CHECK` | `true` | Let the admin page check the public releases page for a newer version (one anonymous cached request). EBP never updates itself |
-| `EBP_MANAGED_BARKD` | `false` (`true` in the default Docker image) | EBP runs the barkd wallet daemon itself, so setup needs no token copying or terminal commands. Use `docker-compose.managed.yml` |
+| `EBP_MANAGED_BARKD` | `false` (`true` in the default Docker image) | EBP runs the barkd wallet daemon itself, so setup needs no token copying or terminal commands. The default root `docker-compose.yml` and Dockerfile managed stage enable it |
 | `EBP_ALLOW_INSECURE_SETUP` | `false` | The setup wizard refuses to run over plain `http://` on a non-local address (your recovery words and keys would cross the network unprotected). Set `true` only on a trusted LAN or for throwaway testing |
 | `EBP_SETUP_TOKEN` | unset | Optional fixed setup code for automation. Normally leave it unset: until setup is finished the server makes a one-time **SETUP CODE** on every start, prints it where the server runs (`docker compose logs ebp`), and the setup page asks for it |
 | `EBP_ADMIN_TOKEN` | unset | Optional static bearer token for the operator-only `GET /api/v1/admin/status` (404 when unset). It does not sign anyone in to the admin page; that is the password, two-step sign-in and passkeys |
 | `EBP_PAYOUT_CHANGE_DELAY_SECS` | `86400` | How long a payout-address change waits before it applies. On a real-money (live) server it is never shorter than 24 hours: a smaller value is ignored (logged at start-up, shown on Home and in the doctor report) and a longer one is kept. On a test (signet) server `0` = at once, for the drills and tests |
 | `EBP_ALERTS_SERVER` | `https://ntfy.sh` | The ntfy server phone alerts use unless the owner saved another one in Settings |
+| `EBP_BRANTA_HMAC_SECRET` | unset | Optional HMAC signing secret for platforms using Branta's Require HMAC mode (passed through `docker-compose.yml`); only used when the Branta wallet checkmark is turned on |
 | `EBP_BARKD_BIN` | `barkd` | Path of the barkd program in managed mode |
 | `EBP_UPDATES_DIR` | `/updates` | Where the update helper's request and answer folders are mounted |
 
@@ -332,8 +353,8 @@ Starting, stopping and claiming a withdrawal, and any exit already in progress, 
 
 ### The Bitcoin price
 
-One price, one path (`src/rates.rs`). A background task asks five public sources
-(mempool.space, blockchain.info, Kraken, Coinbase, Bull Bitcoin) at once every 10
+One price, one path (`src/rates.rs`). A background task asks the configured public
+sources (five by default: mempool.space, blockchain.info, Kraken, Coinbase, Bull Bitcoin) at once every 10
 minutes, 4 seconds each, for USD, EUR, GBP, CHF, CAD, AUD and JPY, takes the median per
 currency, and stores it in memory and in the `settings` table (`btc_price`) so a restart
 keeps it. Everything else only reads the stored value, so no page or API call ever waits on
@@ -398,14 +419,17 @@ conversion, database migrations, and the watcher's payment application path.
 - **API keys are hashed at rest** (SHA-256) and shown exactly once at creation.
 - **Secrets are never logged.** Webhook secrets and API keys do not appear in
   log lines or error responses.
-- **Webhook secrets are encrypted at rest** (ChaCha20-Poly1305, random nonce,
-  store id bound as associated data) with `EBP_KEY_ENCRYPTION_KEY`, or a
-  `0600` key file `ebp.key` beside the database when unset. Set the env key
-  from outside the data volume in production: the key file only protects
-  against leaks of the SQLite file alone. Back the key up separately from the
-  database (docs/RECIPE_BACKUP.md); if it is lost, re-issue secrets with
-  `PUT /api/v1/stores/webhook {"rotate_secret": true}`. Rows from older
-  versions are encrypted automatically at startup.
+- **Secrets are encrypted at rest** (webhook secrets, TOTP secrets and the Branta
+  API key; ChaCha20-Poly1305, random nonce, associated data bound to the record)
+  with `EBP_KEY_ENCRYPTION_KEY`, or a `0600` key file `ebp.key` beside the
+  database when unset. Set the env key from outside the data volume in
+  production: the key file only protects against leaks of the SQLite file alone.
+  Back the key up separately from the database (docs/RECIPE_BACKUP.md); if it is
+  lost, re-issue secrets with `PUT /api/v1/stores/webhook {"rotate_secret": true}`
+  and re-enter the Branta key. Rows from older versions are encrypted
+  automatically at startup. Sensitive in-memory buffers (keys, passwords, backup
+  plaintext and decrypted secrets) are wiped with `zeroize` when dropped or no
+  longer needed.
 - **No customer PII is required.** An invoice needs an amount and an opaque
   order reference.
 - **Custody (Level 0).** barkd holds the keys on the server; the server's
@@ -417,8 +441,10 @@ conversion, database migrations, and the watcher's payment application path.
   your password and a second step, and a hacked shop cannot do either
   ([SHOP_COMPROMISE.md](SHOP_COMPROMISE.md)).
 - **Sign-in and protected actions.** The admin password (16+ characters, a small
-  block list refuses obvious ones), two-step sign-in with an app code and
-  recovery codes, and passkeys (beta, `src/passkey.rs`). Every screen that checks
+  block list refuses obvious ones; new password hashes use Argon2id with OWASP's
+  19 MiB / t=2 / p=1 settings, and legacy PBKDF2-HMAC-SHA256 hashes still verify),
+  two-step sign-in with an app code and recovery codes, and passkeys (beta,
+  `src/passkey.rs`). Every screen that checks
   the password sits behind one brake: 5 wrong tries a minute and 30 an hour per
   device (a try that succeeds is given back, `ratelimit::limit_failed_tries`, so
   doing several things in a row is never held up),
@@ -432,9 +458,18 @@ conversion, database migrations, and the watcher's payment application path.
   protected action is a one-use ticket tied to the session it was made in
   (`passkeys::ticket_binding`), handed back as `pk:<ticket>` in the action's code
   field. Passkeys sit on top of the app code (it must be on first); the recovery
-  codes cover both, and `ebp admin reset-2fa` removes passkeys too.
+  codes cover both, and `ebp admin reset-2fa` removes passkeys too. An opt-in
+  **Passkey-first** mode lets sign-in and protected approvals use a passkey with
+  WebAuthn User Verification in one tap, keeping password + app code available
+  behind a fallback control so the owner is never locked out.
 - **The container is locked down.** Read-only filesystem, no extra Linux powers,
-  `no-new-privileges`; see "Docker" above and `scripts/verify_container_lockdown.sh`.
+  `no-new-privileges`, and memory/PID/CPU caps (EBP+barkd share 1,536 MB and 512
+  PIDs; Caddy 256 MB, 0.5 CPU and 256 PIDs); see "Docker" above and
+  `scripts/verify_container_lockdown.sh`. Caddy applies short header/body
+  timeouts, a 32 KiB header cap and per-path body caps (64 KiB normally, 260 MB
+  for backup/upload routes), and every response carries `Permissions-Policy`
+  disabling camera, microphone, geolocation, payment and USB. Unexpected handler
+  panics are caught and returned as a clean 500 response.
 - **No inline code in the pages.** The checkout, admin and setup pages load their
   script and stylesheet as files from the server (`assets/<page>.js` and
   `assets/<page>.css`, compiled in and served by `src/routes/page_assets.rs`), so
@@ -444,15 +479,23 @@ conversion, database migrations, and the watcher's payment application path.
   `onclick=""`-style handlers. Setting styles from a script (`el.style.x = ...`) is
   fine. A Rust test checks the pages and the header, and the browser tests serve
   the real policy and fail on anything it blocks.
-- **No uploads, ever, while the server runs.** The only pictures EBP shows are the
-  success mascots in `assets/mascot/`, compiled into the program and served from a
-  fixed list of thirteen names (`GET /assets/mascot/<name>.png`). No route accepts a file,
+- **No public uploads.** The only pictures EBP shows are the success mascots and
+  task animations in `assets/mascot/` (13 PNG names plus 7 animated WebP names),
+  compiled into the program and served from a fixed list (`GET /assets/mascot/<name>`);
   an unknown name is a plain 404, and every other method gets 405. The checkout page
-  picks one of ten mascots from the payment id and only ever builds image addresses
+  picks its success mascot from the payment id and only ever builds image addresses
   from that fixed set. A test (`mascot_art_is_built_in_read_only_and_cannot_be_uploaded`)
   guards this. The Home tab reuses one of these pictures (the weightlifter) for a short cheer
   when a payment arrives: it reads the payments list the Payments tab already reads, at most
-  once a minute, and ignores every failure (`tests/e2e/payment_cheer.py`). To change the art, change the files in the repository and release a new build.
+  once a minute, and ignores every failure (`tests/e2e/payment_cheer.py`). To change the art,
+  change the files in the repository and release a new build.
+- **Admin/setup file input is limited and authenticated.** The only uploads are a
+  shop logo (`POST /admin/brand/logo`, PNG/JPEG/WebP, max 500 KiB), a CSV of
+  pre-generated on-chain addresses (`POST /admin/payout/pool/upload`, max 512 KiB)
+  and encrypted backup files for check/restore (`POST /admin/backup/check`,
+  `POST /setup/restore-backup`). None is reachable without the signed-in admin
+  session (or the setup wizard gate); each has its own body-size limit and is
+  re-validated server-side.
 
 ---
 
@@ -474,14 +517,14 @@ This section states them bluntly, including where EBP loses.
 | | BTCPay Server | EBP |
 | --- | --- | --- |
 | Stack | C#/.NET monolith, ~7 years of accretion | Rust, single binary + SQLite |
-| Payment rails | Real Lightning channels + on-chain | Ark via a barkd sidecar; Lightning via the ASP gateway; on-chain fallback |
+| Payment rails | Real Lightning channels + on-chain | Ark via a barkd sidecar; Lightning via the ASP gateway; no customer on-chain rail (on-chain is only for payouts and the emergency exit) |
 | Inbound liquidity | Required — the #1 Lightning merchant pain | None — Ark receive is passive |
 | Bitcoin node | Full node required | None |
 | Ops weight | Heavy: chain sync, channel management, multi-service updates | One binary + one sidecar; no chain sync |
-| Wallet model | Server-held Lightning keys | Capped till + automatic sweeps — hot by design, and the UI says so |
-| Setup | Sysadmin-grade | One-click deploys + AI-assisted recipe |
+| Wallet model | Server-held Lightning keys | Small till, swept whole at a minimum to your own wallet — hot by design, and the UI says so |
+| Setup | Sysadmin-grade | Paste one block of text, no terminal |
 | Lightning trust | Zero third party on the payment path | ASP dependency + gateway trust window until round refresh |
-| Feature breadth | POS, crowdfunding, pay buttons, plugins | Invoice API, checkout, store connectors |
+| Feature breadth | POS, crowdfunding, pay buttons, plugins | Invoice API, checkout, WooCommerce plugin, invoices, Pay Pages |
 | Maturity | Thousands of merchants in production | Pre-release |
 | Management | Desktop-first | iPhone-first |
 
@@ -505,9 +548,9 @@ If you are a trust-minimization purist, use BTCPay.
 - **No node, no channels, no inbound liquidity.** Nothing to sync, nothing to
   open, nothing to rebalance. The #1 operational barrier to accepting
   Lightning payments does not exist here.
-- **Setup for people who have never opened a terminal.** One-click deploys
-  are a spec requirement, not an afterthought, with an AI-assisted recipe
-  on top.
+- **Setup for people who have never opened a terminal.** Paste one setup block
+  into DigitalOcean (or run the short Compose steps); no terminal is needed for
+  the supported beginner path.
 - **iPhone-first management.** Payments, settlement, the expiry queue, and
   health alerts are designed to be handled from a phone. If a flow cannot
   be completed on a phone, it does not ship.
@@ -553,7 +596,7 @@ liquidity). EBP is designed against that failure class:
   your funds home with a unilateral exit — slower, but yours. The worst an
   ASP can do to you is *stall* you, not steal from you.
 - The barkd bearer token is the one server credential, bound to loopback,
-  never logged, and its blast radius is the till cap — not a full Lightning
+  never logged, and its blast radius is the small till — not a full Lightning
   node's hot wallet and channels.
 
 The honest counterweight: EBP is unaudited, pre-release, and adds the ASP

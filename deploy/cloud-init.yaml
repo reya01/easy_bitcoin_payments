@@ -10,7 +10,15 @@ packages:
   - ca-certificates
   - docker.io
   - docker-compose-v2
+  - ufw
+  - fail2ban
+  - unattended-upgrades
 runcmd:
+  # Basic host hardening: only SSH and the web ports are reachable, SSH brute
+  # force is braced, and security updates install automatically. (Docker
+  # publishes Caddy's 80/443 itself; EBP's 8080 stays on loopback in compose.)
+  - [ sh, -c, "ufw default deny incoming && ufw default allow outgoing && ufw allow OpenSSH && ufw allow 80/tcp && ufw allow 443/tcp && ufw --force enable" ]
+  - [ sh, -c, "systemctl enable --now fail2ban unattended-upgrades" ]
   # This installs the latest tested version ("main"). Leave it as it is
   # unless we tell you to use a specific release (for example v0.2.0-rc3);
   # then change "main" to that name.

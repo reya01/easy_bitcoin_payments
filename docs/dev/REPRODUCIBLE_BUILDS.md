@@ -1,4 +1,4 @@
-# Reproducible builds (stage 1 built; stage 2: binary in the image and the download built)
+# Reproducible builds (binary and download built; whole Docker image still to do)
 
 **Goal:** anyone can build a release from its source and get the **same bytes** the project
 published, so the signature does not have to be taken on trust ("built by our workflow") but
@@ -10,7 +10,7 @@ independent person notice if a published image ever differs from the code in the
 
 ## Do it in two stages
 
-**Stage 1: the `ebp` binary. Built (draft PR, 18 November 2026).** `scripts/repro-build.sh`
+**Stage 1: the `ebp` binary. Built (18 November 2026).** `scripts/repro-build.sh`
 builds the binary from the committed source inside the exact Rust image the Dockerfile uses
 (pinned by digest), and prints its sha256. The `reproducible-build` workflow runs it on two
 different runners (Ubuntu 22.04 and 24.04) and fails if the hashes differ. Anyone with Docker
@@ -46,7 +46,7 @@ the two script builds. The managed (default) stage copies the same file from the
 stage. And `scripts/verify-release.sh VERSION` lets anyone check a published release: it
 rebuilds the tag with the script, takes the program out of the published amd64 image (by the
 digest in the release's `IMAGE_DIGEST`), and prints MATCH or DIFFERENT. Only releases built
-after this change can match. The arm64 image is built under emulation and is not compared yet.
+after this change can match. Only `linux/amd64` images are built today; arm64 is not built.
 
 **Stage 2, second part: the download. Built (26 November 2026, first in the release after
 0.3.3-rc5).** `scripts/repro-build-musl.sh` builds `ebp-x86_64-unknown-linux-musl.tar.gz`, the
@@ -84,14 +84,15 @@ differ, `verify-release.sh` prints both records side by side, which usually show
 
 ## Then publish a way to check
 
-`scripts/verify-release.sh VERSION` exists (the binary inside the image, above). Still to do:
-compare the image's layer hashes once the whole image is reproducible, and mention the script
-in each release's notes.
+`scripts/verify-release.sh VERSION` exists (the binary inside the image, above), and the
+release notes include the image digest and verification command. Still to do: compare the
+image's layer hashes once the whole image is reproducible.
 
 ## Related, smaller steps that help
 
-- Vendor the crates (`cargo vendor`) or build with `--locked` in CI so the build never asks
-  crates.io for anything it did not already have; CI already runs `cargo audit`.
+- Vendor the crates (`cargo vendor`) or rely on a local Cargo cache for offline builds;
+  `--locked` prevents Cargo from changing `Cargo.lock`, not from fetching crates. CI already
+  runs `cargo audit`.
 - Keep the Dependabot proposals for base images and actions; a human reads each one.
 
 Order: stage 1 (done, CI proves it), stage 2 first and second parts (built, CI proves them), then the whole image.

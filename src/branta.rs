@@ -431,18 +431,14 @@ fn backoff_secs(attempts: i64) -> i64 {
     }
 }
 
-async fn mark_skipped_cap(db: &Db, id: i64, ts: i64) {
-    let _ = db
-        .call(move |conn| {
-            conn.execute(
-                "UPDATE branta_outbox
-                 SET status = 'skipped_cap', last_error = 'Monthly safety cap reached', updated_at = ?2
-                 WHERE id = ?1",
-                params![id, ts],
-            )?;
-            Ok(())
-        })
-        .await;
+fn mark_skipped_cap(conn: &Connection, id: i64, ts: i64) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE branta_outbox
+         SET status = 'skipped_cap', last_error = 'Monthly safety cap reached', updated_at = ?2
+         WHERE id = ?1 AND status = 'pending'",
+        params![id, ts],
+    )?;
+    Ok(())
 }
 
 /// Process due outbox rows once. Returns the number of rows registered with
@@ -534,6 +530,15 @@ pub async fn process_once(
     let mut registered = 0usize;
 
     for row in rows {
+        // Build the payload before claiming the row so rows skipped for the
+        // monthly cap or invalid destinations never transition through `sending`.
+        let payment = build_payment(
+            row.ark_address.as_deref(),
+            row.bolt11.as_deref(),
+            row.ttl_secs,
+        );
+        let destination_count = payment.as_ref().map(|p| p.destinations.len() as i64);
+
         // Re-check before every send so turning Branta off, clearing the key,
         // or closing the invoice stops the rest of a batch loaded moments ago.
         let id = row.id;
@@ -561,6 +566,23 @@ pub async fn process_once(
                 if invoice_status.is_some_and(|s| s != "pending") {
                     return Ok(RowGate::SkipRow);
                 }
+                if used >= cap {
+                    mark_skipped_cap(conn, id, now)?;
+                    return Ok(RowGate::SkipRow);
+                }
+                let Some(dest_count) = destination_count else {
+                    conn.execute(
+                        "UPDATE branta_outbox
+                         SET status = 'failed', last_error = 'no valid destination', updated_at = ?2
+                         WHERE id = ?1 AND status = 'pending'",
+                        params![id, now],
+                    )?;
+                    return Ok(RowGate::SkipRow);
+                };
+                if used + dest_count > cap {
+                    mark_skipped_cap(conn, id, now)?;
+                    return Ok(RowGate::SkipRow);
+                }
                 // Claim the row BEFORE the HTTP POST. Branta has no
                 // idempotency key, so a crash, timeout or failed local DB
                 // update after this point must leave it in `sending` and never
@@ -583,35 +605,10 @@ pub async fn process_once(
             RowGate::SkipRow => continue,
             RowGate::Send => {}
         }
-
-        if used >= cap {
-            mark_skipped_cap(db, row.id, now_unix()).await;
-            continue;
-        }
-
-        let Some(payment) = build_payment(
-            row.ark_address.as_deref(),
-            row.bolt11.as_deref(),
-            row.ttl_secs,
-        ) else {
-            let id = row.id;
-            let ts = now_unix();
-            let _ = db
-                .call(move |conn| {
-                    conn.execute(
-                        "UPDATE branta_outbox SET status = 'failed', last_error = 'no valid destination', updated_at = ?2 WHERE id = ?1",
-                        params![id, ts],
-                    )?;
-                    Ok(())
-                })
-                .await;
+        let Some(payment) = payment else {
             continue;
         };
         let destination_count = payment.destinations.len() as i64;
-        if used + destination_count > cap {
-            mark_skipped_cap(db, row.id, now_unix()).await;
-            continue;
-        }
 
         let outcome = service.add_payment(&payment, None).await;
         let ts = now_unix();

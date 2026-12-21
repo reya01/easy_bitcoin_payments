@@ -130,6 +130,9 @@ jobs:
           grep -qx "binary:  $(sha256sum x/ebp | cut -d' ' -f1)" "$info"
           cat "$info"
 
+      - name: Check release artifact hygiene
+        run: python3 scripts/check_release_artifacts.py --dist dist --expected-commit "$GITHUB_SHA"
+
       - name: Keep the dry-run files for inspection
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

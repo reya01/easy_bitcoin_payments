@@ -245,13 +245,43 @@ pub fn render(status: &Value, extra: &Extra, hosts: &[String]) -> String {
     for (k, v) in &extra.database {
         line(&mut r, k, v);
     }
+    r.push_str("\n== Connections and privacy ==\n");
+    let conn = &status["connections"];
+    let source_names = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|s| {
+                crate::rates::SourceKind::from_config_name(s)
+                    .map(|k| k.config_name())
+                    .unwrap_or("unknown")
+                    .to_string()
+            })
+            .collect()
+    };
+    let configured = source_names(&conn["price_sources"]);
+    let answered = source_names(&conn["price_sources_answered"]);
+    let total = conn["price_sources_total"]
+        .as_u64()
+        .unwrap_or(configured.len() as u64)
+        .max(answered.len() as u64);
     line(
         &mut r,
-        "Bitcoin price known",
-        if status["usd_per_btc"].is_number() {
-            "yes"
+        "Price sources configured",
+        &if configured.is_empty() {
+            "none recorded".into()
         } else {
-            "no"
+            configured.join(", ")
+        },
+    );
+    line(
+        &mut r,
+        "Price sources that answered last time",
+        &if answered.is_empty() {
+            "none yet".into()
+        } else {
+            format!("{} of {} ({})", answered.len(), total, answered.join(", "))
         },
     );
     line(
@@ -259,8 +289,50 @@ pub fn render(status: &Value, extra: &Extra, hosts: &[String]) -> String {
         "Price last refreshed",
         &status["price_age_secs"]
             .as_i64()
-            .map_or("never".into(), |s| format!("{s} seconds ago")),
+            .map_or("never yet".into(), |s| format!("{s} seconds ago")),
     );
+    line(
+        &mut r,
+        "Update check",
+        match conn["update_check"].as_bool() {
+            Some(true) => "on (one cached request to the public releases page)",
+            Some(false) => "off",
+            None => "not known",
+        },
+    );
+    line(
+        &mut r,
+        "Shop payment notices",
+        match conn["shop_notifications"].as_bool() {
+            Some(true) => "on (only to the notification address you saved)",
+            Some(false) => "not set up",
+            None => "not known",
+        },
+    );
+    line(
+        &mut r,
+        "Phone alerts",
+        match conn["phone_alerts"].as_str() {
+            Some("on_default") => "on (default ntfy service)",
+            Some("on_custom") => "on (your own ntfy server)",
+            Some("off") => "off",
+            Some("not_set_up") | None => "not set up",
+            Some(_) => "unknown",
+        },
+    );
+    line(
+        &mut r,
+        "Branta wallet checkmark",
+        match conn["branta"].as_str() {
+            Some("on_staging") => "on (play-money staging sandbox)",
+            Some("on_production") => "on (real-money production service)",
+            Some("on_problem") => "on, but a key or signing problem is reported in Settings",
+            Some("off_key_saved") => "off (API key saved)",
+            Some("off") | None => "off",
+            Some(_) => "unknown",
+        },
+    );
+    r.push_str("No other outside services are contacted by EBP: no telemetry or analytics, and no outside scripts, fonts or images.\n");
 
     r.push_str("\n== Settings (none of them secret) ==\n");
     for (k, v) in extra.config.iter().chain(extra.settings.iter()) {
@@ -393,6 +465,15 @@ mod tests {
             ],
             "usd_per_btc": 67000.0,
             "price_age_secs": 120,
+            "connections": {
+                "price_sources": ["mempool", "kraken"],
+                "price_sources_answered": ["mempool.space"],
+                "price_sources_total": 2,
+                "update_check": true,
+                "shop_notifications": true,
+                "phone_alerts": "on_default",
+                "branta": "off",
+            },
         });
         let extra = Extra {
             generated_at: "2026-11-29T06:00:00Z".into(),
@@ -416,6 +497,14 @@ mod tests {
             "39622 sats broadcast",
             "Last payment check: 4 seconds ago",
             "Payments recorded: 17",
+            "Price sources configured: mempool, kraken",
+            "Price sources that answered last time: 1 of 2 (mempool)",
+            "Price last refreshed: 120 seconds ago",
+            "Update check: on (one cached request to the public releases page)",
+            "Shop payment notices: on (only to the notification address you saved)",
+            "Phone alerts: on (default ntfy service)",
+            "Branta wallet checkmark: off",
+            "No other outside services are contacted by EBP",
         ] {
             assert!(text.contains(want), "missing {want:?} in:\n{text}");
         }

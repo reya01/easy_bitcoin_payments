@@ -445,6 +445,13 @@ async fn the_doctor_report_shows_the_facts_and_leaves_out_addresses_and_secrets(
         "Pay Pages turned on: no",
         "Coin renewals: automatic (handled by barkd)",
         "Payments recorded: 0",
+        "Connections and privacy",
+        "Price sources configured: mempool, blockchain, kraken, coinbase, bullbitcoin",
+        "Price sources that answered last time: none yet",
+        "Update check: on (one cached request to the public releases page)",
+        "Phone alerts: not set up",
+        "Branta wallet checkmark: off",
+        "No other outside services are contacted by EBP",
     ] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }

@@ -177,4 +177,4 @@ test it there). Second's play-money server gave 3 hours on 15 November 2026, so 
 - Every FAIL is fixed (and the step run again) or written into
   [KNOWN_ISSUES.md](../KNOWN_ISSUES.md) with the owner's agreement.
 - The decision after step 10 is made and the docs match the code.
-- Then INVOICES.md drops "in testing", and the 0.4 gate's 30 days of real use start.
+- INVOICES.md is out of "in testing" (graduated 20 December 2026); the 0.4 gate's 30 days of real use still require the remaining rows.

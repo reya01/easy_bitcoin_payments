@@ -19,12 +19,15 @@ use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use governor::{DefaultKeyedRateLimiter, Quota};
 
 use crate::util::now_unix;
 
@@ -203,6 +206,88 @@ pub fn client_ip(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| normalize_ip(&ci.0.ip().to_string()))
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Smooth token-bucket/quota limiter (GCRA via `governor`) for non-refundable
+/// public limits. It still allows a full burst up to the configured quota, but
+/// replenishes steadily instead of letting a fixed window admit another full
+/// burst at the boundary. Keys are cleaned up with `retain_recent` so the map
+/// stays bounded.
+pub struct SmoothLimiter {
+    limiter: DefaultKeyedRateLimiter<String>,
+    trust_proxy_headers: bool,
+    global: bool,
+    disabled: bool,
+    retry_after_secs: u64,
+}
+
+impl SmoothLimiter {
+    pub fn new(per_minute: u32, trust_proxy_headers: bool) -> Self {
+        Self::with_window(per_minute, WINDOW_SECS as u64, trust_proxy_headers)
+    }
+
+    pub fn with_window(allowed: u32, window_secs: u64, trust_proxy_headers: bool) -> Self {
+        let disabled = allowed == 0;
+        let allowed = allowed.max(1);
+        let window_secs = window_secs.max(1);
+        let period_ns = ((window_secs as u128 * 1_000_000_000) / u128::from(allowed)).max(1);
+        let period = Duration::from_nanos(period_ns.min(u64::MAX as u128) as u64);
+        let quota = Quota::with_period(period)
+            .expect("non-zero period")
+            .allow_burst(NonZeroU32::new(allowed).expect("non-zero burst"));
+        Self {
+            limiter: DefaultKeyedRateLimiter::keyed(quota),
+            trust_proxy_headers,
+            global: false,
+            disabled,
+            retry_after_secs: window_secs.div_ceil(u64::from(allowed)).max(1),
+        }
+    }
+
+    pub fn new_global(per_minute: u32) -> Self {
+        let mut limiter = Self::with_window(per_minute, WINDOW_SECS as u64, false);
+        limiter.global = true;
+        limiter
+    }
+
+    pub fn allow(&self, key: &str) -> bool {
+        if self.disabled {
+            return true;
+        }
+        let bucket = if self.global { "global" } else { key };
+        let ok = self.limiter.check_key(&bucket.to_string()).is_ok();
+        if self.limiter.len() > PRUNE_ABOVE {
+            self.limiter.retain_recent();
+        }
+        ok
+    }
+
+    fn client_key(&self, req: &Request) -> String {
+        if self.global {
+            "global".to_string()
+        } else {
+            client_ip(req.headers(), req.extensions(), self.trust_proxy_headers)
+        }
+    }
+}
+
+/// axum middleware for [`SmoothLimiter`]: 429 + Retry-After when over quota.
+pub async fn limit_smooth(
+    State(limiter): State<Arc<SmoothLimiter>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let key = limiter.client_key(&req);
+    if limiter.allow(&key) {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, limiter.retry_after_secs.to_string())],
+            "rate limit exceeded",
+        )
+            .into_response()
+    }
 }
 
 /// A per-key fixed-window limit that needs no setup: `limit` uses per minute for
@@ -436,6 +521,29 @@ mod tests {
         assert!(l.allow(&k, 1000));
         assert!(l.allow(&k, 1001));
         assert!(!l.allow(&k, 1002));
+    }
+
+    #[test]
+    fn smooth_limiter_bursts_keys_and_global_quota() {
+        let l = SmoothLimiter::new(2, false);
+        assert!(l.allow("a"));
+        assert!(l.allow("a"));
+        assert!(!l.allow("a"), "third in the burst is refused");
+        assert!(l.allow("b"), "another key has its own bucket");
+
+        let g = SmoothLimiter::new_global(2);
+        assert!(g.allow("a"));
+        assert!(g.allow("b"));
+        assert!(!g.allow("c"), "global quota ignores keys");
+
+        let zero = SmoothLimiter::new(0, false);
+        for i in 0..100 {
+            assert!(zero.allow(&format!("k{i}")));
+        }
+        let h = SmoothLimiter::with_window(2, 3_600, false);
+        assert!(h.allow("a"));
+        assert!(h.allow("a"));
+        assert!(!h.allow("a"));
     }
 
     #[test]

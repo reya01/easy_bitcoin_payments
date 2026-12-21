@@ -35,6 +35,7 @@ ring = "0.17"
 rand = "0.8"
 zeroize = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+governor = { version = "0.10.4", default-features = false, features = ["std"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"

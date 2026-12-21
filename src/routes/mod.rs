@@ -201,18 +201,18 @@ pub fn router(state: AppState) -> Router {
         // whole wizard (60/min is far above real use and far below guessing a
         // 59-bit code).
         .layer(middleware::from_fn_with_state(
-            Arc::new(crate::ratelimit::RateLimiter::new(
+            Arc::new(crate::ratelimit::SmoothLimiter::new(
                 60,
                 state.config.trust_proxy_headers,
             )),
-            crate::ratelimit::limit,
+            crate::ratelimit::limit_smooth,
         ))
         .with_state(state.clone());
 
     // Public checkout routes (unauthenticated) get a per-client rate limit
     // (beta hardening; see ratelimit.rs). Merged into `gated` below so they
     // still sit behind the setup gate.
-    let limiter = Arc::new(crate::ratelimit::RateLimiter::new(
+    let limiter = Arc::new(crate::ratelimit::SmoothLimiter::new(
         state.config.public_rate_limit_per_min,
         state.config.trust_proxy_headers,
     ));
@@ -233,7 +233,7 @@ pub fn router(state: AppState) -> Router {
         .route("/pay/{slug}", get(pay_links::public_link))
         .layer(middleware::from_fn_with_state(
             limiter,
-            crate::ratelimit::limit,
+            crate::ratelimit::limit_smooth,
         ));
 
     // Public Payment Link invoice creation (POST /pay/{slug}): reject
@@ -244,33 +244,33 @@ pub fn router(state: AppState) -> Router {
         .route("/pay/{slug}", post(pay_links::public_submit))
         .layer(DefaultBodyLimit::max(4 * 1024))
         .layer(middleware::from_fn_with_state(
-            Arc::new(crate::ratelimit::RateLimiter::new_global(
+            Arc::new(crate::ratelimit::SmoothLimiter::new_global(
                 crate::pay_links::CREATE_GLOBAL_PER_MINUTE,
             )),
-            crate::ratelimit::limit,
+            crate::ratelimit::limit_smooth,
         ))
         .layer(middleware::from_fn_with_state(
-            Arc::new(crate::ratelimit::RateLimiter::with_window(
+            Arc::new(crate::ratelimit::SmoothLimiter::with_window(
                 crate::pay_links::CREATE_PER_IP_PER_HOUR,
                 3_600,
                 state.config.trust_proxy_headers,
             )),
-            crate::ratelimit::limit,
+            crate::ratelimit::limit_smooth,
         ))
         .layer(middleware::from_fn_with_state(
-            Arc::new(crate::ratelimit::RateLimiter::with_window(
+            Arc::new(crate::ratelimit::SmoothLimiter::with_window(
                 crate::pay_links::CREATE_PER_IP_PER_WINDOW,
-                crate::pay_links::OPEN_SECS,
+                crate::pay_links::OPEN_SECS as u64,
                 state.config.trust_proxy_headers,
             )),
-            crate::ratelimit::limit,
+            crate::ratelimit::limit_smooth,
         ))
         .layer(middleware::from_fn_with_state(
-            Arc::new(crate::ratelimit::RateLimiter::new(
+            Arc::new(crate::ratelimit::SmoothLimiter::new(
                 crate::pay_links::CREATE_PER_IP_PER_MINUTE,
                 state.config.trust_proxy_headers,
             )),
-            crate::ratelimit::limit,
+            crate::ratelimit::limit_smooth,
         ))
         .layer(middleware::from_fn_with_state(
             state.clone(),

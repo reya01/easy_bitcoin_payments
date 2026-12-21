@@ -641,7 +641,8 @@ pub async fn get_one(
     Query(q): Query<InvoiceWait>,
 ) -> Result<Json<ManualInvoiceResponse>, AppError> {
     // Listen before the first read, so a change in between is not missed.
-    let mut changes = crate::wake::invoices();
+    let mut changes = crate::wake::invoice_watch(&id);
+    let mut all_changes = crate::wake::invoices();
     let mut stopping = crate::wake::shutdown();
     let store_id = auth.store.id.clone();
     let load = || {
@@ -657,15 +658,15 @@ pub async fn get_one(
         if let Ok(_slot) = crate::routes::checkout::WAITERS.clone().try_acquire_owned() {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
             loop {
-                tokio::select! {
-                    changed = tokio::time::timeout_at(deadline, changes.changed()) => {
-                        m = load().await?;
-                        // Timed out, or some invoice changed and it is this one: answer.
-                        if !matches!(changed, Ok(Ok(()))) || !unchanged(&m, &q) {
-                            break;
-                        }
-                    }
+                let changed = tokio::select! {
+                    changed = tokio::time::timeout_at(deadline, changes.changed()) => changed,
+                    changed = tokio::time::timeout_at(deadline, all_changes.changed()) => changed,
                     _ = stopping.changed() => break,
+                };
+                m = load().await?;
+                // Timed out, or this invoice changed: answer.
+                if !matches!(changed, Ok(Ok(()))) || !unchanged(&m, &q) {
+                    break;
                 }
             }
         }

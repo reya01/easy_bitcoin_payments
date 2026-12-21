@@ -35,6 +35,10 @@ services:
       # moving to your own domain; see docs/OWN_DOMAIN.md). Comma separated.
       EBP_PUBLIC_ALIASES: ${EBP_PUBLIC_ALIASES:-}
       EBP_KEY_ENCRYPTION_KEY: ${EBP_KEY_ENCRYPTION_KEY:-}
+      # Optional Branta Guardrail HMAC signing secret (only when the Branta
+      # platform has Require HMAC turned on); Branta staging vs production is
+      # chosen automatically from the server's play-money/real-money mode.
+      EBP_BRANTA_HMAC_SECRET: ${EBP_BRANTA_HMAC_SECRET:-}
       # Where the small till wallet empties to (your own wallet's address); it
       # sends everything once it holds the minimum. Leave it empty to keep money
       # in the till for now.

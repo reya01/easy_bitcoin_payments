@@ -4,6 +4,10 @@
 # cases. This runs them with many more, weekly and when started by hand
 # (Actions -> fuzz -> Run workflow). The cases come from fixed seeds, so a failure names the
 # case number and reproduces with the same EBP_FUZZ_CASES locally.
+#
+# It also runs every coverage-guided libFuzzer target under tests/fuzz/ weekly and on demand.
+# Targets are discovered from tests/fuzz/fuzz_targets/*.rs, so adding a new target file is
+# enough. Each one runs for 10 minutes by default (see tests/fuzz/README.md).
 name: fuzz
 
 on:
@@ -14,6 +18,9 @@ on:
       cases:
         description: "Random cases per fuzz test"
         default: "200000"
+      libfuzzer_seconds:
+        description: "Seconds per libFuzzer target"
+        default: "600"
 
 permissions:
   contents: read
@@ -33,3 +40,61 @@ jobs:
         env:
           EBP_FUZZ_CASES: ${{ inputs.cases || '200000' }}
         run: cargo test --release --lib fuzz_ -- --nocapture
+
+  targets:
+    name: list libFuzzer targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: List targets
+        id: list
+        run: |
+          set -euo pipefail
+          targets=$(find tests/fuzz/fuzz_targets -maxdepth 1 -name '*.rs' -printf '%f\n' \
+            | sed 's/\.rs$//' | sort \
+            | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "libFuzzer targets: $targets"
+
+  libfuzzer:
+    name: libFuzzer ${{ matrix.target }}
+    needs: targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.targets.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # tests/fuzz/rust-toolchain.toml pins the same nightly; set it here because
+          # the action otherwise reads the stable toolchain file at the repo root.
+          toolchain: nightly-2026-11-15
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install cargo-fuzz (pinned)
+        run: cargo install --locked cargo-fuzz@0.13.2
+      - name: Fuzz ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+          FUZZ_SECONDS: ${{ inputs.libfuzzer_seconds || '600' }}
+        run: |
+          set -u
+          cd tests/fuzz
+          cargo fuzz run "$TARGET" -- -max_total_time="$FUZZ_SECONDS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: libfuzzer-${{ matrix.target }}
+          path: |
+            tests/fuzz/artifacts/${{ matrix.target }}
+            tests/fuzz/corpus/${{ matrix.target }}
+          if-no-files-found: ignore

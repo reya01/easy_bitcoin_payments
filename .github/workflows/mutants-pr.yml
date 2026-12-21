@@ -4,30 +4,16 @@
 # and runs the tests. A "missed" mutant is a change no test noticed. For now this check only
 # REPORTS (the job summary lists any misses); it does not block the merge. See "Testing money
 # code" in CONTRIBUTING.md.
+#
+# The money code list lives in scripts/money_code_files.txt (shared with the manual workflow).
 name: mutants-pr
 
 on:
   pull_request:
     paths:
-      - "src/admin_auth.rs"
-      - "src/credit_rule.rs"
-      - "src/payout_rule.rs"
-      - "src/invoice.rs"
-      - "src/manual_invoice.rs"
-      - "src/pay_links.rs"
-      - "src/payout.rs"
-      - "src/rates.rs"
-      - "src/reconcile.rs"
-      - "src/watcher.rs"
-      - "src/emergency_exit.rs"
-      - "src/host_helper.rs"
-      - "src/brand.rs"
-      - "src/qr.rs"
-      - "src/display.rs"
-      - "src/routes/pay_links.rs"
-      - "src/own_domain.rs"
-      - "src/ratelimit.rs"
-      - "src/wallet/**"
+      - "src/**"
+      - "scripts/money_code_files.txt"
+      - ".cargo/mutants.toml"
       - ".github/workflows/mutants-pr.yml"
 
 permissions:
@@ -43,19 +29,39 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Install cargo-mutants (pinned)
-        run: cargo install --locked cargo-mutants@26.2.0
-      - name: Mutate the changed money lines
+      - name: Check whether money code changed
+        id: changed
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -u
-          git diff "$BASE"...HEAD -- src/admin_auth.rs src/credit_rule.rs src/payout_rule.rs src/invoice.rs src/manual_invoice.rs src/pay_links.rs src/payout.rs src/rates.rs \
-            src/reconcile.rs src/watcher.rs src/emergency_exit.rs src/host_helper.rs src/brand.rs src/qr.rs src/display.rs \
-            src/routes/pay_links.rs src/own_domain.rs src/ratelimit.rs src/wallet > pr.diff
-          if [ ! -s pr.diff ]; then echo "No money code changed." >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          mapfile -t entries < <(grep -vE '^[[:space:]]*(#|$)' scripts/money_code_files.txt)
+          for f in "${entries[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "Money code file not found: $f" >&2
+              exit 1
+            fi
+          done
+          git diff "$BASE"...HEAD -- "${entries[@]}" > pr.diff
+          if [ -s pr.diff ]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            echo "Money code files changed:"
+            git diff --name-only "$BASE"...HEAD -- "${entries[@]}"
+          else
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "No money code changed." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        if: steps.changed.outputs.needed == 'true'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.changed.outputs.needed == 'true'
+      - name: Install cargo-mutants (pinned)
+        if: steps.changed.outputs.needed == 'true'
+        run: cargo install --locked cargo-mutants@26.2.0
+      - name: Mutate the changed money lines
+        if: steps.changed.outputs.needed == 'true'
+        run: |
+          set -u
           cargo mutants --no-shuffle --in-diff pr.diff || code=$?
           code=${code:-0}
           {
@@ -74,7 +80,7 @@ jobs:
           # 0 = all caught, 2 = some missed, 3 = some timed out: results, not failures (report only).
           [ "$code" = 0 ] || [ "$code" = 2 ] || [ "$code" = 3 ]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && steps.changed.outputs.needed == 'true'
         with:
           name: mutants-pr
           path: mutants.out/*.txt

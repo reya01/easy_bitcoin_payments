@@ -119,6 +119,9 @@ decision goes in the server and is sent to the plugin as a result.
 random cases against the money rules and compares them with a plain model; extend it when you
 change a rule. **Mutation testing** changes the money code one line at a time (`>` to `>=`, a
 function to `return 0`, ...) and lists every change the tests did not catch:
+- The money code list lives in `scripts/money_code_files.txt`. Add new money or money-adjacent
+  files there so both mutation workflows include them; the per-PR workflow ignores PRs that do
+  not touch a listed file.
 - On every PR that touches money code, the **mutants-pr** check mutates only the changed lines
   (minutes). For now it only reports; a "missed" mutant there means: add a test, or add it to
   `.cargo/mutants.toml` with a one-line reason why it does not matter.
@@ -137,7 +140,9 @@ fix or two to its setup; it reports and does not block a merge until it has run 
 
 **Fuzz tests** (`tests/fuzz/`, see `tests/fuzz/README.md`) feed millions of random inputs to the code that
 reads outside data: Lightning invoices, payout addresses, payment-notice signatures, the wallet's
-history and money amounts. They run weekly and on demand; add a target when you add a parser.
+history and money amounts. The weekly `fuzz` workflow runs both the seeded `fuzz_*` tests and every
+libFuzzer target in `tests/fuzz/fuzz_targets/` (discovered automatically); add a target when you add
+a parser.
 
 **Where that is not possible** (for example, code that must run inside
 WooCommerce), say so in the PR. Keep that code as small as possible, and test

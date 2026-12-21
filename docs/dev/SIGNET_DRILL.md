@@ -6,7 +6,7 @@ waiting for blocks. Print or keep this open next to the setup guide
 (`docs/START_HERE.md` covers creating the server).
 
 CI already proves the logic against a *mock* barkd. This drill proves the parts
-a mock cannot: that the real barkd 0.9.0 answers with the shapes we parse, and
+a mock cannot: that the real barkd 0.9.1 answers with the shapes we parse, and
 that the first-run experience works end to end.
 
 **Record the result of every step** (PASS / FAIL / notes) in the table at the
@@ -22,8 +22,8 @@ Tick every box before you start the clock. Anything unticked wastes the drill.
       holds real money or other services). Time: block out 90 minutes.
 - [ ] A way to open the setup page securely. Pick ONE: run on the computer you
       are sitting at and use `http://localhost:8080` (simplest), OR a server +
-      the SSH tunnel in `START_HERE.md` Part 5, OR a real
-      `https://` address. Setup refuses plain http anywhere else. If you can,
+      the SSH tunnel in [OTHER_HOSTS.md](../OTHER_HOSTS.md) ("Your own computer"), OR
+      a real `https://` address. Setup refuses plain http anywhere else. If you can,
       also try the real-https route once: it switches the session cookie to
       the `__Host-` form (step 1.7), which localhost cannot test.
 - [ ] A signet wallet on your phone (Arké) with a few thousand test sats, and
@@ -136,8 +136,8 @@ payout sweep to your own on-chain address is tested in step 6.
 
 ## After the drill
 
-- Fix every FAIL before turning on the on-chain rail by default.
+- Fix every FAIL before trusting this build with real money.
 - Trim the defensive parsing in `src/wallet/barkd.rs` for shapes the drill
   proved are not real (listed in `docs/dev/archive/REVIEW_2026-11-05.md`).
-- Delete the throwaway server so billing stops (`START_HERE.md`
-  Part 8).
+- Delete the throwaway server so billing stops (`START_HERE.md`, Other options →
+  Start over).

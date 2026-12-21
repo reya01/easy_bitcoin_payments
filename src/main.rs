@@ -94,6 +94,18 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 
     let db =
         Db::open(&config.database_path).map_err(|e| format!("could not open the database: {e}"))?;
+    match db
+        .call(|conn| easy_bitcoin_payments::payout_pool::encrypt_legacy_addresses(conn))
+        .await
+    {
+        Ok(n) if n > 0 => {
+            tracing::info!(count = n, "encrypted legacy payout pool addresses at rest")
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "could not encrypt legacy payout pool addresses")
+        }
+    }
 
     // The configured encryption key has been copied into SecretBox; wipe the
     // temporary hex string now. Remember that it was configured (setup restore

@@ -283,6 +283,8 @@ struct StatusSnapshot {
     plugin_seen: Option<String>,
     newest_payment_at: Option<i64>,
     price_sources_config: Value,
+    phone_alerts: &'static str,
+    branta: &'static str,
 }
 
 fn read_status_snapshot(
@@ -404,6 +406,24 @@ fn read_status_snapshot(
         .ok()
         .flatten();
     let price_sources_config = crate::rates::sources_view(conn, rates);
+    let phone_alerts = match crate::alerts::state(conn)? {
+        crate::alerts::State::On => {
+            if crate::alerts::server(conn).unwrap_or_default() == crate::alerts::DEFAULT_SERVER {
+                "on_default"
+            } else {
+                "on_custom"
+            }
+        }
+        crate::alerts::State::Off => "off",
+        crate::alerts::State::Undecided => "not_set_up",
+    };
+    let branta = match crate::branta::status(conn) {
+        Ok(st) if st.enabled && st.key_error.is_some() => "on_problem",
+        Ok(st) if st.enabled && mode == "live" => "on_production",
+        Ok(st) if st.enabled => "on_staging",
+        Ok(st) if st.has_key => "off_key_saved",
+        _ => "off",
+    };
     Ok(StatusSnapshot {
         counters,
         recent_settlements,
@@ -421,6 +441,8 @@ fn read_status_snapshot(
         plugin_seen,
         newest_payment_at,
         price_sources_config,
+        phone_alerts,
+        branta,
     })
 }
 
@@ -650,6 +672,18 @@ pub async fn status(
         })
         .collect();
 
+    let connections = json!({
+        // Plain service names (`mempool`, `kraken`, ...), never host names.
+        "price_sources": state.rates.configured_sources().iter().map(|s| s.config_name()).collect::<Vec<_>>(),
+        "price_sources_answered": state.rates.usd_sources(),
+        "price_sources_total": state.rates.sources_total(),
+        "price_age_secs": state.rates.newest_age_secs(),
+        "update_check": state.config.update_check,
+        "shop_notifications": snap.webhook_configured,
+        "phone_alerts": snap.phone_alerts,
+        "branta": snap.branta,
+    });
+
     Ok(Json(json!({
         "checks": checks,
         "mode": state.config.mode,
@@ -673,6 +707,8 @@ pub async fn status(
         "price_sources_total": state.rates.sources_total(),
         // Settings -> Your money -> Bitcoin price sources.
         "price_sources_config": snap.price_sources_config,
+        // Read-only summary of every outside service EBP may contact (additive).
+        "connections": connections,
     })))
 }
 

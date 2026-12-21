@@ -80,3 +80,10 @@ path = "fuzz_targets/pay_links_url.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "payout_pool_csv"
+path = "fuzz_targets/payout_pool_csv.rs"
+test = false
+doc = false
+bench = false

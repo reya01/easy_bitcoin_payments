@@ -539,4 +539,81 @@ mod tests {
             assert!(!st.low);
         });
     }
+
+    #[test]
+    fn fuzz_parse_csv_addresses_never_panics_and_only_yields_unique_valid_onchain_addresses() {
+        const SEEDS: &[&str] = &[
+            "Index,Address,Label\r\n0,\"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx\",a\r\n1,tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7,b\r\n",
+            "\u{feff}bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4,bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4\n",
+            "Address\n\"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx\"\n",
+            "\"\"\"\",,,,\r\n\n",
+        ];
+
+        for case in 0..crate::fuzz::cases(4_000) {
+            let mut rng = crate::fuzz::Rng::for_case(0xC570, case);
+            let raw = match rng.below(3) {
+                0 => {
+                    let seed = SEEDS[rng.below(SEEDS.len() as u64) as usize];
+                    String::from_utf8_lossy(&rng.mutate(seed.as_bytes())).into_owned()
+                }
+                1 => {
+                    let bytes = rng.bytes(256);
+                    String::from_utf8_lossy(&bytes).into_owned()
+                }
+                _ => {
+                    // Mix valid addresses with random separators, quotes, and headers.
+                    let mut s = String::new();
+                    if rng.below(2) == 0 {
+                        s.push('\u{feff}');
+                    }
+                    let count = 1 + rng.below(8);
+                    for _ in 0..count {
+                        let tok = match rng.below(5) {
+                            0 => TB1_A,
+                            1 => TB1_B,
+                            2 => BC1_A,
+                            3 => "Address",
+                            _ => "\"\"",
+                        };
+                        s.push_str(tok);
+                        s.push(match rng.below(4) {
+                            0 => ',',
+                            1 => '\n',
+                            2 => ' ',
+                            _ => '"',
+                        });
+                    }
+                    s
+                }
+            };
+
+            for mode in ["live", "test"] {
+                if let Ok(parsed) = parse_csv_addresses(&raw, mode) {
+                    assert!(
+                        !parsed.addresses.is_empty()
+                            && parsed.addresses.len() <= MAX_POOL_ADDRESSES,
+                        "case {case} ({mode}): bad len {}",
+                        parsed.addresses.len()
+                    );
+                    let mut seen = HashSet::new();
+                    for addr in &parsed.addresses {
+                        assert!(
+                            seen.insert(addr.as_str()),
+                            "case {case} ({mode}): duplicate {addr}"
+                        );
+                        assert_eq!(
+                            payout::check(addr, mode),
+                            Ok(addr.clone()),
+                            "case {case} ({mode}): unstable {addr}"
+                        );
+                        assert_eq!(
+                            Rail::of(addr),
+                            Rail::Onchain,
+                            "case {case} ({mode}): non-onchain {addr}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

@@ -1,6 +1,6 @@
-# Moving barkd to a new version: the recipe (written for 0.8.0 to 0.9.0)
+# Moving barkd to a new version: the recipe (written for 0.8.0 → 0.9.0; now on 0.9.1)
 
-**Status 21 November 2026:** done. EBP runs barkd 0.9.0 since `v0.3.0-rc1`. This page stays as the recipe for the next move (the `bark-canary` workflow points here); the steps below are written in the past tense of that move. Still unconfirmed on a real 0.9 send: settling an unclear transfer from the wallet's history; the emergency-exit re-drill with small coins; Second's answers (step 8).
+**Status 21 December 2026:** the 0.8.0 → 0.9.0 move was done in `v0.3.0-rc1`, and the 0.9.0 → 0.9.1 move was done in `v0.3.7-rc1` (current pin: barkd 0.9.1 in both Dockerfiles, the mainnet-compat workflow and `docs/barkd-openapi.json`). This page stays as the recipe for the next move (the `bark-canary` workflow points here). The details below describe the 0.9.0 move in the past tense; repeat them for the next version. Still unconfirmed on a real 0.9.1 send: settling an unclear transfer from the wallet's history; the emergency-exit re-drill with small coins; Second's answers (step 8).
 
 ## Why a version move is not a one-line change
 

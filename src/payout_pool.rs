@@ -33,7 +33,7 @@ use crate::error::AppError;
 use crate::payout::{self, Rail};
 use crate::util::{new_id, now_unix};
 
-/// Maximum CSV upload size (512 KiB â€” enough for ~5,000 addresses with metadata).
+/// Maximum CSV upload size (512 KiB — enough for ~5,000 addresses with metadata).
 pub const MAX_CSV_BYTES: usize = 512 * 1024;
 /// Maximum unique addresses accepted in a single CSV upload.
 pub const MAX_POOL_ADDRESSES: usize = 5_000;

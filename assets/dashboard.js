@@ -154,9 +154,28 @@ function apiCall(method, path, body) {
           err.status = r.status;
           throw err;
         }
+        if (method !== "GET" && !/\/status$/.test(path)) clearFresh();
         return j;
       });
     });
+}
+
+// Stale-while-revalidate tab freshness: slow-changing config cards keep their
+// last rendered DOM across quick tab switches instead of re-fetching on every
+// click. Any mutation (non-GET request other than read-only `*/status` probes)
+// or sign-out clears this map immediately so edits always show up fresh.
+var FRESH = {};
+var TAB_FRESH_MS = 30000;
+function clearFresh() { FRESH = {}; }
+function staleLoad(key, fn, ttlMs) {
+  var now = Date.now();
+  var ttl = ttlMs || TAB_FRESH_MS;
+  if (FRESH[key] && (now - FRESH[key]) < ttl) return;
+  FRESH[key] = now;
+  var p = fn();
+  if (p && typeof p.catch === "function") {
+    p.catch(function () { delete FRESH[key]; });
+  }
 }
 
 // Your checkout's look: a logo (PNG, JPEG or WebP, under 500 KB; larger ones are shrunk in the
@@ -404,14 +423,14 @@ function show(name) {
   if (name === "home") { PAGE.sweeps = 0; PAGE.upkeep = 0; loadHome(); cheerCheck(); } else { if ($("fold-upkeep")) $("fold-upkeep").open = false; if ($("health-details") && !$("health-details").dataset.hasWarn) $("health-details").open = false; }
   if (name === "help") helpOnShow();
   if (name === "orders") { PAGE.orders = 0; loadOrders(); }
-  if (name === "inv") { PAGE.inv = 0; loadInvSettings(); loadPayLinks(); loadInvList(); } else { PL.creating = false; PL.tpl = null; PL.msg = ""; PL.msgErr = false; invStopWatch(); if (INV.enabled && PL.enabled) { if ($("fold-manual-inv")) $("fold-manual-inv").open = false; if ($("fold-inv-links")) $("fold-inv-links").open = false; } }
+  if (name === "inv") { PAGE.inv = 0; staleLoad("invSettings", loadInvSettings); staleLoad("payLinks", loadPayLinks); loadInvList(); } else { PL.creating = false; PL.tpl = null; PL.msg = ""; PL.msgErr = false; invStopWatch(); if (INV.enabled && PL.enabled) { if ($("fold-manual-inv")) $("fold-manual-inv").open = false; if ($("fold-inv-links")) $("fold-inv-links").open = false; } }
   if (name === "alerts") loadAlerts();
   if (name === "hooks") { PAGE.deliveries = 0; loadDeliveries(); loadKeylock(); }
   // The emergency answer is fetched ahead, so the section is usually ready when it is opened.
-  if (name === "set") { PAGE.audit = 0; loadAudit(); loadPayout(); loadExit(); loadAddress(); loadBrand(); loadBranta(); } else odStopPoll();
-  if (name === "home" || name === "set" || name === "alerts") loadPhone();
-  if (name === "home" || name === "set") loadTwofa();
-  if (name === "home") loadRecon();
+  if (name === "set") { PAGE.audit = 0; loadAudit(); loadPayout(); loadExit(); staleLoad("address", loadAddress); staleLoad("brand", loadBrand); staleLoad("branta", loadBranta); } else odStopPoll();
+  if (name === "home" || name === "set" || name === "alerts") staleLoad("phone", loadPhone);
+  if (name === "home" || name === "set") staleLoad("twofa", loadTwofa);
+  if (name === "home") staleLoad("recon", loadRecon);
 }
 function applyLoginPasskeyFirst() {
   var showFirst = !!(passkeyFirstLogin && passkeysCanSignIn());
@@ -420,8 +439,8 @@ function applyLoginPasskeyFirst() {
   $("login-form").classList.toggle("hidden", showFirst);
   $("login-pw-toggle").classList.toggle("hidden", !showFirst);
 }
-function signedOut() { var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null; INV.enabled = false; PL.enabled = false; PL.links = []; PL.creating = false; PL.tpl = null; PL.msg = ""; PL.msgErr = false; invDualMode = false; $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); applyLoginPasskeyFirst(); show("login"); }
-function signedIn(token) { csrf = token; loadInvSettings(); loadPayLinks(); renderSoundCard(); $("tabs").classList.remove("hidden"); $("logout").classList.remove("hidden"); $("base").textContent = location.origin; show(location.hash === "#test" ? "orders" : "home"); if (location.hash === "#test") { try { $("tp-sats").focus(); } catch (e) {} } }
+function signedOut() { clearFresh(); var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null; INV.enabled = false; PL.enabled = false; PL.links = []; PL.creating = false; PL.tpl = null; PL.msg = ""; PL.msgErr = false; invDualMode = false; $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); applyLoginPasskeyFirst(); show("login"); }
+function signedIn(token) { clearFresh(); csrf = token; staleLoad("invSettings", loadInvSettings); staleLoad("payLinks", loadPayLinks); renderSoundCard(); $("tabs").classList.remove("hidden"); $("logout").classList.remove("hidden"); $("base").textContent = location.origin; show(location.hash === "#test" ? "orders" : "home"); if (location.hash === "#test") { try { $("tp-sats").focus(); } catch (e) {} } }
 
 function boot() {
   fetch("/admin/session", { credentials: "same-origin" }).then(function (r) { return r.json(); }).then(function (s) {
@@ -1574,7 +1593,7 @@ function loadHome() {
     renderPrompt();
     if (s.mode === "live") { mb.textContent = "REAL MONEY. Experimental: keep amounts small."; mb.classList.remove("hidden"); }
     else if (s.mode === "test") { mb.textContent = "TEST MODE: play money (signet). Nothing here is real."; mb.classList.remove("hidden"); }
-    loadVersion();
+    staleLoad("version", loadVersion, 60000);
     USD = s.usd_per_btc > 0 ? Number(s.usd_per_btc) : null;
     var dc = s.display_currency || null;
     // Older servers send only the dollar price.

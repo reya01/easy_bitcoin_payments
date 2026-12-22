@@ -96,7 +96,8 @@ pub async fn change(
     // as at send time. Only a definite mismatch refuses; if the wallet cannot
     // be asked right now, the send-time check still guards it.
     if crate::config::is_ark_destination(&address) {
-        if let Ok(client) = crate::wallet::barkd::BarkdClient::from_app_config(&state.config) {
+        if let Ok(client) = crate::wallet::barkd::BarkdClient::shared_from_app_config(&state.config)
+        {
             if let Ok(Some(key)) = client.ark_server_pubkey().await {
                 if crate::payout::ark_address_on_server(&address, &key) == Some(false) {
                     return Err(AppError::BadRequest(format!(
@@ -348,14 +349,15 @@ pub async fn sweep_now(
             "add a payout address first; there is nowhere to send the money yet".into(),
         ));
     }
-    let client = crate::wallet::barkd::BarkdClient::from_app_config(&state.config)
+    let client = crate::wallet::barkd::BarkdClient::shared_from_app_config(&state.config)
         .map_err(AppError::from)?;
     let engine = crate::wallet::settlement::SettlementEngine::new(
-        client,
+        (*client).clone(),
         state.db.clone(),
         state.config.clone(),
     );
     let report = engine.sweep_now().await?;
+    crate::routes::admin::invalidate_wallet_status_cache();
     let held_pairs: Vec<(&str, i64)> = report.held_back.iter().map(|h| (h.kind, h.sats)).collect();
     let message = crate::display::sweep_message(
         report.swept_sats.unwrap_or(0),
@@ -405,7 +407,7 @@ pub async fn transfer_outcome(
     // did not arrive would send the money twice. If the history cannot be read
     // the answer is refused too ("try again in a minute"), never guessed.
     if !arrived {
-        let client = crate::wallet::barkd::BarkdClient::from_app_config(&state.config)
+        let client = crate::wallet::barkd::BarkdClient::shared_from_app_config(&state.config)
             .map_err(AppError::from)?;
         let shows = crate::wallet::settlement::unsettled_shows_in_history(&client, &state.db)
             .await

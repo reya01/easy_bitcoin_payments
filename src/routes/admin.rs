@@ -446,6 +446,50 @@ fn read_status_snapshot(
     })
 }
 
+const WALLET_STATUS_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+static WALLET_STATUS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, bool), (std::time::Instant, Value)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Drop any cached Home wallet status (called after manual sweeps, exits, or
+/// wallet restarts so the next Home load reflects the updated balance immediately).
+pub fn invalidate_wallet_status_cache() {
+    WALLET_STATUS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Cached wrapper around [`fetch_wallet_status`] (5-second TTL, keyed by
+/// `(barkd_url, renewals_waiting)`). Only caches reachable responses so
+/// recovery from a barkd outage is immediate.
+async fn fetch_wallet_status_cached(client: &BarkdClient, renewals_waiting: bool) -> Value {
+    let key = (client.config().base_url.clone(), renewals_waiting);
+    {
+        let cache = WALLET_STATUS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((at, val)) = cache.get(&key) {
+            if at.elapsed() < WALLET_STATUS_TTL {
+                return val.clone();
+            }
+        }
+    }
+    let val = fetch_wallet_status(client, renewals_waiting).await;
+    if val.get("offchain_sats").is_some() {
+        let mut cache = WALLET_STATUS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, (at, _)| at.elapsed() < WALLET_STATUS_TTL);
+        if cache.len() >= 8 {
+            cache.clear();
+        }
+        cache.insert(key, (std::time::Instant::now(), val.clone()));
+    }
+    val
+}
+
 /// Read all best-effort wallet figures from `barkd` concurrently so Home and
 /// Doctor load in one round trip instead of 6–7 sequential HTTP calls.
 async fn fetch_wallet_status(client: &BarkdClient, renewals_waiting: bool) -> Value {
@@ -540,10 +584,10 @@ pub async fn status(
 
     let renewals_waiting = snap.counters["renewals_waiting"].as_i64().unwrap_or(0) > 0;
 
-    // Wallet figures straight from barkd (best effort, fetched concurrently).
-    let wallet = match BarkdClient::from_app_config(&state.config) {
+    // Wallet figures straight from barkd (best effort, fetched concurrently and cached 5s).
+    let wallet = match BarkdClient::shared_from_app_config(&state.config) {
         Err(err) => json!({ "error": err.to_string() }),
-        Ok(client) => fetch_wallet_status(&client, renewals_waiting).await,
+        Ok(client) => fetch_wallet_status_cached(&client, renewals_waiting).await,
     };
 
     // Plain-language checklist for the Home tab (pure rules in health_checks).

@@ -438,6 +438,38 @@ impl BarkdClient {
         Self::new(BarkdConfig::from_app_config(cfg)?)
     }
 
+    /// Return a shared `Arc<BarkdClient>` for `cfg` so HTTP handlers reuse one
+    /// keep-alive connection pool instead of building a fresh `reqwest::Client`
+    /// on every request. Keyed by `(base_url, sha256(token))` so no duplicate raw
+    /// token is stored and tests with different mock URLs never collide.
+    pub fn shared_from_app_config(
+        cfg: &crate::config::Config,
+    ) -> Result<std::sync::Arc<Self>, WalletError> {
+        use sha2::{Digest, Sha256};
+        use std::collections::HashMap;
+        use std::sync::{Arc, LazyLock};
+
+        static POOL: LazyLock<Mutex<HashMap<(String, [u8; 32]), Arc<BarkdClient>>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+
+        let bc = BarkdConfig::from_app_config(cfg)?;
+        let token_hash: [u8; 32] = Sha256::digest(bc.token().as_bytes()).into();
+        let key = (bc.base_url.clone(), token_hash);
+        {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(client) = pool.get(&key) {
+                return Ok(Arc::clone(client));
+            }
+        }
+        let client = Arc::new(Self::new(bc)?);
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() >= 8 {
+            pool.clear();
+        }
+        pool.insert(key, Arc::clone(&client));
+        Ok(client)
+    }
+
     pub fn config(&self) -> &BarkdConfig {
         &self.config
     }

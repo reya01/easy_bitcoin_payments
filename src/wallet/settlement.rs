@@ -780,10 +780,26 @@ impl SettlementEngine {
                     return Ok(None);
                 };
                 if !cfg_locked && crate::payout::Rail::of(&single) == crate::payout::Rail::Onchain {
-                    if let Some((row_id, pool_addr)) =
-                        crate::payout_pool::peek_next(conn, now_unix(), &mode)?
-                    {
-                        return Ok(Some((pool_addr, Some(row_id))));
+                    match crate::payout_pool::peek_next(conn, now_unix(), &mode) {
+                        Ok(Some((row_id, pool_addr))) => {
+                            if crate::payout::Rail::of(&pool_addr) == crate::payout::Rail::Onchain
+                                && crate::payout::check(&pool_addr, &mode).is_ok()
+                            {
+                                return Ok(Some((pool_addr, Some(row_id))));
+                            }
+                            tracing::warn!(
+                                row_id,
+                                mode = %mode,
+                                "settlement: active payout pool address does not match current server network; falling back to single saved payout address"
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "settlement: payout pool address could not be decrypted; falling back to single saved payout address"
+                            );
+                        }
                     }
                 }
                 Ok(Some((single, None)))

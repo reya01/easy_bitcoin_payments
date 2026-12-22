@@ -57,6 +57,7 @@ pub struct PoolStatus {
     pub pending_count: i64,
     pub pending_effective_at: Option<i64>,
     pub low_threshold: i64,
+    pub decrypt_error: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,12 +205,13 @@ fn pool_aad(batch_id: &str, position: i64) -> String {
 }
 
 fn decrypt_stored_address(stored: &str, batch_id: &str, position: i64) -> Result<String, AppError> {
-    if stored.starts_with(crate::secrets::PREFIX) {
-        crate::secrets::get().decrypt(stored, &pool_aad(batch_id, position))
-    } else {
-        // Legacy plaintext row, accepted until the startup migration runs.
-        Ok(stored.to_string())
+    if !stored.starts_with(crate::secrets::PREFIX) {
+        return Err(AppError::Internal(
+            "payout pool row is not encrypted; refused to avoid unauthenticated address tampering"
+                .into(),
+        ));
     }
+    crate::secrets::get().decrypt(stored, &pool_aad(batch_id, position))
 }
 
 /// Encrypt any addresses written by older EBP versions in plaintext. Runs
@@ -247,7 +249,9 @@ fn log_audit(conn: &Connection, action: &str, detail: &str) {
 
 /// Promote a pending CSV batch to active once its safety delay has elapsed.
 /// Re-checks every staged address against `mode` (matching `payout::promote_if_due`),
-/// dropping the pending batch if any address no longer matches the server network.
+/// dropping the pending batch if any decrypted address no longer matches the
+/// server network. If decryption fails (e.g. wrong/missing encryption key),
+/// the batch is left pending rather than deleted so restoring the key recovers it.
 pub fn promote_due(conn: &Connection, now: i64, mode: &str) -> Result<bool, AppError> {
     let pending_batch: Option<String> = conn
         .query_row(
@@ -272,14 +276,28 @@ pub fn promote_due(conn: &Connection, now: i64, mode: &str) -> Result<bool, AppE
         let rows = stmt.query_map(params![&batch_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
-    let all_valid = staged.iter().all(|(pos, stored)| {
-        let Ok(addr) = decrypt_stored_address(stored, &batch_id, *pos) else {
-            return false;
+    let mut all_valid_for_mode = true;
+    for (pos, stored) in &staged {
+        let addr = match decrypt_stored_address(stored, &batch_id, *pos) {
+            Ok(a) => a,
+            Err(err) => {
+                tracing::warn!(
+                    batch_id = %batch_id,
+                    position = pos,
+                    error = %err,
+                    "payout_pool: could not decrypt due pending batch; keeping it pending"
+                );
+                return Ok(false);
+            }
         };
-        crate::payout::Rail::of(&addr) == crate::payout::Rail::Onchain
-            && crate::payout::check(&addr, mode).is_ok()
-    });
-    if !all_valid {
+        if crate::payout::Rail::of(&addr) != crate::payout::Rail::Onchain
+            || crate::payout::check(&addr, mode).is_err()
+        {
+            all_valid_for_mode = false;
+            break;
+        }
+    }
+    if !all_valid_for_mode {
         let dropped = conn.execute(
             "DELETE FROM payout_address_pool WHERE batch_id = ?1 AND state = 'pending'",
             params![&batch_id],
@@ -490,11 +508,13 @@ pub fn status(conn: &Connection, mode: &str) -> Result<PoolStatus, AppError> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
+    let mut decrypt_error = false;
     let next_address = match next_stored {
         Some((stored, batch_id, position)) => {
             match decrypt_stored_address(&stored, &batch_id, position) {
                 Ok(addr) => Some(addr),
                 Err(err) => {
+                    decrypt_error = true;
                     tracing::warn!(
                         error = %err,
                         "payout_pool: could not decrypt next address; returning none so settings remains usable for clear/re-upload"
@@ -525,6 +545,7 @@ pub fn status(conn: &Connection, mode: &str) -> Result<PoolStatus, AppError> {
         pending_count,
         pending_effective_at,
         low_threshold: LOW_THRESHOLD,
+        decrypt_error,
     })
 }
 
@@ -724,6 +745,30 @@ mod tests {
         let st = status(&conn, "test").unwrap();
         assert_eq!(st.active_remaining, 1);
         assert_eq!(st.next_address, None);
+        assert!(st.decrypt_error);
+
+        // An unencrypted plaintext row written directly to SQLite must be
+        // rejected at runtime (fail closed against DB tampering).
+        conn.execute(
+            "UPDATE payout_address_pool SET address = ?1",
+            params![TB1_A],
+        )
+        .unwrap();
+        assert!(peek_next(&conn, now_unix(), "test").is_err());
+
+        // A due pending batch that cannot be decrypted must stay pending
+        // (never deleted) so restoring the key recovers it.
+        conn.execute("DELETE FROM payout_address_pool", []).unwrap();
+        conn.execute(
+            "INSERT INTO payout_address_pool
+                (batch_id, position, address, state, effective_at, used_at, settlement_id, created_at)
+             VALUES ('pend_bad', 0, 'enc:v1:deadbeef', 'pending', 0, NULL, NULL, 0)",
+            [],
+        )
+        .unwrap();
+        assert!(!promote_due(&conn, now_unix(), "test").unwrap());
+        let st = status(&conn, "test").unwrap();
+        assert_eq!(st.pending_count, 1);
     }
 
     #[test]

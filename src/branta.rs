@@ -86,6 +86,7 @@ pub struct BrantaStatus {
     pub used_this_month: i64,
     pub key_error: Option<String>,
     pub pending_count: i64,
+    pub sending_count: i64,
     pub failed_count: i64,
 }
 
@@ -239,6 +240,11 @@ pub fn status(conn: &Connection) -> Result<BrantaStatus, AppError> {
         [],
         |r| r.get(0),
     )?;
+    let sending_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM branta_outbox WHERE status = 'sending'",
+        [],
+        |r| r.get(0),
+    )?;
     let failed_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM branta_outbox WHERE status IN ('failed', 'failed_auth') AND updated_at >= ?1",
         params![now - 86_400],
@@ -253,6 +259,7 @@ pub fn status(conn: &Connection) -> Result<BrantaStatus, AppError> {
         used_this_month,
         key_error,
         pending_count,
+        sending_count,
         failed_count,
     })
 }
@@ -659,20 +666,41 @@ pub async fn process_once(
                             "Branta rejected the request (HTTP {code}). Check or replace your API key in Settings; if your Branta platform requires HMAC signing, also make sure the Branta signing secret is set on the server."
                         );
                         tracing::warn!(
+                            row_id = id,
                             status = code,
                             "branta: request rejected; pausing background registration"
                         );
-                        db.call(move |conn| {
-                            settings::set(conn, KEY_ERROR, &msg)?;
-                            conn.execute(
-                                "UPDATE branta_outbox
-                                 SET status = 'failed_auth', attempts = attempts + 1, last_error = ?2, updated_at = ?3
-                                 WHERE id = ?1",
-                                params![id, msg, ts],
-                            )?;
-                            Ok(())
-                        })
-                        .await?;
+                        let mut saved = false;
+                        let mut last_err = None;
+                        for _ in 0..3 {
+                            let msg_try = msg.clone();
+                            let res = db
+                                .call(move |conn| {
+                                    let tx = conn.unchecked_transaction()?;
+                                    settings::set(&tx, KEY_ERROR, &msg_try)?;
+                                    tx.execute(
+                                        "UPDATE branta_outbox
+                                         SET status = 'failed_auth', attempts = attempts + 1, last_error = ?2, updated_at = ?3
+                                         WHERE id = ?1",
+                                        params![id, msg_try, ts],
+                                    )?;
+                                    tx.commit()?;
+                                    Ok(())
+                                })
+                                .await;
+                            match res {
+                                Ok(()) => {
+                                    saved = true;
+                                    break;
+                                }
+                                Err(e) => last_err = Some(e),
+                            }
+                        }
+                        if !saved {
+                            return Err(last_err.unwrap_or_else(|| {
+                                AppError::Internal("branta auth failure update failed".into())
+                            }));
+                        }
                         break;
                     }
                 }
@@ -700,20 +728,39 @@ pub async fn process_once(
                         other => other.to_string(),
                     };
                     tracing::warn!(
+                        row_id = id,
                         error = %msg,
                         attempts = next_attempts,
                         "branta: retryable error"
                     );
-                    db.call(move |conn| {
-                        conn.execute(
-                            "UPDATE branta_outbox
-                             SET status = ?2, attempts = ?3, next_attempt_at = ?4, last_error = ?5, updated_at = ?6
-                             WHERE id = ?1",
-                            params![id, new_status, next_attempts, next_at, msg, ts],
-                        )?;
-                        Ok(())
-                    })
-                    .await?;
+                    let mut saved = false;
+                    let mut last_err = None;
+                    for _ in 0..3 {
+                        let msg_try = msg.clone();
+                        let res = db
+                            .call(move |conn| {
+                                conn.execute(
+                                    "UPDATE branta_outbox
+                                     SET status = ?2, attempts = ?3, next_attempt_at = ?4, last_error = ?5, updated_at = ?6
+                                     WHERE id = ?1",
+                                    params![id, new_status, next_attempts, next_at, msg_try, ts],
+                                )?;
+                                Ok(())
+                            })
+                            .await;
+                        match res {
+                            Ok(()) => {
+                                saved = true;
+                                break;
+                            }
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                    if !saved {
+                        return Err(last_err.unwrap_or_else(|| {
+                            AppError::Internal("branta retryable failure update failed".into())
+                        }));
+                    }
                 } else {
                     let msg = match &err {
                         BrantaError::RequestFailed { status } if *status >= 500 => format!(
@@ -724,17 +771,35 @@ pub async fn process_once(
                         ),
                         other => other.to_string(),
                     };
-                    tracing::warn!(error = %msg, "branta: registration failed (not retried)");
-                    db.call(move |conn| {
-                        conn.execute(
-                            "UPDATE branta_outbox
-                             SET status = 'failed', attempts = attempts + 1, last_error = ?2, updated_at = ?3
-                             WHERE id = ?1",
-                            params![id, msg, ts],
-                        )?;
-                        Ok(())
-                    })
-                    .await?;
+                    tracing::warn!(row_id = id, error = %msg, "branta: registration failed (not retried)");
+                    let mut saved = false;
+                    let mut last_err = None;
+                    for _ in 0..3 {
+                        let msg_try = msg.clone();
+                        let res = db
+                            .call(move |conn| {
+                                conn.execute(
+                                    "UPDATE branta_outbox
+                                     SET status = 'failed', attempts = attempts + 1, last_error = ?2, updated_at = ?3
+                                     WHERE id = ?1",
+                                    params![id, msg_try, ts],
+                                )?;
+                                Ok(())
+                            })
+                            .await;
+                        match res {
+                            Ok(()) => {
+                                saved = true;
+                                break;
+                            }
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                    if !saved {
+                        return Err(last_err.unwrap_or_else(|| {
+                            AppError::Internal("branta permanent failure update failed".into())
+                        }));
+                    }
                 }
             }
         }

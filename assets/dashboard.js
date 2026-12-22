@@ -2326,7 +2326,10 @@ function renderPoPool() {
       banner.className = "hidden";
     } else {
       banner.className = "";
-      if (pool.exhausted) {
+      if (pool.decrypt_error) {
+        var de = el("p", "Your saved on-chain address list could not be read (the server encryption key may have changed). Automatic payouts are using your fallback address above until you remove this list or upload a new CSV.", "msg bad");
+        banner.appendChild(de);
+      } else if (pool.exhausted) {
         var ex = el("p", "Fresh address list used up (0 of " + pool.active_total + " left). On-chain payouts are using your fallback address above until you upload a new CSV.", "msg warn");
         banner.appendChild(ex);
       } else if (pool.low) {

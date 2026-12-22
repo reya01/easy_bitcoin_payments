@@ -18,8 +18,8 @@ use crate::wallet::barkd::{vtxo_expiry_unix, BarkdClient};
 /// Settings key: the claim address chosen when the exit was started.
 use crate::emergency_exit::EXIT_DESTINATION_KEY;
 
-fn client(state: &AppState) -> Result<BarkdClient, AppError> {
-    BarkdClient::from_app_config(&state.config).map_err(AppError::from)
+fn client(state: &AppState) -> Result<std::sync::Arc<BarkdClient>, AppError> {
+    BarkdClient::shared_from_app_config(&state.config).map_err(AppError::from)
 }
 
 /// The real-money lock, judged by the mode and by the wallet's own network.
@@ -415,6 +415,7 @@ pub async fn start(
             Ok(())
         })
         .await?;
+    crate::routes::admin::invalidate_wallet_status_cache();
     Ok(Json(json!({
         "started": true,
         "message": "Started. The server now sends the exit transactions by itself over the next hours. Leave the server on, and download a fresh backup now: the backup carries the withdrawal, the 12 words do not.",
@@ -560,6 +561,7 @@ pub async fn claim(
             Ok(())
         })
         .await?;
+    crate::routes::admin::invalidate_wallet_status_cache();
     Ok(Json(json!({
         "claimed": true,
         "message": "Sent. It arrives at your address once the transaction confirms. If any fee money is left on the server, send it back with the button below.",

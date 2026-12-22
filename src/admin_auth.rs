@@ -284,28 +284,36 @@ fn looks_like_session_token(token: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The CSRF token of a live session, refreshing its idle timer.
+/// Only refresh `admin_sessions.last_seen` once every 5 minutes (idle expiry
+/// is 12 hours), avoiding a SQLite write on every parallel dashboard request.
+const SESSION_TOUCH_SECS: i64 = 300;
+
+/// The CSRF token of a live session, refreshing its idle timer at most every
+/// [`SESSION_TOUCH_SECS`] seconds.
 pub fn lookup_session(conn: &Connection, token: &str) -> Result<Option<String>, AppError> {
     if !looks_like_session_token(token) {
         return Ok(None);
     }
     let now = now_unix();
     let h = hash_secret(token);
-    let csrf: Option<String> = conn
+    let found: Option<(String, i64)> = conn
         .query_row(
-            "SELECT csrf FROM admin_sessions
+            "SELECT csrf, last_seen FROM admin_sessions
              WHERE token_hash = ?1 AND expires_at > ?2 AND last_seen > ?3",
             params![h, now, now - SESSION_IDLE_SECS],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if csrf.is_some() {
-        conn.execute(
-            "UPDATE admin_sessions SET last_seen = ?1 WHERE token_hash = ?2",
-            params![now, h],
-        )?;
+    if let Some((csrf, last_seen)) = found {
+        if now - last_seen >= SESSION_TOUCH_SECS {
+            conn.execute(
+                "UPDATE admin_sessions SET last_seen = ?1 WHERE token_hash = ?2",
+                params![now, h],
+            )?;
+        }
+        return Ok(Some(csrf));
     }
-    Ok(csrf)
+    Ok(None)
 }
 
 pub fn delete_session(conn: &Connection, token: &str) -> Result<(), AppError> {
@@ -483,6 +491,29 @@ mod tests {
             lookup_session(&conn, &s.token).unwrap(),
             Some(s.csrf.clone())
         );
+        // Recent lookups skip rewriting last_seen; stale ones (>= 5m) refresh it.
+        let recent = now_unix() - 60;
+        conn.execute("UPDATE admin_sessions SET last_seen = ?1", params![recent])
+            .unwrap();
+        assert_eq!(
+            lookup_session(&conn, &s.token).unwrap(),
+            Some(s.csrf.clone())
+        );
+        let after_recent: i64 = conn
+            .query_row("SELECT last_seen FROM admin_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after_recent, recent);
+        let stale = now_unix() - SESSION_TOUCH_SECS - 10;
+        conn.execute("UPDATE admin_sessions SET last_seen = ?1", params![stale])
+            .unwrap();
+        assert_eq!(
+            lookup_session(&conn, &s.token).unwrap(),
+            Some(s.csrf.clone())
+        );
+        let after_stale: i64 = conn
+            .query_row("SELECT last_seen FROM admin_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert!(after_stale >= stale + SESSION_TOUCH_SECS);
         assert_eq!(lookup_session(&conn, "bogus").unwrap(), None);
         // A new password signs everything out.
         set_password(&conn, "another fine password", 1_000).unwrap();

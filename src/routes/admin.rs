@@ -448,9 +448,12 @@ fn read_status_snapshot(
 
 const WALLET_STATUS_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
-static WALLET_STATUS_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<(String, bool), (std::time::Instant, Value)>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+type WalletStatusKey = (String, bool);
+type WalletStatusEntry = (std::time::Instant, Value);
+type WalletStatusMap = std::collections::HashMap<WalletStatusKey, WalletStatusEntry>;
+
+static WALLET_STATUS_CACHE: std::sync::LazyLock<std::sync::Mutex<WalletStatusMap>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// Drop any cached Home wallet status (called after manual sweeps, exits, or
 /// wallet restarts so the next Home load reflects the updated balance immediately).

@@ -449,8 +449,10 @@ impl BarkdClient {
         use std::collections::HashMap;
         use std::sync::{Arc, LazyLock};
 
-        static POOL: LazyLock<Mutex<HashMap<(String, [u8; 32]), Arc<BarkdClient>>>> =
-            LazyLock::new(|| Mutex::new(HashMap::new()));
+        type ClientKey = (String, [u8; 32]);
+        type ClientMap = HashMap<ClientKey, Arc<BarkdClient>>;
+
+        static POOL: LazyLock<Mutex<ClientMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
         let bc = BarkdConfig::from_app_config(cfg)?;
         let token_hash: [u8; 32] = Sha256::digest(bc.token().as_bytes()).into();

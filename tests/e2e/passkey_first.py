@@ -252,17 +252,17 @@ def main():
             p.wait_for_timeout(400)
             if not p.is_visible("#pk-first-box"):
                 pr.append("Passkey-first card should appear under Settings -> Two-step sign-in")
-            p.locator("#pk-first-box").get_by_role("button", name="Turn on passkey-first").click()
+            p.locator("#pk-first-box").get_by_role("button", name="Turn on passkey-only").click()
             p.wait_for_timeout(200)
             p.fill("#pk-pw", "a good long password")
             p.fill("#pk-code", "123456")
-            p.locator("#pk-box").get_by_role("button", name="Turn on passkey-first").click()
+            p.locator("#pk-box").get_by_role("button", name="Turn on passkey-only").click()
             p.wait_for_timeout(400)
             mode_calls = [c for c in calls if c[1] == "/admin/passkeys/mode"]
             if len(mode_calls) != 1 or '"passkey_first":true' not in mode_calls[0][2]:
                 pr.append(f"expected /admin/passkeys/mode with passkey_first=true, saw {mode_calls}")
-            if "Turn off passkey-first" not in p.inner_text("#pk-first-box"):
-                pr.append("button should switch to Turn off passkey-first once enabled")
+            if "Turn off passkey-only" not in p.inner_text("#pk-first-box"):
+                pr.append("button should switch to Turn off passkey-only once enabled")
 
             # Payout form: password & code hidden, Approve with passkey visible, submits pkf: with empty password.
             p.locator("#fold-payout > summary").click()

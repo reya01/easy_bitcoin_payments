@@ -176,10 +176,43 @@ pub async fn public_directory(State(state): State<AppState>) -> Result<Response,
     Ok(html_response(StatusCode::OK, html))
 }
 
+fn is_private_lan_ip(raw: &str) -> bool {
+    let stripped = raw
+        .trim()
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    match stripped.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_private() || v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let seg0 = v6.segments()[0];
+            (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
+fn host_without_port(host: &str) -> &str {
+    let trimmed = host.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    }
+}
+
 /// Browsers only expose `crypto.subtle` in Secure Contexts (`https://`,
-/// `localhost`, `127.0.0.1`, `[::1]`). On a trusted-LAN plain-HTTP deployment
-/// (e.g. `http://192.168.1.50:8080`), WebCrypto is unavailable, so skip PoW
-/// for private/link-local LAN clients when the server is not on HTTPS.
+/// `localhost`, `127.0.0.1`, `[::1]`). On a direct trusted-LAN plain-HTTP
+/// deployment (e.g. `http://192.168.1.50:8080` or `http://[fd00::1]:8080`),
+/// WebCrypto is unavailable, so skip PoW only when:
+/// - the server is not configured for HTTPS,
+/// - no reverse-proxy forwarding headers are present (preventing a proxy
+///   container's private IP from bypassing PoW for internet visitors),
+/// - the `Host` header is a private/link-local LAN IP or `.local` hostname, and
+/// - the client IP (including IPv6 `/64` buckets) is private/link-local LAN.
+///
 /// Loopback clients still run PoW so local tests exercise the full flow.
 fn is_plain_http_lan(config: &crate::config::Config, headers: &HeaderMap, ip: &str) -> bool {
     if config
@@ -190,22 +223,21 @@ fn is_plain_http_lan(config: &crate::config::Config, headers: &HeaderMap, ip: &s
     {
         return false;
     }
-    if config.trust_proxy_headers
-        && headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+    if headers.contains_key("x-forwarded-for")
+        || headers.contains_key("forwarded")
+        || headers.contains_key("x-forwarded-proto")
     {
         return false;
     }
-    match ip.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_private() || v4.is_link_local(),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            let seg0 = v6.segments()[0];
-            (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
-        }
-        Err(_) => false,
-    }
+    let Some(host) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(host_without_port)
+    else {
+        return false;
+    };
+    let host_is_lan = is_private_lan_ip(host) || host.to_ascii_lowercase().ends_with(".local");
+    host_is_lan && is_private_lan_ip(ip)
 }
 
 /// `GET /pay/{slug}` — public payment link form (zero JS unless PoW triggers, strict CSP).

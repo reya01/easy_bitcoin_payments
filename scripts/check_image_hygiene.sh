@@ -82,7 +82,11 @@ with tarfile.open(tar_path, "r:*") as tf:
             problems.append(f"build source tree left in image: {name}")
         if ".git" in parts:
             problems.append(f".git data left in image: {name}")
-        if base in suspicious_names or base.endswith(".ebpbackup"):
+        if (
+            base in suspicious_names
+            or base.startswith(".env.")
+            or base.endswith((".ebpbackup", ".key", ".sqlite3", ".tar.gz", ".tgz"))
+        ):
             problems.append(f"suspicious file in image: {name}")
         if name.startswith("root/.ssh/") or name.startswith("home/ebp/.ssh/"):
             problems.append(f"SSH material in image: {name}")

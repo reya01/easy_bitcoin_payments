@@ -2408,7 +2408,9 @@ if ($("po-pool-go")) {
 }
 if ($("po-pool-clear")) {
   $("po-pool-clear").addEventListener("click", function () {
-    if (!$("po-pool-pw").value) { say("po-pool-msg", "Type your admin password above first to remove the address list.", true); return; }
+    var pw = $("po-pool-pw").value;
+    var code = $("po-pool-code").value;
+    if (!pw && !code) { say("po-pool-msg", "Confirm with your passkey or admin password above first to remove the address list.", true); return; }
     askConfirm({
       title: "Remove on-chain address list?",
       body: "Future on-chain payouts will go back to your single saved payout address.",

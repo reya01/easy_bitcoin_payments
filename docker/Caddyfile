@@ -33,11 +33,11 @@
 	header @public Strict-Transport-Security "max-age=15552000"
 	@uploads path /setup/restore-backup /admin/backup/check /admin/payout/pool/upload /admin/brand/logo
 	request_body @uploads {
-		max_size 260MB
+		max_size 260MiB
 	}
 	@not_uploads not path /setup/restore-backup /admin/backup/check /admin/payout/pool/upload /admin/brand/logo
 	request_body @not_uploads {
-		max_size 64KB
+		max_size 64KiB
 	}
 	reverse_proxy ebp:8080 {
 		# Always overwrite any client-supplied X-Forwarded-For header(s) with the
@@ -54,7 +54,7 @@
 http:// {
 	handle /.well-known/ebp-check/* {
 		request_body {
-			max_size 64KB
+			max_size 64KiB
 		}
 		reverse_proxy ebp:8080 {
 			header_up X-Forwarded-For {remote_host}

@@ -363,7 +363,8 @@ pub async fn limit_admin_and_api(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    if path.starts_with("/admin") || path.starts_with("/api/") {
+    let is_probe = path == "/api/v1/health" || path.starts_with("/.well-known/ebp-check/");
+    if !is_probe && (path.starts_with("/admin") || path.starts_with("/api/")) {
         let key = per_ip.client_key(&req);
         let now = now_unix();
         if !per_ip.allow(&key, now) || !global.allow("global", now) {

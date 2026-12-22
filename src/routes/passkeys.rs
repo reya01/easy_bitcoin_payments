@@ -274,9 +274,9 @@ pub async fn set_mode(
                 c,
                 "admin.passkey_first_changed",
                 if on {
-                    "passkey-first sign-in turned on"
+                    "passkey-only sign-in turned on"
                 } else {
-                    "passkey-first sign-in turned off"
+                    "passkey-only sign-in turned off"
                 },
             );
             passkey::is_passkey_first(c)

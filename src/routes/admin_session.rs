@@ -133,7 +133,7 @@ pub(crate) async fn check_second_step(
             {
                 if !crate::passkey::is_passkey_first(c)? {
                     return Err(AppError::BadRequest(
-                        "Passkey-first sign-in is turned off. Enter your 6-digit code or use your passkey again."
+                        "Passkey-only sign-in is turned off. Enter your 6-digit code or use your passkey again."
                             .into(),
                     ));
                 }
@@ -207,7 +207,7 @@ pub(crate) async fn require_password_and_second_step(
             .call(move |c| {
                 if !crate::passkey::is_passkey_first(c)? {
                     return Err(AppError::BadRequest(
-                        "Passkey-first sign-in is turned off. Enter your admin password and code."
+                        "Passkey-only sign-in is turned off. Enter your admin password and code."
                             .into(),
                     ));
                 }
@@ -399,7 +399,7 @@ pub async fn login_passkey_begin(
         .call(move |c| {
             if !crate::passkey::is_passkey_first(c)? {
                 return Err(AppError::BadRequest(
-                    "Passkey-first sign-in is not turned on.".into(),
+                    "Passkey-only sign-in is not turned on.".into(),
                 ));
             }
             let keys = crate::passkey::list(c)?;
@@ -439,7 +439,7 @@ pub async fn login_passkey_finish(
         .await?;
     if !on {
         return Err(AppError::BadRequest(
-            "Passkey-first sign-in is not turned on.".into(),
+            "Passkey-only sign-in is not turned on.".into(),
         ));
     }
     crate::routes::passkeys::check_answer(

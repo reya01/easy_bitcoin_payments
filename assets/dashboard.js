@@ -2926,14 +2926,14 @@ function renderPasskeys(d) {
   if (keys.length) {
     var pf = el("div", "", "pkf-box"); pf.id = "pk-first-box";
     var head = el("div", "", "pkf-head");
-    head.appendChild(el("strong", "Passkey-first sign-in & approvals"));
+    head.appendChild(el("strong", "Passkey-only sign-in & approvals"));
     if (passkeyFirstOn) head.appendChild(pill("paid", "On"));
     pf.appendChild(head);
     pf.appendChild(el("p", passkeyFirstOn
       ? "On — you can sign in and approve protected actions with just your passkey (fingerprint, face, or device PIN). Your password and app code still work anytime as a fallback, and downloading an encrypted backup still asks for your password to lock the file."
       : "Sign in and approve protected actions with just your passkey (fingerprint, face, or device PIN) instead of typing your password every time. Your password and app code still work as a fallback, and downloading an encrypted backup still asks for your password to lock the file.", "muted"));
     var pfb = el("div", "", "btns");
-    pfb.appendChild(button(passkeyFirstOn ? "Turn off passkey-first" : "Turn on passkey-first", function () { showPasskeyModeForm(!passkeyFirstOn); }, passkeyFirstOn ? "" : "primary"));
+    pfb.appendChild(button(passkeyFirstOn ? "Turn off passkey-only" : "Turn on passkey-only", function () { showPasskeyModeForm(!passkeyFirstOn); }, passkeyFirstOn ? "" : "primary"));
     pf.appendChild(pfb);
     box.appendChild(pf);
   }
@@ -2941,7 +2941,7 @@ function renderPasskeys(d) {
 }
 function showPasskeyModeForm(turnOn) {
   var box = $("pk-box"); clear(box);
-  box.appendChild(el("strong", turnOn ? "Turn on passkey-first sign-in & approvals" : "Turn off passkey-first sign-in & approvals"));
+  box.appendChild(el("strong", turnOn ? "Turn on passkey-only sign-in & approvals" : "Turn off passkey-only sign-in & approvals"));
   box.appendChild(el("p", turnOn
     ? "Confirm it is you. Once turned on, signing in and approving protected actions only needs your passkey (with your device's fingerprint, face, or PIN). Your password and app code always stay available as a fallback."
     : "Confirm it is you. Signing in and protected actions will go back to asking for your password plus your passkey or 6-digit app code.", "muted"));
@@ -2953,11 +2953,11 @@ function showPasskeyModeForm(turnOn) {
       .then(function () {
         loadPasskeys();
         setTimeout(function () {
-          if ($("pk-msg")) say("pk-msg", turnOn ? "Passkey-first sign-in & approvals turned on." : "Passkey-first sign-in & approvals turned off.", false);
+          if ($("pk-msg")) say("pk-msg", turnOn ? "Passkey-only sign-in & approvals turned on." : "Passkey-only sign-in & approvals turned off.", false);
         }, 300);
       })
       .catch(function (e) { say("pk-msg", e.message, true); btn.disabled = false; });
-  }, turnOn ? "Turn on passkey-first" : "Turn off passkey-first", loadPasskeys));
+  }, turnOn ? "Turn on passkey-only" : "Turn off passkey-only", loadPasskeys));
   var m = el("p", "", "msg hidden"); m.id = "pk-msg"; box.appendChild(m);
 }
 function showPasskeyAdd() {

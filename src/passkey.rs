@@ -828,12 +828,12 @@ pub fn set_passkey_first(conn: &Connection, on: bool) -> Result<(), AppError> {
     if on {
         if !crate::totp::is_enabled(conn)? {
             return Err(bad(
-                "Turn on two-step sign-in with an app code first before turning on passkey-first sign-in.",
+                "Turn on two-step sign-in with an app code first before turning on passkey-only sign-in.",
             ));
         }
         if !any(conn)? {
             return Err(bad(
-                "Add at least one passkey before turning on passkey-first sign-in.",
+                "Add at least one passkey before turning on passkey-only sign-in.",
             ));
         }
     }

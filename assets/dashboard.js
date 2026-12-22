@@ -435,7 +435,8 @@ function show(name) {
       staleLoad("phone", loadPhone);
     }
   }
-  if (name === "home" || name === "set") staleLoad("twofa", loadTwofa);
+  if (name === "set") loadTwofa();
+  else if (name === "home") staleLoad("twofa", loadTwofa);
   if (name === "home") staleLoad("recon", loadRecon);
 }
 function applyLoginPasskeyFirst() {

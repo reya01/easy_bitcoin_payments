@@ -781,7 +781,7 @@ impl SettlementEngine {
                 };
                 if !cfg_locked && crate::payout::Rail::of(&single) == crate::payout::Rail::Onchain {
                     if let Some((row_id, pool_addr)) =
-                        crate::payout_pool::peek_next(conn, now_unix())?
+                        crate::payout_pool::peek_next(conn, now_unix(), &mode)?
                     {
                         return Ok(Some((pool_addr, Some(row_id))));
                     }

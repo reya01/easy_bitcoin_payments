@@ -176,10 +176,43 @@ pub async fn public_directory(State(state): State<AppState>) -> Result<Response,
     Ok(html_response(StatusCode::OK, html))
 }
 
-/// `GET /pay/{slug}` — public payment link form (zero JS, strict CSP).
+/// Browsers only expose `crypto.subtle` in Secure Contexts (`https://`,
+/// `localhost`, `127.0.0.1`, `[::1]`). On a trusted-LAN plain-HTTP deployment
+/// (e.g. `http://192.168.1.50:8080`), WebCrypto is unavailable, so skip PoW
+/// for private/link-local LAN clients when the server is not on HTTPS.
+/// Loopback clients still run PoW so local tests exercise the full flow.
+fn is_plain_http_lan(config: &crate::config::Config, headers: &HeaderMap, ip: &str) -> bool {
+    if config
+        .public_base_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+    {
+        return false;
+    }
+    if config.trust_proxy_headers
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+    {
+        return false;
+    }
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_private() || v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let seg0 = v6.segments()[0];
+            (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
+/// `GET /pay/{slug}` — public payment link form (zero JS unless PoW triggers, strict CSP).
 pub async fn public_link(
     State(state): State<AppState>,
     Path(slug): Path<String>,
+    headers: HeaderMap,
     axum::Extension(ClientIp(ip)): axum::Extension<ClientIp>,
 ) -> Result<Response, AppError> {
     let is_test = state.config.mode == "test";
@@ -269,7 +302,10 @@ pub async fn public_link(
             ),
         ));
     };
-    let challenge = if !paused && state.pow.needs_challenge(&ip, open_count, now) {
+    let challenge = if !paused
+        && !is_plain_http_lan(&state.config, &headers, &ip)
+        && state.pow.needs_challenge(&ip, open_count, now)
+    {
         Some(crate::pow::issue(&link.slug, now))
     } else {
         None
@@ -518,14 +554,20 @@ pub async fn public_submit(
         ));
     };
 
+    let pow_required = !paused
+        && !is_plain_http_lan(&state.config, &headers, &ip)
+        && state.pow.needs_challenge(&ip, open_count, now);
+
     let render_err = |status: StatusCode, msg: &str| {
-        let html = pay_links::render_link_html(
+        let challenge = pow_required.then(|| crate::pow::issue(&link.slug, now));
+        let html = pay_links::render_link_html_with_pow(
             &s.name,
             brand["logo"].as_str(),
             &link,
             is_test,
             paused,
             Some(msg),
+            challenge.as_ref(),
         );
         html_response(status, html)
     };
@@ -547,18 +589,6 @@ pub async fn public_submit(
             StatusCode::TOO_MANY_REQUESTS,
             "This payment page has too many open payments right now. Please try again in a few minutes.",
         ));
-    }
-    if state.pow.needs_challenge(&ip, open_count, now) {
-        let ok = match (form.pow_challenge.as_deref(), form.pow_nonce.as_deref()) {
-            (Some(challenge), Some(nonce)) => crate::pow::verify(&link.slug, challenge, nonce, now),
-            _ => false,
-        };
-        if !ok {
-            return Ok(render_err(
-                StatusCode::BAD_REQUEST,
-                "The quick anti-spam check did not finish. Reload this page and try again.",
-            ));
-        }
     }
 
     let quote = if link.currency == "SATS" {
@@ -589,6 +619,19 @@ pub async fn public_submit(
         }
         Err(e) => return Err(e),
     };
+
+    if pow_required {
+        let ok = match (form.pow_challenge.as_deref(), form.pow_nonce.as_deref()) {
+            (Some(challenge), Some(nonce)) => crate::pow::verify(&link.slug, challenge, nonce, now),
+            _ => false,
+        };
+        if !ok {
+            return Ok(render_err(
+                StatusCode::BAD_REQUEST,
+                "The quick anti-spam check did not finish. Wait a moment for the check to finish and try again.",
+            ));
+        }
+    }
 
     let note = pay_links::clean_note(&link, form.note.as_deref());
     let invoice_id = new_id("inv");

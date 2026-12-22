@@ -131,6 +131,12 @@ pub(crate) async fn check_second_step(
                 .trim()
                 .strip_prefix(crate::routes::passkeys::TICKET_PREFIX_FIRST)
             {
+                if !crate::passkey::is_passkey_first(c)? {
+                    return Err(AppError::BadRequest(
+                        "Passkey-first sign-in is turned off. Enter your 6-digit code or use your passkey again."
+                            .into(),
+                    ));
+                }
                 return match crate::passkey::challenges().take(
                     ticket,
                     crate::passkey::Purpose::PasswordlessStepUp,

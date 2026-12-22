@@ -67,7 +67,7 @@ pub async fn get(State(state): State<AppState>, _auth: OwnerAuth) -> Result<Json
         .db
         .call(move |c| {
             let s = crate::payout::status(c, cfg.as_deref(), &mode)?;
-            let pool = crate::payout_pool::status(c)?;
+            let pool = crate::payout_pool::status(c, &mode)?;
             Ok((s, pool))
         })
         .await?;
@@ -118,7 +118,7 @@ pub async fn change(
         .call(move |c| {
             let ch = crate::payout::request_change(c, &address, delay, cfg.as_deref(), &mode)?;
             let s = crate::payout::status(c, cfg.as_deref(), &mode)?;
-            let pool = crate::payout_pool::status(c)?;
+            let pool = crate::payout_pool::status(c, &mode)?;
             Ok((ch, s, pool))
         })
         .await?;
@@ -172,7 +172,7 @@ pub async fn change_min(
                 None => crate::payout::clear_min(c, rail)?,
             }
             let s = crate::payout::status(c, cfg.as_deref(), &mode)?;
-            let pool = crate::payout_pool::status(c)?;
+            let pool = crate::payout_pool::status(c, &mode)?;
             Ok((s, pool))
         })
         .await?;
@@ -191,7 +191,7 @@ pub async fn cancel(
         .call(move |c| {
             crate::payout::cancel(c)?;
             let s = crate::payout::status(c, cfg.as_deref(), &mode)?;
-            let pool = crate::payout_pool::status(c)?;
+            let pool = crate::payout_pool::status(c, &mode)?;
             Ok((s, pool))
         })
         .await?;
@@ -229,6 +229,27 @@ pub async fn upload_pool(
     // Validate the entire CSV before spending CPU on the slow password check.
     let parsed = crate::payout_pool::parse_csv_addresses(&req.csv, &state.config.mode)?;
 
+    // Require a saved fallback on-chain payout address first; otherwise
+    // automatic sweeps would skip the pool and silently leave funds in the till.
+    let cfg_check = state.config.settlement_destination.clone();
+    let mode_check = state.config.mode.clone();
+    let has_onchain_fallback = state
+        .db
+        .call(move |c| {
+            let eff = crate::payout::effective(c, cfg_check.as_deref(), &mode_check)?;
+            Ok(eff
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|s| crate::payout::Rail::of(s) == crate::payout::Rail::Onchain))
+        })
+        .await?;
+    if !has_onchain_fallback {
+        return Err(AppError::BadRequest(
+            "Save an on-chain Bitcoin payout address above first before uploading an address list. Your saved address is used as a fallback once the list runs out.".into(),
+        ));
+    }
+
     require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
 
     let delay = state.config.payout_delay_secs();
@@ -242,7 +263,7 @@ pub async fn upload_pool(
         .call(move |c| {
             let stage = crate::payout_pool::stage_upload(c, &addresses, delay, from_cfg, &mode)?;
             let s = crate::payout::status(c, cfg.as_deref(), &mode)?;
-            let pool = crate::payout_pool::status(c)?;
+            let pool = crate::payout_pool::status(c, &mode)?;
             Ok((stage, s, pool))
         })
         .await?;
@@ -267,7 +288,7 @@ pub async fn cancel_pool(
         .call(move |c| {
             crate::payout_pool::cancel_pending(c)?;
             let s = crate::payout::status(c, cfg.as_deref(), &mode)?;
-            let pool = crate::payout_pool::status(c)?;
+            let pool = crate::payout_pool::status(c, &mode)?;
             Ok((s, pool))
         })
         .await?;
@@ -299,7 +320,7 @@ pub async fn clear_pool(
         .call(move |c| {
             crate::payout_pool::clear_all(c)?;
             let s = crate::payout::status(c, cfg.as_deref(), &mode)?;
-            let pool = crate::payout_pool::status(c)?;
+            let pool = crate::payout_pool::status(c, &mode)?;
             Ok((s, pool))
         })
         .await?;

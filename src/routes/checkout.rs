@@ -443,18 +443,19 @@ pub async fn page(
     )
 }
 
-/// Bounded cache of generated QR SVGs. An invoice's addresses/invoice string
-/// do not change, so repeated page loads and `/json` fetches reuse the SVG
-/// instead of re-running the encoder for every request.
+/// Bounded cache of generated QR SVGs keyed by the exact payload string.
+/// Repeated page loads and `/json` fetches reuse the SVG while a refreshed
+/// Lightning invoice (new BOLT11 on the same invoice id) immediately misses
+/// and renders a fresh QR.
 const QR_CACHE_MAX: usize = 512;
 const QR_CACHE_TTL: Duration = Duration::from_secs(300);
 static QR_CACHE: LazyLock<Mutex<HashMap<String, (Instant, String)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn qr_svg_cached(key: String, payload: &str) -> Result<String, AppError> {
+fn qr_svg_cached(payload: &str) -> Result<String, AppError> {
     {
         let cache = QR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, svg)) = cache.get(&key) {
+        if let Some((at, svg)) = cache.get(payload) {
             if at.elapsed() < QR_CACHE_TTL {
                 return Ok(svg.clone());
             }
@@ -466,7 +467,7 @@ fn qr_svg_cached(key: String, payload: &str) -> Result<String, AppError> {
     if cache.len() >= QR_CACHE_MAX {
         cache.clear();
     }
-    cache.insert(key, (Instant::now(), svg.clone()));
+    cache.insert(payload.to_string(), (Instant::now(), svg.clone()));
     Ok(svg)
 }
 
@@ -524,7 +525,7 @@ pub async fn qr_svg(
     if payload.is_empty() {
         return Err(AppError::NotFound);
     }
-    let svg = qr_svg_cached(format!("{}:{rail}", inv.id), &payload)?;
+    let svg = qr_svg_cached(&payload)?;
     Ok(respond_dynamic(
         &headers,
         "image/svg+xml; charset=utf-8",
@@ -579,11 +580,11 @@ pub async fn invoice_json(
         ""
     };
     let ark_qr_svg = (payable && !inv.ark_address.is_empty())
-        .then(|| qr_svg_cached(format!("{}:ark.svg", inv.id), &inv.ark_address).ok())
+        .then(|| qr_svg_cached(&inv.ark_address).ok())
         .flatten();
     let lightning = if payable && !is_underpaid {
         bolt11.map(|b| {
-            let qr_svg = qr_svg_cached(format!("{}:ln.svg", inv.id), &b).ok();
+            let qr_svg = qr_svg_cached(&b).ok();
             serde_json::json!({ "bolt11": b, "fee_estimate_sat": fee, "qr_svg": qr_svg })
         })
     } else {

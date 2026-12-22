@@ -19,6 +19,7 @@
   if (status) status.textContent = "Quick anti-spam check…";
 
   if (!window.crypto || !window.crypto.subtle || typeof TextEncoder === "undefined") {
+    setBusy(false);
     if (status) status.textContent = "Quick check needs a modern HTTPS browser; please reload.";
     return;
   }
@@ -59,12 +60,14 @@
         }
         nonce = base + BATCH;
         if (nonce >= MAX_NONCE) {
+          setBusy(false);
           if (status) status.textContent = "Quick check failed; please reload.";
           return;
         }
         setTimeout(runBatch, 0);
       })
       .catch(function () {
+        setBusy(false);
         if (status) status.textContent = "Quick check could not run; please reload.";
       });
   }

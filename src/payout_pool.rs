@@ -246,7 +246,9 @@ fn log_audit(conn: &Connection, action: &str, detail: &str) {
 }
 
 /// Promote a pending CSV batch to active once its safety delay has elapsed.
-pub fn promote_due(conn: &Connection, now: i64) -> Result<bool, AppError> {
+/// Re-checks every staged address against `mode` (matching `payout::promote_if_due`),
+/// dropping the pending batch if any address no longer matches the server network.
+pub fn promote_due(conn: &Connection, now: i64, mode: &str) -> Result<bool, AppError> {
     let pending_batch: Option<String> = conn
         .query_row(
             "SELECT batch_id FROM payout_address_pool
@@ -260,6 +262,43 @@ pub fn promote_due(conn: &Connection, now: i64) -> Result<bool, AppError> {
     let Some(batch_id) = pending_batch else {
         return Ok(false);
     };
+
+    let staged: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT position, address FROM payout_address_pool
+             WHERE batch_id = ?1 AND state = 'pending'
+             ORDER BY position ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![&batch_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let all_valid = staged.iter().all(|(pos, stored)| {
+        let Ok(addr) = decrypt_stored_address(stored, &batch_id, *pos) else {
+            return false;
+        };
+        crate::payout::Rail::of(&addr) == crate::payout::Rail::Onchain
+            && crate::payout::check(&addr, mode).is_ok()
+    });
+    if !all_valid {
+        let dropped = conn.execute(
+            "DELETE FROM payout_address_pool WHERE batch_id = ?1 AND state = 'pending'",
+            params![&batch_id],
+        )?;
+        tracing::warn!(
+            batch_id = %batch_id,
+            dropped,
+            mode = %mode,
+            "payout_pool: dropped due pending batch because at least one address no longer matches the server network"
+        );
+        log_audit(
+            conn,
+            "payout.pool_dropped",
+            &format!(
+                "dropped {dropped} pending on-chain sweep addresses (invalid for {mode} mode)"
+            ),
+        );
+        return Ok(false);
+    }
 
     // Replace any previous active batch with the newly promoted batch.
     conn.execute("DELETE FROM payout_address_pool WHERE state = 'active'", [])?;
@@ -384,8 +423,12 @@ pub fn clear_all(conn: &Connection) -> Result<usize, AppError> {
 
 /// Peek at the next unused active on-chain address (promoting any due pending
 /// batch first). Does NOT mark it used yet.
-pub fn peek_next(conn: &Connection, now: i64) -> Result<Option<(i64, String)>, AppError> {
-    promote_due(conn, now)?;
+pub fn peek_next(
+    conn: &Connection,
+    now: i64,
+    mode: &str,
+) -> Result<Option<(i64, String)>, AppError> {
+    promote_due(conn, now, mode)?;
     let row: Option<(i64, String, String, i64)> = conn
         .query_row(
             "SELECT id, address, batch_id, position FROM payout_address_pool
@@ -422,9 +465,9 @@ pub fn mark_used(
 }
 
 /// Snapshot of the pool for `GET /api/v1/payout`.
-pub fn status(conn: &Connection) -> Result<PoolStatus, AppError> {
+pub fn status(conn: &Connection, mode: &str) -> Result<PoolStatus, AppError> {
     let now = now_unix();
-    promote_due(conn, now)?;
+    promote_due(conn, now, mode)?;
 
     let active_total: i64 = conn.query_row(
         "SELECT COUNT(*) FROM payout_address_pool WHERE state = 'active'",
@@ -547,18 +590,21 @@ mod tests {
 
             // Not active yet before effective_at.
             assert!(db
-                .call(|c| peek_next(c, now_unix()))
+                .call(|c| peek_next(c, now_unix(), "live"))
                 .await
                 .unwrap()
                 .is_none());
-            let st = db.call(|c| status(c)).await.unwrap();
+            let st = db.call(|c| status(c, "live")).await.unwrap();
             assert_eq!(st.pending_count, 1);
             assert_eq!(st.active_total, 0);
 
             // Cancel pending works.
             let cancelled = db.call(|c| cancel_pending(c)).await.unwrap();
             assert_eq!(cancelled, 1);
-            assert_eq!(db.call(|c| status(c)).await.unwrap().pending_count, 0);
+            assert_eq!(
+                db.call(|c| status(c, "live")).await.unwrap().pending_count,
+                0
+            );
 
             // Re-stage on test mode with 0 delay -> active immediately.
             let res2 = db
@@ -571,7 +617,7 @@ mod tests {
             assert!(eff > 0);
 
             let (id1, addr1) = db
-                .call(|c| peek_next(c, now_unix()))
+                .call(|c| peek_next(c, now_unix(), "test"))
                 .await
                 .unwrap()
                 .unwrap();
@@ -582,7 +628,7 @@ mod tests {
                 .await
                 .unwrap();
             let (id2, addr2) = db
-                .call(|c| peek_next(c, now_unix()))
+                .call(|c| peek_next(c, now_unix(), "test"))
                 .await
                 .unwrap()
                 .unwrap();
@@ -593,17 +639,34 @@ mod tests {
                 .await
                 .unwrap();
             assert!(db
-                .call(|c| peek_next(c, now_unix()))
+                .call(|c| peek_next(c, now_unix(), "test"))
                 .await
                 .unwrap()
                 .is_none());
 
-            let st = db.call(|c| status(c)).await.unwrap();
+            let st = db.call(|c| status(c, "test")).await.unwrap();
             assert_eq!(st.active_total, 2);
             assert_eq!(st.active_remaining, 0);
             assert_eq!(st.active_used, 2);
             assert!(st.exhausted);
             assert!(!st.low);
+
+            // A pending test-network batch must be dropped (not activated) if the
+            // server is now on live mode when the delay elapses.
+            let res3 = db
+                .call(|c| stage_upload(c, &[TB1_A.to_string()], 60, false, "test"))
+                .await
+                .unwrap();
+            let due = match res3 {
+                StageResult::Pending { effective_at } => effective_at,
+                StageResult::Now => panic!("expected pending batch"),
+            };
+            assert!(!db
+                .call(move |c| promote_due(c, due + 1, "live"))
+                .await
+                .unwrap());
+            let st = db.call(|c| status(c, "live")).await.unwrap();
+            assert_eq!(st.pending_count, 0);
         });
     }
 
@@ -621,7 +684,7 @@ mod tests {
         assert!(stored.starts_with(crate::secrets::PREFIX), "{stored}");
         assert!(!stored.contains(TB1_A));
         assert_eq!(
-            peek_next(&conn, now_unix()).unwrap().unwrap().1,
+            peek_next(&conn, now_unix(), "test").unwrap().unwrap().1,
             TB1_A.to_string()
         );
 
@@ -641,10 +704,13 @@ mod tests {
         assert!(stored.starts_with(crate::secrets::PREFIX), "{stored}");
         assert_eq!(encrypt_legacy_addresses(&conn).unwrap(), 0, "idempotent");
         assert_eq!(
-            peek_next(&conn, now_unix()).unwrap().unwrap().1,
+            peek_next(&conn, now_unix(), "test").unwrap().unwrap().1,
             TB1_B.to_string()
         );
-        assert_eq!(status(&conn).unwrap().next_address.as_deref(), Some(TB1_B));
+        assert_eq!(
+            status(&conn, "test").unwrap().next_address.as_deref(),
+            Some(TB1_B)
+        );
 
         // A corrupted or wrong-key ciphertext must fail closed in peek_next
         // (never sweep to a bad row) while status() still succeeds with
@@ -654,8 +720,8 @@ mod tests {
             [],
         )
         .unwrap();
-        assert!(peek_next(&conn, now_unix()).is_err());
-        let st = status(&conn).unwrap();
+        assert!(peek_next(&conn, now_unix(), "test").is_err());
+        let st = status(&conn, "test").unwrap();
         assert_eq!(st.active_remaining, 1);
         assert_eq!(st.next_address, None);
     }

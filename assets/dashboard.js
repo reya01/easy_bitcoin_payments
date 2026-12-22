@@ -428,7 +428,13 @@ function show(name) {
   if (name === "hooks") { PAGE.deliveries = 0; loadDeliveries(); loadKeylock(); }
   // The emergency answer is fetched ahead, so the section is usually ready when it is opened.
   if (name === "set") { PAGE.audit = 0; loadAudit(); loadPayout(); loadExit(); staleLoad("address", loadAddress); staleLoad("brand", loadBrand); staleLoad("branta", loadBranta); } else odStopPoll();
-  if (name === "home" || name === "set" || name === "alerts") staleLoad("phone", loadPhone);
+  if (name === "home" || name === "set" || name === "alerts") {
+    if (FRESH.phone && (Date.now() - FRESH.phone) < TAB_FRESH_MS && LAST_PHONE) {
+      applyPhone(LAST_PHONE, false);
+    } else {
+      staleLoad("phone", loadPhone);
+    }
+  }
   if (name === "home" || name === "set") staleLoad("twofa", loadTwofa);
   if (name === "home") staleLoad("recon", loadRecon);
 }
@@ -439,7 +445,7 @@ function applyLoginPasskeyFirst() {
   $("login-form").classList.toggle("hidden", showFirst);
   $("login-pw-toggle").classList.toggle("hidden", !showFirst);
 }
-function signedOut() { clearFresh(); var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null; INV.enabled = false; PL.enabled = false; PL.links = []; PL.creating = false; PL.tpl = null; PL.msg = ""; PL.msgErr = false; invDualMode = false; $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); applyLoginPasskeyFirst(); show("login"); }
+function signedOut() { LAST_PHONE = null; clearFresh(); var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null; INV.enabled = false; PL.enabled = false; PL.links = []; PL.creating = false; PL.tpl = null; PL.msg = ""; PL.msgErr = false; invDualMode = false; $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); applyLoginPasskeyFirst(); show("login"); }
 function signedIn(token) { clearFresh(); csrf = token; staleLoad("invSettings", loadInvSettings); staleLoad("payLinks", loadPayLinks); renderSoundCard(); $("tabs").classList.remove("hidden"); $("logout").classList.remove("hidden"); $("base").textContent = location.origin; show(location.hash === "#test" ? "orders" : "home"); if (location.hash === "#test") { try { $("tp-sats").focus(); } catch (e) {} } }
 
 function boot() {
@@ -1240,20 +1246,27 @@ function renderPhone(box, a, onHome) {
   nt.appendChild(sure);
   box.appendChild(ntf);
 }
+var LAST_PHONE = null;
+function applyPhone(a, openSteps) {
+  LAST_PHONE = a;
+  var h = $("phone-home"), s = $("phone-set");
+  renderPhone(h, a, true);
+  h.classList.toggle("hidden", a.state !== "undecided");
+  renderPhone(s, a, false);
+  if (openSteps && a.state === "on") {
+    // Pressing Set up (or making a new topic) is the owner asking for the steps, so that row opens;
+    // every other time the three rows start closed.
+    phoneStepsWanted = true;
+    show("alerts"); var pm = $("phone-main"); if (pm) pm.open = true;
+    try { s.scrollIntoView({ block: "start" }); } catch (e) {}
+  }
+}
 function loadPhone(openSteps) {
-  api("POST", "/admin/alerts/status", {}).then(function (a) {
-    var h = $("phone-home"), s = $("phone-set");
-    renderPhone(h, a, true);
-    h.classList.toggle("hidden", a.state !== "undecided");
-    renderPhone(s, a, false);
-    if (openSteps && a.state === "on") {
-      // Pressing Set up (or making a new topic) is the owner asking for the steps, so that row opens;
-      // every other time the three rows start closed.
-      phoneStepsWanted = true;
-      show("alerts"); var pm = $("phone-main"); if (pm) pm.open = true;
-      try { s.scrollIntoView({ block: "start" }); } catch (e) {}
-    }
+  return api("POST", "/admin/alerts/status", {}).then(function (a) {
+    FRESH.phone = Date.now();
+    applyPhone(a, openSteps);
   }).catch(function () {
+    delete FRESH.phone;
     retryCard($("phone-home"), "We couldn't check your alert settings.", loadPhone);
     retryCard($("phone-set"), "We couldn't check your alert settings.", loadPhone);
   });

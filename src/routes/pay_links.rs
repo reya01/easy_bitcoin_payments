@@ -212,6 +212,7 @@ fn host_without_port(host: &str) -> &str {
 ///   container's private IP from bypassing PoW for internet visitors),
 /// - the `Host` header is a private/link-local LAN IP or `.local` hostname, and
 /// - the client IP (including IPv6 `/64` buckets) is private/link-local LAN.
+///
 /// Loopback clients still run PoW so local tests exercise the full flow.
 fn is_plain_http_lan(config: &crate::config::Config, headers: &HeaderMap, ip: &str) -> bool {
     if config

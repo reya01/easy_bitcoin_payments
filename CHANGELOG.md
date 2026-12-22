@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## [0.3.8-rc1] - 2026-12-22
+## 0.3.8-rc1 — Passkey-first, Branta Guardrail v2, encrypted sweep pool, Connections panel, security hardening & faster dashboard (22 December 2026)
 
 - **Hardening and reliability follow-up (`src/payout_pool.rs`, `src/wallet/settlement.rs`, `assets/dashboard.js`, `src/routes/pay_links.rs`, `src/branta.rs`, `.github/workflows/release.yml`, `scripts/check_image_hygiene.sh`):** automatic and manual sweeps now fall back to the single saved payout address if a pooled address cannot be decrypted or mismatches the server network (instead of stalling), and Settings shows a warning banner when `pool.decrypt_error` is true; `decrypt_stored_address` fails closed on unencrypted rows at runtime and `promote_due` preserves due pending batches on decryption failure rather than deleting them; `is_plain_http_lan` now handles IPv6 `/64` buckets and blocks reverse-proxy bypasses; Branta failure-handler DB updates retry 3× (with atomic 401/403 state updates) and `BrantaStatus` exposes `sending_count`; and `release.yml` now gates Docker image publication on artifact and image hygiene checks with broader secret/stray file detection in `check_image_hygiene.sh`. No breaking changes and no database schema change.
 

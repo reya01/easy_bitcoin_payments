@@ -335,7 +335,7 @@ pub fn stage_upload(
     }
 
     let now = now_unix();
-    promote_due(conn, now)?;
+    promote_due(conn, now, mode)?;
 
     let delay = payout::effective_delay(configured_delay, mode);
     let batch_id = new_id("pool");

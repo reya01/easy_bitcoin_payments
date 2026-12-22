@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::extract::{Form, Path, Request, State};
 use axum::http::{
     header::{CACHE_CONTROL, REFERRER_POLICY},
-    HeaderValue, Method, StatusCode,
+    HeaderMap, HeaderValue, Method, StatusCode,
 };
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Redirect, Response};

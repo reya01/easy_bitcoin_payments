@@ -28,6 +28,7 @@ pub mod stores;
 pub mod twofa;
 pub mod unmatched;
 pub mod update_helper;
+pub mod webhook_endpoints;
 
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -417,6 +418,26 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/webhook-deliveries/{id}/resend",
             post(deliveries::resend),
+        )
+        .route(
+            "/api/v1/admin/webhook-endpoints",
+            get(webhook_endpoints::list).post(webhook_endpoints::create),
+        )
+        .route(
+            "/api/v1/admin/webhook-endpoints/{id}/toggle",
+            post(webhook_endpoints::toggle),
+        )
+        .route(
+            "/api/v1/admin/webhook-endpoints/{id}/rotate",
+            post(webhook_endpoints::rotate),
+        )
+        .route(
+            "/api/v1/admin/webhook-endpoints/{id}/test",
+            post(webhook_endpoints::test),
+        )
+        .route(
+            "/api/v1/admin/webhook-endpoints/{id}",
+            axum::routing::delete(webhook_endpoints::delete),
         )
         .route("/api/v1/audit-log", get(deliveries::audit))
         .route("/api/v1/unmatched-payments", get(unmatched::list))

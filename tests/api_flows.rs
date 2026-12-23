@@ -8171,7 +8171,7 @@ async fn buyer_receipt_link_is_minted_once_paid_serves_safe_html_and_respects_re
     assert!(!html.contains(&ark));
     assert!(!html.to_ascii_lowercase().contains("<script"));
 
-    // 4. Forged and malformed tokens return 404.
+    // 4. Forged and malformed tokens return a friendly HTML 404 (never raw JSON).
     for bad in [
         "/r/not-a-token",
         &format!("/r/rcpt_{}", "00".repeat(32)),
@@ -8184,6 +8184,17 @@ async fn buyer_receipt_link_is_minted_once_paid_serves_safe_html_and_respects_re
             .await
             .unwrap();
         assert_eq!(r.status(), 404, "{bad} must 404");
+        assert!(r.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html"));
+        let body = r.text().await.unwrap();
+        assert!(body.contains("Receipt not available"), "{bad}: {body}");
+        assert!(
+            body.contains("isn&#39;t") || body.contains("isn't"),
+            "{bad}: {body}"
+        );
+        assert!(!body.contains("Private Buyer"));
     }
 
     // 5. Revoking the receipt immediately returns 404 and removes receipt_url from /status.
@@ -8202,6 +8213,12 @@ async fn buyer_receipt_link_is_minted_once_paid_serves_safe_html_and_respects_re
         .await
         .unwrap();
     assert_eq!(after_rev.status(), 404);
+    assert!(after_rev.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+    let after_rev_body = after_rev.text().await.unwrap();
+    assert!(after_rev_body.contains("Receipt not available"));
     let s_rev: serde_json::Value = client
         .get(format!("{base}/i/{id}/status"))
         .header("host", "localhost")

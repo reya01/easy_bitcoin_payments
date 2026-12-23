@@ -7013,6 +7013,41 @@ async fn payment_links_end_to_end_security_and_flows() {
     let link_json: serde_json::Value = created.json().await.unwrap();
     let link_id = link_json["id"].as_str().unwrap().to_string();
 
+    // 3b. Admin list additively exposes the store's accent colour (null until set).
+    let list_res: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_res["enabled"], true);
+    assert!(list_res["accent"].is_null());
+    let set_accent = client
+        .post(format!("{base}/admin/brand/accent"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "accent": "#1a7f5a" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_accent.status(), 200);
+    let list_res2: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_res2["accent"], "#1a7f5a");
+
     // 4. Directory and link pages render CSP-safe HTML without JS or inline styles.
     let dir_html = client
         .get(format!("{base}/pay"))

@@ -971,6 +971,7 @@ pub const TOPICS: &[Topic] = &[
             step(SERVER, "For a shareable page, turn on Pay Pages, press + New pay page, choose a template, fill in the details and save it."),
             step(SERVER, "To put a button on any website (Ghost, Squarespace, Carrd, WordPress, Substack, or plain HTML), press Website button on any active Pay Page and press Copy HTML button or Copy Markdown. No plugin or JavaScript is needed."),
             step(SERVER, "After a customer finishes paying on the checkout page, a View / save receipt button gives them a private, printable receipt link (no buyer account or email needed)."),
+            step(SERVER, "To notify your own tool (Zapier, n8n, Make, or a custom script) whenever a Pay Page is paid, open Connect → Paid notifications for your own tools and add a webhook address."),
             step(SERVER, "An invoice can be paid for 24 hours, with Lightning or Ark. If a customer pays late, the money still reaches your wallet and shows under Alerts and on the invoice; open Alerts to mark it handled."),
             step(WALLET, "Be careful how you send an invoice: email and chat can be read or changed on the way. The page recommends an encrypted service such as Signal or Proton Mail."),
         ],
@@ -1116,7 +1117,7 @@ pub const TOPICS: &[Topic] = &[
             "privacy", "connections", "outside services", "tracking", "telemetry",
             "outbound", "what does it connect to", "data leaves",
         ],
-        cause: "EBP has no telemetry or analytics and loads no outside scripts, fonts or images. The only outside services it may contact are the Bitcoin price sources you choose, the update check (if on), your phone-alert service (if on), Branta (if on), and your own shop's notification address. It never sends your passwords, API keys, recovery words or customer data.",
+        cause: "EBP has no telemetry or analytics and loads no outside scripts, fonts or images. The only outside services it may contact are the Bitcoin price sources you choose, the update check (if on), your phone-alert service (if on), Branta (if on), your shop's notification address, and any custom webhook addresses you add for Pay Pages or invoices. It never sends your passwords, API keys, recovery words or customer data.",
         steps: &[
             step(SERVER, "Open Settings → Get help and press Make the report."),
             step(SERVER, "Look at the Connections and privacy section: it lists the price sources, update check, phone alerts, Branta and shop notices, and says when each is off."),

@@ -309,6 +309,16 @@ pub fn render(status: &Value, extra: &Extra, hosts: &[String]) -> String {
             None => "not known",
         },
     );
+    let custom_webhooks_label = match conn["custom_webhooks"].as_i64() {
+        Some(n) if n > 1 => format!("on ({n} active endpoints you saved)"),
+        Some(1) => "on (1 active endpoint you saved)".to_string(),
+        _ => "off".to_string(),
+    };
+    line(
+        &mut r,
+        "Custom payment notifications",
+        &custom_webhooks_label,
+    );
     line(
         &mut r,
         "Phone alerts",

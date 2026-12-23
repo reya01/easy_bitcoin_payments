@@ -29,6 +29,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0020_branta_outbox.sql"),
     include_str!("../migrations/0021_payout_address_pool.sql"),
     include_str!("../migrations/0022_buyer_receipts.sql"),
+    include_str!("../migrations/0023_webhook_endpoints.sql"),
 ];
 
 /// The newest schema version this build understands (what `PRAGMA user_version`

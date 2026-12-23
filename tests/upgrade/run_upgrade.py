@@ -250,6 +250,20 @@ def main():
                        env=env_for(data, PORT), cwd=tmp)
     assert p.returncode == 0, p.stderr
 
+    @step("a custom webhook endpoint can be created on the new build and survives backup/restore")
+    def _():
+        c, hdr, body = jhttp("POST", f"{base}/admin/login", {"password": ADMIN_PW})
+        assert c == 200, (c, body)
+        cookie = {k.lower(): v for k, v in hdr.items()}.get("set-cookie", "").split(";")[0]
+        h = {"cookie": cookie, "x-ebp-csrf": body["csrf"]}
+        c2, _, res = jhttp("POST", f"{base}/api/v1/admin/webhook-endpoints", {
+            "label": "Upgrade Hook",
+            "url": "https://hooks.example.com/ebp",
+            "events": ["pay_link.paid", "pay_link.overpaid"],
+        }, headers=h)
+        assert c2 == 201 and res["webhook_secret"].startswith("whsec_"), (c2, res)
+        state["custom_wh_id"] = res["endpoint"]["id"]
+
     if state["manual"]:
         @step("the invoice from the Invoices tab survived, with its late payment shown on it and under Alerts")
         def _():
@@ -316,6 +330,11 @@ def main():
         assert rcpt, "receipt_url should have been captured before backup"
         c2, _, body2 = http("GET", f"{b2}{rcpt}")
         assert c2 == 200 and b"Payment receipt" in body2, (c2, body2[:300])
+        c3, hdr3, b3 = jhttp("POST", f"{b2}/admin/login", {"password": ADMIN_PW})
+        assert c3 == 200, (c3, b3)
+        cookie3 = {k.lower(): v for k, v in hdr3.items()}.get("set-cookie", "").split(";")[0]
+        c4, _, eps = jhttp("GET", f"{b2}/api/v1/admin/webhook-endpoints", headers={"cookie": cookie3})
+        assert c4 == 200 and any(e["id"] == state["custom_wh_id"] for e in eps.get("endpoints", [])), (c4, eps)
         stop(s)
 
 

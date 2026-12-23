@@ -8213,3 +8213,384 @@ async fn buyer_receipt_link_is_minted_once_paid_serves_safe_html_and_respects_re
         .unwrap();
     assert!(s_rev["receipt_url"].is_null());
 }
+
+#[tokio::test]
+async fn custom_webhook_endpoints_deliver_signed_pay_link_paid_without_touching_shop_webhook() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let (base, state, store_id, shop_key) = serve().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+
+    // 1. Shop API key cannot manage custom webhook endpoints (OwnerAuth only).
+    let shop_refused = client
+        .get(format!("{base}/api/v1/admin/webhook-endpoints"))
+        .header("host", "localhost")
+        .header("authorization", format!("Bearer {shop_key}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shop_refused.status(), 401);
+
+    // 2. Start two loopback receivers: one for WooCommerce (`stores.webhook_url`)
+    //    and one for our custom automation endpoint.
+    type CapturedReq = (Vec<(String, String)>, Vec<u8>);
+    type CapturedLog = Arc<Mutex<Vec<CapturedReq>>>;
+    let spawn_receiver = || -> (String, CapturedLog) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(false).unwrap();
+        let received: CapturedLog = Arc::new(Mutex::new(Vec::new()));
+        let rec_bg = Arc::clone(&received);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let mut body = buf[header_end + 4..].to_vec();
+                let mut headers = Vec::new();
+                let mut cl = 0usize;
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let kl = k.trim().to_ascii_lowercase();
+                        let vt = v.trim().to_string();
+                        if kl == "content-length" {
+                            cl = vt.parse().unwrap_or(0);
+                        }
+                        headers.push((kl, vt));
+                    }
+                }
+                while body.len() < cl {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => body.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                body.truncate(cl);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                );
+                rec_bg.lock().unwrap().push((headers, body));
+            }
+        });
+        (format!("http://127.0.0.1:{port}/hook"), received)
+    };
+    let (shop_hook_url, shop_received) = spawn_receiver();
+    let (custom_hook_url, custom_received) = spawn_receiver();
+
+    // Configure legacy shop webhook in DB directly (test loopback URL).
+    let sid_for_shop = store_id.clone();
+    let shop_url_db = shop_hook_url.clone();
+    state
+        .db
+        .call(move |c| {
+            easy_bitcoin_payments::store::set_webhook(c, &sid_for_shop, Some(&shop_url_db), false)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Create custom webhook endpoint in DB (loopback allowed in test) and verify admin GET lists it without secrets.
+    let sid_for_ep = store_id.clone();
+    let custom_url_db = custom_hook_url.clone();
+    let (ep, ep_secret) = state
+        .db
+        .call(move |c| {
+            easy_bitcoin_payments::webhook_endpoints::create(
+                c,
+                &sid_for_ep,
+                "Zapier",
+                &custom_url_db,
+                None,
+                true,
+                now_unix(),
+            )
+        })
+        .await
+        .unwrap();
+
+    let listed: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/webhook-endpoints"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listed_str = listed.to_string();
+    assert!(listed_str.contains("Zapier"));
+    assert!(
+        !listed_str.contains(&ep_secret),
+        "secret must never be returned by list"
+    );
+
+    // 3. Connections & Doctor report include active custom endpoints without URL or secret.
+    let status_json: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/status"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_json["connections"]["custom_webhooks"], 1);
+    let doctor_text = client
+        .get(format!("{base}/api/v1/admin/doctor"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(doctor_text.contains("Custom payment notifications: on (1 active endpoint you saved)"));
+    assert!(!doctor_text.contains(&ep_secret));
+
+    // 4. Create a Pay Page and submit a visitor payment, then mark it paid through the watcher.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/enabled"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "enabled": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let link_resp = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "slug": "coffee-hook",
+            "title": "Buy me a coffee",
+            "currency": "SATS",
+            "fixed_amount": "5000",
+            "allow_custom": false,
+            "allow_note": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(link_resp.status(), 201);
+    let sub = client
+        .post(format!("{base}/pay/coffee-hook"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("note", "Great work!")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub.status(), 303);
+    let loc = sub.headers()["location"].to_str().unwrap().to_string();
+    let inv_id = loc.strip_prefix("/i/").unwrap().to_string();
+
+    // Credit payment via watcher so `emit_invoice_event` runs the real code path.
+    let inv_lookup = inv_id.clone();
+    let sid_lookup = store_id.clone();
+    let ark_addr = state
+        .db
+        .call(move |c| {
+            Ok(
+                easy_bitcoin_payments::invoice::get(c, &sid_lookup, &inv_lookup)?
+                    .unwrap()
+                    .ark_address,
+            )
+        })
+        .await
+        .unwrap();
+
+    struct OnePaymentWallet(String);
+    impl easy_bitcoin_payments::wallet::WalletAdapter for OnePaymentWallet {
+        fn receive_addresses(
+            &self,
+            _invoice_id: &str,
+        ) -> Result<
+            easy_bitcoin_payments::wallet::ReceiveAddresses,
+            easy_bitcoin_payments::wallet::WalletError,
+        > {
+            unreachable!()
+        }
+        fn balance_sats(&self) -> Result<i64, easy_bitcoin_payments::wallet::WalletError> {
+            Ok(5_000)
+        }
+        fn poll_payments(
+            &self,
+            _since: i64,
+        ) -> Result<
+            Vec<easy_bitcoin_payments::wallet::WalletPayment>,
+            easy_bitcoin_payments::wallet::WalletError,
+        > {
+            Ok(vec![easy_bitcoin_payments::wallet::WalletPayment {
+                address: self.0.clone(),
+                rail: easy_bitcoin_payments::models::Rail::Ark,
+                amount_sats: 5_000,
+                vtxo_id: Some("vtxo_pl_hook_1".into()),
+                txid: None,
+                detected_at: now_unix(),
+                confirmed_at: Some(now_unix()),
+            }])
+        }
+        fn health(&self) -> easy_bitcoin_payments::wallet::WalletHealth {
+            easy_bitcoin_payments::wallet::WalletHealth {
+                reachable: true,
+                balance_sats: Some(5_000),
+                asp: easy_bitcoin_payments::wallet::AspStatus::Ok,
+                detail: "test".into(),
+            }
+        }
+    }
+
+    let emitter = Arc::new(easy_bitcoin_payments::webhook::WebhookEmitter::new(5));
+    let watcher = easy_bitcoin_payments::watcher::PollingWatcher::new(
+        Arc::new(OnePaymentWallet(ark_addr)),
+        state.db.clone(),
+        Arc::clone(&emitter),
+        std::time::Duration::from_secs(10),
+        604_800,
+    );
+    watcher.tick().await.unwrap();
+
+    // Dispatch outbox directly with allow_private = true (loopback test listener).
+    let delivered = easy_bitcoin_payments::webhook_outbox::dispatch_due(&state.db, &emitter, true)
+        .await
+        .unwrap();
+    assert_eq!(delivered, 1);
+
+    // WooCommerce shop webhook MUST NOT have received anything for a Pay Page payment.
+    assert!(
+        shop_received.lock().unwrap().is_empty(),
+        "Pay Page payment must never be sent to WooCommerce stores.webhook_url"
+    );
+
+    // Custom endpoint received signed `pay_link.paid` with valid HMAC & metadata.
+    {
+        let recs = custom_received.lock().unwrap();
+        assert_eq!(recs.len(), 1);
+        let (ref hdrs, ref body) = recs[0];
+        let get_h = |k: &str| {
+            hdrs.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("")
+        };
+        assert_eq!(get_h("x-ebp-event"), "pay_link.paid");
+        assert!(get_h("x-ebp-idempotency-key").ends_with(&format!(":{}", ep.id)));
+        assert!(easy_bitcoin_payments::webhook::verify_signature(
+            &ep_secret,
+            get_h("x-ebp-signature"),
+            body,
+            now_unix(),
+            300,
+        ));
+        let payload: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(payload["event"], "pay_link.paid");
+        assert_eq!(payload["invoice_id"], inv_id);
+        assert_eq!(payload["paid_sats"], 5000);
+        assert_eq!(payload["pay_link"]["slug"], "coffee-hook");
+        assert_eq!(payload["pay_link"]["title"], "Buy me a coffee");
+        assert_eq!(payload["note"], "Great work!");
+    }
+
+    // 5. Delivery log includes additive endpoint_id and endpoint_label.
+    let deliveries: Vec<serde_json::Value> = client
+        .get(format!("{base}/api/v1/webhook-deliveries"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0]["event"], "pay_link.paid");
+    assert_eq!(deliveries[0]["status"], "delivered");
+    assert_eq!(deliveries[0]["endpoint_id"], ep.id);
+    assert_eq!(deliveries[0]["endpoint_label"], "Zapier");
+
+    // 6. Test, rotate, toggle, and delete routes work cleanly.
+    let t_resp = client
+        .post(format!(
+            "{base}/api/v1/admin/webhook-endpoints/{}/test",
+            ep.id
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(t_resp.status(), 200);
+
+    let r_resp: serde_json::Value = client
+        .post(format!(
+            "{base}/api/v1/admin/webhook-endpoints/{}/rotate",
+            ep.id
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let new_secret = r_resp["webhook_secret"].as_str().unwrap();
+    assert!(new_secret.starts_with("whsec_") && new_secret != ep_secret);
+
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/api/v1/admin/webhook-endpoints/{}/toggle",
+                ep.id
+            ))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "active": false }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .delete(format!("{base}/api/v1/admin/webhook-endpoints/{}", ep.id))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+}

@@ -270,6 +270,7 @@ struct StatusSnapshot {
     counters: Value,
     recent_settlements: Vec<Value>,
     webhook_configured: bool,
+    custom_webhooks_active: i64,
     newest_withdrawal: Vec<Value>,
     display: Value,
     brand: Value,
@@ -353,6 +354,7 @@ fn read_status_snapshot(
     let webhook_configured =
         count("SELECT COUNT(*) FROM stores WHERE webhook_url IS NOT NULL AND webhook_url <> ''")?
             > 0;
+    let custom_webhooks_active = crate::webhook_endpoints::count_active_all(conn)?;
     // The newest withdrawal, looked up on its own: many renewals since
     // must not push a failed withdrawal out of sight.
     let newest_withdrawal: Vec<Value> = conn
@@ -428,6 +430,7 @@ fn read_status_snapshot(
         counters,
         recent_settlements,
         webhook_configured,
+        custom_webhooks_active,
         newest_withdrawal,
         display,
         brand,
@@ -727,6 +730,7 @@ pub async fn status(
         "price_age_secs": state.rates.newest_age_secs(),
         "update_check": state.config.update_check,
         "shop_notifications": snap.webhook_configured,
+        "custom_webhooks": snap.custom_webhooks_active,
         "phone_alerts": snap.phone_alerts,
         "branta": snap.branta,
     });

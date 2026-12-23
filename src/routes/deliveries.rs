@@ -32,6 +32,10 @@ pub struct DeliveryView {
     pub last_error: Option<String>,
     pub created_at: String,
     pub delivered_at: Option<String>,
+    /// Custom webhook endpoint id when delivered to a custom endpoint (`None` for the shop webhook; additive).
+    pub endpoint_id: Option<String>,
+    /// Custom webhook endpoint label when available (additive).
+    pub endpoint_label: Option<String>,
 }
 
 /// `GET /api/v1/webhook-deliveries?status=&limit=&offset=`
@@ -56,11 +60,12 @@ pub async fn list(
         .db
         .call(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, invoice_id, event, status, attempts, next_attempt_at,
-                        last_error, created_at, delivered_at
-                 FROM webhook_deliveries
-                 WHERE store_id = ?1 AND (?2 IS NULL OR status = ?2)
-                 ORDER BY created_at DESC, id
+                "SELECT d.id, d.invoice_id, d.event, d.status, d.attempts, d.next_attempt_at,
+                        d.last_error, d.created_at, d.delivered_at, d.endpoint_id, e.label
+                 FROM webhook_deliveries d
+                 LEFT JOIN webhook_endpoints e ON e.id = d.endpoint_id
+                 WHERE d.store_id = ?1 AND (?2 IS NULL OR d.status = ?2)
+                 ORDER BY d.created_at DESC, d.id
                  LIMIT ?3 OFFSET ?4",
             )?;
             let rows = stmt
@@ -80,6 +85,8 @@ pub async fn list(
                         last_error: r.get(6)?,
                         created_at: to_rfc3339(r.get::<_, i64>(7)?),
                         delivered_at: r.get::<_, Option<i64>>(8)?.map(to_rfc3339),
+                        endpoint_id: r.get(9)?,
+                        endpoint_label: r.get(10)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;

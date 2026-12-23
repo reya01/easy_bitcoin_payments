@@ -425,7 +425,7 @@ function show(name) {
   if (name === "orders") { PAGE.orders = 0; loadOrders(); }
   if (name === "inv") { PAGE.inv = 0; staleLoad("invSettings", loadInvSettings); staleLoad("payLinks", loadPayLinks); loadInvList(); } else { PL.creating = false; PL.tpl = null; PL.msg = ""; PL.msgErr = false; invStopWatch(); if (INV.enabled && PL.enabled) { if ($("fold-manual-inv")) $("fold-manual-inv").open = false; if ($("fold-inv-links")) $("fold-inv-links").open = false; } }
   if (name === "alerts") loadAlerts();
-  if (name === "hooks") { PAGE.deliveries = 0; loadDeliveries(); loadKeylock(); }
+  if (name === "hooks") { PAGE.deliveries = 0; loadDeliveries(); loadKeylock(); loadCustomWebhooks(); }
   // The emergency answer is fetched ahead, so the section is usually ready when it is opened.
   if (name === "set") { PAGE.audit = 0; loadAudit(); loadPayout(); loadExit(); staleLoad("address", loadAddress); staleLoad("brand", loadBrand); staleLoad("branta", loadBranta); } else odStopPoll();
   if (name === "home" || name === "set" || name === "alerts") {
@@ -2100,7 +2100,8 @@ function loadDeliveries() {
     if (pageGone("deliveries", list.length, loadDeliveries)) return;
     var d = $("deliveries"); clear(d);
     list.slice(0, PAGE_SIZE.deliveries).forEach(function (x) {
-      var r = row(x.event + " · " + when(x.created_at), x.status, x.status === "delivered" ? "ok" : x.status === "failed" ? "bad" : "");
+      var who = x.endpoint_label ? " [" + x.endpoint_label + "]" : (x.endpoint_id ? " [custom]" : "");
+      var r = row(x.event + who + " · " + when(x.created_at), x.status, x.status === "delivered" ? "ok" : x.status === "failed" ? "bad" : "");
       if (x.status === "failed" || x.status === "delivered") {
         var b = el("button", "Resend", "small"); b.type = "button"; b.style.marginLeft = "8px";
         b.addEventListener("click", function () {
@@ -2145,7 +2146,7 @@ $("hook-test").addEventListener("click", function () {
     (function check() {
       api("GET", "/api/v1/webhook-deliveries?limit=10").then(function (list) {
         var t = null;
-        for (var i = 0; i < list.length; i++) if (list[i].event === "webhook.test") { t = list[i]; break; }
+        for (var i = 0; i < list.length; i++) if (list[i].event === "webhook.test" && !list[i].endpoint_id) { t = list[i]; break; }
         if (t && t.status === "delivered") { say("test-msg", "Your shop received the test. You're connected."); celebrate("dad", "Now we\u2019re cookin\u2019!", "Your shop received the test \u2014 you\u2019re connected."); btn.disabled = false; loadDeliveries(); return; }
         if (t && t.status === "failed") { say("test-msg", "Your shop did not accept it" + (t.last_error ? " (" + String(t.last_error).slice(0, 120) + ")" : "") + ". Check the address and the signing secret.", true); btn.disabled = false; loadDeliveries(); return; }
         if (++tries > 15) { say("test-msg", "No answer yet. It keeps retrying; see the delivery log below.", true); btn.disabled = false; loadDeliveries(); return; }
@@ -2155,6 +2156,105 @@ $("hook-test").addEventListener("click", function () {
     })();
   }).catch(function (e) { say("test-msg", e.message, true); btn.disabled = false; });
 });
+
+function showCustomHookSecret(secret) {
+  var box = $("wh-secret-box");
+  if (!box) return;
+  if (secret) { $("wh-secret").textContent = secret; box.classList.remove("hidden"); } else { box.classList.add("hidden"); }
+}
+function loadCustomWebhooks() {
+  var box = $("wh-list");
+  if (!box) return;
+  api("GET", "/api/v1/admin/webhook-endpoints").then(function (r) {
+    clear(box);
+    var eps = (r && r.endpoints) || [];
+    if (!eps.length) {
+      box.appendChild(el("p", "No custom webhooks saved yet.", "muted"));
+      return;
+    }
+    eps.forEach(function (ep) {
+      var item = el("div", "", "pl-item");
+      var head = el("div", "", "pl-item-head");
+      head.appendChild(el("strong", ep.label));
+      if (!ep.active) head.appendChild(el("span", "Paused", "st st-warn"));
+      item.appendChild(head);
+      item.appendChild(el("div", ep.url, "muted"));
+      item.appendChild(el("div", "Events: " + (ep.events || []).join(", "), "muted"));
+      var acts = el("div", "", "btns");
+      if (ep.active) {
+        acts.appendChild(button("Test", function (btn) {
+          btn.disabled = true;
+          api("POST", "/api/v1/admin/webhook-endpoints/" + encodeURIComponent(ep.id) + "/test", {})
+            .then(function () { say("wh-msg", "Test notification queued for " + ep.label + ". Check the Notification log below."); loadDeliveries(); })
+            .catch(function (e) { say("wh-msg", e.message, true); })
+            .then(function () { btn.disabled = false; });
+        }, "small primary"));
+      }
+      acts.appendChild(button(ep.active ? "Pause" : "Resume", function (btn) {
+        btn.disabled = true;
+        api("POST", "/api/v1/admin/webhook-endpoints/" + encodeURIComponent(ep.id) + "/toggle", { active: !ep.active })
+          .then(function () { say("wh-msg", ep.active ? "Webhook paused." : "Webhook resumed."); loadCustomWebhooks(); })
+          .catch(function (e) { say("wh-msg", e.message, true); })
+          .then(function () { btn.disabled = false; });
+      }, "small"));
+      acts.appendChild(button("New secret", function (btn) {
+        askConfirm({
+          title: "Make a new signing secret for \"" + ep.label + "\"?",
+          body: "The current secret stops working right away. Update your receiver with the new secret.",
+          cancel: "Keep current",
+          ok: "Make new secret"
+        }).then(function (yes) {
+          if (!yes) return;
+          btn.disabled = true;
+          api("POST", "/api/v1/admin/webhook-endpoints/" + encodeURIComponent(ep.id) + "/rotate", {})
+            .then(function (res) { showCustomHookSecret(res && res.webhook_secret); say("wh-msg", "New signing secret created for " + ep.label + "."); })
+            .catch(function (e) { say("wh-msg", e.message, true); })
+            .then(function () { btn.disabled = false; });
+        });
+      }, "small"));
+      acts.appendChild(button("Delete", function (btn) {
+        askConfirm({
+          title: "Delete \"" + ep.label + "\"?",
+          body: "This server will stop sending notifications to this address. Past delivery logs stay.",
+          cancel: "Keep it",
+          ok: "Delete webhook"
+        }).then(function (yes) {
+          if (!yes) return;
+          btn.disabled = true;
+          api("DELETE", "/api/v1/admin/webhook-endpoints/" + encodeURIComponent(ep.id))
+            .then(function () { say("wh-msg", "Webhook deleted."); loadCustomWebhooks(); })
+            .catch(function (e) { say("wh-msg", e.message, true); })
+            .then(function () { btn.disabled = false; });
+        });
+      }, "small"));
+      item.appendChild(acts);
+      box.appendChild(item);
+    });
+  }).catch(function () {});
+}
+if ($("wh-add")) {
+  $("wh-add").addEventListener("click", function () {
+    var btn = $("wh-add");
+    var url = ($("wh-url").value || "").trim();
+    var label = ($("wh-label").value || "").trim();
+    if (!url) return say("wh-msg", "Enter a webhook address first.", true);
+    var events = [];
+    if ($("wh-ev-paylink") && $("wh-ev-paylink").checked) events.push("pay_link.paid", "pay_link.overpaid");
+    if ($("wh-ev-invoice") && $("wh-ev-invoice").checked) events.push("invoice.paid", "invoice.overpaid");
+    if (!events.length) return say("wh-msg", "Choose at least one event to send.", true);
+    btn.disabled = true;
+    api("POST", "/api/v1/admin/webhook-endpoints", { label: label, url: url, events: events })
+      .then(function (res) {
+        $("wh-label").value = "";
+        $("wh-url").value = "";
+        showCustomHookSecret(res && res.webhook_secret);
+        say("wh-msg", "Webhook saved. Copy the signing secret above — it is shown once.");
+        loadCustomWebhooks();
+      })
+      .catch(function (e) { say("wh-msg", e.message, true); })
+      .then(function () { btn.disabled = false; });
+  });
+}
 
 $("rotate").addEventListener("click", function () {
   askConfirm({ title: "Make a new API key?", body: "The current key stops working immediately, so your WooCommerce site (a different website from this admin page) cannot take payments until the new key is pasted into its Bitcoin settings. The new key is shown only once.", cancel: "Keep current", ok: "Make new key" }).then(function (yes) {

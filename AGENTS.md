@@ -123,7 +123,7 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
   fee money for an emergency exit. Customers pay Lightning (default) or Ark.
 - No refunds tooling, no payment link for invoices, no Shopify before 1.0, no browsers other than
   Chrome and Brave (do not open issues or PRs about others).
-- Passkeys sit on top of two-step sign-in; normal sign-in and approvals use password plus passkey or app code. The opt-in **Passkey-first** mode (one-tap passkey with WebAuthn User Verification, password + app code still available as a fallback) is off by default; never lock the owner out or make it the only way in.
+- Passkeys sit on top of two-step sign-in; normal sign-in and approvals use password plus passkey or app code. The opt-in **Passkey-only** mode (one-tap passkey with WebAuthn User Verification, password + app code still available as a fallback) is off by default; never lock the owner out or make it the only way in.
 - Admin passwords: at least 16 characters, plus a small block list of weak ones.
 - Releases and CI are x86-64 only for now.
 

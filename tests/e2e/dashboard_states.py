@@ -220,6 +220,41 @@ def main():
 
         ok &= run_case(pw, "a failed Resend says so and can be tried again", resend_fails, c_resend_fails)
 
+        def custom_hooks_handler(path, req, calls):
+            if path == "/api/v1/admin/webhook-endpoints" and req.method == "GET":
+                eps = getattr(custom_hooks_handler, "eps", [])
+                return 200, {"endpoints": eps, "allowed_events": ["pay_link.paid", "pay_link.overpaid"], "max_endpoints": 5}
+            if path == "/api/v1/admin/webhook-endpoints" and req.method == "POST":
+                body = json.loads(req.post_data or "{}")
+                ep = {"id": "whe_1", "label": body.get("label") or "Custom webhook", "url": body.get("url"), "events": body.get("events") or ["pay_link.paid"], "active": True}
+                custom_hooks_handler.eps = [ep]
+                return 201, {"endpoint": ep, "webhook_secret": "whsec_test_custom_once"}
+            if path == "/api/v1/admin/webhook-endpoints/whe_1/test":
+                return 200, {"queued": True}
+            if path == "/api/v1/webhook-deliveries":
+                return 200, [{"id": "whd_c", "event": "pay_link.paid", "status": "delivered", "attempts": 1, "created_at": "2026-12-23T10:00:00Z", "endpoint_id": "whe_1", "endpoint_label": "Zapier"}]
+            return signed_in(path, req, calls)
+        custom_hooks_handler.eps = []
+
+        def c_custom_hooks(p, pr, calls):
+            p.click('#tabs button[data-v="hooks"]')
+            p.wait_for_timeout(300)
+            want(pr, "delivery log labels custom endpoint", p.inner_text("#deliveries"), "[Zapier]")
+            p.evaluate("var f = document.getElementById('fold-custom-hooks'); if (f) f.open = true;")
+            p.wait_for_timeout(150)
+            p.fill("#wh-label", "Zapier")
+            p.fill("#wh-url", "https://hooks.example.com/ebp")
+            p.click("#wh-add")
+            p.wait_for_timeout(300)
+            want(pr, "one-time secret shown", p.inner_text("#wh-secret"), "whsec_test_custom_once")
+            want(pr, "saved endpoint listed", p.inner_text("#wh-list"), "Zapier")
+            p.locator("#wh-list button", has_text="Test").click()
+            p.wait_for_timeout(200)
+            if count(calls, "POST", "/api/v1/admin/webhook-endpoints/whe_1/test") != 1:
+                pr.append("Test button should POST to custom endpoint test route")
+
+        ok &= run_case(pw, "Connect tab supports custom Pay Page webhooks and shows one-time secret", custom_hooks_handler, c_custom_hooks)
+
         def upkeep_handler(path, req, calls):
             if path == "/api/v1/admin/settlements":
                 if "group=upkeep" in (req.url or ""):

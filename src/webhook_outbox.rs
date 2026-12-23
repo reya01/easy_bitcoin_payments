@@ -102,6 +102,10 @@ fn claim_due(conn: &Connection, now: i64) -> Result<Vec<Due>, AppError> {
         "SELECT id, store_id, endpoint_id, event, idempotency_key, payload_json, attempts
          FROM webhook_deliveries
          WHERE status = 'pending' AND next_attempt_at <= ?1
+           AND NOT EXISTS (
+               SELECT 1 FROM webhook_endpoints e
+               WHERE e.id = webhook_deliveries.endpoint_id AND e.active = 0
+           )
          ORDER BY next_attempt_at ASC LIMIT ?2",
     )?;
     let rows = stmt
@@ -185,7 +189,11 @@ pub async fn dispatch_due(
                 .await
             {
                 Ok(Some((url, secret, true))) => Ok((url, secret)),
-                Ok(Some((_, _, false))) => Err(("webhook endpoint is paused".to_string(), true)),
+                Ok(Some((_, _, false))) => {
+                    // Paused between `claim_due` and delivery: leave the row pending
+                    // so resuming the endpoint sends it cleanly without losing it.
+                    continue;
+                }
                 Ok(None) => Err(("webhook endpoint was deleted".to_string(), true)),
                 Err(err) => {
                     tracing::error!(error = %err, "custom webhook secret could not be decrypted; delivery will retry");
@@ -376,6 +384,59 @@ mod tests {
             count(&db, "idempotency_key = 'k2' AND status = 'failed'"),
             1
         );
+    }
+
+    #[test]
+    fn paused_custom_endpoint_keeps_due_rows_pending_until_resumed() {
+        let db = test_db();
+        db.execute(
+            "INSERT INTO stores (id, name, policy_json, created_at) VALUES ('s', 'Store', '{}', 0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO webhook_endpoints
+                (id, store_id, label, url, secret_hash, secret_enc, events_json, active, created_at, updated_at)
+             VALUES ('whe_paused', 's', 'Paused hook', 'https://hooks.example.com/ebp', 'h', 'enc', '[]', 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        assert!(enqueue_for_endpoint(
+            &db,
+            "s",
+            "inv_1",
+            Some("whe_paused"),
+            "pay_link.paid",
+            "inv_1:pay_link.paid:5000:whe_paused",
+            &serde_json::json!({"event": "pay_link.paid"}),
+        )
+        .unwrap());
+
+        let now = now_unix() + 1_000;
+        assert!(
+            claim_due(&db, now).unwrap().is_empty(),
+            "a paused endpoint's due delivery must stay pending, not be claimed or failed"
+        );
+        let (status, attempts): (String, i64) = db
+            .query_row(
+                "SELECT status, attempts FROM webhook_deliveries WHERE endpoint_id = 'whe_paused'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((status.as_str(), attempts), ("pending", 0));
+
+        // Resuming makes the waiting delivery due again with the same row.
+        db.execute(
+            "UPDATE webhook_endpoints SET active = 1 WHERE id = 'whe_paused'",
+            [],
+        )
+        .unwrap();
+        let due = claim_due(&db, now).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].endpoint_id.as_deref(), Some("whe_paused"));
+        assert_eq!(due[0].event, "pay_link.paid");
+        assert_eq!(due[0].attempts, 0);
     }
 
     #[test]

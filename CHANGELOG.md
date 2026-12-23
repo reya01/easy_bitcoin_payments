@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Paused custom webhooks no longer fail waiting notifications (`src/webhook_outbox.rs`):** the outbox dispatcher now leaves deliveries for a paused custom webhook endpoint pending instead of marking them permanently failed, so they go out as soon as the owner resumes the endpoint (deleted endpoints still fail as before). No breaking changes and no database schema change.
+
 - **Connect tab: style custom webhook checkboxes and fold icon (`assets/dashboard.css`, `tests/e2e/dashboard_states.py`):** the Paid notifications checkboxes now use 24px touch-sized boxes in 44px rows instead of browser defaults, and the custom webhook fold gets the same summary icon as the other folds. No breaking changes and no database schema change.
 
 - **Pay Pages: keep the Website button panel fresh when other Pay Pages change (`assets/dashboard.js`, `tests/e2e/invoices_tab.py`):** the Pay Pages list now re-renders after create, pause/resume and delete even while another page's Website button panel is open, so changes and confirmation messages appear immediately instead of staying stale until the panel is closed. No breaking changes and no database schema change.

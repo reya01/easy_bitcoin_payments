@@ -25,6 +25,7 @@ src/display.rs
 src/accounting.rs
 src/backup.rs
 src/totp.rs
+src/webhook_endpoints.rs
 src/webhook_outbox.rs
 src/updates.rs
 src/own_domain.rs

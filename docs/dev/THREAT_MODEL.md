@@ -105,7 +105,7 @@ that is the one case EBP cannot prevent; the owner's own-wallet check is what ca
 **D, a thief of the owner's sign-in.**
 A session cookie is not enough for the risky actions: changing the payout address, an emergency
 withdrawal and turning risky settings on also need the admin password and the authenticator code
-or passkey approval (`check_second_step`). In the opt-in Passkey-first mode a one-tap passkey
+or passkey approval (`check_second_step`). In the opt-in Passkey-only mode a one-tap passkey
 approval with WebAuthn User Verification satisfies the second step, with password + app code kept
 as the fallback. Every change needs the CSRF header. A payout-address change
 waits 24 hours (`EBP_PAYOUT_CHANGE_DELAY_SECS`, server setting, never taken from a request; on a real-money server never shorter than 24 hours, a shorter value is ignored), queues a

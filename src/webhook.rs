@@ -177,6 +177,20 @@ pub fn validate_webhook_url(raw: &str, allow_private: bool) -> Result<(), String
     Ok(())
 }
 
+/// Stricter URL check for opt-in custom webhook endpoints: requires `https://`
+/// whenever `allow_private` is off so signed payment notices and buyer notes
+/// never travel in plaintext.
+pub fn validate_custom_webhook_url(raw: &str, allow_private: bool) -> Result<(), String> {
+    validate_webhook_url(raw, allow_private)?;
+    if !allow_private {
+        let url = reqwest::Url::parse(raw).map_err(|e| format!("invalid webhook URL ({e})"))?;
+        if url.scheme() != "https" {
+            return Err("custom webhook addresses must start with https:// so payment notices stay encrypted in transit.".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Keep only the addresses a webhook may be sent to (see [`ip_is_private`]).
 fn public_addresses_only(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
     addrs
@@ -261,12 +275,34 @@ pub enum WebhookError {
     Transport(String),
     #[error("webhook endpoint returned HTTP {0}")]
     Status(u16),
+    #[error("webhook endpoint returned HTTP {status} (Retry-After {retry_after_secs}s)")]
+    RetryAfter { status: u16, retry_after_secs: i64 },
     /// The address answered "OK", but with an ordinary web page, so nothing
     /// that understands payment notices is listening there. Without this check
     /// a wrong address (for example a shop's home page) would show as
     /// "delivered" while no notice was ever handled.
     #[error("that address answered with a web page, not a payment-notice receiver; check the address is exactly the one your shop shows")]
     WebPage,
+    #[error("that webhook address answered with an HTML web page instead of a webhook receiver; double-check the endpoint URL")]
+    CustomWebPage,
+}
+
+/// Parse a numeric `Retry-After` header (seconds), clamped to `1..=43_200`.
+fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<i64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(|secs| secs.clamp(1, 43_200))
+}
+
+fn looks_like_html_document(body: &[u8]) -> bool {
+    let prefix = String::from_utf8_lossy(&body[..body.len().min(512)]).to_ascii_lowercase();
+    let trimmed = prefix.trim_start();
+    trimmed.starts_with("<!doctype html")
+        || trimmed.starts_with("<html")
+        || prefix.contains("<html")
 }
 
 /// Delivers signed webhook events to a store.
@@ -315,12 +351,40 @@ impl WebhookEmitter {
         idempotency_key: &str,
         payload: &serde_json::Value,
     ) -> Result<(), WebhookError> {
+        self.emit_inner(url, secret, event, idempotency_key, payload, false)
+            .await
+    }
+
+    /// Deliver to a custom webhook endpoint. Accepts simple `200 text/html`
+    /// acknowledgements (e.g. PHP `echo "OK"` or Express `res.send("ok")`)
+    /// unless the response body actually looks like an HTML document.
+    pub async fn emit_custom(
+        &self,
+        url: &str,
+        secret: &str,
+        event: &str,
+        idempotency_key: &str,
+        payload: &serde_json::Value,
+    ) -> Result<(), WebhookError> {
+        self.emit_inner(url, secret, event, idempotency_key, payload, true)
+            .await
+    }
+
+    async fn emit_inner(
+        &self,
+        url: &str,
+        secret: &str,
+        event: &str,
+        idempotency_key: &str,
+        payload: &serde_json::Value,
+        custom: bool,
+    ) -> Result<(), WebhookError> {
         let body = serde_json::to_vec(payload)
             .map_err(|e| WebhookError::Transport(format!("could not serialize payload: {e}")))?;
         let timestamp = crate::util::now_unix();
         let signature = sign_payload(secret, timestamp, &body);
 
-        let response = self
+        let mut response = self
             .client
             .post(url)
             .header("content-type", "application/json")
@@ -332,19 +396,44 @@ impl WebhookEmitter {
             .await
             .map_err(|e| WebhookError::Transport(transport_reason(&e)))?;
 
-        if response.status().is_success() {
-            let is_web_page = response
+        let status = response.status();
+        if status.is_success() {
+            let is_html_ct = response
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .map(|v| v.to_ascii_lowercase().starts_with("text/html"))
                 .unwrap_or(false);
-            if is_web_page {
-                return Err(WebhookError::WebPage);
+            if is_html_ct {
+                if !custom {
+                    return Err(WebhookError::WebPage);
+                }
+                let mut sample = Vec::with_capacity(512);
+                while sample.len() < 4096 {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => {
+                            let take = (4096 - sample.len()).min(chunk.len());
+                            sample.extend_from_slice(&chunk[..take]);
+                        }
+                        _ => break,
+                    }
+                }
+                if looks_like_html_document(&sample) {
+                    return Err(WebhookError::CustomWebPage);
+                }
             }
             Ok(())
         } else {
-            Err(WebhookError::Status(response.status().as_u16()))
+            let code = status.as_u16();
+            if matches!(code, 429 | 503) {
+                if let Some(retry_after_secs) = parse_retry_after_secs(response.headers()) {
+                    return Err(WebhookError::RetryAfter {
+                        status: code,
+                        retry_after_secs,
+                    });
+                }
+            }
+            Err(WebhookError::Status(code))
         }
     }
 }
@@ -653,6 +742,14 @@ mod tests {
     #[test]
     fn url_validation_blocks_internal_targets() {
         assert!(validate_webhook_url("https://shop.example.com/hook", false).is_ok());
+        assert!(validate_custom_webhook_url("https://hooks.example.com/ebp", false).is_ok());
+        assert!(validate_custom_webhook_url("http://hooks.example.com/ebp", false).is_err());
+        assert!(validate_custom_webhook_url("http://127.0.0.1:9999/hook", true).is_ok());
+        assert!(!looks_like_html_document(b"OK"));
+        assert!(looks_like_html_document(
+            b"<!DOCTYPE html><html><body>hi</body></html>"
+        ));
+        assert!(looks_like_html_document(b"  <html><body>hi</body></html>"));
         for bad in [
             "http://127.0.0.1:3000/x",
             "http://localhost/x",

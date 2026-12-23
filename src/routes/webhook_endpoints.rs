@@ -90,7 +90,13 @@ pub async fn toggle(
     let now = now_unix();
     let found = state
         .db
-        .call(move |conn| webhook_endpoints::set_active(conn, &store_id, &id, active, now))
+        .call(move |conn| {
+            let ok = webhook_endpoints::set_active(conn, &store_id, &id, active, now)?;
+            if ok && active {
+                crate::webhook_outbox::release_paused_endpoint(conn, &store_id, &id, now)?;
+            }
+            Ok(ok)
+        })
         .await?;
     if !found {
         return Err(AppError::NotFound);

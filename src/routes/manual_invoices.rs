@@ -639,6 +639,7 @@ pub async fn get_one(
     auth: OwnerAuth,
     Path(id): Path<String>,
     Query(q): Query<InvoiceWait>,
+    admission: Option<axum::Extension<crate::routes::AdmissionSlot>>,
 ) -> Result<Json<ManualInvoiceResponse>, AppError> {
     // Listen before the first read, so a change in between is not missed.
     let mut changes = crate::wake::invoice_watch(&id);
@@ -656,6 +657,9 @@ pub async fn get_one(
     if wait > 0 && unchanged(&m, &q) && !*stopping.borrow() {
         // Beyond the limit, answer at once (the page then asks again a little later).
         if let Ok(_slot) = crate::routes::checkout::WAITERS.clone().try_acquire_owned() {
+            if let Some(axum::Extension(slot)) = admission {
+                slot.release();
+            }
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
             loop {
                 let changed = tokio::select! {

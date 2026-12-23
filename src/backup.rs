@@ -287,10 +287,18 @@ pub fn database_entry(conn: &rusqlite::Connection) -> Result<Entry, AppError> {
         .filter(|p| p.is_dir())
         .unwrap_or_else(std::env::temp_dir);
     let tmp = dir.join(format!(".ebp-backup-{}.tmp", crate::util::random_hex(8)));
+    let clean = dir.join(format!(
+        ".ebp-backup-clean-{}.tmp",
+        crate::util::random_hex(8)
+    ));
     let result = (|| -> Result<Vec<u8>, AppError> {
         conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])?;
         {
             let copy = rusqlite::Connection::open(&tmp)?;
+            // Overwrite deleted cells immediately AND re-vacuum into a brand-new
+            // snapshot so deleted 2FA/passkey/session bytes cannot linger in
+            // SQLite free pages alongside `ebp.key` in the backup bundle.
+            copy.execute_batch("PRAGMA secure_delete = ON;")?;
             // A restored copy must not carry live logins.
             copy.execute("DELETE FROM admin_sessions", [])?;
             // Two-step sign-in stays out of backups: the file also holds the
@@ -303,10 +311,12 @@ pub fn database_entry(conn: &rusqlite::Connection) -> Result<Entry, AppError> {
             // Passkeys are the same kind of second step, and are tied to this
             // server's web address, which a restored server may not share.
             copy.execute("DELETE FROM admin_passkeys", [])?;
+            copy.execute("VACUUM INTO ?1", [clean.to_string_lossy().as_ref()])?;
         }
-        std::fs::read(&tmp).map_err(|e| AppError::Internal(format!("backup read failed: {e}")))
+        std::fs::read(&clean).map_err(|e| AppError::Internal(format!("backup read failed: {e}")))
     })();
     let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&clean);
     Ok(Entry {
         name: "ebp.sqlite3".into(),
         data: result?,
@@ -1422,5 +1432,57 @@ mod tests {
             assert_eq!(mode & 0o077, 0);
         }
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn database_entry_scrubs_totp_passkey_recovery_and_session_bytes_from_raw_sqlite() {
+        let dir = tmpdir("scrub-2fa");
+        let path = dir.join("ebp.sqlite3");
+        let _db = crate::db::Db::open(path.to_str().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+
+        let totp_marker = "enc:v1:deadbeef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let session_marker = "sess_hash_marker_99887766554433221100";
+        let recovery_marker = "recov_hash_marker_11223344556677889900";
+        let passkey_marker = "passkey_cred_marker_aabbccddeeff00112233";
+
+        conn.execute(
+            "INSERT INTO admin_totp (id, secret_enc, enabled, last_step, fail_count, locked_until, created_at)
+             VALUES (1, ?1, 1, 0, 0, 0, 1000)",
+            [totp_marker],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO admin_sessions (token_hash, csrf, created_at, expires_at, last_seen)
+             VALUES (?1, 'csrf-marker', 1000, 9999, 1000)",
+            [session_marker],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO admin_recovery_codes (code_hash, used_at) VALUES (?1, NULL)",
+            [recovery_marker],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO admin_passkeys (credential_id, public_key, sign_count, name, backup_eligible, backed_up, created_at)
+             VALUES (?1, X'AABBCCDD', 0, 'My Phone', 0, 0, 1000)",
+            [passkey_marker],
+        )
+        .unwrap();
+
+        let entry = database_entry(&conn).unwrap();
+        let raw = entry.data;
+        for (label, needle) in [
+            ("admin_totp.secret_enc", totp_marker.as_bytes()),
+            ("admin_sessions.token_hash", session_marker.as_bytes()),
+            ("admin_recovery_codes.code_hash", recovery_marker.as_bytes()),
+            ("admin_passkeys.credential_id", passkey_marker.as_bytes()),
+        ] {
+            assert!(
+                !raw.windows(needle.len()).any(|w| w == needle),
+                "raw backup SQLite bytes must not retain deleted {label}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

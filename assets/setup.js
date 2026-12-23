@@ -549,9 +549,12 @@ pwHelper("admin-pw", "admin-pw-show", "admin-pw-count");
     var box = document.getElementById("quiz-fields");
     box.textContent = "";
     picks.forEach(function (pos) {
+      var inputId = "quiz-word-" + pos;
       var label = document.createElement("label");
+      label.htmlFor = inputId;
       label.textContent = "Word number " + pos;
       var input = document.createElement("input");
+      input.id = inputId;
       // Password-style: phone keyboards do not learn or suggest the words,
       // and nobody can read them over a shoulder.
       input.type = "password";

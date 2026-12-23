@@ -8165,7 +8165,11 @@ async fn buyer_receipt_link_is_minted_once_paid_serves_safe_html_and_respects_re
     let html = resp.text().await.unwrap();
     assert!(html.contains("Payment receipt"));
     assert!(html.contains("5,000 sats"));
-    assert!(html.contains(&id));
+    assert!(
+        !html.contains(&id),
+        "buyer receipt must not print raw invoice_id capability"
+    );
+    assert!(html.contains("RCPT-"));
     assert!(html.contains("/assets/invoice-print.css"));
     assert!(!html.contains("Private Buyer"));
     assert!(!html.contains(&ark));

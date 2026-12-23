@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use crate::auth::{generate_webhook_secret, hash_secret};
 use crate::error::AppError;
 use crate::util::{new_id, to_rfc3339};
-use crate::webhook::validate_webhook_url;
+use crate::webhook::validate_custom_webhook_url;
 
 /// Maximum custom webhook endpoints per store (bounds outbound fan-out).
 pub const MAX_ENDPOINTS_PER_STORE: i64 = 5;
@@ -131,7 +131,7 @@ pub fn create(
     if url.len() > MAX_URL_LEN {
         return Err(AppError::BadRequest("Webhook address is too long.".into()));
     }
-    validate_webhook_url(url, allow_private).map_err(AppError::BadRequest)?;
+    validate_custom_webhook_url(url, allow_private).map_err(AppError::BadRequest)?;
 
     let events = validate_events(raw_events)?;
     let label = clean_label(raw_label);
@@ -295,6 +295,33 @@ pub fn get_target(
     let secret =
         Zeroizing::new(crate::secrets::get().decrypt(&secret_enc, &endpoint_aad(endpoint_id))?);
     Ok(Some((url, secret, active)))
+}
+
+/// Return IDs of every endpoint in `store_id` subscribed to `event` that
+/// existed at or before `event_at`. Includes paused endpoints so deliveries
+/// queue and wait in the outbox until resumed, and excludes endpoints created
+/// after the event so newly added endpoints never receive historical replays.
+pub fn matching_for_event(
+    conn: &Connection,
+    store_id: &str,
+    event: &str,
+    event_at: i64,
+) -> Result<Vec<String>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, events_json FROM webhook_endpoints
+         WHERE store_id = ?1 AND created_at <= ?2
+         ORDER BY created_at ASC, id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![store_id, event_at], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, raw)| parse_events_json(raw).iter().any(|e| e == event))
+        .map(|(id, _)| id)
+        .collect())
 }
 
 /// Return IDs of every active endpoint in `store_id` subscribed to `event`.
@@ -475,6 +502,40 @@ mod tests {
             // Delete removes endpoint.
             assert!(delete(conn, &s.id, &ep.id)?);
             assert!(get_target(conn, &ep.id)?.is_none());
+
+            // Custom endpoints require https:// when allow_private is false.
+            assert!(create(
+                conn,
+                &s.id,
+                "Plain HTTP",
+                "http://hooks.example.com/ebp",
+                None,
+                false,
+                300,
+            )
+            .is_err());
+
+            // matching_for_event excludes endpoints created after the event,
+            // and includes paused endpoints so deliveries wait until resumed.
+            let (ep_new, _) = create(
+                conn,
+                &s.id,
+                "Created Later",
+                "https://hooks.example.com/ebp/later",
+                None,
+                false,
+                500,
+            )?;
+            assert!(
+                !matching_for_event(conn, &s.id, "pay_link.paid", 499)?.contains(&ep_new.id),
+                "endpoint created after event must not receive historical replay"
+            );
+            assert!(matching_for_event(conn, &s.id, "pay_link.paid", 500)?.contains(&ep_new.id));
+            assert!(set_active(conn, &s.id, &ep_new.id, false, 501)?);
+            assert!(
+                matching_for_event(conn, &s.id, "pay_link.paid", 505)?.contains(&ep_new.id),
+                "paused endpoint still enqueues so outbox holds delivery until resumed"
+            );
             Ok(())
         })
         .await

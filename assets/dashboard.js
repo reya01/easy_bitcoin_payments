@@ -167,6 +167,16 @@ function apiCall(method, path, body) {
 var FRESH = {};
 var TAB_FRESH_MS = 30000;
 function clearFresh() { FRESH = {}; }
+function clearOneTimeSecrets() {
+  [["newkey", "key-box"], ["hook-secret", "hook-secret-box"], ["wh-secret", "wh-secret-box"]].forEach(function (pair) {
+    if ($(pair[0])) $(pair[0]).textContent = "";
+    if ($(pair[1])) $(pair[1]).classList.add("hidden");
+  });
+}
+window.addEventListener("pageshow", function (e) {
+  if (e && e.persisted) clearOneTimeSecrets();
+});
+
 function staleLoad(key, fn, ttlMs) {
   var now = Date.now();
   var ttl = ttlMs || TAB_FRESH_MS;
@@ -276,7 +286,8 @@ function applyDashBrand(b) {
 }
 function loadBrand() {
   var box = $("brand-card"); if (!box) return;
-  api("POST", "/admin/brand/status", {}).then(function (b) { renderBrand(b || {}); }).catch(function (e) {
+  return api("POST", "/admin/brand/status", {}).then(function (b) { renderBrand(b || {}); }).catch(function (e) {
+    delete FRESH.brand;
     clear(box); box.appendChild(el("p", e.message, "bad"));
   });
 }
@@ -427,7 +438,12 @@ function show(name) {
   if (name === "alerts") loadAlerts();
   if (name === "hooks") { PAGE.deliveries = 0; loadDeliveries(); loadKeylock(); loadCustomWebhooks(); }
   // The emergency answer is fetched ahead, so the section is usually ready when it is opened.
-  if (name === "set") { PAGE.audit = 0; loadAudit(); loadPayout(); loadExit(); staleLoad("address", loadAddress); staleLoad("brand", loadBrand); staleLoad("branta", loadBranta); } else odStopPoll();
+  if (name === "set") {
+    PAGE.audit = 0; loadAudit(); loadPayout(); loadExit();
+    if (OD.st && OD_BUSY.indexOf(OD.st.step) >= 0) loadAddress();
+    else staleLoad("address", loadAddress);
+    staleLoad("brand", loadBrand); staleLoad("branta", loadBranta);
+  } else odStopPoll();
   if (name === "home" || name === "set" || name === "alerts") {
     if (FRESH.phone && (Date.now() - FRESH.phone) < TAB_FRESH_MS && LAST_PHONE) {
       applyPhone(LAST_PHONE, false);
@@ -446,7 +462,7 @@ function applyLoginPasskeyFirst() {
   $("login-form").classList.toggle("hidden", showFirst);
   $("login-pw-toggle").classList.toggle("hidden", !showFirst);
 }
-function signedOut() { LAST_PHONE = null; clearFresh(); var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null; INV.enabled = false; PL.enabled = false; PL.links = []; PL.creating = false; PL.tpl = null; PL.msg = ""; PL.msgErr = false; invDualMode = false; $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); applyLoginPasskeyFirst(); show("login"); }
+function signedOut() { LAST_PHONE = null; clearFresh(); clearOneTimeSecrets(); var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null; INV.enabled = false; PL.enabled = false; PL.links = []; PL.creating = false; PL.tpl = null; PL.msg = ""; PL.msgErr = false; invDualMode = false; $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); applyLoginPasskeyFirst(); show("login"); }
 function signedIn(token) { clearFresh(); csrf = token; staleLoad("invSettings", loadInvSettings); staleLoad("payLinks", loadPayLinks); renderSoundCard(); $("tabs").classList.remove("hidden"); $("logout").classList.remove("hidden"); $("base").textContent = location.origin; show(location.hash === "#test" ? "orders" : "home"); if (location.hash === "#test") { try { $("tp-sats").focus(); } catch (e) {} } }
 
 function boot() {
@@ -979,7 +995,7 @@ function fmtSats(n) {
   return txt ? out + " (" + txt + ")" : out;
 }
 function loadRecon() {
-  api("POST", "/admin/reconcile/status", {}).then(function (r) {
+  return api("POST", "/admin/reconcile/status", {}).then(function (r) {
     var box = $("recon"); clear(box);
     // Stay completely hidden until a weekly check is actually due so Home stays calm.
     if (!r.due || (!r.paid_orders && !r.swept_sats)) { box.classList.add("hidden"); return; }
@@ -1729,7 +1745,10 @@ function loadHome() {
     var n = 0;
     function add(label, count, view) { if (count > 0) { n++; var r = row(label, String(count), "bad"); r.style.cursor = "pointer"; r.addEventListener("click", function () { show(view); }); a.appendChild(r); } }
     add("Payments that need you", c.unmatched_payments_open || 0, "alerts");
-    add("Notifications failing to reach your shop", c.webhooks_failed || 0, "hooks");
+    var shopFail = c.shop_webhooks_failed != null ? c.shop_webhooks_failed : (c.webhooks_failed || 0);
+    var customFail = c.custom_webhooks_failed || 0;
+    add("Notifications failing to reach your shop", shopFail, "hooks");
+    add("Custom notifications failing", customFail, "hooks");
     var pendingOrders = Number(c.invoices_pending || 0);
     if (pendingOrders > 0) a.appendChild(row("Open orders", String(pendingOrders)));
     if (asec) asec.classList.toggle("hidden", n === 0 && pendingOrders === 0);
@@ -2107,13 +2126,16 @@ function loadDeliveries() {
         b.addEventListener("click", function () {
           b.disabled = true;
           api("POST", "/api/v1/webhook-deliveries/" + encodeURIComponent(x.id) + "/resend", {}).then(function () {
-            say("deliveries-msg", "Queued. It will be sent to your shop again within a few seconds.");
+            say("deliveries-msg", x.endpoint_id ? "Queued. It will be sent again within a few seconds." : "Queued. It will be sent to your shop again within a few seconds.");
             loadDeliveries();
           }).catch(function (e) { b.disabled = false; say("deliveries-msg", "Could not queue it: " + e.message, true); });
         });
         r.appendChild(b);
       }
       d.appendChild(r);
+      if (x.status === "failed" && x.last_error) {
+        d.appendChild(el("div", String(x.last_error).slice(0, 140), "muted"));
+      }
     });
     if (!list.length) d.appendChild(el("span", "No notifications sent yet.", "muted"));
     pagerFor(d, "deliveries", list.length, loadDeliveries);
@@ -2178,14 +2200,14 @@ function loadCustomWebhooks() {
       head.appendChild(el("strong", ep.label));
       if (!ep.active) head.appendChild(el("span", "Paused", "st st-warn"));
       item.appendChild(head);
-      item.appendChild(el("div", ep.url, "muted"));
+      item.appendChild(el("div", ep.url, "muted pl-url"));
       item.appendChild(el("div", "Events: " + (ep.events || []).join(", "), "muted"));
       var acts = el("div", "", "btns");
       if (ep.active) {
         acts.appendChild(button("Test", function (btn) {
           btn.disabled = true;
           api("POST", "/api/v1/admin/webhook-endpoints/" + encodeURIComponent(ep.id) + "/test", {})
-            .then(function () { say("wh-msg", "Test notification queued for " + ep.label + ". Check the Notification log below."); loadDeliveries(); })
+            .then(function () { say("wh-msg", "Test notification queued for " + ep.label + ". Check the Shop notification log below."); loadDeliveries(); })
             .catch(function (e) { say("wh-msg", e.message, true); })
             .then(function () { btn.disabled = false; });
         }, "small primary"));
@@ -2230,7 +2252,7 @@ function loadCustomWebhooks() {
       item.appendChild(acts);
       box.appendChild(item);
     });
-  }).catch(function () {});
+  }).catch(function () { retryCard(box, "Could not load custom webhooks.", loadCustomWebhooks); });
 }
 if ($("wh-add")) {
   $("wh-add").addEventListener("click", function () {
@@ -3009,7 +3031,7 @@ function renderPasskeys(d) {
   decoratePasskeyInputs();
   box.appendChild(el("strong", "Passkeys (beta)"));
   if (d.unavailable) { box.appendChild(el("p", "Passkeys cannot be used on this server's address. " + d.unavailable, "muted")); return; }
-  if (!passkeysSupported()) { box.appendChild(el("p", "This browser cannot make passkeys. Try a recent Chrome, Edge, Safari or Firefox.", "muted")); return; }
+  if (!passkeysSupported()) { box.appendChild(el("p", "This browser cannot make passkeys. Use Google Chrome or Brave.", "muted")); return; }
   box.appendChild(el("p", keys.length ? "These passkeys can be used with your password to sign in. Add a second one on another device or in another place, in case one is lost." : "None yet. A passkey can live in your password manager (for example Bitwarden), on your phone, or on a security key.", "muted"));
   var list = el("div", "", "pklist");
   keys.forEach(function (k) {
@@ -4042,7 +4064,7 @@ function loadAddress() {
         if (x.step !== OD.st.step) { odStopPoll(); OD.st = x; renderAddress(x); }
       }).catch(function () {});
     }, 5000);
-  }).catch(function () {});
+  }).catch(function () { delete FRESH.address; });
 }
 function odCopyRow(box, label, value, noCopy) {
   var r = el("div", "", "odrow");
@@ -4913,7 +4935,8 @@ function renderHelpArticle(t) {
 
 function loadBranta() {
   var box = $("branta-card"); if (!box) return;
-  api("POST", "/admin/branta/status", {}).then(renderBranta).catch(function (e) {
+  return api("POST", "/admin/branta/status", {}).then(renderBranta).catch(function (e) {
+    delete FRESH.branta;
     box.textContent = "";
     box.appendChild(el("p", "Could not load Branta settings: " + e.message, "muted"));
   });
@@ -4961,6 +4984,7 @@ function renderBranta(d) {
     if (used >= cap) detail += ". New payments will skip Branta until next month (or until you raise the cap).";
     st.appendChild(el("p", detail));
     if (d.failed_count > 0) st.appendChild(el("p", d.failed_count + " registration" + (d.failed_count === 1 ? "" : "s") + " failed in the last 24 hours. Check the server log if this keeps happening.", "muted"));
+    if (d.sending_count > 0) st.appendChild(el("p", d.sending_count + " registration" + (d.sending_count === 1 ? "" : "s") + " stopped mid-send (not retried automatically to avoid double charges). Check the server log.", "muted"));
     box.appendChild(st);
   } else {
     var offMsg = "Currently off. Nothing is sent to Branta.";

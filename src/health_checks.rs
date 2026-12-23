@@ -72,6 +72,8 @@ pub struct Facts {
     pub unmatched_open: i64,
     pub webhooks_failed: i64,
     pub webhook_configured: bool,
+    pub custom_webhooks_failed: i64,
+    pub custom_webhooks_active: i64,
     pub last_settlement_failed: bool,
     /// How many of the most recent coin renewals in a row failed.
     pub renewals_failing: u32,
@@ -433,19 +435,35 @@ pub fn build(f: &Facts) -> Vec<Check> {
             &format!("{} shop notification(s) failed", f.webhooks_failed),
             "Your shop was not told about some payments. Check the shop address on the Connect tab and send a test.",
         );
-    } else if !f.webhook_configured {
+    } else if !f.webhook_configured && f.custom_webhooks_active == 0 {
         push(
             "webhooks",
             Level::Warn,
             "Your shop is not connected yet",
             "Orders will not be marked paid automatically. Open the Connect tab to finish.",
         );
-    } else {
+    } else if f.webhook_configured {
         push(
             "webhooks",
             Level::Ok,
             "Your shop is receiving payment notices",
             "No failed notifications.",
+        );
+    } else {
+        push(
+            "webhooks",
+            Level::Ok,
+            "Custom payment notifications are on",
+            "No failed notifications.",
+        );
+    }
+
+    if f.custom_webhooks_failed > 0 {
+        push(
+            "custom_webhooks",
+            Level::Warn,
+            &format!("{} custom notification(s) failed", f.custom_webhooks_failed),
+            "Some notifications to your own tools failed. Check Paid notifications for your own tools and the notification log on the Connect tab.",
         );
     }
 

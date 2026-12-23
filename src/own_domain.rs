@@ -330,9 +330,11 @@ fn client() -> reqwest::Client {
 pub async fn token_answers(scheme: &str, name: &str, token: &str) -> bool {
     let url = format!("{scheme}://{name}/.well-known/ebp-check/{token}");
     match client().get(&url).send().await {
-        Ok(r) if r.status().is_success() => {
-            r.text().await.map(|t| t.trim() == token).unwrap_or(false)
-        }
+        Ok(r) if r.status().is_success() => r
+            .text()
+            .await
+            .map(|t| crate::auth::ct_eq(t.trim(), token))
+            .unwrap_or(false),
         _ => false,
     }
 }
@@ -358,14 +360,11 @@ pub async fn precheck(name: &str, token: &str, expected: Option<IpAddr>) -> Find
     classify(&resolved, expected)
 }
 
-/// Is the check token right and still valid? (Constant-time compare.)
+/// Is the check token right and still valid? (Constant-time compare via `ring`.)
 pub fn token_matches(st: &MoveState, given: &str, now: i64) -> bool {
     match &st.token {
         Some(t) if now <= st.token_expires && t.len() == given.len() => {
-            t.bytes()
-                .zip(given.bytes())
-                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-                == 0
+            crate::auth::ct_eq(t, given)
         }
         _ => false,
     }

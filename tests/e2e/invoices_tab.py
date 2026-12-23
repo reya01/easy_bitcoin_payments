@@ -102,6 +102,18 @@ def run(b, name, steps, clock=False):
                 {"checks": [], "counters": {}, "wallet": {}, "mode": "test", "usd_per_btc": 67000}))
         if path == "/api/v1/admin/pay-links" and req.method == "GET":
             return route.fulfill(status=200, content_type="application/json", body=json.dumps(state.get("pay_links") or {"enabled": False, "links": []}))
+        if "/api/v1/admin/pay-links/" in path and path.endswith("/toggle") and req.method == "POST":
+            body = json.loads(req.post_data or "{}")
+            link_id = path.split("/")[-2]
+            for x in (state.get("pay_links") or {}).get("links", []):
+                if x.get("id") == link_id:
+                    x["active"] = bool(body.get("active"))
+            return route.fulfill(status=200, content_type="application/json", body=json.dumps({"active": bool(body.get("active"))}))
+        if "/api/v1/admin/pay-links/" in path and req.method == "DELETE":
+            link_id = path.rsplit("/", 1)[-1]
+            pl = state.get("pay_links") or {}
+            pl["links"] = [x for x in pl.get("links", []) if x.get("id") != link_id]
+            return route.fulfill(status=200, content_type="application/json", body=json.dumps({"deleted": True}))
         if path.startswith("/api/v1/invoices") or path.startswith("/api/v1/admin/settlements") or path.startswith("/api/v1/audit-log"):
             return route.fulfill(status=200, content_type="application/json", body="[]")
         return route.fulfill(status=200, content_type="application/json", body="{}")
@@ -603,6 +615,45 @@ def main():
             if "Markdown link copied." not in p.inner_text("#pl-msg"):
                 pr.append("missing Markdown copy confirmation")
         ok &= run(pw, "Pay Pages offer a copy-paste Website button (HTML and Markdown)", s_website_button)
+
+        def s_website_button_mutations(p, pr, st, posts):
+            st["enabled"] = True
+            st["pay_links"] = {
+                "enabled": True,
+                "public_base": "https://pay.myshop.com",
+                "accent": "#1a7f5a",
+                "links": [
+                    {"id": "pl_1", "slug": "coffee", "title": "Buy me a coffee", "currency": "USD", "fixed_amount": "5", "presets": [], "allow_custom": False, "active": True},
+                    {"id": "pl_2", "slug": "tea", "title": "Buy tea", "currency": "USD", "fixed_amount": "6", "presets": [], "allow_custom": False, "active": True},
+                    {"id": "pl_3", "slug": "sup", "title": "Buy soup", "currency": "USD", "fixed_amount": "7", "presets": [], "allow_custom": False, "active": True},
+                ],
+            }
+            p.reload(); p.wait_for_timeout(600)
+            p.click("#tab-inv"); p.wait_for_timeout(400)
+            p.evaluate("var f = document.getElementById('fold-inv-links'); if (f) f.open = true;")
+            p.wait_for_timeout(200)
+            coffee = p.locator("#pl-list-wrap .pl-item", has_text="Buy me a coffee")
+            coffee.locator("button", has_text="Website button").click(); p.wait_for_timeout(200)
+            if not p.locator("[data-pl-button-box='coffee']").is_visible():
+                pr.append("Website button panel did not open"); return
+            # Pause a *different* Pay Page while the Website button panel is open.
+            tea = p.locator("#pl-list-wrap .pl-item", has_text="Buy tea")
+            tea.locator("button", has_text="Pause").click(); p.wait_for_timeout(500)
+            if "Paused" not in tea.inner_text():
+                pr.append("pausing another Pay Page while the Website button panel is open must refresh the list")
+            if "Pay page paused." not in p.inner_text("#pl-msg"):
+                pr.append("pause confirmation message must show even with the Website button panel open")
+            if not p.locator("[data-pl-button-box='coffee']").is_visible():
+                pr.append("the open Website button panel for the untouched page should stay open")
+            # Delete another Pay Page while the panel is open.
+            sup = p.locator("#pl-list-wrap .pl-item", has_text="Buy soup")
+            sup.locator("button", has_text="Delete").click(); p.wait_for_timeout(200)
+            p.locator(".dlg button", has_text="Delete pay page").click(); p.wait_for_timeout(500)
+            if p.locator("#pl-list-wrap .pl-item", has_text="Buy soup").count() != 0:
+                pr.append("deleting another Pay Page while the Website button panel is open must refresh the list")
+            if "Pay page deleted." not in p.inner_text("#pl-msg"):
+                pr.append("delete confirmation message must show even with the Website button panel open")
+        ok &= run(pw, "Pay Page mutations refresh the list while a Website button panel is open", s_website_button_mutations)
     sys.exit(0 if ok else 1)
 
 

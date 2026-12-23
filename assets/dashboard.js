@@ -3666,7 +3666,7 @@ function renderPayLinksSettings() {
     api("POST", "/api/v1/admin/pay-links/enabled", { enabled: turningOn })
       .then(function () {
         if (turningOn) celebrate("cool", "Pay Pages are live!", "Congrats — share your link and get paid in Bitcoin.");
-        return loadPayLinks();
+        return loadPayLinks(true);
       })
       .catch(function (e) { say("pl-set-msg", e.message, true); })
       .then(function () { btn.disabled = false; });
@@ -3674,7 +3674,7 @@ function renderPayLinksSettings() {
   sbox.appendChild(tb);
   var sm = el("p", "", "msg hidden"); sm.id = "pl-set-msg"; sbox.appendChild(sm);
 }
-function loadPayLinks() {
+function loadPayLinks(force) {
   return api("GET", "/api/v1/admin/pay-links").then(function (r) {
     PL.enabled = !!r.enabled;
     PL.base = (r.public_base || location.origin).replace(/\/$/, "");
@@ -3684,11 +3684,15 @@ function loadPayLinks() {
       PL.buttonFor = null;
     }
     updateInvTab();
-    // Never wipe an open creation form or website-button editor if a background refresh finishes while the owner is typing.
+    // Never wipe an open creation form or website-button editor if a background
+    // refresh finishes while the owner is typing. Explicit mutations pass force=true
+    // so the list and message always redraw.
     if (PL.enabled && PL.creating && $("pl-create-card") && $("pl-list-wrap")) {
-      if (!PL.buttonFor) renderPayLinksList();
-      if (PL.msg) say("pl-msg", PL.msg, PL.msgErr);
-    } else if (PL.enabled && PL.buttonFor && $("pl-list-wrap")) {
+      if (force || !PL.buttonFor) {
+        renderPayLinksList();
+        if (PL.msg) say("pl-msg", PL.msg, PL.msgErr);
+      }
+    } else if (!force && PL.enabled && PL.buttonFor && $("pl-list-wrap")) {
       // Keep the open Website button input intact while the owner is editing its label.
     } else {
       if (!PL.enabled) { PL.creating = false; PL.tpl = null; PL.buttonFor = null; }
@@ -3731,7 +3735,7 @@ function renderPayLinksList() {
       acts.appendChild(button(l.active ? "Pause" : "Resume", function (btn) {
         btn.disabled = true;
         api("POST", "/api/v1/admin/pay-links/" + encodeURIComponent(l.id) + "/toggle", { active: !l.active })
-          .then(function () { if (l.active && PL.buttonFor === l.id) PL.buttonFor = null; PL.msg = l.active ? "Pay page paused." : "Pay page resumed."; PL.msgErr = false; return loadPayLinks(); })
+          .then(function () { if (l.active && PL.buttonFor === l.id) PL.buttonFor = null; PL.msg = l.active ? "Pay page paused." : "Pay page resumed."; PL.msgErr = false; return loadPayLinks(true); })
           .catch(function (e) { say("pl-msg", e.message, true); })
           .then(function () { btn.disabled = false; });
       }, "small"));
@@ -3745,7 +3749,7 @@ function renderPayLinksList() {
           if (!yes) return;
           btn.disabled = true;
           api("DELETE", "/api/v1/admin/pay-links/" + encodeURIComponent(l.id))
-            .then(function () { if (PL.buttonFor === l.id) PL.buttonFor = null; PL.msg = "Pay page deleted."; PL.msgErr = false; return loadPayLinks(); })
+            .then(function () { if (PL.buttonFor === l.id) PL.buttonFor = null; PL.msg = "Pay page deleted."; PL.msgErr = false; return loadPayLinks(true); })
             .catch(function (e) { say("pl-msg", e.message, true); })
             .then(function () { btn.disabled = false; });
         });
@@ -3998,7 +4002,7 @@ function renderPayLinks() {
           PL.creating = false; PL.tpl = null;
           PL.msg = "Pay page created."; PL.msgErr = false;
           celebrate("cool", "Pay Page live!", "Looking sharp — share your new link anywhere.");
-          return loadPayLinks();
+          return loadPayLinks(true);
         })
         .catch(function (e) { say("pl-form-msg", e.message, true); })
         .then(function () { btn.disabled = false; });

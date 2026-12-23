@@ -160,6 +160,7 @@ Already shipped in 0.3.x/0.4.0 and no longer future work: Pay Pages (a public "p
 
 - **Pirate Ship shipping integration.** A CSV export of unshipped paid orders that Pirate Ship can import is part of the v1.3 micro-store (no API keys, no new outside connections). Live label/tracking integration stays later and needs its own privacy and third-party review.
 - **One-time "Pair WooCommerce" code.** Replace copying the Server address, API key and signing secret into the plugin with a short-lived one-time pairing code that the WooCommerce plugin exchanges for the connection details; keep the existing manual setup working alongside it.
+- **Umbrel app + outbound-only WooCommerce pull mode (brainstorm — not promised).** An Umbrel-only app (no Start9, RaspiBlitz, spare Android phones, or third-party relays) that runs EBP at home with `/admin` kept LAN-only and zero open router ports: works immediately for Invoices, and connects to an existing WooCommerce shop via outbound-only polling and Ed25519-signed invoice/status pushes from the home box. **Caveat:** this is a brainstorm and is not guaranteed to be built. Buying or running home hardware departs somewhat from EBP's main focus on beginners who want the easiest possible setup from a phone (DigitalOcean stays the primary beginner path), so we will only pursue it if it stays simple and does not dilute that focus. Notes: [docs/dev/UMBREL.md](dev/UMBREL.md).
 
 ## What is not promised
 

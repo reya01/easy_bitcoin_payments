@@ -95,6 +95,10 @@ pub async fn toggle(
     if !found {
         return Err(AppError::NotFound);
     }
+    if active {
+        // Wake the outbox right away so any deliveries queued while paused go out immediately.
+        crate::wake::outbox().notify_one();
+    }
     Ok(Json(serde_json::json!({ "active": active })))
 }
 

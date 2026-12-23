@@ -132,6 +132,10 @@ pub fn revoke_for_invoice(conn: &Connection, invoice_id: &str, now: i64) -> Resu
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuyerReceiptView {
     pub invoice_id: String,
+    /// Non-capability reference shown on the receipt page (human invoice
+    /// number for manual invoices, or a short receipt-row reference — never
+    /// the raw `invoice_id`, which grants access to `/i/{id}/json`).
+    pub reference: String,
     pub store_name: String,
     pub status: InvoiceStatus,
     pub amount_sats: i64,
@@ -155,7 +159,7 @@ pub fn lookup_by_token(
     let token_hash = hash_secret(token);
     let row = conn
         .query_row(
-            "SELECT i.id, s.name, i.status, i.amount_sats, i.paid_sats,
+            "SELECT r.id, i.id, i.invoice_number, s.name, i.status, i.amount_sats, i.paid_sats,
                     i.fiat_currency, i.fiat_amount, i.paid_at, i.created_at,
                     i.source, i.note, i.metadata_json
              FROM buyer_receipts r
@@ -166,27 +170,31 @@ pub fn lookup_by_token(
                AND i.status IN ('paid', 'overpaid')",
             params![token_hash],
             |r| {
-                let status_str: String = r.get(2)?;
+                let status_str: String = r.get(4)?;
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
                     status_str,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, Option<i64>>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
+                    r.get::<_, i64>(10)?,
                     r.get::<_, String>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                    r.get::<_, String>(13)?,
                 ))
             },
         )
         .optional()?;
 
     let Some((
+        receipt_id,
         invoice_id,
+        invoice_number,
         store_name,
         status_str,
         amount_sats,
@@ -225,19 +233,40 @@ pub fn lookup_by_token(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    // Never display buyer-entered Pay Page notes on permanent shareable receipts
+    // (they can contain PII); keep merchant-authored Pay Page titles and manual
+    // invoice descriptions.
     let item_label = match source.as_str() {
-        "pay_link" => match (pay_link_title, clean_note) {
-            (Some(title), Some(n)) if n != title => Some(format!("{title} — {n}")),
-            (Some(title), _) => Some(title),
-            (None, Some(n)) => Some(n),
-            (None, None) => None,
-        },
+        "pay_link" => pay_link_title,
         "manual" => clean_note,
         _ => None,
     };
 
+    // Never print raw `invoice_id` on buyer receipts: `/i/{id}/json` exposes
+    // the shop's `return_url` (e.g. WooCommerce order-received key).
+    let reference = match (
+        source.as_str(),
+        invoice_number
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        ("manual", Some(num)) => num.to_string(),
+        _ => {
+            let short: String = receipt_id
+                .strip_prefix("br_")
+                .unwrap_or(&receipt_id)
+                .chars()
+                .take(8)
+                .collect::<String>()
+                .to_ascii_uppercase();
+            format!("RCPT-{short}")
+        }
+    };
+
     Ok(Some(BuyerReceiptView {
         invoice_id,
+        reference,
         store_name,
         status,
         amount_sats,
@@ -301,7 +330,7 @@ pub fn render_receipt_html(
     logo_url: Option<&str>,
 ) -> String {
     let safe_store = escape_html(&v.store_name);
-    let safe_ref = escape_html(&v.invoice_id);
+    let safe_ref = escape_html(&v.reference);
     let safe_amt = escape_html(&amount_label(v));
     let logo_html = match logo_url.filter(|u| u.starts_with("/brand/logo")) {
         Some(u) => format!("<img class=\"logo\" src=\"{}\" alt=\"\">", escape_html(u)),
@@ -477,16 +506,24 @@ mod tests {
             assert!(stored_enc.starts_with(crate::secrets::PREFIX));
             assert!(!stored_enc.contains(&t1));
 
-            // Lookup works and HTML renders safely with zero PII / zero addresses.
+            // Lookup works and HTML renders safely with zero PII / zero addresses /
+            // no raw invoice_id capability and no buyer-entered Pay Link note.
             let view = lookup_by_token(conn, &t1)?.expect("token resolves");
             assert_eq!(view.store_name, "Coffee <Roasters>");
-            assert_eq!(view.item_label.as_deref(), Some("Buy me a coffee — Extra shot"));
+            assert_eq!(view.item_label.as_deref(), Some("Buy me a coffee"));
+            assert!(view.reference.starts_with("RCPT-"));
             let html = render_receipt_html(&view, true, Some("/brand/logo?v=1"));
             assert!(html.contains("Coffee &lt;Roasters&gt;"));
-            assert!(html.contains("Buy me a coffee — Extra shot"));
+            assert!(html.contains("Buy me a coffee"));
+            assert!(html.contains(&view.reference));
             assert!(html.contains("USD 25.00 (25,000 sats)"));
             assert!(html.contains("TEST MODE: play money"));
             assert!(html.contains("/assets/invoice-print.css"));
+            assert!(!html.contains("inv_rcpt1"), "must never leak raw invoice_id");
+            assert!(
+                !html.contains("Extra shot"),
+                "must never publish buyer-entered Pay Link note on permanent receipt"
+            );
             assert!(!html.contains("Secret Buyer"), "must never leak customer_name");
             assert!(!html.contains("tark1qsecretaddress"), "must never leak ark_address");
             assert!(!html.to_ascii_lowercase().contains("<script"));
@@ -545,6 +582,7 @@ mod tests {
             let logo = pick();
             drop(pick);
             let v = BuyerReceiptView {
+                reference: invoice_id.clone(),
                 invoice_id,
                 store_name,
                 status: if rng.below(2) == 0 {

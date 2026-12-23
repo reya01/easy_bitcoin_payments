@@ -205,14 +205,41 @@ fn host_without_port(host: &str) -> &str {
     }
 }
 
+fn is_lan_hostname(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() || crate::config::is_loopback_host(&lower) {
+        return false;
+    }
+    if is_private_lan_ip(&lower) {
+        return true;
+    }
+    !lower.contains('.')
+        || lower.ends_with(".local")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home.arpa")
+        || lower.ends_with(".internal")
+}
+
+fn configured_public_host_is_public(public_base_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(public_base_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    !crate::config::is_loopback_host(host) && !is_lan_hostname(host)
+}
+
 /// Browsers only expose `crypto.subtle` in Secure Contexts (`https://`,
 /// `localhost`, `127.0.0.1`, `[::1]`). On a direct trusted-LAN plain-HTTP
-/// deployment (e.g. `http://192.168.1.50:8080` or `http://[fd00::1]:8080`),
-/// WebCrypto is unavailable, so skip PoW only when:
-/// - the server is not configured for HTTPS,
-/// - no reverse-proxy forwarding headers are present (preventing a proxy
-///   container's private IP from bypassing PoW for internet visitors),
-/// - the `Host` header is a private/link-local LAN IP or `.local` hostname, and
+/// deployment (e.g. `http://192.168.1.50:8080`, `http://[fd00::1]:8080`, or
+/// `http://pay.lan:8080`), WebCrypto is unavailable, so skip PoW only when:
+/// - the server is not configured for HTTPS or a public internet hostname
+///   (preventing a spoofed `Host: 192.168.x.x` behind Docker bridge NAT from
+///   bypassing PoW for internet visitors),
+/// - no reverse-proxy forwarding headers are present,
+/// - the `Host` header is a private/link-local LAN IP or LAN hostname
+///   (single-label, `.local`, `.lan`, `.home.arpa`, `.internal`), and
 /// - the client IP (including IPv6 `/64` buckets) is private/link-local LAN.
 ///
 /// Loopback clients still run PoW so local tests exercise the full flow.
@@ -223,6 +250,9 @@ fn is_plain_http_lan(config: &crate::config::Config, headers: &HeaderMap, ip: &s
         .to_ascii_lowercase()
         .starts_with("https://")
     {
+        return false;
+    }
+    if configured_public_host_is_public(&config.public_base_url) {
         return false;
     }
     if headers.contains_key("x-forwarded-for")
@@ -238,8 +268,7 @@ fn is_plain_http_lan(config: &crate::config::Config, headers: &HeaderMap, ip: &s
     else {
         return false;
     };
-    let host_is_lan = is_private_lan_ip(host) || host.to_ascii_lowercase().ends_with(".local");
-    host_is_lan && is_private_lan_ip(ip)
+    is_lan_hostname(host) && is_private_lan_ip(ip)
 }
 
 /// `GET /pay/{slug}` — public payment link form (zero JS unless PoW triggers, strict CSP).
@@ -1180,5 +1209,43 @@ mod cross_site_tests {
                 "case {case}: HTTP downgrade must be blocked"
             );
         }
+    }
+
+    #[test]
+    fn plain_http_lan_pow_bypass_covers_lan_hosts_and_blocks_public_spoof() {
+        let lan_cfg = crate::config::Config {
+            public_base_url: "http://localhost:8080".into(),
+            ..Default::default()
+        };
+        for (host, ip) in [
+            ("192.168.1.50:8080", "192.168.1.10"),
+            ("[fd00::1]:8080", "fd00:1:2:3::/64"),
+            ("pay.local:8080", "192.168.1.10"),
+            ("pay.lan:8080", "10.0.0.5"),
+            ("ebp.home.arpa:8080", "192.168.1.10"),
+            ("bitcoin.internal:8080", "192.168.1.10"),
+            ("shopbox:8080", "192.168.1.10"),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_str(host).unwrap());
+            assert!(
+                super::is_plain_http_lan(&lan_cfg, &h, ip),
+                "expected LAN bypass for host={host}, ip={ip}"
+            );
+        }
+
+        // Loopback still runs PoW so local tests exercise the full flow.
+        let mut lo = HeaderMap::new();
+        lo.insert(header::HOST, HeaderValue::from_static("localhost:8080"));
+        assert!(!super::is_plain_http_lan(&lan_cfg, &lo, "127.0.0.1"));
+
+        // Spoofing Host: 192.168.1.5 against a public-hostname server must NOT skip PoW.
+        let pub_cfg = crate::config::Config {
+            public_base_url: "http://pay.example.com".into(),
+            ..Default::default()
+        };
+        let mut spoof = HeaderMap::new();
+        spoof.insert(header::HOST, HeaderValue::from_static("192.168.1.5"));
+        assert!(!super::is_plain_http_lan(&pub_cfg, &spoof, "172.17.0.1"));
     }
 }

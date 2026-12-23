@@ -1729,7 +1729,10 @@ function loadHome() {
     var n = 0;
     function add(label, count, view) { if (count > 0) { n++; var r = row(label, String(count), "bad"); r.style.cursor = "pointer"; r.addEventListener("click", function () { show(view); }); a.appendChild(r); } }
     add("Payments that need you", c.unmatched_payments_open || 0, "alerts");
-    add("Notifications failing to reach your shop", c.webhooks_failed || 0, "hooks");
+    var shopFail = c.shop_webhooks_failed != null ? c.shop_webhooks_failed : (c.webhooks_failed || 0);
+    var customFail = c.custom_webhooks_failed || 0;
+    add("Notifications failing to reach your shop", shopFail, "hooks");
+    add("Custom notifications failing", customFail, "hooks");
     var pendingOrders = Number(c.invoices_pending || 0);
     if (pendingOrders > 0) a.appendChild(row("Open orders", String(pendingOrders)));
     if (asec) asec.classList.toggle("hidden", n === 0 && pendingOrders === 0);
@@ -2107,13 +2110,16 @@ function loadDeliveries() {
         b.addEventListener("click", function () {
           b.disabled = true;
           api("POST", "/api/v1/webhook-deliveries/" + encodeURIComponent(x.id) + "/resend", {}).then(function () {
-            say("deliveries-msg", "Queued. It will be sent to your shop again within a few seconds.");
+            say("deliveries-msg", x.endpoint_id ? "Queued. It will be sent again within a few seconds." : "Queued. It will be sent to your shop again within a few seconds.");
             loadDeliveries();
           }).catch(function (e) { b.disabled = false; say("deliveries-msg", "Could not queue it: " + e.message, true); });
         });
         r.appendChild(b);
       }
       d.appendChild(r);
+      if (x.status === "failed" && x.last_error) {
+        d.appendChild(el("div", String(x.last_error).slice(0, 140), "muted"));
+      }
     });
     if (!list.length) d.appendChild(el("span", "No notifications sent yet.", "muted"));
     pagerFor(d, "deliveries", list.length, loadDeliveries);
@@ -2178,14 +2184,14 @@ function loadCustomWebhooks() {
       head.appendChild(el("strong", ep.label));
       if (!ep.active) head.appendChild(el("span", "Paused", "st st-warn"));
       item.appendChild(head);
-      item.appendChild(el("div", ep.url, "muted"));
+      item.appendChild(el("div", ep.url, "muted pl-url"));
       item.appendChild(el("div", "Events: " + (ep.events || []).join(", "), "muted"));
       var acts = el("div", "", "btns");
       if (ep.active) {
         acts.appendChild(button("Test", function (btn) {
           btn.disabled = true;
           api("POST", "/api/v1/admin/webhook-endpoints/" + encodeURIComponent(ep.id) + "/test", {})
-            .then(function () { say("wh-msg", "Test notification queued for " + ep.label + ". Check the Notification log below."); loadDeliveries(); })
+            .then(function () { say("wh-msg", "Test notification queued for " + ep.label + ". Check the Shop notification log below."); loadDeliveries(); })
             .catch(function (e) { say("wh-msg", e.message, true); })
             .then(function () { btn.disabled = false; });
         }, "small primary"));
@@ -2230,7 +2236,7 @@ function loadCustomWebhooks() {
       item.appendChild(acts);
       box.appendChild(item);
     });
-  }).catch(function () {});
+  }).catch(function () { retryCard(box, "Could not load custom webhooks.", loadCustomWebhooks); });
 }
 if ($("wh-add")) {
   $("wh-add").addEventListener("click", function () {

@@ -189,7 +189,11 @@ pub async fn dispatch_due(
                 .await
             {
                 Ok(Some((url, secret, true))) => Ok((url, secret)),
-                Ok(Some((_, _, false))) => Err(("webhook endpoint is paused".to_string(), true)),
+                Ok(Some((_, _, false))) => {
+                    // Paused between `claim_due` and delivery: leave the row pending
+                    // so resuming the endpoint sends it cleanly without losing it.
+                    continue;
+                }
                 Ok(None) => Err(("webhook endpoint was deleted".to_string(), true)),
                 Err(err) => {
                     tracing::error!(error = %err, "custom webhook secret could not be decrypted; delivery will retry");

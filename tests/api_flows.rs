@@ -8055,3 +8055,161 @@ async fn passkey_first_sign_in_and_approvals_require_uv_keep_fallback_and_keep_b
     .await;
     assert_eq!(st_after["passkey_first_login"], false);
 }
+
+#[tokio::test]
+async fn buyer_receipt_link_is_minted_once_paid_serves_safe_html_and_respects_revocation() {
+    let (base, state, _store_id, key) = serve().await;
+    let client = reqwest::Client::new();
+
+    // 1. Create a pending invoice: receipt_url must be null while unpaid.
+    let (status, inv) = create(&client, &base, &key, "rcpt-order-1", 5_000).await;
+    assert_eq!(status, 201);
+    let id = inv["id"].as_str().unwrap().to_string();
+    let ark = inv["ark_address"].as_str().unwrap().to_string();
+
+    let j_pending: serde_json::Value = client
+        .get(format!("{base}/i/{id}/json"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(j_pending["receipt_url"].is_null());
+
+    let s_pending: serde_json::Value = client
+        .get(format!("{base}/i/{id}/status"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(s_pending["receipt_url"].is_null());
+
+    // 2. Mark paid (with customer_name set to prove zero PII leaks on the receipt).
+    let id_for_db = id.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE invoices SET status = 'paid', paid_sats = 5000, paid_at = ?1, customer_name = 'Private Buyer' WHERE id = ?2",
+                rusqlite::params![now_unix(), id_for_db],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let s_paid: serde_json::Value = client
+        .get(format!("{base}/i/{id}/status"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let receipt_url = s_paid["receipt_url"]
+        .as_str()
+        .expect("paid status exposes receipt_url")
+        .to_string();
+    assert!(receipt_url.starts_with("/r/rcpt_"));
+    assert_eq!(receipt_url.len(), "/r/rcpt_".len() + 64);
+
+    // /json and SSR /i/{id} return the exact same receipt link.
+    let j_paid: serde_json::Value = client
+        .get(format!("{base}/i/{id}/json"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(j_paid["receipt_url"].as_str(), Some(receipt_url.as_str()));
+
+    let ssr_html = client
+        .get(format!("{base}/i/{id}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(ssr_html.contains(&format!("href=\"{receipt_url}\"")));
+
+    // 3. GET /r/{token} returns 200 printable HTML with strict no-store/noindex headers and zero PII/addresses.
+    let resp = client
+        .get(format!("{base}{receipt_url}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-robots-tag")
+            .and_then(|v| v.to_str().ok()),
+        Some("noindex, nofollow")
+    );
+    let html = resp.text().await.unwrap();
+    assert!(html.contains("Payment receipt"));
+    assert!(html.contains("5,000 sats"));
+    assert!(html.contains(&id));
+    assert!(html.contains("/assets/invoice-print.css"));
+    assert!(!html.contains("Private Buyer"));
+    assert!(!html.contains(&ark));
+    assert!(!html.to_ascii_lowercase().contains("<script"));
+
+    // 4. Forged and malformed tokens return 404.
+    for bad in [
+        "/r/not-a-token",
+        &format!("/r/rcpt_{}", "00".repeat(32)),
+        "/r/rcpt_UPPER",
+    ] {
+        let r = client
+            .get(format!("{base}{bad}"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404, "{bad} must 404");
+    }
+
+    // 5. Revoking the receipt immediately returns 404 and removes receipt_url from /status.
+    let id_for_rev = id.clone();
+    state
+        .db
+        .call(move |c| {
+            easy_bitcoin_payments::receipts::revoke_for_invoice(c, &id_for_rev, now_unix())
+        })
+        .await
+        .unwrap();
+    let after_rev = client
+        .get(format!("{base}{receipt_url}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_rev.status(), 404);
+    let s_rev: serde_json::Value = client
+        .get(format!("{base}/i/{id}/status"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(s_rev["receipt_url"].is_null());
+}

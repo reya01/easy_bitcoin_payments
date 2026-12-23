@@ -354,7 +354,11 @@ fn read_status_snapshot(
     let webhook_configured =
         count("SELECT COUNT(*) FROM stores WHERE webhook_url IS NOT NULL AND webhook_url <> ''")?
             > 0;
-    let custom_webhooks_active = crate::webhook_endpoints::count_active_all(conn)?;
+    // v1.0 is single-store; count custom webhook endpoints for this server's store only.
+    let custom_webhooks_active = match crate::store::first(conn)? {
+        Some(store) => crate::webhook_endpoints::count_active_for_store(conn, &store.id)?,
+        None => 0,
+    };
     // The newest withdrawal, looked up on its own: many renewals since
     // must not push a failed withdrawal out of sight.
     let newest_withdrawal: Vec<Value> = conn

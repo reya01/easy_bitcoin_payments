@@ -1,0 +1,170 @@
+# Sovereign commerce: making WooCommerce optional (planned)
+
+**Status: a plan, not built, except the v0.5 step below. Nothing here is a promise of dates.**
+This is the "after 1.0" commerce track in [ROADMAP.md](../ROADMAP.md). Each stage is a gate
+someone can run, in the same way as the stages before 1.0.
+
+## The idea
+
+Today EBP needs either WooCommerce (WordPress, PHP, a second server to look after) or a
+manual invoice to get paid. Both work. But a shop owner who only wants to sell a few things
+pays for that with a website that is easy to break into, and someone who only wants a pay
+button has to use a payment company or paste a payment link by hand.
+
+Pay Pages and invoices already work without any shop software. This track grows them, one
+stage at a time, until a beginner can:
+
+1. put a "Pay with Bitcoin" button on any website or profile (v0.5 and v1.1);
+2. sell a file, an ebook, software or a license key directly from EBP (v1.2);
+3. run a small physical-goods shop from EBP alone (v1.3).
+
+Only then do we look at Shopify, payouts and hosts again. In-person counter POS comes after
+Shopify. The aim is not to replace an accountant's software or a full storefront platform;
+it is to make the common small-shop case need nothing else.
+
+## What already exists (checked in the code, 22 December 2026)
+
+- **Pay Pages** (`src/pay_links.rs`, `src/routes/pay_links.rs`, migration 0018): opt-in public
+  `/pay` and `/pay/{slug}` pages, fresh single-use invoices with a 15-minute expiry, strict
+  per-IP, per-link and global caps, PoW, and optional return page.
+- **Hosted checkout** `/i/{id}` with `/i/{id}/json`, `/i/{id}/status`, `/i/{id}/rails`; Lightning
+  and Ark, live status, return to the shop link.
+- **Signed webhook outbox** (`src/webhook_outbox.rs`): `X-EBP-Signature`, 5-minute replay
+  window, idempotency key, durable retries and a Resend button. Stores verify the signature,
+  then ask the server (`GET /api/v1/invoices/{id}`) before acting.
+- **Secrets at rest** (`src/secrets.rs`, `SecretBox`, `EBP_KEY_ENCRYPTION_KEY`): ChaCha20-Poly1305
+  with its own key or generated key file, used by webhook, TOTP, Branta and payout-pool secrets.
+- **Encrypted CSV pool** (`src/payout_pool.rs`, migration 0021): CSV upload, per-row encryption
+  with bound AAD, fail-closed decryption and atomic claim. The same pattern fits license codes.
+- **Receipts and exports**: the CSP-safe print/PDF receipt and QuickBooks/Xero/monthly CSVs.
+- **Retention and backup** (`src/retention.rs`, `src/backup.rs`): a place for short retention
+  windows and one encrypted backup file.
+
+## Rules every stage keeps
+
+- **Money code is Rust, in `src/`.** JavaScript only displays and asks "are you sure?". The
+  server computes every price, total, stock count, shipping charge and sats conversion from
+  its own database and rates. Nothing the browser sends is trusted as a price.
+- **No buyer accounts or passwords.** An unguessable link is the credential. Links come from
+  the OS random source, and only a hash is stored. No email is required by default.
+- **No outside scripts, fonts, trackers or CDNs.** Any optional embed script is served by the
+  merchant's own EBP server, with a strict CSP. Optional buyer email and outside services
+  stay strictly opt-in and off by default.
+- **Opt-in and additive.** Every stage is off until the owner turns it on. Migrations only add
+  tables or columns with defaults. Existing backups, settings and APIs keep working across 1.x.
+- **Small till stays small.** Every rail still sweeps to the owner's own wallet. The server
+  never starts holding more money than before.
+- **Privacy by design.** Personal data is encrypted at rest, never logged, never put in a
+  doctor report or export the owner did not ask for, and deleted after a short, stated time.
+- **Every money rule is tested.** New modules are added to `scripts/money_code_files.txt`
+  with unit, property or simulator, fuzz and mutant tests; arithmetic and status rules get a
+  Kani proof statement where one fits. CI stays the judge.
+
+## Stage 1 (v0.5): a Pay Page button for any website
+
+This is the smaller "signed paid event" already listed in v0.5, grown by the bits that need
+no new money rules.
+
+- **Copy-paste button.** Every Pay Page card in the Get Paid tab shows a plain link snippet:
+  `<a href="https://pay.example.com/pay/coffee">Pay with Bitcoin</a>`. Works in any static
+  site, Carrd, Ghost, Webflow, Squarespace, Substack, Linktree, email signature or chat, with
+  no JavaScript at all.
+- **Optional self-hosted embed script** (`/assets/embed.js`, no dependencies, strict CSP): opens
+  the existing `/i/{id}` checkout in a small panel or sends the buyer there. Display only.
+- **Signed `pay_link.paid` event** on the existing outbox (`payment received` and `pay page`
+  metadata), using the same signature, replay window, idempotency key, retries and Resend
+  button. A receiver verifies the signature, dedupes, and reads the invoice before doing
+  anything. No new signing scheme.
+- **Buyer receipt link** shown after payment on `/i/{id}`: an unguessable token that opens the
+  receipt view with no admin sign-in and no customer data.
+
+*Gate:* a real website sells through the copy-paste button on mainnet; the signed event is
+verified by an outside receiver; the receipt opens on a phone without signing in; upgrade
+from the previous release keeps all data.
+
+## Stage 2 (v1.1): Rich Pay Pages
+
+The Stripe Payment Links equivalent, still with no shop software.
+
+- **Quantity.** A fixed-price Pay Page may ask how many (bounded in Rust; the server multiplies).
+- **Atomic stock cap.** An optional maximum number of sales per Pay Page. Stock is taken only
+  when an invoice becomes `paid` or `overpaid`, in the same database transaction, and never
+  while pending, so unpaid spam cannot lock out buyers. When sold out, the page refuses a new
+  invoice and says so in plain words. A buyer whose payment arrives late is counted under the
+  same rules as late payments today.
+- **Small extras that make a Pay Page enough:** an optional short buyer note and an optional
+  "sold out" date. No accounts, no cart yet.
+- **Tests:** concurrent 300-request load test proving a capped page never oversells; mutant
+  and property tests on quantity and stock arithmetic.
+
+*Gate:* a real capped product sells on mainnet without overselling; concurrent test passes;
+the totals appear correctly in the accounting exports; upgrade and restore drills pass.
+
+## Stage 3 (v1.2): Digital goods (the "Sovereign Gumroad" idea)
+
+Selling a file or a code with no platform taking a cut.
+
+- **File delivery.** The owner uploads a file on the Pay Page in the dashboard (photo too,
+  reusing the brand image rules). Files are stored encrypted at rest with `SecretBox`, outside
+  the static web folder, and size-capped by Caddy and by Rust. After `paid` or `overpaid`, the
+  paid page shows a download link: a random token, stored only as a hash, valid for a set
+  number of hours and downloads (for example 72 hours / 5 downloads). The owner can revoke.
+- **License and voucher pools.** Upload a CSV of codes; rows are encrypted with per-row AAD
+  like the payout-address pool. A paid order claims exactly one code atomically and shows it
+  once. Fail-closed on decryption errors; no code is ever shown twice or logged.
+- **Safe serving.** Downloads always leave as `Content-Disposition: attachment` with
+  `X-Content-Type-Options: nosniff` and a sandbox CSP, from their own route, so an uploaded
+  file can never become a page on the EBP origin.
+- **Backups stay small by default.** Product files are optional in the encrypted backup file
+  and their state is stated in the backup summary, so the phone backup stays quick.
+
+*Gate:* real-money file and license purchases on mainnet; concurrent buyers can never claim
+the same code; upload/download path-traversal and XSS fuzz tests pass; backup and restore
+keep the product; a revoked link stops working at once.
+
+## Stage 4 (v1.3): Micro-store, physical goods without WordPress
+
+A small roaster, publisher, honey farm or printer can sell from EBP alone.
+
+- **Catalog and cart.** Products with a photo, description, price, simple variants (for
+  example size or weight), stock and parcel weight. A mobile cart sends only variant IDs and
+  quantities; Rust computes the authoritative subtotal, shipping and sats amount.
+- **Shipping rules in Rust** (`src/shipping_rule.rs`): flat rate, weight tiers, and home
+  country vs. rest of world. No carrier API keys, no outside calls.
+- **Addresses, encrypted then deleted.** A street address is asked for only when the cart has
+  physical items, encrypted at once with `SecretBox`, kept out of logs and doctor reports, and
+  deleted on a short schedule after the order is marked shipped (extending `src/retention.rs`).
+- **Fulfilment queue** on a phone: paid → packed → shipped, with an optional tracking number
+  shown on the buyer's receipt page. Buyers check status through their unguessable receipt
+  link.
+- **Pirate Ship CSV export.** One button in the admin exports unshipped paid orders as a CSV
+  that Pirate Ship's spreadsheet upload can take. No API keys, no new outbound connection, and
+  payment secrets stay where they are. Live label/tracking integration stays out of scope.
+
+*Gate:* 10 real physical orders from browse to shipped label; cart and shipping rules covered
+by property tests and mutants; upgrade and restore drills pass; address auto-delete verified
+on a test clock.
+
+## Far out (after Shopify): in-person counter POS
+
+Not scheduled. It waits until the commerce track and Shopify are done.
+
+- **A register page at `/pos`** on a phone or tablet: quick amount keypad, item tiles, optional
+  tip presets, a loud full-screen paid confirmation and "next customer". Rust computes all
+  prices and tips.
+- **Scoped staff device.** The owner pairs a counter tablet from their phone with a one-time
+  code. The tablet gets a POS-only credential in an HttpOnly cookie that can create register
+  sales and read the status of its own sale, and cannot reach settings, balances, payout
+  addresses, backup or any admin route. The owner can revoke it in one tap. Refusals are
+  proven by negative tests at the extractor.
+- **Later:** Android Chrome tap-to-pay for NFC cards (Bolt Cards / Ark tap) and one-tap mobile
+  wallet checkout. Browsers stay the two already supported (Chrome and Brave).
+
+## Not doing
+
+- No buyer accounts, passwords or profiles.
+- No plugin runtime, third-party scripts, CDNs or tracking.
+- No long-term customer address book: addresses are deleted after the stated window.
+- No refunds tooling; Bitcoin payments are final and the checkout says so.
+- Not a tax, ERP or inventory platform; the WooCommerce plugin stays first-class for shops that
+  want one.

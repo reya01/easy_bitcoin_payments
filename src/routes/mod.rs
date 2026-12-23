@@ -133,10 +133,24 @@ const UPLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 static REQUEST_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)));
 
+/// Holds the global admission permit so long-poll handlers can release it
+/// before parking in a sleep/watch loop (preventing idle checkout waiters from
+/// saturating global request slots and 503-ing admin/API routes).
+#[derive(Clone)]
+pub struct AdmissionSlot(Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>);
+
+impl AdmissionSlot {
+    pub(crate) fn release(&self) {
+        let _ = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
 fn request_timeout(path: &str) -> Duration {
     if matches!(
         path,
-        "/setup/restore-backup"
+        "/setup/wallet"
+            | "/setup/restore-backup"
+            | "/admin/backup"
             | "/admin/backup/check"
             | "/admin/payout/pool/upload"
             | "/admin/brand/logo"
@@ -150,13 +164,13 @@ fn request_timeout(path: &str) -> Duration {
 /// Global admission control: bounded concurrency plus a wall-clock timeout
 /// around the whole request (headers and body reads included).
 async fn admission(
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::http::{header, StatusCode};
     use axum::response::IntoResponse;
 
-    let Ok(_slot) = REQUEST_SLOTS.clone().try_acquire_owned() else {
+    let Ok(slot) = REQUEST_SLOTS.clone().try_acquire_owned() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "1")],
@@ -164,15 +178,19 @@ async fn admission(
         )
             .into_response();
     };
+    let slot_handle = AdmissionSlot(Arc::new(std::sync::Mutex::new(Some(slot))));
+    request.extensions_mut().insert(slot_handle.clone());
     let timeout = request_timeout(request.uri().path());
-    match tokio::time::timeout(timeout, next.run(request)).await {
+    let response = match tokio::time::timeout(timeout, next.run(request)).await {
         Ok(response) => response,
         Err(_) => (
             StatusCode::REQUEST_TIMEOUT,
             "the request took too long and was cancelled",
         )
             .into_response(),
-    }
+    };
+    drop(slot_handle);
+    response
 }
 
 pub fn router(state: AppState) -> Router {
@@ -713,4 +731,25 @@ async fn security_headers(
             .or_insert(HeaderValue::from_static(value));
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_running_wallet_restore_and_backup_routes_get_upload_timeout() {
+        for p in [
+            "/setup/wallet",
+            "/setup/restore-backup",
+            "/admin/backup",
+            "/admin/backup/check",
+            "/admin/payout/pool/upload",
+            "/admin/brand/logo",
+        ] {
+            assert_eq!(request_timeout(p), UPLOAD_REQUEST_TIMEOUT, "path {p}");
+        }
+        assert_eq!(request_timeout("/api/v1/health"), DEFAULT_REQUEST_TIMEOUT);
+        assert_eq!(request_timeout("/i/inv_1/status"), DEFAULT_REQUEST_TIMEOUT);
+    }
 }

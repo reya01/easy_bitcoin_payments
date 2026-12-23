@@ -666,6 +666,7 @@ pub async fn status(
     Path(id): Path<String>,
     Query(q): Query<StatusWait>,
     State(app): State<AppState>,
+    admission: Option<axum::Extension<crate::routes::AdmissionSlot>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     // Listen before the first read, so a change in between is not missed.
     let mut changes = crate::wake::invoice_watch(&id);
@@ -692,6 +693,12 @@ pub async fn status(
     let Ok(_slot) = WAITERS.clone().try_acquire_owned() else {
         return Ok(Json(body));
     };
+    // Release the global request admission slot before parking so idle
+    // long-poll waiters (bounded separately by `WAITERS`) cannot 503 admin or
+    // checkout routes.
+    if let Some(axum::Extension(slot)) = admission {
+        slot.release();
+    }
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
     loop {
         let changed = tokio::select! {

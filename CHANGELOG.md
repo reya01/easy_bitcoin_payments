@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Roadmap: the after-1.0 commerce track (`docs/ROADMAP.md`, `docs/dev/COMMERCE.md`):** plans three post-1.0 stages that make WooCommerce optional — rich Pay Pages (v1.1), digital goods (v1.2), and a micro-store for physical goods with encrypted, auto-deleted addresses and a Pirate Ship CSV export (v1.3) — with Shopify after them and in-person counter POS far out after Shopify. v0.5 now lists the first step: a copy-paste Pay Page button, a signed `pay_link.paid` event and a buyer receipt link. Docs only; no runtime change, no breaking changes and no database schema change.
+
 - **UI wording: rename "Passkey-first" to "Passkey-only" (`assets/dashboard.html`, `assets/dashboard.js`, `src/help.rs`, `src/passkey.rs`, `src/routes/admin_session.rs`, `src/routes/passkeys.rs`, `tests/e2e/passkey_first.py`):** renamed user-facing "Passkey-first sign-in & approvals" labels, buttons, Help text, and messages to "Passkey-only sign-in & approvals" for clarity. Functionality, fallback password/code option, API fields, and database settings are unchanged (no breaking changes).
 
 ## 0.3.8-rc1 — Passkey-first, Branta Guardrail v2, encrypted sweep pool, Connections panel, security hardening & faster dashboard (22 December 2026)

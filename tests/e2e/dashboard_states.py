@@ -242,6 +242,12 @@ def main():
             want(pr, "delivery log labels custom endpoint", p.inner_text("#deliveries"), "[Zapier]")
             p.evaluate("var f = document.getElementById('fold-custom-hooks'); if (f) f.open = true;")
             p.wait_for_timeout(150)
+            box = p.locator("#wh-ev-paylink").bounding_box()
+            if not box or box["width"] < 20 or box["height"] < 20:
+                pr.append(f"custom webhook checkboxes must be a comfortable touch size, saw {box}")
+            label_box = p.locator("#wh-events label.chk").first.bounding_box()
+            if not label_box or label_box["height"] < 44:
+                pr.append(f"custom webhook option rows must be at least 44px tall, saw {label_box}")
             p.fill("#wh-label", "Zapier")
             p.fill("#wh-url", "https://hooks.example.com/ebp")
             p.click("#wh-add")

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Pay Pages: copy-paste Website button (`src/pay_links.rs`, `src/routes/pay_links.rs`, `assets/dashboard.js`, `assets/dashboard.css`, `src/help.rs`, `tests/e2e/invoices_tab.py`):** every active Pay Page on the **Get Paid** tab now offers a **Website button** drawer with a live preview, editable button text, a zero-JavaScript plain HTML `<a>` button snippet (styled with the store's accent colour and an inert `data-ebp-pay="<slug>"` hook for future opt-in embeds), and a Markdown link snippet. `GET /api/v1/admin/pay-links` additively includes `accent`. No breaking changes and no database schema change.
+
 - **Roadmap: the after-1.0 commerce track (`docs/ROADMAP.md`, `docs/dev/COMMERCE.md`):** plans three post-1.0 stages that make WooCommerce optional — rich Pay Pages (v1.1), digital goods (v1.2), and a micro-store for physical goods with encrypted, auto-deleted addresses and a Pirate Ship CSV export (v1.3) — with Shopify after them and in-person counter POS far out after Shopify. v0.5 now lists the first step: a copy-paste Pay Page button, a signed `pay_link.paid` event and a buyer receipt link. Docs only; no runtime change, no breaking changes and no database schema change.
 
 - **UI wording: rename "Passkey-first" to "Passkey-only" (`assets/dashboard.html`, `assets/dashboard.js`, `src/help.rs`, `src/passkey.rs`, `src/routes/admin_session.rs`, `src/routes/passkeys.rs`, `tests/e2e/passkey_first.py`):** renamed user-facing "Passkey-first sign-in & approvals" labels, buttons, Help text, and messages to "Passkey-only sign-in & approvals" for clarity. Functionality, fallback password/code option, API fields, and database settings are unchanged (no breaking changes).

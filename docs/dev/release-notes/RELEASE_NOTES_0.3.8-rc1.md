@@ -26,8 +26,9 @@ This is a release candidate. Try it with play money first, and with small amount
   - **Settings → Get help** now includes a **Connections and privacy** panel listing every outside service configured (price sources, update check, shop notices, phone alerts, Branta) and confirming no other outside services are contacted. Added `docs/GLOSSARY.md` and a built-in **Help** glossary answer.
 - **Security, reliability & performance:**
   - **Argon2id** for new admin passwords (OWASP 19 MiB / t=2 / p=1; existing PBKDF2 hashes keep working without a reset), **`zeroize`** to wipe keys/secrets from memory, **`CatchPanicLayer`** + **`governor`** rate limiters, **`Permissions-Policy`** header, Caddy & Docker resource/body limits (`260MiB` uploads / `64KiB` normal), and **progressive browser WebCrypto SHA-256 PoW** on Pay Pages under load (zero WASM binaries, strict CSP, reproducible builds).
+  - **Fresh VPS host hardening (`deploy/cloud-init.yaml`):** new DigitalOcean installs now install and enable `ufw` (deny incoming; allow OpenSSH, `80/tcp`, and `443/tcp`), `fail2ban`, and `unattended-upgrades` automatically (applies to fresh cloud-init installs only; existing servers updating in place are unchanged).
   - **Faster dashboard:** throttled session `last_seen` writes to every 5 minutes, shared keep-alive `barkd` HTTP client pool, 5-second cache for Home wallet status (invalidated on sweeps/exits), and stale-while-revalidate tab freshness in the dashboard.
-  - **Bug fixes:** keyed checkout QR SVG cache by exact payload so refreshed Lightning invoices never show a stale QR, exempted `/api/v1/health` from the global admin/API rate cap, and gated release artifacts & Docker images on automated hygiene checks.
+  - **Bug fixes & release hygiene:** keyed checkout QR SVG cache by exact payload so refreshed Lightning invoices never show a stale QR, exempted `/api/v1/health` from the global admin/API rate cap, gated release artifacts & Docker images on automated hygiene checks, and updated stale "multi-arch" labels in `.github/workflows/release.yml` to "amd64" (published images have been `linux/amd64`-only since PR #222; no platform change).
 
 ### Updating
 

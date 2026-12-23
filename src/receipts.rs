@@ -1,0 +1,539 @@
+//! Unguessable buyer receipt links (`/r/{token}`) for paid invoices.
+//!
+//! Gives every buyer a clean, printable payment receipt after paying — with no
+//! buyer account, password, or email required — and establishes a permanent,
+//! revocable capability URL that grows additively across 1.x (v1.1 quantity,
+//! v1.2 digital downloads & license codes, v1.3 micro-store shipping status).
+//!
+//! Security & privacy invariants:
+//! * Tokens are 256-bit OS-random (`rcpt_` + 64 lowercase hex chars).
+//! * Lookups reject malformed tokens before touching SQLite and match only
+//!   `SHA-256(token)` on non-revoked rows whose invoice is `paid` or `overpaid`.
+//! * Tokens are stored encrypted at rest (`SecretBox`, AAD bound to
+//!   `buyer_receipt:<invoice_id>`) so reloading `/i/{id}` after payment shows
+//!   the same link; plaintext tokens are never logged.
+//! * The rendered receipt never includes customer names, Ark addresses,
+//!   Lightning invoices, or internal store settings, and uses zero inline JS
+//!   or external assets so EBP's strict CSP holds.
+
+use rusqlite::{params, Connection, OptionalExtension};
+use zeroize::Zeroizing;
+
+use crate::auth::hash_secret;
+use crate::error::AppError;
+use crate::models::{Invoice, InvoiceStatus};
+use crate::util::{new_id, now_unix, random_hex, to_rfc3339};
+
+/// Prefix of every buyer receipt capability token.
+pub const TOKEN_PREFIX: &str = "rcpt_";
+const TOKEN_RANDOM_BYTES: usize = 32;
+
+/// True when `status` represents a completed payment eligible for a receipt.
+pub fn is_paid_status(status: InvoiceStatus) -> bool {
+    matches!(status, InvoiceStatus::Paid | InvoiceStatus::Overpaid)
+}
+
+/// Fast syntactic check (`rcpt_` + 64 lowercase hex chars) run before hashing
+/// or hitting SQLite so junk traffic cannot churn the database.
+pub fn looks_like_token(token: &str) -> bool {
+    token.strip_prefix(TOKEN_PREFIX).is_some_and(|rest| {
+        rest.len() == TOKEN_RANDOM_BYTES * 2
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// Relative URL path for a valid buyer receipt token.
+pub fn receipt_path(token: &str) -> String {
+    format!("/r/{token}")
+}
+
+fn receipt_aad(invoice_id: &str) -> String {
+    format!("buyer_receipt:{invoice_id}")
+}
+
+/// Return the existing active receipt token for a paid invoice, or mint one
+/// atomically if none exists yet.
+///
+/// * Unpaid invoices (`pending`, `underpaid`, `expired`, `cancelled`) return
+///   `Ok(None)` and never create a row.
+/// * Revoked receipts return `Ok(None)` and are never silently re-minted.
+/// * Concurrent first-time callers race safely via `INSERT OR IGNORE` on the
+///   `UNIQUE(invoice_id)` constraint and converge on the same token.
+pub fn get_or_create_for_paid(
+    conn: &Connection,
+    inv: &Invoice,
+) -> Result<Option<String>, AppError> {
+    if !is_paid_status(inv.status) {
+        return Ok(None);
+    }
+    let aad = receipt_aad(&inv.id);
+    if let Some((token_enc, revoked_at)) = load_row(conn, &inv.id)? {
+        if revoked_at.is_some() {
+            return Ok(None);
+        }
+        let plain = Zeroizing::new(crate::secrets::get().decrypt(&token_enc, &aad)?);
+        return Ok(Some(plain.to_string()));
+    }
+
+    let token = Zeroizing::new(format!("{TOKEN_PREFIX}{}", random_hex(TOKEN_RANDOM_BYTES)));
+    let token_hash = hash_secret(&token);
+    let token_enc = crate::secrets::get().encrypt(&token, &aad)?;
+    let now = now_unix();
+    let changed = conn.execute(
+        "INSERT OR IGNORE INTO buyer_receipts
+            (id, invoice_id, token_hash, token_enc, revoked_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+        params![new_id("br"), inv.id, token_hash, token_enc, now],
+    )?;
+    if changed > 0 {
+        return Ok(Some(token.to_string()));
+    }
+
+    // Another request won the race to mint the receipt; read back its row.
+    if let Some((winner_enc, revoked_at)) = load_row(conn, &inv.id)? {
+        if revoked_at.is_some() {
+            return Ok(None);
+        }
+        let plain = Zeroizing::new(crate::secrets::get().decrypt(&winner_enc, &aad)?);
+        return Ok(Some(plain.to_string()));
+    }
+    Ok(None)
+}
+
+fn load_row(
+    conn: &Connection,
+    invoice_id: &str,
+) -> Result<Option<(String, Option<i64>)>, AppError> {
+    conn.query_row(
+        "SELECT token_enc, revoked_at FROM buyer_receipts WHERE invoice_id = ?1",
+        params![invoice_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Revoke an invoice's buyer receipt link (owner control; also used by v1.2
+/// digital-download revocation). Returns `true` if an active receipt was
+/// revoked.
+pub fn revoke_for_invoice(conn: &Connection, invoice_id: &str, now: i64) -> Result<bool, AppError> {
+    let changed = conn.execute(
+        "UPDATE buyer_receipts SET revoked_at = ?1 WHERE invoice_id = ?2 AND revoked_at IS NULL",
+        params![now, invoice_id],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Buyer-safe projection rendered at `GET /r/{token}`. Deliberately omits
+/// customer PII (`customer_name`), payment addresses (`ark_address`, `bolt11`),
+/// and internal store data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuyerReceiptView {
+    pub invoice_id: String,
+    pub store_name: String,
+    pub status: InvoiceStatus,
+    pub amount_sats: i64,
+    pub paid_sats: i64,
+    pub fiat_currency: Option<String>,
+    pub fiat_amount: Option<String>,
+    pub paid_at: Option<i64>,
+    pub created_at: i64,
+    /// Public item/page label or non-PII description, if any.
+    pub item_label: Option<String>,
+}
+
+/// Look up an active, paid buyer receipt by its capability token.
+pub fn lookup_by_token(
+    conn: &Connection,
+    token: &str,
+) -> Result<Option<BuyerReceiptView>, AppError> {
+    if !looks_like_token(token) {
+        return Ok(None);
+    }
+    let token_hash = hash_secret(token);
+    let row = conn
+        .query_row(
+            "SELECT i.id, s.name, i.status, i.amount_sats, i.paid_sats,
+                    i.fiat_currency, i.fiat_amount, i.paid_at, i.created_at,
+                    i.source, i.note, i.metadata_json
+             FROM buyer_receipts r
+             JOIN invoices i ON i.id = r.invoice_id
+             JOIN stores s ON s.id = i.store_id
+             WHERE r.token_hash = ?1
+               AND r.revoked_at IS NULL
+               AND i.status IN ('paid', 'overpaid')",
+            params![token_hash],
+            |r| {
+                let status_str: String = r.get(2)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    status_str,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, String>(11)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((
+        invoice_id,
+        store_name,
+        status_str,
+        amount_sats,
+        paid_sats,
+        fiat_currency,
+        fiat_amount,
+        paid_at,
+        created_at,
+        source,
+        note,
+        metadata_json,
+    )) = row
+    else {
+        return Ok(None);
+    };
+
+    let status = status_str
+        .parse::<InvoiceStatus>()
+        .unwrap_or(InvoiceStatus::Paid);
+    if !is_paid_status(status) {
+        return Ok(None);
+    }
+
+    let pay_link_title = serde_json::from_str::<serde_json::Value>(&metadata_json)
+        .ok()
+        .and_then(|m| {
+            m.get("pay_link_title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    let clean_note = note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let item_label = match source.as_str() {
+        "pay_link" => match (pay_link_title, clean_note) {
+            (Some(title), Some(n)) if n != title => Some(format!("{title} — {n}")),
+            (Some(title), _) => Some(title),
+            (None, Some(n)) => Some(n),
+            (None, None) => None,
+        },
+        "manual" => clean_note,
+        _ => None,
+    };
+
+    Ok(Some(BuyerReceiptView {
+        invoice_id,
+        store_name,
+        status,
+        amount_sats,
+        paid_sats,
+        fiat_currency,
+        fiat_amount,
+        paid_at,
+        created_at,
+        item_label,
+    }))
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_sats(n: i64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 && ch != '-' {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    format!("{} sats", out.chars().rev().collect::<String>())
+}
+
+fn format_human_ts(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|dt| dt.format("%b %-d, %Y · %H:%M UTC").to_string())
+        .unwrap_or_else(|| to_rfc3339(ts))
+}
+
+fn amount_label(v: &BuyerReceiptView) -> String {
+    let sats = format_sats(v.amount_sats);
+    match (v.fiat_currency.as_deref(), v.fiat_amount.as_deref()) {
+        (Some(cur), Some(amt)) if !cur.is_empty() && !amt.is_empty() => {
+            format!("{cur} {amt} ({sats})")
+        }
+        _ => sats,
+    }
+}
+
+/// Self-contained, zero-JavaScript, CSP-safe printable buyer receipt HTML.
+/// Reuses `/assets/invoice-print.css` and loads zero external assets.
+pub fn render_receipt_html(
+    v: &BuyerReceiptView,
+    test_mode: bool,
+    logo_url: Option<&str>,
+) -> String {
+    let safe_store = escape_html(&v.store_name);
+    let safe_ref = escape_html(&v.invoice_id);
+    let safe_amt = escape_html(&amount_label(v));
+    let logo_html = match logo_url.filter(|u| u.starts_with("/brand/logo")) {
+        Some(u) => format!("<img class=\"logo\" src=\"{}\" alt=\"\">", escape_html(u)),
+        None => "<span class=\"dot\" aria-hidden=\"true\"></span>".to_string(),
+    };
+    let test_html = if test_mode {
+        "<div class=\"banner\">TEST MODE: play money (signet). Nothing here is real.</div>"
+    } else {
+        ""
+    };
+    let status_text = match v.status {
+        InvoiceStatus::Overpaid => "✓ Paid (overpaid)",
+        _ => "✓ Paid in full",
+    };
+    let item_row = match v.item_label.as_deref().filter(|s| !s.is_empty()) {
+        Some(lbl) => format!(
+            "<div class=\"row\"><span>For</span><strong>{}</strong></div>",
+            escape_html(lbl)
+        ),
+        None => String::new(),
+    };
+    let paid_ts = v.paid_at.unwrap_or(v.created_at);
+    let paid_label = escape_html(&format_human_ts(paid_ts));
+    let overpaid_row = if v.status == InvoiceStatus::Overpaid {
+        format!(
+            "<div class=\"row\"><span>Amount received</span><strong>{}</strong></div>",
+            escape_html(&format_sats(v.paid_sats))
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        "<!doctype html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+<meta charset=\"utf-8\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+<meta name=\"robots\" content=\"noindex, nofollow\">\n\
+<title>Payment receipt — {safe_store}</title>\n\
+<link rel=\"stylesheet\" href=\"/assets/invoice-print.css\">\n\
+</head>\n\
+<body>\n\
+<main>\n\
+<div class=\"noprint\">Save or bookmark this page, or use your browser's <strong>Print</strong> menu (Ctrl+P / Cmd+P, or Share → Print on a phone) to <strong>Save as PDF</strong>.</div>\n\
+{test_html}\n\
+<article class=\"sheet\">\n\
+<header><div class=\"brand\">{logo_html}<div><h1>{safe_store}</h1><div class=\"sub\">Payment receipt</div></div></div><span class=\"pill ok\">{status_text}</span></header>\n\
+<div class=\"amt-card paid\"><div class=\"amt-lbl\">Amount paid</div><div class=\"amt\">{safe_amt}</div></div>\n\
+<div class=\"details\">\n\
+<div class=\"row\"><span>Reference</span><strong>{safe_ref}</strong></div>\n\
+{item_row}\n\
+<div class=\"row\"><span>Paid on</span><strong>{paid_label}</strong></div>\n\
+{overpaid_row}\n\
+</div>\n\
+<section class=\"box okbox\"><strong>Payment complete.</strong> Thank you!</section>\n\
+<footer><span>Bitcoin payments cannot be reversed.</span><span>Generated by Easy Bitcoin Payments</span></footer>\n\
+</article>\n\
+</main>\n\
+</body>\n\
+</html>"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+    use crate::invoice::{insert, NewInvoice};
+    use crate::store;
+
+    fn sample_invoice(store_id: &str, id: &str, metadata_json: &str) -> NewInvoice {
+        NewInvoice {
+            id: id.into(),
+            store_id: store_id.into(),
+            order_id: Some("wc-42".into()),
+            amount_sats: 25_000,
+            fiat_currency: Some("USD".into()),
+            fiat_amount: Some("25.00".into()),
+            rate: Some("100000.00".into()),
+            rate_source: Some("test".into()),
+            rate_locked_at: Some(1_700_000_000),
+            ark_address: format!("tark1qsecretaddress{id}"),
+            expires_at: 1_700_001_200,
+            confs_required: 1,
+            metadata_json: metadata_json.into(),
+        }
+    }
+
+    #[test]
+    fn token_syntax_validation_rejects_malformed_inputs() {
+        let good = format!("{TOKEN_PREFIX}{}", "a1".repeat(32));
+        assert!(looks_like_token(&good));
+        for bad in [
+            "",
+            "rcpt_",
+            "rcpt_1234",
+            &format!("rcpt_{}", "A1".repeat(32)),
+            &format!("rcpt_{}", "g1".repeat(32)),
+            &format!("inv_{}", "a1".repeat(32)),
+            &format!("rcpt_{}0", "a1".repeat(32)),
+            "../admin",
+        ] {
+            assert!(!looks_like_token(bad), "{bad:?} must be rejected");
+        }
+    }
+
+    #[tokio::test]
+    async fn receipt_lifecycle_paid_idempotent_revoked_and_no_pii() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Coffee <Roasters>", None)?;
+            let new_inv = sample_invoice(
+                &s.id,
+                "inv_rcpt1",
+                r#"{"pay_link_title":"Buy me a coffee"}"#,
+            );
+            insert(conn, &new_inv)?;
+            conn.execute(
+                "UPDATE invoices SET source = 'pay_link', note = 'Extra shot', customer_name = 'Secret Buyer' WHERE id = 'inv_rcpt1'",
+                [],
+            )?;
+
+            // Pending invoice never gets a receipt.
+            let pending = crate::invoice::get(conn, &s.id, "inv_rcpt1")?.unwrap();
+            assert!(get_or_create_for_paid(conn, &pending)?.is_none());
+
+            // Mark paid -> mints a 256-bit token once and returns the exact same one on repeat calls.
+            conn.execute(
+                "UPDATE invoices SET status = 'paid', paid_sats = 25000, paid_at = 1700000100 WHERE id = 'inv_rcpt1'",
+                [],
+            )?;
+            let paid = crate::invoice::get(conn, &s.id, "inv_rcpt1")?.unwrap();
+            let t1 = get_or_create_for_paid(conn, &paid)?.expect("paid invoice gets a receipt");
+            assert!(looks_like_token(&t1));
+            let t2 = get_or_create_for_paid(conn, &paid)?.expect("idempotent second call");
+            assert_eq!(t1, t2);
+
+            // Raw plaintext token is NOT stored in the database.
+            let stored_enc: String = conn.query_row(
+                "SELECT token_enc FROM buyer_receipts WHERE invoice_id = 'inv_rcpt1'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(stored_enc.starts_with(crate::secrets::PREFIX));
+            assert!(!stored_enc.contains(&t1));
+
+            // Lookup works and HTML renders safely with zero PII / zero addresses.
+            let view = lookup_by_token(conn, &t1)?.expect("token resolves");
+            assert_eq!(view.store_name, "Coffee <Roasters>");
+            assert_eq!(view.item_label.as_deref(), Some("Buy me a coffee — Extra shot"));
+            let html = render_receipt_html(&view, true, Some("/brand/logo?v=1"));
+            assert!(html.contains("Coffee &lt;Roasters&gt;"));
+            assert!(html.contains("Buy me a coffee — Extra shot"));
+            assert!(html.contains("USD 25.00 (25,000 sats)"));
+            assert!(html.contains("TEST MODE: play money"));
+            assert!(html.contains("/assets/invoice-print.css"));
+            assert!(!html.contains("Secret Buyer"), "must never leak customer_name");
+            assert!(!html.contains("tark1qsecretaddress"), "must never leak ark_address");
+            assert!(!html.to_ascii_lowercase().contains("<script"));
+
+            // Revocation immediately invalidates lookup and prevents re-minting.
+            assert!(revoke_for_invoice(conn, "inv_rcpt1", 1_700_000_200)?);
+            assert!(!revoke_for_invoice(conn, "inv_rcpt1", 1_700_000_201)?);
+            assert!(lookup_by_token(conn, &t1)?.is_none());
+            assert!(get_or_create_for_paid(conn, &paid)?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn fuzz_receipt_token_and_html_escaping() {
+        use crate::fuzz::{cases, Rng};
+
+        let xss_seeds: &[&[u8]] = &[
+            b"<script>alert(1)</script>",
+            b"\"><img src=x onerror=alert(1)>",
+            b"/brand/logo?v=\" onerror=\"alert(1)",
+            b"javascript:alert(1)",
+        ];
+        for case in 0..cases(400) {
+            let mut rng = Rng::for_case(0x7EC1_9701, case);
+            let raw_tok = String::from_utf8_lossy(&rng.bytes(80)).into_owned();
+            if looks_like_token(&raw_tok) {
+                assert_eq!(raw_tok.len(), TOKEN_PREFIX.len() + TOKEN_RANDOM_BYTES * 2);
+            }
+            let mut pick = || {
+                if rng.below(2) == 0 {
+                    let s = xss_seeds[rng.below(xss_seeds.len() as u64) as usize];
+                    String::from_utf8_lossy(&rng.mutate(s)).into_owned()
+                } else {
+                    String::from_utf8_lossy(&rng.bytes(80)).into_owned()
+                }
+            };
+            let invoice_id = pick();
+            let store_name = pick();
+            let item_label = Some(pick());
+            let logo = pick();
+            drop(pick);
+            let v = BuyerReceiptView {
+                invoice_id,
+                store_name,
+                status: if rng.below(2) == 0 {
+                    InvoiceStatus::Paid
+                } else {
+                    InvoiceStatus::Overpaid
+                },
+                amount_sats: 10_000,
+                paid_sats: 10_500,
+                fiat_currency: Some("USD".into()),
+                fiat_amount: Some("10.00".into()),
+                paid_at: Some(1_700_000_000),
+                created_at: 1_700_000_000,
+                item_label,
+            };
+            let html = render_receipt_html(&v, rng.below(2) == 0, Some(&logo));
+            let lower = html.to_ascii_lowercase();
+            assert!(!lower.contains("<script"), "case {case}: raw script tag");
+            assert!(!lower.contains("src=\"javascript:"), "case {case}: js img");
+            for (idx, _) in lower.match_indices("<img") {
+                let tail = &html[idx..];
+                let end = tail.find('>').expect("img closes");
+                let tag = &tail[..=end];
+                assert!(
+                    tag.starts_with("<img class=\"logo\" src=\"/brand/logo")
+                        && tag.ends_with("\" alt=\"\">")
+                        && tag.bytes().filter(|&b| b == b'"').count() == 6,
+                    "case {case}: unexpected img tag: {tag}"
+                );
+            }
+        }
+    }
+}

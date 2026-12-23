@@ -47,6 +47,7 @@ pub mod pow;
 pub mod qr;
 pub mod ratelimit;
 pub mod rates;
+pub mod receipts;
 pub mod reconcile;
 pub mod retention;
 pub mod routes;

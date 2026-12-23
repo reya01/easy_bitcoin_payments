@@ -86,12 +86,11 @@ jobs:
             dist/ebp-${{ matrix.target }}.build-info.txt
           if-no-files-found: error
 
-  release:
-    name: publish the GitHub release (a dry run only packages and checks)
+  package-check:
+    name: package and verify release artifacts before publishing
     runs-on: ubuntu-latest
     permissions:
-      contents: write # create the GitHub release
-      id-token: write # keyless signing of SHA256SUMS (sigstore OIDC identity)
+      contents: read
     needs: binaries
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -133,48 +132,17 @@ jobs:
       - name: Check release artifact hygiene
         run: python3 scripts/check_release_artifacts.py --dist dist --expected-commit "$GITHUB_SHA"
 
-      - name: Keep the dry-run files for inspection
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+      - name: Upload verified release files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dry-run-release-files
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && 'verified-release-files' || 'dry-run-release-files' }}
           path: |
             dist/ebp-*.tar.gz
             dist/ebp-*.build-info.txt
             dist/ebp-bitcoin-woocommerce.zip
             dist/SHA256SUMS
           retention-days: 3
-
-      # Stay on cosign-installer v3 (cosign 2.x) for now, on purpose. Release 0.3.4-rc2 was signed by
-      # cosign 3 (installer v4), whose signatures do not print the certificate's commit, and every
-      # server still running an older update.sh needs that line to accept an update, so none of them
-      # could install rc2 with the Update button. Move to installer v4 only after the update script
-      # that checks the commit through cosign (0.3.4-rc3 and later) is what everyone runs.
-      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
-        if: startsWith(github.ref, 'refs/tags/v')
-
-      # Signing the checksum file covers every tarball listed in it.
-      - name: Sign SHA256SUMS (keyless)
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
-
-      - name: Create the release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          files: |
-            dist/ebp-*.tar.gz
-            dist/ebp-*.build-info.txt
-            dist/ebp-bitcoin-woocommerce.zip
-            dist/SHA256SUMS
-            dist/SHA256SUMS.sigstore.json
-          generate_release_notes: true
-          # v1.2.3-rc1 style tags are pre-releases: GitHub's "latest" (and the
-          # dashboard's update notice) ignore them.
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          fail_on_unmatched_files: true
+          if-no-files-found: error
 
   docker:
     name: push, sign and attest the amd64 image
@@ -183,7 +151,7 @@ jobs:
       contents: read
       packages: write # push the image
       id-token: write # keyless signing (sigstore) uses the workflow's OIDC identity
-    needs: [binaries, release]
+    needs: [binaries, package-check]
     outputs:
       image: ${{ steps.name.outputs.image }}
       digest: ${{ steps.build.outputs.digest }}
@@ -236,6 +204,51 @@ jobs:
       - name: Sign the image by digest
         if: startsWith(github.ref, 'refs/tags/v')
         run: cosign sign --yes "${IMAGE}@${{ steps.build.outputs.digest }}"
+
+  release:
+    name: publish the GitHub release (runs only after artifact & image hygiene pass)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the GitHub release
+      id-token: write # keyless signing of SHA256SUMS (sigstore OIDC identity)
+    needs: [package-check, docker]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: verified-release-files
+          path: dist
+
+      # Stay on cosign-installer v3 (cosign 2.x) for now, on purpose. Release 0.3.4-rc2 was signed by
+      # cosign 3 (installer v4), whose signatures do not print the certificate's commit, and every
+      # server still running an older update.sh needs that line to accept an update, so none of them
+      # could install rc2 with the Update button. Move to installer v4 only after the update script
+      # that checks the commit through cosign (0.3.4-rc3 and later) is what everyone runs.
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+        if: startsWith(github.ref, 'refs/tags/v')
+
+      # Signing the checksum file covers every tarball listed in it.
+      - name: Sign SHA256SUMS (keyless)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+
+      - name: Create the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          files: |
+            dist/ebp-*.tar.gz
+            dist/ebp-*.build-info.txt
+            dist/ebp-bitcoin-woocommerce.zip
+            dist/SHA256SUMS
+            dist/SHA256SUMS.sigstore.json
+          generate_release_notes: true
+          # v1.2.3-rc1 style tags are pre-releases: GitHub's "latest" (and the
+          # dashboard's update notice) ignore them.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
 
   annotate:
     name: put the verified image digest in the release notes

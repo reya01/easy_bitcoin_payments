@@ -134,7 +134,7 @@ details.more>summary::-webkit-details-marker{display:none}details.more>summary::
 
 /* Settings groups and row icons */
 .sgroup{font-size:13px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:22px 0 4px}
-#v-set details.fold>summary::before,#v-inv details.fold>summary::before{content:"";flex:none;width:22px;height:22px;background:currentColor;-webkit-mask:var(--ic) center/contain no-repeat;mask:var(--ic) center/contain no-repeat}
+#v-set details.fold>summary::before,#v-inv details.fold>summary::before,#v-hooks details.fold>summary::before{content:"";flex:none;width:22px;height:22px;background:currentColor;-webkit-mask:var(--ic) center/contain no-repeat;mask:var(--ic) center/contain no-repeat}
 #ex-box>summary::before{background:var(--bad)}
 #fold-currency{--ic:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 6v12M15 9.5a2.5 2.5 0 0 0-2.5-2h-1a2 2 0 0 0 0 4h1a2 2 0 0 1 0 4h-1a2.5 2.5 0 0 1-2.5-2'/%3E%3C/svg%3E")}
 #fold-sources{--ic:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 17l6-6 4 4 8-8'/%3E%3Cpath d='M15 7h6v6'/%3E%3C/svg%3E")}
@@ -319,3 +319,9 @@ button.linkish{background:none;border:none;box-shadow:none;padding:4px 0;color:v
 @keyframes fun-satoshi-bob{0%,100%{transform:translateY(0) rotate(-3deg)}50%{transform:translateY(-6px) rotate(3deg)}}
 @keyframes fun-spark-pop{0%{transform:translateY(0) scale(.5);opacity:0}25%{opacity:1}100%{transform:translateY(-36px) scale(1.2);opacity:0}}
 @media(prefers-reduced-motion:reduce){.fun-flyer,.fun-streak,.fun-btc-coin,.fun-puff,.fun-ring,.fun-smoke,.fun-spark{display:none!important}.fun-toast,.fun-art img{animation:none!important}}
+
+/* Custom webhook option checkboxes (Connect tab) */
+#fold-custom-hooks{--ic:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1'/%3E%3Cpath d='M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1'/%3E%3C/svg%3E")}
+.checks{display:flex;flex-direction:column;gap:4px;margin:10px 0 4px}
+.chk{display:flex;align-items:center;gap:12px;min-height:44px;margin:0;padding:4px 0;font-size:15px;color:var(--fg);cursor:pointer}
+.chk input{width:24px;height:24px;flex:none;margin:0;accent-color:var(--accent)}

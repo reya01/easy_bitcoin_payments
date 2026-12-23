@@ -3427,7 +3427,7 @@ function renderInvSettings() {
   var m = el("p", "", "msg hidden"); m.id = "inv-set-msg"; box.appendChild(m);
 }
 
-var PL = { enabled: false, base: "", links: [], creating: false, tpl: null, msg: "", msgErr: false };
+var PL = { enabled: false, base: "", accent: null, links: [], creating: false, tpl: null, buttonFor: null, buttonLabels: {}, msg: "", msgErr: false };
 var PL_TEMPLATES = [
   { id: "coffee", name: "Tip / Coffee", desc: "Quick buttons + custom amount & note", title: "Buy me a coffee", slug: "coffee", custom: true, note: true },
   { id: "donate", name: "Donation", desc: "Quick buttons + custom amount & note", title: "Support my work", slug: "donate", custom: true, note: true },
@@ -3506,6 +3506,51 @@ function plOpenLink(url, label) {
   a.href = url; a.target = "_blank"; a.rel = "noopener noreferrer";
   return a;
 }
+function plEscapeHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+function plCleanButtonLabel(raw) {
+  var s = String(raw == null ? "" : raw).replace(/[\u0000-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim();
+  if (!s) return "Pay with Bitcoin";
+  return s.slice(0, 60);
+}
+function plButtonColors() {
+  var bg = (PL.accent && /^#[0-9a-f]{6}$/i.test(PL.accent)) ? PL.accent.toLowerCase() : "#ff8a00";
+  var n = parseInt(bg.slice(1), 16);
+  var lum = (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
+  return { bg: bg, fg: lum < 0.55 ? "#ffffff" : "#1d1530" };
+}
+function plButtonHtml(url, slug, label) {
+  var c = plButtonColors();
+  var text = plEscapeHtml(plCleanButtonLabel(label));
+  var safeSlug = String(slug || "").replace(/[^a-z0-9-]/g, "");
+  return "<a href=\"" + plEscapeHtml(url) + "\" target=\"_blank\" rel=\"noopener noreferrer\" data-ebp-pay=\"" + safeSlug +
+    "\" style=\"display:inline-block;padding:12px 20px;background:" + c.bg + ";color:" + c.fg +
+    ";font-family:system-ui,-apple-system,sans-serif;font-weight:600;font-size:16px;line-height:1.2;border-radius:10px;text-decoration:none\">" +
+    text + "</a>";
+}
+function plButtonMarkdown(url, label) {
+  var text = plCleanButtonLabel(label).replace(/[\\[\]]/g, "\\$&");
+  return "[" + text + "](" + url + ")";
+}
+function plCopySnippet(text, okMsg) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(
+      function () { say("pl-msg", okMsg); },
+      function () { say("pl-msg", "Your browser would not copy. Select and copy the snippet above manually.", true); }
+    );
+  } else {
+    say("pl-msg", "Your browser cannot copy here. Select and copy the snippet above manually.", true);
+  }
+}
+function plIsLocalBase(base) {
+  return /^https?:\/\/(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\])/i.test(String(base || ""));
+}
 function renderPayLinksSettings() {
   var sbox = $("pay-links-card");
   if (!sbox) return;
@@ -3533,14 +3578,20 @@ function loadPayLinks() {
   return api("GET", "/api/v1/admin/pay-links").then(function (r) {
     PL.enabled = !!r.enabled;
     PL.base = (r.public_base || location.origin).replace(/\/$/, "");
+    PL.accent = (r.accent && /^#[0-9a-f]{6}$/i.test(r.accent)) ? r.accent.toLowerCase() : null;
     PL.links = r.links || [];
+    if (PL.buttonFor && !PL.links.some(function (x) { return x.id === PL.buttonFor && x.active; })) {
+      PL.buttonFor = null;
+    }
     updateInvTab();
-    // Never wipe an open creation form if a background refresh finishes while the owner is typing.
+    // Never wipe an open creation form or website-button editor if a background refresh finishes while the owner is typing.
     if (PL.enabled && PL.creating && $("pl-create-card") && $("pl-list-wrap")) {
-      renderPayLinksList();
+      if (!PL.buttonFor) renderPayLinksList();
       if (PL.msg) say("pl-msg", PL.msg, PL.msgErr);
+    } else if (PL.enabled && PL.buttonFor && $("pl-list-wrap")) {
+      // Keep the open Website button input intact while the owner is editing its label.
     } else {
-      if (!PL.enabled) { PL.creating = false; PL.tpl = null; }
+      if (!PL.enabled) { PL.creating = false; PL.tpl = null; PL.buttonFor = null; }
       renderPayLinks();
     }
   }).catch(function () {});
@@ -3571,11 +3622,16 @@ function renderPayLinksList() {
       if (l.active) {
         var openBtn = plOpenLink(url, "Open");
         if (openBtn) acts.appendChild(openBtn);
+        var btnOpen = PL.buttonFor === l.id;
+        acts.appendChild(button(btnOpen ? "Hide button code" : "Website button", function () {
+          PL.buttonFor = (PL.buttonFor === l.id) ? null : l.id;
+          renderPayLinksList();
+        }, "small"));
       }
       acts.appendChild(button(l.active ? "Pause" : "Resume", function (btn) {
         btn.disabled = true;
         api("POST", "/api/v1/admin/pay-links/" + encodeURIComponent(l.id) + "/toggle", { active: !l.active })
-          .then(function () { PL.msg = l.active ? "Pay page paused." : "Pay page resumed."; PL.msgErr = false; return loadPayLinks(); })
+          .then(function () { if (l.active && PL.buttonFor === l.id) PL.buttonFor = null; PL.msg = l.active ? "Pay page paused." : "Pay page resumed."; PL.msgErr = false; return loadPayLinks(); })
           .catch(function (e) { say("pl-msg", e.message, true); })
           .then(function () { btn.disabled = false; });
       }, "small"));
@@ -3589,12 +3645,72 @@ function renderPayLinksList() {
           if (!yes) return;
           btn.disabled = true;
           api("DELETE", "/api/v1/admin/pay-links/" + encodeURIComponent(l.id))
-            .then(function () { PL.msg = "Pay page deleted."; PL.msgErr = false; return loadPayLinks(); })
+            .then(function () { if (PL.buttonFor === l.id) PL.buttonFor = null; PL.msg = "Pay page deleted."; PL.msgErr = false; return loadPayLinks(); })
             .catch(function (e) { say("pl-msg", e.message, true); })
             .then(function () { btn.disabled = false; });
         });
       }, "small"));
       item.appendChild(acts);
+      if (l.active && PL.buttonFor === l.id && /^https?:\/\//i.test(url)) {
+        var bbox = el("div", "", "pl-btn-box");
+        bbox.setAttribute("data-pl-button-box", l.slug);
+        bbox.appendChild(el("strong", "Put a button on any website"));
+        bbox.appendChild(el("p", "Paste this into Ghost, Squarespace, Carrd, WordPress, Substack, or any HTML page. No plugin or JavaScript needed — visitors go straight to your Pay Page.", "muted"));
+        if (plIsLocalBase(PL.base)) {
+          bbox.appendChild(el("p", "This uses your server's current address. Once you connect your own domain (Settings → Use your own address), copy the button again.", "muted"));
+        }
+        var curLabel = Object.prototype.hasOwnProperty.call(PL.buttonLabels, l.id) ? PL.buttonLabels[l.id] : "Pay with Bitcoin";
+        var lblLab = el("label", "Button text");
+        var lblIn = document.createElement("input");
+        lblIn.type = "text"; lblIn.maxLength = 60; lblIn.placeholder = "Pay with Bitcoin"; lblIn.value = curLabel;
+        lblIn.setAttribute("data-pl-button-label", l.slug);
+        lblLab.appendChild(lblIn);
+        bbox.appendChild(lblLab);
+
+        var prevWrap = el("div", "", "pl-btn-prev");
+        var cols = plButtonColors();
+        var prevA = el("a", plCleanButtonLabel(curLabel));
+        prevA.href = url; prevA.target = "_blank"; prevA.rel = "noopener noreferrer";
+        prevA.style.display = "inline-block";
+        prevA.style.padding = "12px 20px";
+        prevA.style.background = cols.bg;
+        prevA.style.color = cols.fg;
+        prevA.style.fontWeight = "600";
+        prevA.style.fontSize = "16px";
+        prevA.style.lineHeight = "1.2";
+        prevA.style.borderRadius = "10px";
+        prevA.style.textDecoration = "none";
+        prevWrap.appendChild(prevA);
+        bbox.appendChild(prevWrap);
+
+        bbox.appendChild(el("div", "HTML button (works on any website)", "muted"));
+        var htmlCode = el("pre", plButtonHtml(url, l.slug, curLabel), "pl-code");
+        htmlCode.setAttribute("data-pl-html", l.slug);
+        bbox.appendChild(htmlCode);
+        var htmlActs = el("div", "", "btns");
+        htmlActs.appendChild(button("Copy HTML button", function () {
+          plCopySnippet(htmlCode.textContent, "HTML button copied.");
+        }, "small primary"));
+        bbox.appendChild(htmlActs);
+
+        bbox.appendChild(el("div", "Markdown link (newsletters, docs, GitHub)", "muted"));
+        var mdCode = el("pre", plButtonMarkdown(url, curLabel), "pl-code");
+        mdCode.setAttribute("data-pl-md", l.slug);
+        bbox.appendChild(mdCode);
+        var mdActs = el("div", "", "btns");
+        mdActs.appendChild(button("Copy Markdown", function () {
+          plCopySnippet(mdCode.textContent, "Markdown link copied.");
+        }, "small"));
+        bbox.appendChild(mdActs);
+
+        lblIn.addEventListener("input", function () {
+          PL.buttonLabels[l.id] = lblIn.value;
+          prevA.textContent = plCleanButtonLabel(lblIn.value);
+          htmlCode.textContent = plButtonHtml(url, l.slug, lblIn.value);
+          mdCode.textContent = plButtonMarkdown(url, lblIn.value);
+        });
+        item.appendChild(bbox);
+      }
       listCard.appendChild(item);
     });
     wrap.appendChild(listCard);

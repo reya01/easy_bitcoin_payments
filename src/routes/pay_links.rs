@@ -111,6 +111,8 @@ pub struct AdminListResponse {
     pub enabled: bool,
     pub public_base: String,
     pub links: Vec<PayLink>,
+    /// Store's validated `#rrggbb` brand accent colour, if configured (additive).
+    pub accent: Option<String>,
 }
 
 fn html_response(status: StatusCode, html: String) -> Response {
@@ -879,12 +881,13 @@ pub async fn admin_list(
     auth: OwnerAuth,
 ) -> Result<Json<AdminListResponse>, AppError> {
     let store_id = auth.store.id.clone();
-    let (enabled, links) = state
+    let (enabled, links, accent) = state
         .db
         .call(move |conn| {
             Ok((
                 pay_links::is_enabled(conn)?,
                 pay_links::list(conn, &store_id)?,
+                crate::brand::accent(conn)?,
             ))
         })
         .await?;
@@ -896,6 +899,7 @@ pub async fn admin_list(
             .trim_end_matches('/')
             .to_string(),
         links,
+        accent,
     }))
 }
 

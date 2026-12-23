@@ -241,6 +241,9 @@ button.linkish{background:none;border:none;box-shadow:none;padding:4px 0;color:v
 .pl-item:first-child{padding-top:2px}.pl-item:last-child{border-bottom:0;padding-bottom:2px}
 .pl-item-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .pl-item .btns{margin-top:8px}
+.pl-btn-box{margin-top:10px;padding:12px;border:1.5px solid var(--soft);border-radius:12px;background:var(--bg);display:flex;flex-direction:column;gap:8px}
+.pl-btn-prev{padding:12px;border:1.5px dashed var(--soft);border-radius:10px;background:var(--card);display:flex;align-items:center;justify-content:center}
+.pl-code{margin:0;padding:8px 10px;border:1.5px solid var(--soft);border-radius:10px;background:var(--card);font:12.5px/1.45 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere;user-select:all}
 
 
 /* Help tab: searchable answer book and deterministic warning explanations */

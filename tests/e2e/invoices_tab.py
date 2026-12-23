@@ -548,6 +548,61 @@ def main():
                 if shares[3]["title"] != "Invoice 9" or "25,000 sats" not in shares[3]["text"]:
                     pr.append(f"Invoice share mismatch: {shares[3]}")
         ok &= run(pw, "native Share button (navigator.share) works on Pay Pages and Invoices", s_native_share)
+
+        def s_website_button(p, pr, st, posts):
+            st["enabled"] = True
+            st["pay_links"] = {
+                "enabled": True,
+                "public_base": "https://pay.myshop.com",
+                "accent": "#1a7f5a",
+                "links": [
+                    {"id": "pl_1", "slug": "coffee", "title": "Buy me a coffee", "currency": "USD", "fixed_amount": "5", "presets": [], "allow_custom": False, "active": True},
+                    {"id": "pl_2", "slug": "old", "title": "Old promo", "currency": "USD", "fixed_amount": "10", "presets": [], "allow_custom": False, "active": False},
+                ],
+            }
+            p.reload(); p.wait_for_timeout(600)
+            p.click("#tab-inv"); p.wait_for_timeout(400)
+            p.evaluate("var f = document.getElementById('fold-inv-links'); if (f) f.open = true;")
+            p.wait_for_timeout(200)
+            btns = p.locator("#pl-list-wrap .pl-item button", has_text="Website button")
+            if btns.count() != 1:
+                pr.append(f"expected 1 Website button (active Pay Page only), saw {btns.count()}")
+                return
+            btns.first.click(); p.wait_for_timeout(200)
+            box = p.locator("[data-pl-button-box='coffee']")
+            if not box.is_visible():
+                pr.append("Website button panel did not open")
+                return
+            html_snip = p.inner_text("[data-pl-html='coffee']")
+            md_snip = p.inner_text("[data-pl-md='coffee']")
+            if 'href="https://pay.myshop.com/pay/coffee"' not in html_snip or 'data-ebp-pay="coffee"' not in html_snip:
+                pr.append(f"unexpected HTML button snippet: {html_snip!r}")
+            if "background:#1a7f5a;color:#ffffff;" not in html_snip:
+                pr.append(f"expected store accent colour in HTML button: {html_snip!r}")
+            if "<script" in html_snip.lower():
+                pr.append("HTML button snippet must contain zero JavaScript")
+            if md_snip != "[Pay with Bitcoin](https://pay.myshop.com/pay/coffee)":
+                pr.append(f"unexpected Markdown snippet: {md_snip!r}")
+            # Custom label with HTML/script characters must be escaped cleanly.
+            p.fill("[data-pl-button-label='coffee']", "Buy <script>alert(1)</script> [now]")
+            p.wait_for_timeout(150)
+            html_snip2 = p.inner_text("[data-pl-html='coffee']")
+            md_snip2 = p.inner_text("[data-pl-md='coffee']")
+            if "&lt;script&gt;alert(1)&lt;/script&gt;" not in html_snip2 or "<script" in html_snip2.lower():
+                pr.append(f"HTML label was not escaped: {html_snip2!r}")
+            if "\\[now\\]" not in md_snip2:
+                pr.append(f"Markdown brackets were not escaped: {md_snip2!r}")
+            p.locator("[data-pl-button-box='coffee'] button", has_text="Copy HTML button").click(); p.wait_for_timeout(200)
+            if p.evaluate("navigator.clipboard.readText()") != html_snip2:
+                pr.append("Copy HTML button did not copy the shown HTML snippet")
+            if "HTML button copied." not in p.inner_text("#pl-msg"):
+                pr.append("missing HTML copy confirmation")
+            p.locator("[data-pl-button-box='coffee'] button", has_text="Copy Markdown").click(); p.wait_for_timeout(200)
+            if p.evaluate("navigator.clipboard.readText()") != md_snip2:
+                pr.append("Copy Markdown did not copy the shown Markdown snippet")
+            if "Markdown link copied." not in p.inner_text("#pl-msg"):
+                pr.append("missing Markdown copy confirmation")
+        ok &= run(pw, "Pay Pages offer a copy-paste Website button (HTML and Markdown)", s_website_button)
     sys.exit(0 if ok else 1)
 
 

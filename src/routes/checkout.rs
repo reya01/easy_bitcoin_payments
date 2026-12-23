@@ -549,7 +549,9 @@ pub async fn qr_svg(
 pub async fn invoice_json(
     Path(id): Path<String>,
     State(app): State<AppState>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Response, AppError> {
+    use axum::http::header::CACHE_CONTROL;
+    use axum::response::IntoResponse;
     let now = crate::util::now_unix();
     let (inv, store_name, bolt11, topup_open, brand, receipt_url) = app
         .db
@@ -610,22 +612,26 @@ pub async fn invoice_json(
         None
     };
 
-    Ok(Json(serde_json::json!({
-        "return_url": return_url,
-        "store_name": store_name, "status": inv.status.as_str(), "amount_sats": inv.amount_sats,
-        "fiat_currency": inv.fiat_currency, "fiat_amount": inv.fiat_amount,
-        "ark_address": ark_address,
-        "ark_qr_svg": ark_qr_svg,
-        "expires_at_unix": inv.expires_at,
-        "lightning": lightning,
-        "test_mode": app.config.mode == "test",
-        // For showing "(about $0.40)" next to sats; null when no price is known.
-        "usd_per_btc": usd_per_btc,
-        // The shop's own logo and accent colour, if the owner set them.
-        "brand": brand,
-        // Permanent unguessable buyer receipt link, present only once paid/overpaid (additive).
-        "receipt_url": receipt_url,
-    })))
+    Ok((
+        [(CACHE_CONTROL, HeaderValue::from_static("private, no-store"))],
+        Json(serde_json::json!({
+            "return_url": return_url,
+            "store_name": store_name, "status": inv.status.as_str(), "amount_sats": inv.amount_sats,
+            "fiat_currency": inv.fiat_currency, "fiat_amount": inv.fiat_amount,
+            "ark_address": ark_address,
+            "ark_qr_svg": ark_qr_svg,
+            "expires_at_unix": inv.expires_at,
+            "lightning": lightning,
+            "test_mode": app.config.mode == "test",
+            // For showing "(about $0.40)" next to sats; null when no price is known.
+            "usd_per_btc": usd_per_btc,
+            // The shop's own logo and accent colour, if the owner set them.
+            "brand": brand,
+            // Permanent unguessable buyer receipt link, present only once paid/overpaid (additive).
+            "receipt_url": receipt_url,
+        })),
+    )
+        .into_response())
 }
 
 /// What a checkout page may add to `/i/{id}/status` to be told the moment the
@@ -666,7 +672,17 @@ pub async fn status(
     Path(id): Path<String>,
     Query(q): Query<StatusWait>,
     State(app): State<AppState>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Response, AppError> {
+    use axum::http::header::CACHE_CONTROL;
+    use axum::response::IntoResponse;
+
+    let reply = |body: serde_json::Value| {
+        (
+            [(CACHE_CONTROL, HeaderValue::from_static("private, no-store"))],
+            Json(body),
+        )
+            .into_response()
+    };
     // Listen before the first read, so a change in between is not missed.
     let mut changes = crate::wake::invoice_watch(&id);
     // The all-invoices signal is kept for older callers/tests that call
@@ -687,10 +703,10 @@ pub async fn status(
         }
     }
     if terminal || wait == 0 || !unchanged(&body, &q) || *stopping.borrow() {
-        return Ok(Json(body));
+        return Ok(reply(body));
     }
     let Ok(_slot) = WAITERS.clone().try_acquire_owned() else {
-        return Ok(Json(body));
+        return Ok(reply(body));
     };
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
     loop {
@@ -705,7 +721,7 @@ pub async fn status(
             break;
         }
     }
-    Ok(Json(body))
+    Ok(reply(body))
 }
 
 async fn status_body(app: &AppState, id: String) -> Result<serde_json::Value, AppError> {

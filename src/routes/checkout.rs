@@ -295,12 +295,13 @@ pub async fn page(
             } else {
                 false
             };
-            Ok(Some((inv, store_name, bolt11, topup_open)))
+            let receipt_url = best_effort_receipt_url(c, &inv);
+            Ok(Some((inv, store_name, bolt11, topup_open, receipt_url)))
         })
         .await
         .ok()
         .flatten();
-    let Some((inv, store_name, bolt11, topup_open)) = found else {
+    let Some((inv, store_name, bolt11, topup_open, receipt_url)) = found else {
         return CHECKOUT_HTML.respond(&headers);
     };
 
@@ -433,6 +434,16 @@ pub async fn page(
             ),
             1,
         );
+        if let Some(ref rurl) = receipt_url {
+            html = html.replacen(
+                "<p class=\"receipt-wrap hidden\" id=\"receipt-wrap\"><a class=\"btn\" id=\"receipt-link\" href=\"#\" target=\"_blank\" rel=\"noopener noreferrer\">View / save receipt</a></p>",
+                &format!(
+                    "<p class=\"receipt-wrap\" id=\"receipt-wrap\"><a class=\"btn\" id=\"receipt-link\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">View / save receipt</a></p>",
+                    escape_html(rurl)
+                ),
+                1,
+            );
+        }
     }
 
     respond_dynamic(
@@ -540,7 +551,7 @@ pub async fn invoice_json(
     State(app): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let now = crate::util::now_unix();
-    let (inv, store_name, bolt11, topup_open, brand) = app
+    let (inv, store_name, bolt11, topup_open, brand, receipt_url) = app
         .db
         .call(move |c| {
             let _ = invoice::expire_if_due(c, &id)?;
@@ -554,7 +565,15 @@ pub async fn invoice_json(
                 false
             };
             let brand = crate::brand::view(c)?;
-            Ok(Some((inv, store_name, bolt11, topup_open, brand)))
+            let receipt_url = best_effort_receipt_url(c, &inv);
+            Ok(Some((
+                inv,
+                store_name,
+                bolt11,
+                topup_open,
+                brand,
+                receipt_url,
+            )))
         })
         .await?
         .ok_or(AppError::NotFound)?;
@@ -604,6 +623,8 @@ pub async fn invoice_json(
         "usd_per_btc": usd_per_btc,
         // The shop's own logo and accent colour, if the owner set them.
         "brand": brand,
+        // Permanent unguessable buyer receipt link, present only once paid/overpaid (additive).
+        "receipt_url": receipt_url,
     })))
 }
 
@@ -688,9 +709,15 @@ pub async fn status(
 }
 
 async fn status_body(app: &AppState, id: String) -> Result<serde_json::Value, AppError> {
-    let inv = app
+    let (inv, receipt_url) = app
         .db
-        .call(move |c| invoice::expire_if_due(c, &id))
+        .call(move |c| {
+            let Some(inv) = invoice::expire_if_due(c, &id)? else {
+                return Ok(None);
+            };
+            let receipt_url = best_effort_receipt_url(c, &inv);
+            Ok(Some((inv, receipt_url)))
+        })
         .await?
         .ok_or(AppError::NotFound)?;
     // Part-paid invoices: how much has arrived, how much is still missing and
@@ -714,7 +741,75 @@ async fn status_body(app: &AppState, id: String) -> Result<serde_json::Value, Ap
         "topup_window_open": underpaid.then(|| topup_closes_at.is_some_and(|t| now <= t)),
         "topup_closes_at_unix": topup_closes_at,
         "expires_at_unix": inv.expires_at,
+        "receipt_url": receipt_url,
     }))
+}
+
+fn best_effort_receipt_url(
+    conn: &rusqlite::Connection,
+    inv: &crate::models::Invoice,
+) -> Option<String> {
+    match crate::receipts::get_or_create_for_paid(conn, inv) {
+        Ok(Some(token)) => Some(crate::receipts::receipt_path(&token)),
+        Ok(None) => None,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not load or mint buyer receipt token");
+            None
+        }
+    }
+}
+
+/// Public, unauthenticated buyer receipt page (`GET /r/{token}`).
+/// Only serves non-revoked receipts for paid/overpaid invoices; never cached
+/// and never indexed by search engines.
+pub async fn receipt(
+    Path(token): Path<String>,
+    State(app): State<AppState>,
+) -> Result<Response, AppError> {
+    use axum::http::{
+        header::{CACHE_CONTROL, CONTENT_TYPE, REFERRER_POLICY},
+        HeaderName, StatusCode,
+    };
+    use axum::response::IntoResponse;
+
+    if !crate::receipts::looks_like_token(&token) {
+        return Err(AppError::NotFound);
+    }
+    let found = app
+        .db
+        .call(move |c| {
+            let Some(view) = crate::receipts::lookup_by_token(c, &token)? else {
+                return Ok(None);
+            };
+            let brand = crate::brand::view(c)?;
+            Ok(Some((view, brand)))
+        })
+        .await?
+        .ok_or(AppError::NotFound)?;
+
+    let (view, brand) = found;
+    let html = crate::receipts::render_receipt_html(
+        &view,
+        app.config.mode == "test",
+        brand["logo"].as_str(),
+    );
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
+            (REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+            (
+                HeaderName::from_static("x-robots-tag"),
+                HeaderValue::from_static("noindex, nofollow"),
+            ),
+        ],
+        html,
+    )
+        .into_response())
 }
 
 /// The BOLT11 issued for this invoice, if any. (The Byte Store correlates

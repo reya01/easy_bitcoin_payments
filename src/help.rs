@@ -970,6 +970,7 @@ pub const TOPICS: &[Topic] = &[
             step(SERVER, "Under Invoices, enter the amount and what it is for (optional), and press Make the invoice. You can copy the text or save the picture to send to your customer."),
             step(SERVER, "For a shareable page, turn on Pay Pages, press + New pay page, choose a template, fill in the details and save it."),
             step(SERVER, "To put a button on any website (Ghost, Squarespace, Carrd, WordPress, Substack, or plain HTML), press Website button on any active Pay Page and press Copy HTML button or Copy Markdown. No plugin or JavaScript is needed."),
+            step(SERVER, "After a customer finishes paying on the checkout page, a View / save receipt button gives them a private, printable receipt link (no buyer account or email needed)."),
             step(SERVER, "An invoice can be paid for 24 hours, with Lightning or Ark. If a customer pays late, the money still reaches your wallet and shows under Alerts and on the invoice; open Alerts to mark it handled."),
             step(WALLET, "Be careful how you send an invoice: email and chat can be read or changed on the way. The page recommends an encrypted service such as Signal or Proton Mail."),
         ],

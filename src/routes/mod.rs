@@ -235,6 +235,8 @@ pub fn router(state: AppState) -> Router {
         .route("/i/{id}/json", get(checkout::invoice_json))
         .route("/i/{id}/status", get(checkout::status))
         .route("/i/{id}/rails", get(checkout_rails::rails))
+        // Permanent unguessable buyer receipt page (paid invoices only).
+        .route("/r/{token}", get(checkout::receipt))
         // The shop's logo on the checkout page, served from here (no outside site).
         .route("/brand/logo", get(brand::logo))
         // Opt-in public Payment Links (read-only pages).

@@ -14,6 +14,7 @@ src/payout_pool.rs
 src/passkey.rs
 src/branta.rs
 src/rates.rs
+src/receipts.rs
 src/reconcile.rs
 src/watcher.rs
 src/emergency_exit.rs

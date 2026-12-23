@@ -34,8 +34,9 @@ pub const MAX_ATTEMPTS: i64 = 6;
 /// Rows delivered per dispatcher pass.
 const BATCH: i64 = 20;
 
-/// Queue an event. Returns `true` if a new row was written, `false` if this
-/// idempotency key was already queued (re-observed payment).
+/// Queue an event for the store's legacy shop webhook (`endpoint_id = NULL`).
+/// Returns `true` if a new row was written, `false` if this idempotency key
+/// was already queued (re-observed payment).
 pub fn enqueue(
     conn: &Connection,
     store_id: &str,
@@ -44,16 +45,39 @@ pub fn enqueue(
     idempotency_key: &str,
     payload: &serde_json::Value,
 ) -> Result<bool, AppError> {
+    enqueue_for_endpoint(
+        conn,
+        store_id,
+        invoice_id,
+        None,
+        event,
+        idempotency_key,
+        payload,
+    )
+}
+
+/// Queue an event for either the store's shop webhook (`endpoint_id = None`)
+/// or a custom webhook endpoint (`endpoint_id = Some("whe_...")`).
+pub fn enqueue_for_endpoint(
+    conn: &Connection,
+    store_id: &str,
+    invoice_id: &str,
+    endpoint_id: Option<&str>,
+    event: &str,
+    idempotency_key: &str,
+    payload: &serde_json::Value,
+) -> Result<bool, AppError> {
     let now = now_unix();
     let changed = conn.execute(
         "INSERT OR IGNORE INTO webhook_deliveries
-            (id, store_id, invoice_id, event, idempotency_key, payload_json,
+            (id, store_id, invoice_id, endpoint_id, event, idempotency_key, payload_json,
              status, attempts, next_attempt_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', 0, ?7, ?7)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, ?8, ?8)",
         params![
             new_id("whd"),
             store_id,
             invoice_id,
+            endpoint_id,
             event,
             idempotency_key,
             payload.to_string(),
@@ -66,6 +90,7 @@ pub fn enqueue(
 struct Due {
     id: String,
     store_id: String,
+    endpoint_id: Option<String>,
     event: String,
     idempotency_key: String,
     payload_json: String,
@@ -74,7 +99,7 @@ struct Due {
 
 fn claim_due(conn: &Connection, now: i64) -> Result<Vec<Due>, AppError> {
     let mut stmt = conn.prepare(
-        "SELECT id, store_id, event, idempotency_key, payload_json, attempts
+        "SELECT id, store_id, endpoint_id, event, idempotency_key, payload_json, attempts
          FROM webhook_deliveries
          WHERE status = 'pending' AND next_attempt_at <= ?1
          ORDER BY next_attempt_at ASC LIMIT ?2",
@@ -84,10 +109,11 @@ fn claim_due(conn: &Connection, now: i64) -> Result<Vec<Due>, AppError> {
             Ok(Due {
                 id: row.get(0)?,
                 store_id: row.get(1)?,
-                event: row.get(2)?,
-                idempotency_key: row.get(3)?,
-                payload_json: row.get(4)?,
-                attempts: row.get(5)?,
+                endpoint_id: row.get(2)?,
+                event: row.get(3)?,
+                idempotency_key: row.get(4)?,
+                payload_json: row.get(5)?,
+                attempts: row.get(6)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -145,30 +171,50 @@ pub async fn dispatch_due(
     let mut delivered = 0usize;
 
     for item in due {
-        let store_id = item.store_id.clone();
-        let store = db
-            .call(move |conn| crate::store::get(conn, &store_id))
-            .await?;
-        // `Err` = the secret could not be read right now: tried again later
-        // (with backoff), never dropped as if no webhook were set up.
-        let target: Result<Option<(String, zeroize::Zeroizing<String>)>, String> = match store {
-            Some(s) => match crate::store::webhook_secret_plain(&s) {
-                Ok(secret) => Ok(match (s.webhook_url.clone(), secret) {
-                    (Some(url), Some(secret)) => Some((url, secret)),
-                    _ => None,
-                }),
+        // Resolve delivery target: either a custom webhook endpoint (`endpoint_id = Some`)
+        // or the store's legacy shop webhook (`endpoint_id = None`).
+        // `Err((msg, permanent))` distinguishes decrypt retries (`permanent = false`)
+        // from deleted/paused/unconfigured targets (`permanent = true`).
+        let target: Result<(String, zeroize::Zeroizing<String>), (String, bool)> = if let Some(
+            ep_id,
+        ) =
+            item.endpoint_id.clone()
+        {
+            match db
+                .call(move |conn| crate::webhook_endpoints::get_target(conn, &ep_id))
+                .await
+            {
+                Ok(Some((url, secret, true))) => Ok((url, secret)),
+                Ok(Some((_, _, false))) => Err(("webhook endpoint is paused".to_string(), true)),
+                Ok(None) => Err(("webhook endpoint was deleted".to_string(), true)),
                 Err(err) => {
-                    tracing::error!(error = %err, "webhook secret could not be decrypted; delivery will retry");
-                    Err(format!("webhook secret could not be read: {err}"))
+                    tracing::error!(error = %err, "custom webhook secret could not be decrypted; delivery will retry");
+                    Err((format!("webhook secret could not be read: {err}"), false))
                 }
-            },
-            None => Ok(None),
+            }
+        } else {
+            let store_id = item.store_id.clone();
+            let store = db
+                .call(move |conn| crate::store::get(conn, &store_id))
+                .await?;
+            match store {
+                Some(s) => match crate::store::webhook_secret_plain(&s) {
+                    Ok(secret) => match (s.webhook_url.clone(), secret) {
+                        (Some(url), Some(secret)) => Ok((url, secret)),
+                        _ => Err(("store has no webhook configured".to_string(), true)),
+                    },
+                    Err(err) => {
+                        tracing::error!(error = %err, "webhook secret could not be decrypted; delivery will retry");
+                        Err((format!("webhook secret could not be read: {err}"), false))
+                    }
+                },
+                None => Err(("store has no webhook configured".to_string(), true)),
+            }
         };
 
         let outcome: Result<(), (String, bool)> = match target {
-            Err(why) => Err((why, false)),
-            Ok(None) => Err(("store has no webhook configured".to_string(), true)),
-            Ok(Some((url, secret))) => match validate_webhook_url(&url, allow_private_targets) {
+            Err(err) => Err(err),
+            Ok((url, secret)) => match validate_webhook_url(&url, allow_private_targets) {
                 Err(reason) => Err((format!("webhook url rejected: {reason}"), true)),
                 Ok(()) => {
                     let payload: serde_json::Value =
@@ -239,11 +285,20 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn enqueue_is_idempotent_per_key() {
+    fn test_db() -> Connection {
         let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../migrations/0001_init.sql"))
+            .unwrap();
         db.execute_batch(include_str!("../migrations/0006_webhook_outbox.sql"))
             .unwrap();
+        db.execute_batch(include_str!("../migrations/0023_webhook_endpoints.sql"))
+            .unwrap();
+        db
+    }
+
+    #[test]
+    fn enqueue_is_idempotent_per_key() {
+        let db = test_db();
         let payload = serde_json::json!({"event": "invoice.paid"});
         assert!(enqueue(
             &db,
@@ -268,9 +323,7 @@ mod tests {
 
     #[test]
     fn failures_back_off_then_give_up() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch(include_str!("../migrations/0006_webhook_outbox.sql"))
-            .unwrap();
+        let db = test_db();
         enqueue(
             &db,
             "s",
@@ -327,9 +380,7 @@ mod tests {
 
     #[test]
     fn success_marks_delivered() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch(include_str!("../migrations/0006_webhook_outbox.sql"))
-            .unwrap();
+        let db = test_db();
         enqueue(
             &db,
             "s",
@@ -351,9 +402,7 @@ mod tests {
 
     #[test]
     fn claim_due_orders_pending_due_rows_and_honours_the_batch_limit() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch(include_str!("../migrations/0006_webhook_outbox.sql"))
-            .unwrap();
+        let db = test_db();
         let insert = |id: &str, status: &str, next: i64| {
             db.execute(
                 "INSERT INTO webhook_deliveries
@@ -406,9 +455,7 @@ mod tests {
 
     #[test]
     fn record_attempt_walks_the_backoff_ladder_and_stops_at_max_attempts() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch(include_str!("../migrations/0006_webhook_outbox.sql"))
-            .unwrap();
+        let db = test_db();
         enqueue(
             &db,
             "s",

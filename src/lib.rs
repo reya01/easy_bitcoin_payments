@@ -64,6 +64,7 @@ pub mod wallet;
 pub mod watcher;
 pub mod weak_password;
 pub mod webhook;
+pub mod webhook_endpoints;
 pub mod webhook_outbox;
 
 /// Crate version, surfaced by `GET /api/v1/health`.

@@ -726,37 +726,88 @@ impl PollingWatcher {
         // only queued here (it repeated every minute in 0.3.3-rc2/rc3).
         new_payment: bool,
     ) {
-        // An invoice the owner made on the Invoices tab is not a shop order:
-        // no shop webhook. Paid manual invoices are counted by
-        // `alerts::paid_since` alongside shop orders so both follow the
-        // owner's "Tell me about payments and invoices" schedule (daily,
-        // each, or off) without firing an extra immediate notice.
         let _ = (status, new_payment);
         let inv_id = invoice.id.clone();
-        match self
+        let (source, note) = match self
             .db
-            .call(move |conn| crate::pay_links::is_non_shop_invoice(conn, &inv_id))
+            .call(move |conn| {
+                use rusqlite::OptionalExtension;
+                let row: Option<(String, Option<String>)> = conn
+                    .query_row(
+                        "SELECT source, note FROM invoices WHERE id = ?1",
+                        rusqlite::params![inv_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                Ok(row.unwrap_or_else(|| ("shop".to_string(), None)))
+            })
             .await
         {
-            Ok(true) => return,
-            Ok(false) => {}
+            Ok(pair) => pair,
             Err(err) => {
                 tracing::warn!(error = %err, "could not check the invoice's source; no webhook queued");
                 return;
             }
-        }
-        let store_id = store_id.to_string();
-        let store = match self.db.call(move |conn| store::get(conn, &store_id)).await {
-            Ok(Some(store)) => store,
-            Ok(None) => return,
-            Err(err) => {
-                tracing::warn!(error = %err, "could not load store for webhook");
-                return;
-            }
         };
 
-        // No webhook configured for this store: nothing to queue.
-        if store.webhook_url.is_none() || store.webhook_secret.is_none() {
+        // 1. Pay Page invoices never hit the WooCommerce shop webhook (`stores.webhook_url`),
+        //    but DO fire signed `pay_link.paid` / `pay_link.overpaid` events to any active
+        //    custom webhook endpoints subscribed to them.
+        if source == "pay_link" {
+            let event = match status {
+                InvoiceStatus::Paid => "pay_link.paid",
+                InvoiceStatus::Overpaid => "pay_link.overpaid",
+                InvoiceStatus::Underpaid
+                | InvoiceStatus::Expired
+                | InvoiceStatus::Cancelled
+                | InvoiceStatus::Pending => return,
+            };
+            let meta = serde_json::from_str::<serde_json::Value>(&invoice.metadata_json)
+                .unwrap_or(serde_json::Value::Null);
+            let payload = serde_json::json!({
+                "event": event,
+                "invoice_id": invoice.id,
+                "store_id": invoice.store_id,
+                "status": invoice.status.as_str(),
+                "amount_sats": invoice.amount_sats,
+                "paid_sats": invoice.paid_sats,
+                "fiat_currency": invoice.fiat_currency,
+                "fiat_amount": invoice.fiat_amount,
+                "paid_at": invoice.paid_at.map(to_rfc3339),
+                "pay_link": {
+                    "id": meta.get("pay_link_id").and_then(|v| v.as_str()),
+                    "slug": meta.get("pay_link_slug").and_then(|v| v.as_str()),
+                    "title": meta.get("pay_link_title").and_then(|v| v.as_str()),
+                },
+                "note": note,
+            });
+            let sid = invoice.store_id.clone();
+            let inv_id = invoice.id.clone();
+            let paid_sats = invoice.paid_sats;
+            let event_name = event.to_string();
+            if let Err(err) = self
+                .db
+                .call(move |conn| {
+                    let endpoints =
+                        crate::webhook_endpoints::matching_active(conn, &sid, &event_name)?;
+                    for ep_id in endpoints {
+                        let key = format!("{inv_id}:{event_name}:{paid_sats}:{ep_id}");
+                        crate::webhook_outbox::enqueue_for_endpoint(
+                            conn,
+                            &sid,
+                            &inv_id,
+                            Some(&ep_id),
+                            &event_name,
+                            &key,
+                            &payload,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await
+            {
+                tracing::error!(error = %err, event, "could not queue pay_link webhook event");
+            }
             return;
         }
 
@@ -773,36 +824,82 @@ impl PollingWatcher {
             "invoice_id": invoice.id,
             "store_id": invoice.store_id,
             "order_id": invoice.order_id,
+            "source": source,
             "status": invoice.status.as_str(),
             "amount_sats": invoice.amount_sats,
             "paid_sats": invoice.paid_sats,
             "paid_at": invoice.paid_at.map(to_rfc3339),
         });
 
-        let idempotency_key = format!("{}:{}:{}", invoice.id, event, invoice.paid_sats);
+        // 2. Shop orders (`source == "shop"`) still go to the store's legacy shop webhook
+        //    (`stores.webhook_url`) with the exact same idempotency key as before.
+        //    Manual invoices never hit the shop webhook.
+        if source == "shop" {
+            let store_id_lookup = store_id.to_string();
+            let store = match self
+                .db
+                .call(move |conn| store::get(conn, &store_id_lookup))
+                .await
+            {
+                Ok(Some(store)) => Some(store),
+                Ok(None) => None,
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not load store for webhook");
+                    None
+                }
+            };
+            if let Some(store) = store {
+                if store.webhook_url.is_some() && store.webhook_secret.is_some() {
+                    let idempotency_key = format!("{}:{}:{}", invoice.id, event, invoice.paid_sats);
+                    let (sid, inv_id) = (invoice.store_id.clone(), invoice.id.clone());
+                    let event_name = event.to_string();
+                    let payload_shop = payload.clone();
+                    if let Err(err) = self
+                        .db
+                        .call(move |conn| {
+                            crate::webhook_outbox::enqueue(
+                                conn,
+                                &sid,
+                                &inv_id,
+                                &event_name,
+                                &idempotency_key,
+                                &payload_shop,
+                            )
+                        })
+                        .await
+                    {
+                        tracing::error!(error = %err, event, "could not queue webhook event");
+                    }
+                }
+            }
+        }
 
-        // BETA-HARDENING: write the event to the durable outbox
-        // (`webhook_deliveries`, migration 0006). The dispatcher in
-        // `webhook_outbox::run` delivers it with backoff and survives
-        // restarts. The idempotency key is UNIQUE, so re-observing the same
-        // payment cannot queue the event twice.
-        let (store_id, invoice_id) = (invoice.store_id.clone(), invoice.id.clone());
+        // 3. Any active custom webhook endpoints explicitly subscribed to `invoice.*` also receive it.
+        let sid = invoice.store_id.clone();
+        let inv_id = invoice.id.clone();
+        let paid_sats = invoice.paid_sats;
         let event_name = event.to_string();
         if let Err(err) = self
             .db
             .call(move |conn| {
-                crate::webhook_outbox::enqueue(
-                    conn,
-                    &store_id,
-                    &invoice_id,
-                    &event_name,
-                    &idempotency_key,
-                    &payload,
-                )
+                let endpoints = crate::webhook_endpoints::matching_active(conn, &sid, &event_name)?;
+                for ep_id in endpoints {
+                    let key = format!("{inv_id}:{event_name}:{paid_sats}:{ep_id}");
+                    crate::webhook_outbox::enqueue_for_endpoint(
+                        conn,
+                        &sid,
+                        &inv_id,
+                        Some(&ep_id),
+                        &event_name,
+                        &key,
+                        &payload,
+                    )?;
+                }
+                Ok(())
             })
             .await
         {
-            tracing::error!(error = %err, event, "could not queue webhook event");
+            tracing::error!(error = %err, event, "could not queue custom webhook event");
         }
     }
 }

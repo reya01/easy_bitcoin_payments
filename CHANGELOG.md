@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Connections and privacy: scope custom webhook count to the store (`src/webhook_endpoints.rs`, `src/routes/admin.rs`):** `GET /api/v1/admin/status` and the Doctor report now count active custom webhook endpoints for the server's store instead of across all stores in the database, keeping the summary accurate if more stores are added later. No breaking changes and no database schema change.
+
 - **Buyer receipt links: friendly HTML page for unavailable links (`src/receipts.rs`, `src/routes/checkout.rs`):** an incomplete, unknown, revoked or unpaid `/r/{token}` now returns the same plain HTML 404 page (with the usual no-store/noindex headers and zero data) instead of raw JSON, so a buyer on a phone sees a human message. No breaking changes and no database schema change.
 
 - **Paused custom webhooks no longer fail waiting notifications (`src/webhook_outbox.rs`):** the outbox dispatcher now leaves deliveries for a paused custom webhook endpoint pending instead of marking them permanently failed, so they go out as soon as the owner resumes the endpoint (deleted endpoints still fail as before). No breaking changes and no database schema change.

@@ -12,66 +12,103 @@ Things marked **[checked]** were read on Shopify's developer documentation
 assumptions that must be tested on a Shopify development store before anyone
 relies on them. Shopify changes these rules; re-check before building.
 
-## How BTCPay Server does it (researched 2026-11-08)
+## How BTCPay Server does it (re-verified against source, 2026-12-22)
 
 BTCPay does not use an approved Shopify payments app. Its current "Shopify v2"
-integration (read on docs.btcpayserver.org) works like this **[checked]**:
+integration (`btcpayserver/btcpayserver-shopify-plugin` + `btcpayserver/shopify-app`)
+works like this **[checked in source]**:
 
-1. The merchant adds a **manual payment method** in Shopify named with
-   "bitcoin", "btc" or "btcpay server".
+1. The merchant adds a **manual payment method** in Shopify whose name contains
+   `bitcoin`, `btc`, `btcpayserver`, or `btcpay server`. Placing an order creates
+   a `PENDING` `SALE` transaction with `manuallyCapturable = true`.
 2. The merchant creates **their own Shopify app** in the Shopify Dev Dashboard
-   (a free Partner account is enough) and installs it on **their one store** using
-   "custom distribution": an install link, no public listing, and no Shopify
-   review. A Basic plan or higher is required.
-3. That app ships a **Thank-you page extension**. After checkout the buyer lands on
-   Shopify's thank-you page, which shows a **"Complete payment"** button that opens
-   the BTCPay invoice page. Afterwards they return to the Shopify order page.
-4. The app's code runs on the **merchant's own server**, next to BTCPay (as an extra
-   Docker container), and updates the order through Shopify's Admin API:
-   **paid** marks the order paid, **expired** voids it and returns stock, an
-   invalid or partial payment leaves it "payment pending". The invoice link is
-   saved on the order so it can be resent.
-5. Refunds are partly manual: an email rule gives the buyer a "Claim refund" button.
+   (a free Partner account is enough), grants *"Allow network access in checkout
+   and account UI extensions"*, and installs it on **their one store** using
+   "custom distribution" (an install link, no public listing, no Shopify review;
+   Basic plan or higher).
+3. That app ships a **Thank-you page Checkout UI extension** (`purchase.thank-you.block.render`,
+   `network_access = true`, `api_access = false`, Preact). After checkout the buyer
+   lands on Shopify's Thank-you page; the extension reads `shopify.checkoutToken.value`,
+   calls `GET .../checkout?checkout_token=<token>&redirect=false` after 2 s to
+   pre-create the invoice, and renders a **"Complete Payment"** button linking to
+   the hosted checkout page (returning to `order.StatusPageUrl` afterwards).
+   BTCPay V2 does **not** use an `orders/create` webhook.
+4. OAuth uses Shopify's token exchange (`grant_type=urn:ietf:params:oauth:grant-type:token-exchange`,
+   `expiring=1`) with refresh 5 minutes before expiry and a daily keep-alive task.
+5. On settlement, the server reconciles via **Shopify Admin GraphQL** (`2026-01`):
+   - **Paid:** calls `orderCapture` against the `PENDING SALE` transaction for `paid - alreadyCaptured`.
+   - **Unpaid expiry:** calls `orderCancel` (`reason: DECLINED`, `restock: true`, `notifyCustomer: false`).
+   - **Resend link:** best-effort `orderUpdate` writes invoice ID and checkout URL metafields on the order.
+6. Refunds are optional and customer-claimed (BTCPay Pull Payment + email rule via
+   a `refunds/create` webhook). That is the only reason BTCPay requests `read_customers`.
 
 The older v1 integration (a private app, a checkout script and a manual payment
 method) is closed to new users, and Shopify removes checkout scripts for non-Plus
-stores on 26 August 2026, which is why BTCPay moved to an app extension.
+stores in August 2026, which is why BTCPay moved to an app extension.
+
+**Licensing [checked 2026-12-22]:** Neither `btcpayserver/btcpayserver-shopify-plugin`
+nor `btcpayserver/shopify-app` has a `LICENSE` file at repo root. Treat BTCPay's
+code as **not cleared for reuse** — study the protocol only, and implement cleanly
+from scratch in Rust if we ever build it.
 
 **Why this matters for EBP:** it answers the sovereignty problem below. No
 central service and no Shopify partner approval are needed, because every
-merchant runs their own copy of the app. It also corrects two assumptions earlier
-in this file: option B below needs a thank-you-page extension, and that works on
-Basic plans according to BTCPay's documentation (we have not tested it ourselves).
+merchant runs their own copy of the app.
 
-### Can we mirror it, and is it a good idea?
+### Can we mirror it, and how would EBP's design differ?
 
-**Possible: yes, in principle.** The approach is proven in production by BTCPay
-and fits what EBP already does (an invoice, a hosted checkout page, a paid
-notice). The Shopify-specific work would be: a small Shopify app (the
-extension must be built and deployed with Shopify's Node-based CLI), an Admin API
-client in EBP (mark paid, void, save the link), handling Shopify's webhooks, and a
-guard against an order total changing after the invoice was made.
+**Possible: yes, in principle.** **Worth it: not before 1.0.** In favour: it is
+the only route that keeps our promise (merchant-run, no vendor in the middle),
+and Shopify has far more merchants than WooCommerce has appetite for self-hosting.
+Against:
 
-**Worth it: not for the first release, probably later.** In favour: it is the only
-route that keeps our promise (merchant-run, no vendor in the middle), and Shopify
-has far more merchants than WooCommerce has appetite for self-hosting. Against:
-
-- **Setup is much harder than WooCommerce.** BTCPay's own guide has about seven
-  merchant steps in two dashboards (create an app, copy a client ID, secret and CLI
-  token, grant network access, add a payment method, add the thank-you extension).
-  That conflicts with "a beginner can do it from a phone".
-- **The CLI deploy step** needs a computer or an extra Node tool on the server,
-  which is heavy for a single Rust binary.
+- **Setup is much harder than WooCommerce.** Seven+ merchant steps across two
+  dashboards (Partner app, Client ID/Secret, CLI automation token, network access
+  grant, custom distribution, manual payment method, Thank-you extension block).
+- **The extension deploy step** normally uses Shopify's Node CLI (`shopify app deploy`),
+  which conflicts with EBP's single-binary, 1-vCPU droplet, and reproducible-build
+  rules. Running a permanent Node deployer container alongside EBP + `barkd` + Caddy
+  does not fit a 1 GB droplet; before building, Phase 0 should check whether Shopify's
+  App Management API can upload/release the tiny ~60-line Thank-you extension directly
+  from Rust, or else run an **ephemeral one-shot container** (`docker run --rm`,
+  0 idle RAM, built reproducibly in CI).
 - **Shopify moves the goalposts** (checkout scripts removed, app rules changed
-  repeatedly), so this is an ongoing maintenance cost.
-- **A two-step buyer experience:** order first, pay afterwards on the thank-you
-  page, with the order "payment pending" in between.
+  repeatedly), creating ongoing maintenance cost.
+- **A two-step buyer experience:** order first, pay afterwards on the Thank-you
+  page, with the order "payment pending" in between. Note also that a "no-extension
+  Phase 1" (`orders/create` webhook + metafield only) has a **customer link-delivery
+  gap**: Shopify's order confirmation email fires before the webhook writes the
+  metafield, Shopify's Thank-you page does not render arbitrary metafields without
+  an extension, and EBP intentionally has no SMTP server — so real buyer UX requires
+  either the Thank-you extension or a static order-lookup link in the manual payment
+  method's instructions.
 
-**Suggested next step (cheap, no commitment):** on a free Partner development
-store, follow BTCPay's v2 guide by hand once, to learn what a merchant really goes
-through and whether the thank-you extension works as described. Then decide.
-Also check whether BTCPay's Shopify app code is published under a licence that
-allows reuse; we have not checked.
+If we build it after 1.0, five EBP-specific design decisions differ from BTCPay V2:
+
+1. **In-process SQLite outbox (`shopify_outbox`), not self-HTTP webhooks:** mirror
+   `src/branta.rs` with an additive SQLite outbox table + background worker written
+   atomically when an invoice settles or passes expiry. No loopback HTTP webhook,
+   no extra webhook secret, persistent retries across restarts, and clean separation
+   from WooCommerce webhooks.
+2. **Respect EBP's 3-hour late-payment window (`src/credit_rule.rs`):** never call
+   `orderCancel(restock: true)` immediately on `invoice.expired`, because a full
+   Ark/Lightning payment up to 3 hours after expiry still completes the invoice.
+   Delay cancellation past the 3-hour window and reconcile recently cancelled orders.
+3. **Hourly reconciliation loop + tripwire (improving on BTCPay V2):** recheck
+   pending and recently cancelled Shopify Bitcoin orders against EBP's DB, matching
+   `class-ebp-watch.php`.
+4. **Zero-PII narrow scopes (`read_orders,write_orders` only):** skip BTCPay's
+   refund/Pull-Payment flow (EBP has no refunds tooling) and drop `read_customers`.
+5. **EBP naming & strict guards:** use `custom.ebp_invoice_id` / `custom.ebp_checkout_url`
+   metafields, strict `https://{subdomain}.myshopify.com` SSRF normalization,
+   `SecretBox` encryption at rest for Shopify credentials/tokens, amount/currency
+   mismatch guard before `orderCapture`, and narrow CORS on `/shopify/checkout`
+   (verify exact Shopify extension origin in Phase 0).
+
+**Suggested next step (after 1.0, cheap, no commitment):** on a free Partner
+development store, follow BTCPay's v2 guide by hand once to confirm current
+Basic-plan extension rules, CORS origin, and whether Shopify's App Management
+API avoids needing the Node CLI. Then decide.
 
 ## The hard part: Shopify controls who may add a payment method
 

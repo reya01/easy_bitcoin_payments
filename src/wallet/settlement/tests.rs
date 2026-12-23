@@ -1146,6 +1146,34 @@ fn did_not_arrive_is_refused_for_a_pending_or_odd_amount_send() {
         &u,
         &[entry("successful", 50_000, "tark1dest", now - 3_600)]
     ));
+
+    // An earlier already-recorded broadcast send to the same destination within
+    // the 5-minute slack window must not block clearing a later unclear send
+    // that never went out — but if TWO matching entries exist, the second still
+    // blocks clearing so a real send is never dismissed.
+    let prior_entry = entry("successful", 50_000, "tark1dest", now - 120);
+    let already_sent = vec![(50_000, now - 120)];
+    assert!(!history_may_show_send_unclaimed(
+        &u,
+        std::slice::from_ref(&prior_entry),
+        &already_sent
+    ));
+    assert!(!any_history_trace(
+        &u,
+        std::slice::from_ref(&prior_entry),
+        &already_sent
+    ));
+    let second_entry = entry("successful", 50_000, "tark1dest", now - 20);
+    assert!(history_may_show_send_unclaimed(
+        &u,
+        &[prior_entry.clone(), second_entry.clone()],
+        &already_sent
+    ));
+    assert!(any_history_trace(
+        &u,
+        &[prior_entry, second_entry],
+        &already_sent
+    ));
 }
 
 #[test]

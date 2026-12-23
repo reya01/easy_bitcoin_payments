@@ -416,6 +416,63 @@ pub fn resolve_unsettled(conn: &Connection, arrived: bool) -> Result<bool, AppEr
 /// and the money could be sent twice), `Ok(Some(false))` = it does not show.
 /// An error means the history could not be read, which is NOT the same as
 /// "not shown": the caller must refuse and ask to try again.
+async fn load_already_sent(db: &Db, u: &UnsettledSend) -> Result<Vec<SentTransfer>, AppError> {
+    let dest = u.destination.clone();
+    let id = u.id.clone();
+    let since = u.created_at - HISTORY_MATCH_SLACK_SECS - 86_400;
+    db.call(move |conn| {
+        let mut st = conn.prepare(
+            "SELECT amount_sats, created_at FROM settlements
+             WHERE destination = ?1 AND id <> ?2 AND status = 'broadcast'
+               AND kind IN ('sweep_ark', 'sweep_onchain') AND created_at >= ?3",
+        )?;
+        let rows = st
+            .query_map(params![dest, id, since], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })
+    .await
+}
+
+/// Remove at most one matching history entry per already-recorded broadcast
+/// transfer to the same destination. One earlier send cannot mask a second real
+/// send of the same amount, yet no longer blocks clearing a later unclear send
+/// that never went out.
+fn unclaimed_entries<'a>(
+    u: &UnsettledSend,
+    entries: &'a [crate::wallet::barkd::HistoryEntry],
+    already_sent: &[SentTransfer],
+) -> Vec<&'a crate::wallet::barkd::HistoryEntry> {
+    let mut used = vec![false; already_sent.len()];
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        let claimed = if e.sent_to_contains(&u.destination) {
+            already_sent
+                .iter()
+                .enumerate()
+                .position(|(i, (amount, created_at))| {
+                    !used[i]
+                        && e.status
+                            .as_deref()
+                            .is_none_or(|s| s.eq_ignore_ascii_case("successful"))
+                        && e.outbound_sats().is_some_and(|n| {
+                            n >= *amount && n <= amount + HISTORY_MATCH_FEE_ROOM_SATS
+                        })
+                        && e.detected_at_unix()
+                            .is_some_and(|t| t >= created_at - HISTORY_MATCH_SLACK_SECS)
+                })
+        } else {
+            None
+        };
+        if let Some(idx) = claimed {
+            used[idx] = true;
+        } else {
+            out.push(e);
+        }
+    }
+    out
+}
+
 pub async fn unsettled_shows_in_history(
     client: &BarkdClient,
     db: &Db,
@@ -426,8 +483,13 @@ pub async fn unsettled_shows_in_history(
     else {
         return Ok(None);
     };
+    let already_sent = load_already_sent(db, &u).await?;
     let page = client.history().await?;
-    Ok(Some(history_may_show_send(&u, &page.entries)))
+    Ok(Some(history_may_show_send_unclaimed(
+        &u,
+        &page.entries,
+        &already_sent,
+    )))
 }
 
 /// Could the wallet history show this send going out, or still going out?
@@ -437,23 +499,34 @@ pub async fn unsettled_shows_in_history(
 /// whatever its amount, and whatever its status except a definite end
 /// without sending (`failed`, `canceled`). A `pending` send is still on its
 /// way: saying it did not arrive would let it be sent again.
+#[cfg(test)]
 pub(crate) fn history_may_show_send(
     u: &UnsettledSend,
     entries: &[crate::wallet::barkd::HistoryEntry],
 ) -> bool {
-    entries.iter().any(|e| {
-        let ended_unsent = e.status.as_deref().is_some_and(|s| {
-            s.eq_ignore_ascii_case("failed") || s.eq_ignore_ascii_case("canceled")
-        });
-        let names_it = match e.sent_to_destinations() {
-            Some(_) => e.sent_to_contains(&u.destination),
-            None => e.outbound_sats().is_some(),
-        };
-        !ended_unsent
-            && names_it
-            && e.detected_at_unix()
-                .is_none_or(|t| t >= u.created_at - HISTORY_MATCH_SLACK_SECS)
-    })
+    history_may_show_send_unclaimed(u, entries, &[])
+}
+
+pub(crate) fn history_may_show_send_unclaimed(
+    u: &UnsettledSend,
+    entries: &[crate::wallet::barkd::HistoryEntry],
+    already_sent: &[SentTransfer],
+) -> bool {
+    unclaimed_entries(u, entries, already_sent)
+        .into_iter()
+        .any(|e| {
+            let ended_unsent = e.status.as_deref().is_some_and(|s| {
+                s.eq_ignore_ascii_case("failed") || s.eq_ignore_ascii_case("canceled")
+            });
+            let names_it = match e.sent_to_destinations() {
+                Some(_) => e.sent_to_contains(&u.destination),
+                None => e.outbound_sats().is_some(),
+            };
+            !ended_unsent
+                && names_it
+                && e.detected_at_unix()
+                    .is_none_or(|t| t >= u.created_at - HISTORY_MATCH_SLACK_SECS)
+        })
 }
 
 /// Plain words for the sweep note and Home while a transfer is unclear.
@@ -535,22 +608,25 @@ pub(crate) fn count_unclaimed_history_matches(
 
 /// Could any wallet-history entry be this send, whatever its status or
 /// amount? Used before concluding a send did NOT happen, so it counts
-/// generously: any movement naming the destination (or with a `sent_to` we
-/// cannot read) that is not clearly older than the attempt.
+/// generously: any unclaimed movement naming the destination (or with a
+/// `sent_to` we cannot read) that is not clearly older than the attempt.
 pub(crate) fn any_history_trace(
     u: &UnsettledSend,
     entries: &[crate::wallet::barkd::HistoryEntry],
+    already_sent: &[SentTransfer],
 ) -> bool {
-    entries.iter().any(|e| {
-        let names_it = match e.sent_to_destinations() {
-            Some(_) => e.sent_to_contains(&u.destination),
-            // An outbound movement whose destinations we cannot read could be it.
-            None => e.outbound_sats().is_some(),
-        };
-        names_it
-            && e.detected_at_unix()
-                .is_none_or(|t| t >= u.created_at - HISTORY_MATCH_SLACK_SECS)
-    })
+    unclaimed_entries(u, entries, already_sent)
+        .into_iter()
+        .any(|e| {
+            let names_it = match e.sent_to_destinations() {
+                Some(_) => e.sent_to_contains(&u.destination),
+                // An outbound movement whose destinations we cannot read could be it.
+                None => e.outbound_sats().is_some(),
+            };
+            names_it
+                && e.detected_at_unix()
+                    .is_none_or(|t| t >= u.created_at - HISTORY_MATCH_SLACK_SECS)
+        })
 }
 
 /// Do the wallet's round participations prove none of these coins is still
@@ -1207,25 +1283,7 @@ impl SettlementEngine {
         let Ok(page) = self.client.history().await else {
             return Ok(false);
         };
-        let (id, dest, since) = (
-            u.id.clone(),
-            u.destination.clone(),
-            u.created_at - HISTORY_MATCH_SLACK_SECS - 86_400,
-        );
-        let already_sent: Vec<SentTransfer> = self
-            .db
-            .call(move |conn| {
-                let mut st = conn.prepare(
-                    "SELECT amount_sats, created_at FROM settlements
-                     WHERE destination = ?1 AND id <> ?2 AND status = 'broadcast'
-                       AND kind IN ('sweep_ark', 'sweep_onchain') AND created_at >= ?3",
-                )?;
-                let rows = st
-                    .query_map(params![dest, id, since], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
-            })
-            .await?;
+        let already_sent = load_already_sent(&self.db, u).await?;
         let matches = count_unclaimed_history_matches(u, &page.entries, now_unix(), &already_sent);
         let id = u.id.clone();
         if matches == 1 {
@@ -1242,14 +1300,14 @@ impl SettlementEngine {
         }
         // "Not sent" is concluded only on positive evidence from the wallet,
         // never from time alone: every coin is still free, the wallet lists
-        // none of them in a round, and its history shows no movement at all
-        // that could be this send.
+        // none of them in a round, and its history shows no unclaimed movement
+        // at all that could be this send.
         if matches == 0
             && u.kind == "sweep_onchain"
             && !u.vtxos.is_empty()
             && now_unix() - u.created_at >= OFFBOARD_NOT_SENT_AFTER_SECS
             && u.vtxos.iter().all(|v| free_coin_ids.contains(v))
-            && !any_history_trace(u, &page.entries)
+            && !any_history_trace(u, &page.entries, &already_sent)
             && rounds_clear_of(
                 &u.vtxos,
                 self.client.round_participations().await.ok().as_deref(),

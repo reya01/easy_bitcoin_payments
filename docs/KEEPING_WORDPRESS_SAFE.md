@@ -64,7 +64,7 @@ and a few minutes a month.
 - The shop's API key cannot change where your money goes, change where
   notifications are sent, make a new key, resend notifications or mark payments
   as handled. Those need your admin password and phone code/passkey when two-step
-  sign-in is on (or the one-tap passkey approval when opt-in Passkey-first mode is
+  sign-in is on (or the one-tap passkey approval when opt-in Passkey-only mode is
   on, with password + app code still available as the fallback).
 - You can stop new payment requests with one switch (**Settings → Pause new
   payments**). Payments already started finish. The shop cannot undo the pause.

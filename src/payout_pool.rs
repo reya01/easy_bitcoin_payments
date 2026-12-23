@@ -532,6 +532,31 @@ pub fn status(conn: &Connection, mode: &str) -> Result<PoolStatus, AppError> {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
+    // If a due pending batch stayed pending because it could not be decrypted,
+    // surface `decrypt_error = true` so Settings shows the recovery banner
+    // instead of "takes effect <past time>".
+    if !decrypt_error && pending_count > 0 && pending_effective_at.is_some_and(|t| t <= now) {
+        let mut stmt = conn.prepare(
+            "SELECT address, batch_id, position FROM payout_address_pool
+             WHERE state = 'pending' AND effective_at <= ?1",
+        )?;
+        let due_rows = stmt
+            .query_map(params![now], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if due_rows
+            .iter()
+            .any(|(stored, batch_id, pos)| decrypt_stored_address(stored, batch_id, *pos).is_err())
+        {
+            decrypt_error = true;
+        }
+    }
+
     let exhausted = active_total > 0 && active_remaining == 0;
     let low = active_total > 0 && active_remaining > 0 && active_remaining <= LOW_THRESHOLD;
 
@@ -769,6 +794,10 @@ mod tests {
         assert!(!promote_due(&conn, now_unix(), "test").unwrap());
         let st = status(&conn, "test").unwrap();
         assert_eq!(st.pending_count, 1);
+        assert!(
+            st.decrypt_error,
+            "due pending batch with decrypt error must surface decrypt_error in Settings"
+        );
     }
 
     #[test]

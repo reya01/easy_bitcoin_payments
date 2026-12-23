@@ -597,10 +597,13 @@ fn audit(conn: &Connection, action: &str, detail: &str) {
 }
 
 fn short(addr: &str) -> String {
-    if addr.len() <= 16 {
+    let chars: Vec<char> = addr.chars().collect();
+    if chars.len() <= 16 {
         return addr.to_string();
     }
-    format!("{}…{}", &addr[..8], &addr[addr.len() - 6..])
+    let head: String = chars[..8].iter().collect();
+    let tail: String = chars[chars.len() - 6..].iter().collect();
+    format!("{head}…{tail}")
 }
 
 pub fn status(
@@ -1169,6 +1172,11 @@ pub(crate) mod tests {
             crate::settings::get(&c, KEY_ACTIVE).unwrap().as_deref(),
             Some("tark1notanaddress")
         );
+        // Non-ASCII risky input must never panic on UTF-8 boundaries inside short().
+        set_initial_unchecked(&c, "€€€€€€").unwrap();
+        set_initial_unchecked(&c, "€€€€€€€€€€€€€€€€€€").unwrap();
+        assert_eq!(short("€€€€€€"), "€€€€€€");
+        assert_eq!(short("€€€€€€€€€€€€€€€€€€"), "€€€€€€€€…€€€€€€");
     }
 
     #[test]

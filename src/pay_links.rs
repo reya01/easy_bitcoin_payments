@@ -46,6 +46,13 @@ const MAX_DESC_LEN: usize = 240;
 const MAX_NOTE_LEN: usize = 120;
 const MAX_PRESETS: usize = 6;
 
+/// Default label for the copy-paste "Pay with Bitcoin" website button.
+pub const DEFAULT_BUTTON_LABEL: &str = "Pay with Bitcoin";
+/// Maximum character length of a custom website button label.
+pub const MAX_BUTTON_LABEL_LEN: usize = 60;
+/// Default accent colour used when the store has not set a custom brand colour.
+const DEFAULT_BUTTON_ACCENT: &str = "#ff8a00";
+
 const SUPPORTED_FIAT: &[&str] = &["USD", "EUR", "GBP", "CAD", "AUD", "CHF", "JPY"];
 const RESERVED_SLUGS: &[&str] = &[
     "api",
@@ -830,6 +837,87 @@ fn escape_html(s: &str) -> String {
         }
     }
     out
+}
+
+/// Normalize a merchant-chosen button label for the copy-paste website button.
+/// Strips control characters, collapses whitespace runs to single spaces, caps
+/// at [`MAX_BUTTON_LABEL_LEN`] characters, and falls back to
+/// [`DEFAULT_BUTTON_LABEL`] when blank.
+pub fn clean_button_label(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_space = true;
+    for c in raw.chars() {
+        if c.is_control() {
+            continue;
+        }
+        if c.is_whitespace() {
+            if !in_space {
+                out.push(' ');
+                in_space = true;
+            }
+        } else {
+            out.push(c);
+            in_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_BUTTON_LABEL.to_string();
+    }
+    trimmed.chars().take(MAX_BUTTON_LABEL_LEN).collect()
+}
+
+fn build_pay_link_url(public_base: &str, slug: &str) -> Option<String> {
+    let clean_slug = validate_slug(slug).ok()?;
+    let base = public_base.trim().trim_end_matches('/');
+    let url = format!("{base}/pay/{clean_slug}");
+    if !crate::routes::invoices::valid_return_url(&url) {
+        return None;
+    }
+    Some(url)
+}
+
+/// Build a zero-JavaScript, plain HTML `<a>` button snippet for a Pay Page.
+///
+/// Works on any static website, blog, newsletter, or profile page with no
+/// third-party scripts or plugins. Carries an inert `data-ebp-pay="<slug>"`
+/// attribute so future opt-in embeds (v1.1) can enhance the same pasted HTML
+/// without breaking existing buttons.
+pub fn website_button_html(
+    public_base: &str,
+    slug: &str,
+    label: &str,
+    accent: Option<&str>,
+) -> Option<String> {
+    let clean_slug = validate_slug(slug).ok()?;
+    let url = build_pay_link_url(public_base, &clean_slug)?;
+    let bg = accent
+        .and_then(crate::brand::valid_accent)
+        .unwrap_or_else(|| DEFAULT_BUTTON_ACCENT.to_string());
+    let fg = crate::brand::on_accent(&bg);
+    let text = escape_html(&clean_button_label(label));
+    let safe_url = escape_html(&url);
+    Some(format!(
+        "<a href=\"{safe_url}\" target=\"_blank\" rel=\"noopener noreferrer\" data-ebp-pay=\"{clean_slug}\" style=\"display:inline-block;padding:12px 20px;background:{bg};color:{fg};font-family:system-ui,-apple-system,sans-serif;font-weight:600;font-size:16px;line-height:1.2;border-radius:10px;text-decoration:none\">{text}</a>"
+    ))
+}
+
+/// Build a plain Markdown link snippet for a Pay Page (for newsletters, docs,
+/// GitHub, Notion, or Substack).
+pub fn website_button_markdown(public_base: &str, slug: &str, label: &str) -> Option<String> {
+    let url = build_pay_link_url(public_base, slug)?;
+    let cleaned = clean_button_label(label);
+    let mut escaped = String::with_capacity(cleaned.len());
+    for c in cleaned.chars() {
+        match c {
+            '\\' | '[' | ']' => {
+                escaped.push('\\');
+                escaped.push(c);
+            }
+            _ => escaped.push(c),
+        }
+    }
+    Some(format!("[{escaped}]({url})"))
 }
 
 fn format_sats(n: i64) -> String {
@@ -2002,6 +2090,112 @@ mod tests {
                 "unsafe action_href {bad_href:?} must not render an anchor"
             );
             assert!(!h.contains("TEST MODE"));
+        }
+    }
+
+    #[test]
+    fn website_button_html_and_markdown_escape_and_validate() {
+        let html = website_button_html(
+            "https://pay.example.com/",
+            "coffee",
+            "  Buy   a   coffee  ",
+            Some("#1A7F5A"),
+        )
+        .expect("valid button");
+        assert!(html.contains("href=\"https://pay.example.com/pay/coffee\""));
+        assert!(html.contains("data-ebp-pay=\"coffee\""));
+        assert!(html.contains("background:#1a7f5a;color:#ffffff;"));
+        assert!(html.contains(">Buy a coffee</a>"));
+        assert!(html.contains("target=\"_blank\" rel=\"noopener noreferrer\""));
+        assert!(!html.to_ascii_lowercase().contains("<script"));
+
+        // Light accent gets dark readable text; invalid/missing accent falls back to default orange.
+        let light = website_button_html("https://pay.example.com", "coffee", "", Some("#ffeeaa"))
+            .expect("light accent");
+        assert!(light.contains("background:#ffeeaa;color:#1d1530;"));
+        assert!(light.contains(&format!(">{DEFAULT_BUTTON_LABEL}</a>")));
+
+        let fallback = website_button_html(
+            "https://pay.example.com",
+            "coffee",
+            "<script>alert(1)</script>",
+            Some("red;background:url(evil)"),
+        )
+        .expect("invalid accent falls back");
+        assert!(fallback.contains(&format!("background:{DEFAULT_BUTTON_ACCENT};")));
+        assert!(fallback.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!fallback.to_ascii_lowercase().contains("<script"));
+
+        // Bad bases or bad slugs return None.
+        assert!(website_button_html("javascript:alert(1)", "coffee", "Pay", None).is_none());
+        assert!(
+            website_button_html("https://user:pw@pay.example.com", "coffee", "Pay", None).is_none()
+        );
+        assert!(website_button_html("https://pay.example.com", "../admin", "Pay", None).is_none());
+
+        // Markdown escapes brackets and backslashes.
+        let md = website_button_markdown("https://pay.example.com/", "coffee", "Pay [now]\\fast")
+            .expect("valid markdown");
+        assert_eq!(
+            md,
+            "[Pay \\[now\\]\\\\fast](https://pay.example.com/pay/coffee)"
+        );
+        assert!(website_button_markdown("javascript:alert(1)", "coffee", "Pay").is_none());
+    }
+
+    #[test]
+    fn fuzz_website_button_snippets() {
+        use crate::fuzz::{cases, Rng};
+
+        let seeds: &[&[u8]] = &[
+            b"<script>alert(1)</script>",
+            b"\" onclick=\"alert(1)",
+            b"Pay [now](https://evil.example)",
+            b"#1a7f5a;position:fixed",
+            b"javascript:alert(1)",
+        ];
+        for case in 0..cases(400) {
+            let mut rng = Rng::for_case(0xB077_0911, case);
+            let mut pick = || {
+                if rng.below(2) == 0 {
+                    let s = seeds[rng.below(seeds.len() as u64) as usize];
+                    String::from_utf8_lossy(&rng.mutate(s)).into_owned()
+                } else {
+                    String::from_utf8_lossy(&rng.bytes(80)).into_owned()
+                }
+            };
+            let label = pick();
+            let accent = pick();
+            let cleaned = clean_button_label(&label);
+            assert!(
+                !cleaned.is_empty() && cleaned.chars().count() <= MAX_BUTTON_LABEL_LEN,
+                "case {case}: bad cleaned label {cleaned:?}"
+            );
+            assert!(!cleaned.chars().any(char::is_control), "case {case}");
+
+            let html =
+                website_button_html("https://pay.example.com", "coffee", &label, Some(&accent))
+                    .expect("valid base and slug always produce a button");
+            let lower = html.to_ascii_lowercase();
+            assert!(!lower.contains("<script"), "case {case}: {html}");
+            assert!(
+                html.starts_with("<a href=\"https://pay.example.com/pay/coffee\" ")
+                    && html.ends_with("</a>"),
+                "case {case}: {html}"
+            );
+            // Exactly 10 double quotes across href, target, rel, data-ebp-pay, style attributes.
+            assert_eq!(
+                html.bytes().filter(|&b| b == b'"').count(),
+                10,
+                "case {case}: attribute breakout in {html}"
+            );
+
+            let md = website_button_markdown("https://pay.example.com", "coffee", &label)
+                .expect("valid base and slug always produce markdown");
+            assert!(
+                md.starts_with('[') && md.ends_with("](https://pay.example.com/pay/coffee)"),
+                "case {case}: {md}"
+            );
         }
     }
 }

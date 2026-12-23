@@ -1,17 +1,45 @@
 # Invoice drill: the real-money checks for 0.4
 
-The Invoices tab is built and was paid once by Lightning and once by Ark on real money (24
-November 2026). The 0.4 gate in the [roadmap](../ROADMAP.md) needs the rest: every way an invoice
-can end, each seen on real money, and the numbers matching your own wallet. This sheet is that
-list, in order. The design is in [INVOICES.md](INVOICES.md).
+The Invoices tab graduated out of testing on 20 December 2026 and has already been used on real
+money for Lightning, Ark, fiat-priced invoices, PDF receipts, phone alerts, and CSV reconciliation.
+The 0.4 gate in the [roadmap](../ROADMAP.md) needs the remaining real-money invoice edge cases seen
+on mainnet. The design is in [INVOICES.md](INVOICES.md).
+
+> **v0.4 gate status (22 December 2026):**
+> - **30-day real-money soak (no lost funds):** Done (37 days since 15 November 2026).
+> - **1,000,000 sats received:** Done (1,098,922 sats across 135 payments).
+> - **WooCommerce stability & CI:** Done.
+> - **Real-money invoice drill:** **5 short checks left** (everything else below is already confirmed
+>   on mainnet or proved by CI; see [INVOICE_DRILL_COVERAGE.md](INVOICE_DRILL_COVERAGE.md)):
+>
+>   - [ ] **1.5 — Two wallets scan the QR codes:** scan one invoice's Lightning QR with one real
+>         wallet and its Ark QR with a second real wallet (note which two wallets).
+>   - [ ] **3.1 + 3.2 — Part payment, then the rest:** make a 2,000-sat invoice, pay 1,000 by Ark
+>         (`Part paid`), then pay the other 1,000 by Ark within 15 minutes (`Paid`).
+>   - [ ] **4.1–4.3 — Cancelled, then paid:** make a 2,000-sat invoice, press **Copy text**, cancel
+>         it (`Cancelled`), pay the copied Ark address 2,000 anyway (`Paid after cancelling` under
+>         Alerts, not counted), then press **Mark handled**.
+>   - [ ] **5.1 — Paid twice:** make a 2,000-sat invoice, press **Copy text**, pay 2,000 by Ark
+>         (`Paid`), pay the same Ark address 2,000 again (`Paid again` under Alerts, not
+>         double-counted), then press **Mark handled**.
+>   - [ ] **10a + 10d — Day 2 (after 24 h expiry):** on Day 1 make `Drill L1` and `Drill L3` and
+>         **Copy text** on both. On Day 2, pay `Drill L1` the full 2,000 by Ark between 5 minutes
+>         and 2 hours after its 24-hour deadline (`Expired` → `Paid`), and try pasting/paying
+>         `Drill L3`'s expired Lightning invoice in a real Lightning wallet (note how the wallet
+>         refuses it).
+>
+> **Cost for the remaining 5 checks:** about 10,000 sats total (you are paying yourself; all of it
+> sweeps back to your payout address, less fees). **Time:** about 15–20 minutes on Day 1, plus 5
+> minutes on Day 2.
 
 **Most rows are already proved by the automatic checks on every change.** [INVOICE_DRILL_COVERAGE.md](INVOICE_DRILL_COVERAGE.md)
-says which, and ends with the short list that still needs real money and a phone.
+says which rows are covered by CI, which are already confirmed on mainnet, and the 5 remaining checks above.
 
 **Where:** the real-money server (`EBP_MODE=live`) for everything except step 11 (play money
-only). **How long:** about 75 minutes on day 1, then about 15 minutes on day 2 (plus a wait of a
-few hours for step 10b). **Cost:** about 25,000 sats at most (plus fees). You are paying yourself: it all ends
-up at your payout address, less network and Ark fees. Use small amounts only.
+only). **Full-sheet time & cost (for a fresh run from scratch):** about 75 minutes on day 1, then
+about 15 minutes on day 2 (plus a wait of a few hours for step 10b); about 25,000 sats at most
+(plus fees). You are paying yourself: it all ends up at your payout address, less network and Ark
+fees. Use small amounts only.
 
 **What you need**
 - [ ] A server on the release being tested (Home shows the version), with Invoices turned on
@@ -158,23 +186,25 @@ test it there). Second's play-money server gave 3 hours on 15 November 2026, so 
 
 | Step | PASS / FAIL | Notes |
 |------|-------------|-------|
-| 1 (make and send) | | |
-| 2 (Lightning, Ark) | | |
-| 3 (part payments) | | |
-| 4 (cancelled, paid) | | |
-| 5 (paid twice) | | |
-| 6 (numbers, names) | | |
-| 7 (amounts, safety) | | |
-| 8 (spreadsheet, money matches) | | |
-| 9 (restart) | | |
-| 10a to 10d (late) | | |
-| 11 (fresh Lightning, signet) | | |
+| 1 (make and send) | Partial (1.1–1.4, 1.6 PASS) | **LEFT TO DO:** **1.5** — scan Lightning QR and Ark QR with two different real wallets (write wallet names here) |
+| 2 (Lightning, Ark) | PASS (mainnet) | Confirmed on mainnet (24 Nov, 12–22 Dec): Lightning, Ark, balance, phone alert, PDF receipt |
+| 3 (part payments) | **LEFT TO DO** | Run **3.1 + 3.2** (part pay 1,000, then remaining 1,000 within 15 min). 3.3–3.4 covered by CI |
+| 4 (cancelled, paid) | **LEFT TO DO** | Run **4.1–4.3** (cancel, pay copied Ark address, Mark handled) |
+| 5 (paid twice) | **LEFT TO DO** | Run **5.1** (pay twice to same Ark address, Mark handled) |
+| 6 (numbers, names) | Covered by CI | Need not repeat by hand unless touched |
+| 7 (amounts, safety) | PASS (mainnet + CI) | 7.1 confirmed on mainnet (1 EUR Ark invoice & USD Pay Pages/invoices); 7.2–7.4 covered by CI |
+| 8 (spreadsheet, money matches) | PASS (mainnet) | Confirmed to the sat across all 5 CSVs (`v0.3.7-rc2` & `v0.3.8-rc1`); re-check after steps 3–5 & 10a |
+| 9 (restart) | PASS (mainnet + CI) | Confirmed across multiple live restarts & upgrades |
+| 10a to 10d (late) | **LEFT TO DO** | Run **10a** (full Ark within 3 h late) and **10d** (expired Lightning invoice in real wallet). 10b–10c covered by CI |
+| 11 (fresh Lightning, signet) | Covered by CI | Optional on signet only (real-money server gives 24 h Lightning expiry) |
 
 ## What counts as done
 
-- Every row PASS on real money, except step 11 on play money.
-- Step 8.4 matches to the sat.
+- All 5 remaining real-money checks above PASS (`1.5`, `3.1+3.2`, `4.1–4.3`, `5.1`, `10a+10d`).
+- Step 8.4 still matches to the sat after the drill payments settle.
 - Every FAIL is fixed (and the step run again) or written into
   [KNOWN_ISSUES.md](../KNOWN_ISSUES.md) with the owner's agreement.
-- The decision after step 10 is made and the docs match the code.
-- INVOICES.md is out of "in testing" (graduated 20 December 2026); the 0.4 gate's 30 days of real use still require the remaining rows.
+- The decision after step 10 is made and the docs match the code (done, 28 November 2026).
+- INVOICES.md is out of "in testing" (graduated 20 December 2026); the 30-day soak and 1,000,000-sat
+  volume gate are complete (22 December 2026). Once the 5 remaining checks above pass, the v0.4.0
+  gate is met.

@@ -70,7 +70,7 @@ pub async fn save(
         .map(str::to_string);
 
     let was_enabled = state.db.call(|c| br::is_enabled(c)).await?;
-    if new_key.is_some() || (req.enabled && !was_enabled) {
+    if new_key.is_some() || req.enabled != was_enabled {
         check_second_step(&state, &headers, req.code.clone()).await?;
     }
 

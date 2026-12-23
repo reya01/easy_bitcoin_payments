@@ -35,6 +35,7 @@ src/routes/invoices.rs
 src/routes/admin_session.rs
 src/routes/twofa.rs
 src/routes/passkeys.rs
+src/routes/webhook_endpoints.rs
 src/wallet/barkd.rs
 src/wallet/barkd/live_shapes.rs
 src/wallet/mod.rs

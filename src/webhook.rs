@@ -384,7 +384,7 @@ impl WebhookEmitter {
         let timestamp = crate::util::now_unix();
         let signature = sign_payload(secret, timestamp, &body);
 
-        let response = self
+        let mut response = self
             .client
             .post(url)
             .header("content-type", "application/json")
@@ -408,7 +408,16 @@ impl WebhookEmitter {
                 if !custom {
                     return Err(WebhookError::WebPage);
                 }
-                let sample = response.bytes().await.unwrap_or_default();
+                let mut sample = Vec::with_capacity(512);
+                while sample.len() < 4096 {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => {
+                            let take = (4096 - sample.len()).min(chunk.len());
+                            sample.extend_from_slice(&chunk[..take]);
+                        }
+                        _ => break,
+                    }
+                }
                 if looks_like_html_document(&sample) {
                     return Err(WebhookError::CustomWebPage);
                 }

@@ -202,9 +202,11 @@ fn classify_webhook_error(err: WebhookError) -> DeliveryFailure {
             retry_after_secs: Some(retry_after_secs),
         },
         WebhookError::Status(code) => {
-            // Permanent client errors (4xx except 408 Request Timeout and 429 Too Many Requests)
-            // will not succeed on retry — fail fast instead of retrying for ~15 hours.
-            let permanent = (400..500).contains(&code) && !matches!(code, 408 | 429);
+            // Permanent client errors (4xx except 401/403 during secret rotation
+            // or transient WAF blocks, 408 Request Timeout, and 429 Too Many
+            // Requests) will not succeed on retry — fail fast instead of retrying
+            // for ~15 hours.
+            let permanent = (400..500).contains(&code) && !matches!(code, 401 | 403 | 408 | 429);
             DeliveryFailure {
                 message: format!("webhook endpoint returned HTTP {code}"),
                 permanent,
@@ -758,8 +760,11 @@ mod tests {
 
     #[test]
     fn classify_webhook_error_fails_fast_on_4xx_and_honors_retry_after() {
+        assert!(classify_webhook_error(WebhookError::Status(400)).permanent);
         assert!(classify_webhook_error(WebhookError::Status(404)).permanent);
-        assert!(classify_webhook_error(WebhookError::Status(401)).permanent);
+        assert!(classify_webhook_error(WebhookError::Status(410)).permanent);
+        assert!(!classify_webhook_error(WebhookError::Status(401)).permanent);
+        assert!(!classify_webhook_error(WebhookError::Status(403)).permanent);
         assert!(!classify_webhook_error(WebhookError::Status(408)).permanent);
         assert!(!classify_webhook_error(WebhookError::Status(429)).permanent);
         assert!(!classify_webhook_error(WebhookError::Status(500)).permanent);

@@ -45,10 +45,10 @@ Rules that shape every stage:
 
 1. **An independent security review** of the code that handles money, keys and sign-in, plus a current threat model ([first version](dev/THREAT_MODEL.md)). Every finding is fixed or written in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 2. **Someone else rebuilds a release** and gets the same files, and releases are also signed with a key the maintainer holds. (Releases already rebuild byte for byte on two machines inside GitHub; this adds a person outside it.)
-3. Smaller: a signed "paid" event for people who connect their own tools. (Invoice duplicate and Print / Save PDF shipped in 0.3.6.)
+3. Smaller: a signed "paid" event for people who connect their own tools, a copy-paste "Pay with Bitcoin" link and button for any website, and a buyer receipt link. (Invoice duplicate and Print / Save PDF shipped in 0.3.6.) This is the first step of the [after-1.0 commerce track](dev/COMMERCE.md).
 4. Machine-checked money logic: extend the existing fuzz, whole-server simulator and Kani proofs to prove that a coin is counted once and only to its own invoice (needs a model of the database).
 
-*Gate:* review done and findings closed; two independent rebuilds match the published image; 2,000,000 sats received in total.
+*Gate:* review done and findings closed; two independent rebuilds match the published image; a Pay Page button and the signed event tried on a real website; 2,000,000 sats received in total.
 
 ### v0.6: Someone else runs it
 
@@ -108,20 +108,59 @@ Backups, the shop connection and the settings names keep working across 1.x. A c
 
 ## After 1.0
 
-One at a time, only when WooCommerce and invoices are solid:
+One at a time, only when WooCommerce and invoices are solid. Each stage still ends at a gate. The commerce track below makes WooCommerce optional: first selling from any website, then digital goods, then a small physical-goods shop. The detailed plan is [docs/dev/COMMERCE.md](dev/COMMERCE.md).
 
-- **Shopify.** Later than first hoped: Shopify's recent changes make outside payments harder, so it needs its own careful plan ([docs/dev/SHOPIFY.md](dev/SHOPIFY.md)).
+### v1.1: Rich Pay Pages — selling from any website
+
+*The goal: a Pay Page is enough to sell on any website or profile, with no shop software.*
+
+1. **Copy-paste button.** Every Pay Page gets a plain link snippet for any site, newsletter or profile, plus an optional self-hosted embed script (no outside scripts, display only). Started in v0.5.
+2. **Quantity and atomic stock caps.** A fixed-price Pay Page can ask how many and can have a maximum number of sales. Stock is taken only when an invoice is paid or overpaid, never while pending. The signed `pay_link.paid` event from v0.5 carries the result for automation.
+3. **Buyer receipt link.** Started in v0.5: an unguessable link shown after payment opens the receipt; no buyer account or email needed.
+
+*Gate:* a real website sells with the copy-paste button on mainnet; a 300-request concurrent test proves a capped page never oversells; the signed event is verified by an outside receiver; upgrade from 1.0 keeps all data.
+
+### v1.2: Digital goods — the "Sovereign Gumroad" idea
+
+*The goal: sell files, ebooks, software and license keys directly from EBP with no platform in the middle.*
+
+1. **Deliver a file after payment.** Encrypted at rest and downloaded with a time-limited, download-limited link shown on the paid page. No buyer account or email needed by default.
+2. **License and voucher pools.** Encrypted CSV pools reuse the payout-address pool pattern: a paid order claims one code, once, atomically.
+3. **Safe serving and backups.** Downloads always leave as attachments with strict headers; product files stay separate from the main backup file.
+
+*Gate:* real-money file and license purchase on mainnet; concurrent buyers can never claim the same code; upload/download fuzz tests pass; backup and restore keep the product.
+
+### v1.3: Micro-store — physical goods without WordPress
+
+*The goal: a small physical-goods shop can retire WordPress and sell from EBP alone.*
+
+1. **Catalog and cart.** Products, simple variants (for example size or weight), stock, a mobile checkout, and server-computed totals and shipping rules in Rust.
+2. **Privacy by design for addresses.** Shipping addresses are encrypted at rest, never logged, and deleted after a short set time once the order is shipped.
+3. **Fulfilment queue and one-tap Pirate Ship CSV export.** Mark paid → packed → shipped; export unshipped orders as a CSV Pirate Ship can import, with no API keys and no new outside connections.
+
+*Gate:* 10 real physical orders from browse to shipped label; cart and shipping rules covered by property tests and mutants; upgrade and restore drills pass; address auto-delete verified on a test clock.
+
+### Then: Shopify, payouts and hosts
+
+- **Shopify.** After the commerce track, and later than first hoped: Shopify's recent changes make outside payments harder, so it needs its own careful plan ([docs/dev/SHOPIFY.md](dev/SHOPIFY.md)).
 - Silent Payments payouts, Lightning payouts, refunds, and automatic updates. (Branta address checks are already built as an opt-in setting; see [docs/dev/BRANTA.md](dev/BRANTA.md).)
 - More hosts (Render and others).
 - **A DigitalOcean Marketplace 1-click app.** Tap "create", open the setup page on your phone, done in about 10 minutes. The server image is built and tested by the automatic checks like every release.
+
+### Far out: in-person counter POS (after Shopify)
+
+*Not scheduled; it waits until the commerce track and Shopify are done.*
+
+- A phone or tablet cash register at `/pos`: keypad and item tiles, optional tip, a loud paid screen, and a scoped staff device that can ring up sales but cannot see settings, balances or payouts.
+- Later, Android Chrome tap-to-pay for NFC cards (Bolt Cards / Ark tap) and one-tap mobile wallet checkout.
 
 Already shipped in 0.3.x/0.4.0 and no longer future work: Pay Pages (a public "pay me" page with fresh invoices), the shareable doctor report, accounting exports (QuickBooks, Xero, monthly statement) and Branta wallet address checks (opt-in).
 
 ## Ideas for later (not yet scheduled)
 
-- **Pirate Ship shipping integration.** A specific integration with [Pirate Ship](https://www.pirateship.com/) for shipping labels/tracking alongside WooCommerce orders, kept separate from payment secrets and requiring its own privacy and third-party review before implementation.
+- **Pirate Ship shipping integration.** A CSV export of unshipped paid orders that Pirate Ship can import is part of the v1.3 micro-store (no API keys, no new outside connections). Live label/tracking integration stays later and needs its own privacy and third-party review.
 - **One-time "Pair WooCommerce" code.** Replace copying the Server address, API key and signing secret into the plugin with a short-lived one-time pairing code that the WooCommerce plugin exchanges for the connection details; keep the existing manual setup working alongside it.
 
 ## What is not promised
 
-Shopify before 1.0, refunds (bitcoin payments are final), more than two hosts before 1.0, browsers other than Chrome and Brave, and big balances: the server keeps only a small till by design.
+Shopify before 1.0, in-person counter POS before Shopify, refunds (bitcoin payments are final), more than two hosts before 1.0, browsers other than Chrome and Brave, and big balances: the server keeps only a small till by design.

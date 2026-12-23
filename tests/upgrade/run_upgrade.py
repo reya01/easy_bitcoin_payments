@@ -235,6 +235,16 @@ def main():
         fake(action="pay_ark", address=n["ark_address"], sats=1500)
         wait_for(lambda: inv(n["id"])["status"] == "paid", "invoice C paid")
 
+    @step("a paid invoice gets a buyer receipt link that serves printable HTML")
+    def _():
+        c, _, st = jhttp("GET", f"{base}/i/{state['a']}/status")
+        assert c == 200 and st["status"] == "paid", (c, st)
+        rcpt = st.get("receipt_url")
+        assert isinstance(rcpt, str) and rcpt.startswith("/r/rcpt_"), st
+        c2, hdr2, body2 = http("GET", f"{base}{rcpt}")
+        assert c2 == 200 and b"Payment receipt" in body2 and b"2,000 sats" in body2, (c2, body2[:300])
+        state["receipt_url"] = rcpt
+
     # ------------------------------------------------------ backup / restore
     p = subprocess.run([NEW, "admin", "set-password"], input=ADMIN_PW + "\n", capture_output=True, text=True,
                        env=env_for(data, PORT), cwd=tmp)
@@ -302,6 +312,10 @@ def main():
         for i, want in ((state["a"], "paid"), (state["b"], "paid")):
             r = jhttp("GET", f"{b2}/api/v1/invoices/{i}", headers=auth)[2]
             assert r["status"] == want, r
+        rcpt = state.get("receipt_url")
+        assert rcpt, "receipt_url should have been captured before backup"
+        c2, _, body2 = http("GET", f"{b2}{rcpt}")
+        assert c2 == 200 and b"Payment receipt" in body2, (c2, body2[:300])
         stop(s)
 
 

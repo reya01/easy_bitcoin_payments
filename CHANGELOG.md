@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Release workflow: gate GitHub release publication on image hygiene (`release.yml`):** split packaging/artifact verification into a read-only `package-check` job that gates `docker`, and made `release` depend on both `package-check` and `docker`, so neither the Docker image nor the public GitHub release can be published if artifact or image hygiene fails (preventing releases published without `IMAGE_DIGEST`). Release CI only; no runtime or schema change.
+
 - **Connections and privacy: scope custom webhook count to the store (`src/webhook_endpoints.rs`, `src/routes/admin.rs`):** `GET /api/v1/admin/status` and the Doctor report now count active custom webhook endpoints for the server's store instead of across all stores in the database, keeping the summary accurate if more stores are added later. No breaking changes and no database schema change.
 
 - **Buyer receipt links: friendly HTML page for unavailable links (`src/receipts.rs`, `src/routes/checkout.rs`):** an incomplete, unknown, revoked or unpaid `/r/{token}` now returns the same plain HTML 404 page (with the usual no-store/noindex headers and zero data) instead of raw JSON, so a buyer on a phone sees a human message. No breaking changes and no database schema change.

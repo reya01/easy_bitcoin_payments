@@ -785,11 +785,16 @@ impl PollingWatcher {
             let inv_id = invoice.id.clone();
             let paid_sats = invoice.paid_sats;
             let event_name = event.to_string();
+            let event_ts = invoice.paid_at.unwrap_or(invoice.created_at);
             if let Err(err) = self
                 .db
                 .call(move |conn| {
-                    let endpoints =
-                        crate::webhook_endpoints::matching_active(conn, &sid, &event_name)?;
+                    let endpoints = crate::webhook_endpoints::matching_for_event(
+                        conn,
+                        &sid,
+                        &event_name,
+                        event_ts,
+                    )?;
                     for ep_id in endpoints {
                         let key = format!("{inv_id}:{event_name}:{paid_sats}:{ep_id}");
                         crate::webhook_outbox::enqueue_for_endpoint(
@@ -874,15 +879,29 @@ impl PollingWatcher {
             }
         }
 
-        // 3. Any active custom webhook endpoints explicitly subscribed to `invoice.*` also receive it.
+        // 3. Any custom webhook endpoints explicitly subscribed to `invoice.*`
+        //    that existed when the event happened also receive it (paused ones
+        //    stay pending in the outbox until resumed).
         let sid = invoice.store_id.clone();
         let inv_id = invoice.id.clone();
         let paid_sats = invoice.paid_sats;
         let event_name = event.to_string();
+        let event_ts = match status {
+            InvoiceStatus::Paid | InvoiceStatus::Overpaid => {
+                invoice.paid_at.unwrap_or(invoice.created_at)
+            }
+            InvoiceStatus::Expired => invoice.expires_at,
+            _ => invoice.created_at,
+        };
         if let Err(err) = self
             .db
             .call(move |conn| {
-                let endpoints = crate::webhook_endpoints::matching_active(conn, &sid, &event_name)?;
+                let endpoints = crate::webhook_endpoints::matching_for_event(
+                    conn,
+                    &sid,
+                    &event_name,
+                    event_ts,
+                )?;
                 for ep_id in endpoints {
                     let key = format!("{inv_id}:{event_name}:{paid_sats}:{ep_id}");
                     crate::webhook_outbox::enqueue_for_endpoint(

@@ -25,7 +25,9 @@ use rusqlite::{params, Connection};
 use crate::db::Db;
 use crate::error::AppError;
 use crate::util::{new_id, now_unix};
-use crate::webhook::{validate_webhook_url, WebhookEmitter};
+use crate::webhook::{
+    validate_custom_webhook_url, validate_webhook_url, WebhookEmitter, WebhookError,
+};
 
 /// Delay before attempt N+2 after attempt N+1 failed (seconds).
 pub const BACKOFF_SECS: [i64; 5] = [30, 300, 1800, 7200, 43200];
@@ -124,12 +126,36 @@ fn claim_due(conn: &Connection, now: i64) -> Result<Vec<Due>, AppError> {
     Ok(rows)
 }
 
-/// Record the outcome of one attempt. `Err((message, permanent))`.
+/// Release any backed-off pending deliveries for a resumed custom endpoint so
+/// they go out immediately on the next wake.
+pub fn release_paused_endpoint(
+    conn: &Connection,
+    store_id: &str,
+    endpoint_id: &str,
+    now: i64,
+) -> Result<usize, AppError> {
+    let changed = conn.execute(
+        "UPDATE webhook_deliveries
+         SET next_attempt_at = ?1
+         WHERE store_id = ?2 AND endpoint_id = ?3 AND status = 'pending' AND next_attempt_at > ?1",
+        params![now, store_id, endpoint_id],
+    )?;
+    Ok(changed)
+}
+
+/// Outcome of a single delivery attempt.
+struct DeliveryFailure {
+    message: String,
+    permanent: bool,
+    retry_after_secs: Option<i64>,
+}
+
+/// Record the outcome of one attempt.
 fn record_attempt(
     conn: &Connection,
     id: &str,
     attempts_before: i64,
-    outcome: &Result<(), (String, bool)>,
+    outcome: &Result<(), DeliveryFailure>,
 ) -> Result<(), AppError> {
     let attempts = attempts_before + 1;
     let now = now_unix();
@@ -142,26 +168,57 @@ fn record_attempt(
                 params![attempts, now, id],
             )?;
         }
-        Err((message, permanent)) => {
-            if *permanent || attempts >= MAX_ATTEMPTS {
+        Err(fail) => {
+            if fail.permanent || attempts >= MAX_ATTEMPTS {
                 conn.execute(
                     "UPDATE webhook_deliveries
                      SET status = 'failed', attempts = ?1, last_error = ?2
                      WHERE id = ?3",
-                    params![attempts, message, id],
+                    params![attempts, fail.message, id],
                 )?;
             } else {
                 let idx = ((attempts - 1) as usize).min(BACKOFF_SECS.len() - 1);
+                let delay = fail.retry_after_secs.unwrap_or(BACKOFF_SECS[idx]);
                 conn.execute(
                     "UPDATE webhook_deliveries
                      SET attempts = ?1, last_error = ?2, next_attempt_at = ?3
                      WHERE id = ?4",
-                    params![attempts, message, now + BACKOFF_SECS[idx], id],
+                    params![attempts, fail.message, now + delay, id],
                 )?;
             }
         }
     }
     Ok(())
+}
+
+fn classify_webhook_error(err: WebhookError) -> DeliveryFailure {
+    match err {
+        WebhookError::RetryAfter {
+            status,
+            retry_after_secs,
+        } => DeliveryFailure {
+            message: format!("webhook endpoint returned HTTP {status}"),
+            permanent: false,
+            retry_after_secs: Some(retry_after_secs),
+        },
+        WebhookError::Status(code) => {
+            // Permanent client errors (4xx except 401/403 during secret rotation
+            // or transient WAF blocks, 408 Request Timeout, and 429 Too Many
+            // Requests) will not succeed on retry — fail fast instead of retrying
+            // for ~15 hours.
+            let permanent = (400..500).contains(&code) && !matches!(code, 401 | 403 | 408 | 429);
+            DeliveryFailure {
+                message: format!("webhook endpoint returned HTTP {code}"),
+                permanent,
+                retry_after_secs: None,
+            }
+        }
+        other => DeliveryFailure {
+            message: other.to_string(),
+            permanent: false,
+            retry_after_secs: None,
+        },
+    }
 }
 
 /// Deliver every due row once. Returns how many were delivered successfully.
@@ -175,11 +232,10 @@ pub async fn dispatch_due(
     let mut delivered = 0usize;
 
     for item in due {
+        let is_custom = item.endpoint_id.is_some();
         // Resolve delivery target: either a custom webhook endpoint (`endpoint_id = Some`)
         // or the store's legacy shop webhook (`endpoint_id = None`).
-        // `Err((msg, permanent))` distinguishes decrypt retries (`permanent = false`)
-        // from deleted/paused/unconfigured targets (`permanent = true`).
-        let target: Result<(String, zeroize::Zeroizing<String>), (String, bool)> = if let Some(
+        let target: Result<(String, zeroize::Zeroizing<String>), DeliveryFailure> = if let Some(
             ep_id,
         ) =
             item.endpoint_id.clone()
@@ -194,10 +250,18 @@ pub async fn dispatch_due(
                     // so resuming the endpoint sends it cleanly without losing it.
                     continue;
                 }
-                Ok(None) => Err(("webhook endpoint was deleted".to_string(), true)),
+                Ok(None) => Err(DeliveryFailure {
+                    message: "webhook endpoint was deleted".to_string(),
+                    permanent: true,
+                    retry_after_secs: None,
+                }),
                 Err(err) => {
                     tracing::error!(error = %err, "custom webhook secret could not be decrypted; delivery will retry");
-                    Err((format!("webhook secret could not be read: {err}"), false))
+                    Err(DeliveryFailure {
+                        message: format!("webhook secret could not be read: {err}"),
+                        permanent: false,
+                        retry_after_secs: None,
+                    })
                 }
             }
         } else {
@@ -209,42 +273,77 @@ pub async fn dispatch_due(
                 Some(s) => match crate::store::webhook_secret_plain(&s) {
                     Ok(secret) => match (s.webhook_url.clone(), secret) {
                         (Some(url), Some(secret)) => Ok((url, secret)),
-                        _ => Err(("store has no webhook configured".to_string(), true)),
+                        _ => Err(DeliveryFailure {
+                            message: "store has no webhook configured".to_string(),
+                            permanent: true,
+                            retry_after_secs: None,
+                        }),
                     },
                     Err(err) => {
                         tracing::error!(error = %err, "webhook secret could not be decrypted; delivery will retry");
-                        Err((format!("webhook secret could not be read: {err}"), false))
+                        Err(DeliveryFailure {
+                            message: format!("webhook secret could not be read: {err}"),
+                            permanent: false,
+                            retry_after_secs: None,
+                        })
                     }
                 },
-                None => Err(("store has no webhook configured".to_string(), true)),
+                None => Err(DeliveryFailure {
+                    message: "store has no webhook configured".to_string(),
+                    permanent: true,
+                    retry_after_secs: None,
+                }),
             }
         };
 
-        let outcome: Result<(), (String, bool)> = match target {
+        let outcome: Result<(), DeliveryFailure> = match target {
             Err(err) => Err(err),
-            Ok((url, secret)) => match validate_webhook_url(&url, allow_private_targets) {
-                Err(reason) => Err((format!("webhook url rejected: {reason}"), true)),
-                Ok(()) => {
-                    let payload: serde_json::Value =
-                        serde_json::from_str(&item.payload_json).unwrap_or(serde_json::Value::Null);
-                    emitter
-                        .emit(
-                            &url,
-                            secret.as_str(),
-                            &item.event,
-                            &item.idempotency_key,
-                            &payload,
-                        )
-                        .await
-                        .map_err(|e| (e.to_string(), false))
+            Ok((url, secret)) => {
+                let url_check = if is_custom {
+                    validate_custom_webhook_url(&url, allow_private_targets)
+                } else {
+                    validate_webhook_url(&url, allow_private_targets)
+                };
+                match url_check {
+                    Err(reason) => Err(DeliveryFailure {
+                        message: format!("webhook url rejected: {reason}"),
+                        permanent: true,
+                        retry_after_secs: None,
+                    }),
+                    Ok(()) => {
+                        let payload: serde_json::Value = serde_json::from_str(&item.payload_json)
+                            .unwrap_or(serde_json::Value::Null);
+                        let res = if is_custom {
+                            emitter
+                                .emit_custom(
+                                    &url,
+                                    secret.as_str(),
+                                    &item.event,
+                                    &item.idempotency_key,
+                                    &payload,
+                                )
+                                .await
+                        } else {
+                            emitter
+                                .emit(
+                                    &url,
+                                    secret.as_str(),
+                                    &item.event,
+                                    &item.idempotency_key,
+                                    &payload,
+                                )
+                                .await
+                        };
+                        res.map_err(classify_webhook_error)
+                    }
                 }
-            },
+            }
         };
 
         if outcome.is_ok() {
             delivered += 1;
-        } else if let Err((message, _)) = &outcome {
-            tracing::warn!(event = %item.event, attempt = item.attempts + 1, error = %message, "webhook delivery failed");
+        } else if let Err(fail) = &outcome {
+            tracing::warn!(event = %item.event, attempt = item.attempts + 1, error = %fail.message, "webhook delivery failed");
         }
 
         let id = item.id.clone();
@@ -345,7 +444,11 @@ mod tests {
             .query_row("SELECT id FROM webhook_deliveries", [], |r| r.get(0))
             .unwrap();
 
-        let fail: Result<(), (String, bool)> = Err(("HTTP 500".into(), false));
+        let fail: Result<(), DeliveryFailure> = Err(DeliveryFailure {
+            message: "HTTP 500".into(),
+            permanent: false,
+            retry_after_secs: None,
+        });
         record_attempt(&db, &id, 0, &fail).unwrap();
         assert_eq!(count(&db, "status = 'pending' AND attempts = 1"), 1);
         let next: i64 = db
@@ -379,7 +482,17 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        record_attempt(&db, &id2, 0, &Err(("bad url".into(), true))).unwrap();
+        record_attempt(
+            &db,
+            &id2,
+            0,
+            &Err(DeliveryFailure {
+                message: "bad url".into(),
+                permanent: true,
+                retry_after_secs: None,
+            }),
+        )
+        .unwrap();
         assert_eq!(
             count(&db, "idempotency_key = 'k2' AND status = 'failed'"),
             1
@@ -533,7 +646,11 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        let fail: Result<(), (String, bool)> = Err(("HTTP 500".into(), false));
+        let fail: Result<(), DeliveryFailure> = Err(DeliveryFailure {
+            message: "HTTP 500".into(),
+            permanent: false,
+            retry_after_secs: None,
+        });
         for attempt in 0..MAX_ATTEMPTS - 1 {
             let before = now_unix();
             record_attempt(&db, &id, attempt, &fail).unwrap();
@@ -590,7 +707,17 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        record_attempt(&db, &id3, 0, &Err(("bad url".into(), true))).unwrap();
+        record_attempt(
+            &db,
+            &id3,
+            0,
+            &Err(DeliveryFailure {
+                message: "bad url".into(),
+                permanent: true,
+                retry_after_secs: None,
+            }),
+        )
+        .unwrap();
         assert_eq!(
             count(
                 &db,
@@ -629,5 +756,54 @@ mod tests {
             (status.as_str(), attempts, last_error.as_deref()),
             ("delivered", 2, None)
         );
+    }
+
+    #[test]
+    fn classify_webhook_error_fails_fast_on_4xx_and_honors_retry_after() {
+        assert!(classify_webhook_error(WebhookError::Status(400)).permanent);
+        assert!(classify_webhook_error(WebhookError::Status(404)).permanent);
+        assert!(classify_webhook_error(WebhookError::Status(410)).permanent);
+        assert!(!classify_webhook_error(WebhookError::Status(401)).permanent);
+        assert!(!classify_webhook_error(WebhookError::Status(403)).permanent);
+        assert!(!classify_webhook_error(WebhookError::Status(408)).permanent);
+        assert!(!classify_webhook_error(WebhookError::Status(429)).permanent);
+        assert!(!classify_webhook_error(WebhookError::Status(500)).permanent);
+
+        let ra = classify_webhook_error(WebhookError::RetryAfter {
+            status: 429,
+            retry_after_secs: 600,
+        });
+        assert!(!ra.permanent);
+        assert_eq!(ra.retry_after_secs, Some(600));
+    }
+
+    #[test]
+    fn release_paused_endpoint_makes_backed_off_rows_immediately_due() {
+        let db = test_db();
+        enqueue_for_endpoint(
+            &db,
+            "s",
+            "inv_p",
+            Some("whe_1"),
+            "pay_link.paid",
+            "k_p",
+            &serde_json::json!({}),
+        )
+        .unwrap();
+        let now = now_unix();
+        db.execute(
+            "UPDATE webhook_deliveries SET next_attempt_at = ?1 WHERE idempotency_key = 'k_p'",
+            params![now + 7200],
+        )
+        .unwrap();
+        assert_eq!(release_paused_endpoint(&db, "s", "whe_1", now).unwrap(), 1);
+        let next: i64 = db
+            .query_row(
+                "SELECT next_attempt_at FROM webhook_deliveries WHERE idempotency_key = 'k_p'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(next, now);
     }
 }

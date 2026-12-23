@@ -1117,7 +1117,7 @@ pub const TOPICS: &[Topic] = &[
             "privacy", "connections", "outside services", "tracking", "telemetry",
             "outbound", "what does it connect to", "data leaves",
         ],
-        cause: "EBP has no telemetry or analytics and loads no outside scripts, fonts or images. The only outside services it may contact are the Bitcoin price sources you choose, the update check (if on), your phone-alert service (if on), Branta (if on), your shop's notification address, and any custom webhook addresses you add for Pay Pages or invoices. It never sends your passwords, API keys, recovery words or customer data.",
+        cause: "EBP has no telemetry or analytics and loads no outside scripts, fonts or images. The only outside services it may contact are the Bitcoin price sources you choose, the update check (if on), your phone-alert service (if on), Branta (if on), your shop's notification address, and any custom webhook addresses you add for Pay Pages or invoices. It never sends your passwords, API keys or recovery words. Custom webhook addresses you add receive the signed payment event details you subscribed to (amounts, Pay Page title and slug, and any optional note the buyer typed).",
         steps: &[
             step(SERVER, "Open Settings → Get help and press Make the report."),
             step(SERVER, "Look at the Connections and privacy section: it lists the price sources, update check, phone alerts, Branta and shop notices, and says when each is off."),
@@ -1145,6 +1145,7 @@ pub const WARNINGS: &[WarningHelp] = &[
     map_warning("expiry", "home_check", "coins-renewal", Some("On your payment server: Settings → Send my money now → Move my money to my payout address now (if the warning is red).")),
     map_warning("renewals", "home_check", "coins-renewal", Some("On your payment server: Settings → Send my money now → Move my money to my payout address now (if coins are due).")),
     map_warning("webhooks", "home_check", "shop-not-connected", Some("On your payment server: Connect → Send a test notification and Resend on the Shop notification log.")),
+    map_warning("custom_webhooks", "home_check", "shop-not-connected", Some("On your payment server: Connect → Paid notifications for your own tools and Resend on the Shop notification log.")),
     map_warning("transfer_unknown", "home_check", "transfer-unknown", Some("On your payment server: Home → It arrived / It did not arrive.")),
     map_warning("payment_not_saved", "home_check", "payment-not-saved", None),
     map_warning("wallet_update", "home_check", "wallet-update-needed", Some("On your payment server: Home → Update card → Start update, then Update now.")),

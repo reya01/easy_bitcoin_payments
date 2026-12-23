@@ -318,6 +318,10 @@ fn read_status_snapshot(
             count("SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'pending'")?,
         "webhooks_failed":
             count("SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'failed'")?,
+        "shop_webhooks_failed":
+            count("SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'failed' AND endpoint_id IS NULL")?,
+        "custom_webhooks_failed":
+            count("SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'failed' AND endpoint_id IS NOT NULL")?,
         // Renewals still waiting for an Ark round: Home then says when it starts.
         "renewals_waiting":
             count("SELECT COUNT(*) FROM settlements WHERE kind = 'renew' AND status IN ('requested', 'waiting')")?,
@@ -631,8 +635,12 @@ pub async fn status(
         unmatched_open: snap.counters["unmatched_payments_open"]
             .as_i64()
             .unwrap_or(0),
-        webhooks_failed: snap.counters["webhooks_failed"].as_i64().unwrap_or(0),
+        webhooks_failed: snap.counters["shop_webhooks_failed"].as_i64().unwrap_or(0),
         webhook_configured: snap.webhook_configured,
+        custom_webhooks_failed: snap.counters["custom_webhooks_failed"]
+            .as_i64()
+            .unwrap_or(0),
+        custom_webhooks_active: snap.custom_webhooks_active,
         last_settlement_failed: last_withdrawal_failed(&snap.newest_withdrawal),
         // Pre-0.3.7 servers wrote kind='renew' rows into settlements; 0.3.7+
         // delegates renewals to barkd 0.9.1 and no longer writes those rows.

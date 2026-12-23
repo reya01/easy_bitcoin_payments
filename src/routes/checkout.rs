@@ -773,7 +773,7 @@ pub async fn receipt(
     use axum::response::IntoResponse;
 
     if !crate::receipts::looks_like_token(&token) {
-        return Err(AppError::NotFound);
+        return Ok(receipt_unavailable_response());
     }
     let found = app
         .db
@@ -784,10 +784,11 @@ pub async fn receipt(
             let brand = crate::brand::view(c)?;
             Ok(Some((view, brand)))
         })
-        .await?
-        .ok_or(AppError::NotFound)?;
+        .await?;
+    let Some((view, brand)) = found else {
+        return Ok(receipt_unavailable_response());
+    };
 
-    let (view, brand) = found;
     let html = crate::receipts::render_receipt_html(
         &view,
         app.config.mode == "test",
@@ -810,6 +811,34 @@ pub async fn receipt(
         html,
     )
         .into_response())
+}
+
+/// Friendly HTML 404 for `/r/{token}` (same answer for malformed, unknown,
+/// revoked, or unpaid links; no-store and never indexed).
+fn receipt_unavailable_response() -> Response {
+    use axum::http::{
+        header::{CACHE_CONTROL, CONTENT_TYPE, REFERRER_POLICY},
+        HeaderName, StatusCode,
+    };
+    use axum::response::IntoResponse;
+
+    (
+        StatusCode::NOT_FOUND,
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
+            (REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+            (
+                HeaderName::from_static("x-robots-tag"),
+                HeaderValue::from_static("noindex, nofollow"),
+            ),
+        ],
+        crate::receipts::render_receipt_unavailable_html(),
+    )
+        .into_response()
 }
 
 /// The BOLT11 issued for this invoice, if any. (The Byte Store correlates

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Buyer receipt links: friendly HTML page for unavailable links (`src/receipts.rs`, `src/routes/checkout.rs`):** an incomplete, unknown, revoked or unpaid `/r/{token}` now returns the same plain HTML 404 page (with the usual no-store/noindex headers and zero data) instead of raw JSON, so a buyer on a phone sees a human message. No breaking changes and no database schema change.
+
 - **Paused custom webhooks no longer fail waiting notifications (`src/webhook_outbox.rs`):** the outbox dispatcher now leaves deliveries for a paused custom webhook endpoint pending instead of marking them permanently failed, so they go out as soon as the owner resumes the endpoint (deleted endpoints still fail as before). No breaking changes and no database schema change.
 
 - **Connect tab: style custom webhook checkboxes and fold icon (`assets/dashboard.css`, `tests/e2e/dashboard_states.py`):** the Paid notifications checkboxes now use 24px touch-sized boxes in 44px rows instead of browser defaults, and the custom webhook fold gets the same summary icon as the other folds. No breaking changes and no database schema change.

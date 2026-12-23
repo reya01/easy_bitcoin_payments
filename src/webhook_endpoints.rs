@@ -318,11 +318,11 @@ pub fn matching_active(
         .collect())
 }
 
-/// Active custom webhook endpoint count across the server (for Connections & privacy).
-pub fn count_active_all(conn: &Connection) -> Result<i64, AppError> {
+/// Active custom webhook endpoint count for one store (for Connections & privacy).
+pub fn count_active_for_store(conn: &Connection, store_id: &str) -> Result<i64, AppError> {
     Ok(conn.query_row(
-        "SELECT COUNT(*) FROM webhook_endpoints WHERE active = 1",
-        [],
+        "SELECT COUNT(*) FROM webhook_endpoints WHERE store_id = ?1 AND active = 1",
+        params![store_id],
         |r| r.get(0),
     )?)
 }
@@ -420,12 +420,27 @@ mod tests {
                 vec![ep.id.clone()]
             );
             assert!(matching_active(conn, &s.id, "invoice.paid")?.is_empty());
-            assert_eq!(count_active_all(conn)?, 1);
+            assert_eq!(count_active_for_store(conn, &s.id)?, 1);
 
-            // Pause stops matching.
+            // The active count is scoped to the queried store, not server-wide.
+            let (other, _, _) = store::create(conn, "Other shop", None)?;
+            create(
+                conn,
+                &other.id,
+                "Other hook",
+                "https://hooks.example.com/other",
+                None,
+                false,
+                99,
+            )?;
+            assert_eq!(count_active_for_store(conn, &s.id)?, 1);
+            assert_eq!(count_active_for_store(conn, &other.id)?, 1);
+
+            // Pause stops matching and lowers only this store's count.
             assert!(set_active(conn, &s.id, &ep.id, false, 101)?);
             assert!(matching_active(conn, &s.id, "pay_link.paid")?.is_empty());
-            assert_eq!(count_active_all(conn)?, 0);
+            assert_eq!(count_active_for_store(conn, &s.id)?, 0);
+            assert_eq!(count_active_for_store(conn, &other.id)?, 1);
 
             // Rotate changes secret cleanly.
             let sec2 = rotate_secret(conn, &s.id, &ep.id, 102)?.unwrap();

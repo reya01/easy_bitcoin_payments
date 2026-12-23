@@ -141,6 +141,14 @@ function goBackLabel(text) {
   s.backText = text;
   if (s.back) { els.backLink.textContent = text; els.back.classList.remove("hidden"); }
 }
+// Permanent unguessable buyer receipt link (/r/rcpt_<64 hex>), shown only once paid.
+function showReceipt(url) {
+  if (typeof url !== "string" || !/^\/r\/rcpt_[0-9a-f]{64}$/.test(url)) return;
+  var wrap = $("receipt-wrap"), link = $("receipt-link");
+  if (!wrap || !link) return;
+  link.href = url;
+  wrap.classList.remove("hidden");
+}
 // After a paid (or overpaid) order, gently count down before returning to the shop,
 // with a Stay button so the customer is always in control.
 function startAutoReturn(shop, delaySecs) {
@@ -252,6 +260,7 @@ fetch("/i/" + encodeURIComponent(id) + "/json", { headers: { "accept": "applicat
       render();
     } else if (!open) {
       closeCard();
+      if (d.status === "paid" || d.status === "overpaid") showReceipt(d.receipt_url);
     }
   })
   .catch(function () {
@@ -405,6 +414,7 @@ function poll() {
         setStatus("Paid. Thank you! " + (b.status === "overpaid" ? "You sent a little extra, so please contact the store about the difference." : "Your payment is complete."), "ok");
         var shop = s.data && s.data.store_name ? s.data.store_name : "the shop";
         els.backLink.classList.add("done"); goBackLabel("Done: return to " + shop);
+        showReceipt(b.receipt_url || (s.data && s.data.receipt_url));
         closeCard();
         showMascot();
         startAutoReturn(shop, b.status === "overpaid" ? 10 : 6);

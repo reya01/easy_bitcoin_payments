@@ -471,6 +471,27 @@ def main():
             pg = a["page"]; pg.wait_for_timeout(300)
             if pg.locator("#store-logo").count() or not pg.is_visible("header .dot"): pr.append("no brand set: the standard look")
         ok &= run_case(pw, "brand: none set (or an older server) keeps the standard look", invoice(), [{"status": "pending"}], c_nobrand)
+
+        # Permanent buyer receipt link (/r/rcpt_<64 hex>) appears once paid and refuses unsafe URLs.
+        VALID_RCPT = "/r/rcpt_" + ("a1" * 32)
+        def c_receipt_ok(a, pr):
+            pg = a["page"]; pg.wait_for_timeout(300)
+            if not pg.is_visible("#receipt-wrap"):
+                pr.append("paid checkout with receipt_url must show View / save receipt button")
+                return
+            if pg.get_attribute("#receipt-link", "href") != VALID_RCPT:
+                pr.append(f"unexpected receipt href: {pg.get_attribute('#receipt-link', 'href')!r}")
+        ok &= run_case(pw, "paid: shows permanent View / save receipt button",
+                       invoice(), [{"status": "paid", "receipt_url": VALID_RCPT}], c_receipt_ok)
+
+        def c_receipt_bad(a, pr):
+            pg = a["page"]; pg.wait_for_timeout(300)
+            if pg.is_visible("#receipt-wrap"):
+                pr.append("untrusted receipt_url must never be rendered")
+        ok &= run_case(pw, "paid: untrusted receipt_url is ignored",
+                       invoice(), [{"status": "paid", "receipt_url": "javascript:alert(1)"}], c_receipt_bad)
+        ok &= run_case(pw, "paid: external receipt_url is ignored",
+                       invoice(), [{"status": "paid", "receipt_url": "https://evil.example/r/rcpt_" + ("a1" * 32)}], c_receipt_bad)
     print(f"SHARD_SUMMARY shard={_SHARD['k']}/{_SHARD['n']} ran={_SHARD['ran']} total={_SHARD['i']}")
     sys.exit(0 if ok else 1)
 

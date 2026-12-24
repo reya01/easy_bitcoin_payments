@@ -176,6 +176,11 @@ it against the Rust server in CI.
 - **Reproducible builds only.** Never commit prebuilt binaries or compiled blobs
   (such as `.wasm` or base64-encoded executables). Every shipped executable must
   rebuild byte-for-byte from source in CI.
+- **Keep new contracts ASP-agnostic (Bark-compatible ASPs).** Second
+  (`ark.second.tech` / `ark.signet.2nd.dev`) is the default easy path, not a
+  permanent single-operator assumption. Do not hardcode `"ark.second.tech"` into
+  new database columns, public API answers, or webhook payloads, and keep `barkd`
+  wire types inside `src/wallet/`.
 - **UX gates are real.** No feature ships until a non-technical tester
   completes its flow unassisted; PRs touching user-facing flows should note
   how that will be tested.

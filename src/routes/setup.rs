@@ -882,7 +882,7 @@ pub async fn create_wallet(
 
     // Restoring: tidy and shape-check the words BEFORE anything is sent.
     let raw_mnemonic = req.mnemonic.map(zeroize::Zeroizing::new);
-    let restore_words = match raw_mnemonic.as_deref().map(str::trim) {
+    let restore_words = match raw_mnemonic.as_ref().map(|s| s.trim()) {
         Some(raw) if !raw.is_empty() => {
             if !req.paper_copies_exist {
                 return Err(AppError::BadRequest(

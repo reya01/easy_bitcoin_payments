@@ -8767,7 +8767,7 @@ async fn shop_api_key_cannot_read_export_or_cancel_manual_or_pay_link_invoices()
         .header("host", "localhost")
         .bearer_auth(&key)
         .json(&serde_json::json!({
-            "amount_sats": 2000,
+            "sats": 2000,
             "metadata": ["not", "an", "object"]
         }))
         .send()
@@ -8786,7 +8786,7 @@ async fn shop_api_key_cannot_read_export_or_cancel_manual_or_pay_link_invoices()
         .bearer_auth(&key)
         .json(&serde_json::json!({
             "order_id": "wc-999",
-            "amount_sats": 2000,
+            "sats": 2000,
             "metadata": {
                 "est_price": {"currency": "USD", "rate": "999999999.99", "at": 1700000000},
                 "pay_link_slug": "forged",
@@ -8901,7 +8901,7 @@ async fn public_checkout_read_after_expiry_does_not_mutate_db_before_watcher_cre
         .bearer_auth(&key)
         .json(&serde_json::json!({
             "order_id": "wc-partial-race",
-            "amount_sats": 10_000
+            "sats": 10_000
         }))
         .send()
         .await

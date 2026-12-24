@@ -84,7 +84,9 @@ async fn has_session(state: &AppState, headers: &axum::http::HeaderMap) -> bool 
 /// trusting any client address). A signed-in owner is never counted against
 /// it: otherwise a few machines sending junk sign-ins could keep the owner
 /// from changing the payout address or downloading a backup during an
-/// attack. CPU is protected separately (two slow password checks at once).
+/// attack. Unauthenticated callers hitting session-only admin routes are
+/// turned away immediately with 401 without burning the global login budget.
+/// CPU is protected separately (two slow password checks at once).
 async fn overall_brake(
     axum::extract::State((state, limiter)): axum::extract::State<(
         AppState,
@@ -95,7 +97,20 @@ async fn overall_brake(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let headers = request.headers().clone();
-    if has_session(&state, &headers).await || limiter.allow("global", crate::util::now_unix()) {
+    if has_session(&state, &headers).await {
+        return next.run(request).await;
+    }
+    let is_login_route = matches!(
+        request.uri().path(),
+        "/admin/login"
+            | "/admin/login/passkey"
+            | "/admin/login/passkey/begin"
+            | "/admin/login/passkey/finish"
+    );
+    if !is_login_route {
+        return crate::error::AppError::Unauthorized.into_response();
+    }
+    if limiter.allow("global", crate::util::now_unix()) {
         next.run(request).await
     } else {
         (
@@ -547,6 +562,7 @@ pub fn router(state: AppState) -> Router {
                     "/admin/backup/check",
                     post(backup::check)
                         .layer(DefaultBodyLimit::max(backup::MAX_CHECK_BYTES))
+                        .layer(middleware::from_fn(backup::limit_check_upload))
                         // Outermost: runs before any of the upload is read.
                         .layer(middleware::from_fn_with_state(
                             state.clone(),

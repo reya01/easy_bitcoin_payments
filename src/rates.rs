@@ -415,6 +415,8 @@ impl RateService {
             }
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(timeout_secs.max(1)))
+                .redirect(https_public_redirect_policy())
+                .dns_resolver(Arc::new(crate::webhook::PublicOnlyResolver))
                 .user_agent(concat!("ebp/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new());
@@ -828,17 +830,63 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
     }
 }
 
-/// Send a request and read its JSON answer. `Err` is a plain-words reason.
+/// Redirect policy for public Bitcoin price sources: up to 3 hops, HTTPS only,
+/// and never redirecting to loopback, internal hostnames, or private IPs.
+fn https_public_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 3 {
+            return attempt.error("too many redirects");
+        }
+        let url = attempt.url();
+        if url.scheme() != "https" {
+            return attempt.error("refusing non-https redirect from price source");
+        }
+        let Some(host) = url.host_str() else {
+            return attempt.error("refusing redirect without host");
+        };
+        let lower = host.to_ascii_lowercase();
+        if lower == "localhost"
+            || lower.ends_with(".localhost")
+            || lower.ends_with(".internal")
+            || lower.ends_with(".local")
+        {
+            return attempt.error("refusing redirect to local host");
+        }
+        let bare = lower.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            if crate::webhook::ip_is_private(ip) {
+                return attempt.error("refusing redirect to private IP");
+            }
+        }
+        attempt.follow()
+    })
+}
+
+/// Send a request and read its JSON answer with a streaming size cap.
+/// `Err` is a plain-words reason.
 async fn fetch_json(request: reqwest::RequestBuilder) -> Result<Value, String> {
-    let response = request
+    let mut response = request
         .send()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.without_url().to_string())?
         .error_for_status()
-        .map_err(|e| e.to_string())?;
-    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_BODY_BYTES {
+        .map_err(|e| e.without_url().to_string())?;
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_BODY_BYTES as u64)
+    {
         return Err("the answer was unexpectedly large".to_string());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| e.without_url().to_string())?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+            return Err("the answer was unexpectedly large".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }

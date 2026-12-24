@@ -116,25 +116,92 @@ version_cmp() {
   echo 0
 }
 
-# Write or replace KEY=VALUE in .env (docker compose reads it automatically).
+# Run git with hooks and fsmonitor disabled (M9).
+safe_git() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
+}
+
+# Write or replace KEY=VALUE in .env atomically (0600, symlink-safe; M5).
 set_env() {
-  touch .env
-  grep -v "^$1=" .env > .env.new || true
-  echo "$1=$2" >> .env.new
-  mv .env.new .env
+  [ ! -L .env ] || die ".env is a symlink; refusing to modify it" bad_env
+  local tmp rc=0
+  tmp="$(umask 077 && mktemp .env.XXXXXX)"
+  if [ -f .env ]; then
+    grep -v "^$1=" .env > "$tmp" || rc=$?
+    if [ "$rc" -gt 1 ]; then
+      rm -f "$tmp"
+      return 1
+    fi
+    chmod --reference=.env "$tmp" 2>/dev/null || chmod 0600 "$tmp"
+  else
+    chmod 0600 "$tmp"
+  fi
+  printf '%s=%s\n' "$1" "$2" >> "$tmp"
+  mv -f -T "$tmp" .env
 }
 unset_env() {
+  [ ! -L .env ] || die ".env is a symlink; refusing to modify it" bad_env
   [ -f .env ] || return 0
-  grep -v "^$1=" .env > .env.new || true
-  mv .env.new .env
+  local tmp rc=0
+  tmp="$(umask 077 && mktemp .env.XXXXXX)"
+  grep -v "^$1=" .env > "$tmp" || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    rm -f "$tmp"
+    return 1
+  fi
+  chmod --reference=.env "$tmp" 2>/dev/null || chmod 0600 "$tmp"
+  mv -f -T "$tmp" .env
 }
 get_env() { [ -f .env ] && grep "^$1=" .env | tail -n 1 | cut -d= -f2- || true; }
 
-# The version the server is running right now (from its own health answer).
+# Record the installed version in a root-owned file inside updates/status/ (H2).
+record_installed_version() {
+  local ver="$1"
+  local dir="${EBP_UPDATES_DIR:-$PWD/updates}/status"
+  [ -d "$dir" ] || return 0
+  local tmp
+  tmp="$(mktemp "$dir/.ver.XXXXXX")"
+  printf '%s\n' "$ver" > "$tmp"
+  chmod 0644 "$tmp"
+  mv -f -T "$tmp" "$dir/installed-version"
+}
+
+# The version this server runs right now, anchored to host-owned state so a
+# compromised EBP container cannot spoof a low /api/v1/health version to
+# trigger a downgrade (H2). When both host state and container health answer,
+# return the higher version so neither can hide a newer installation.
 running_version() {
-  local body=""
+  local host_ver="" file_ver="" tag_ver="" http_ver="" body=""
+  local ver_file="${EBP_UPDATES_DIR:-$PWD/updates}/status/installed-version"
+  if [ -f "$ver_file" ] && [ ! -L "$ver_file" ]; then
+    file_ver="$(head -n 1 "$ver_file" 2>/dev/null | tr -d '\r' || true)"
+    printf '%s' "$file_ver" | grep -Eq "$VERSION_RE" || file_ver=""
+  fi
+  tag_ver="$(safe_git describe --tags --exact-match HEAD 2>/dev/null | sed 's/^v//' || true)"
+  printf '%s' "$tag_ver" | grep -Eq "$VERSION_RE" || tag_ver=""
+
+  host_ver="$file_ver"
+  if [ -n "$tag_ver" ]; then
+    if [ -z "$host_ver" ] || [ "$(version_cmp "$tag_ver" "$host_ver")" = 1 ]; then
+      host_ver="$tag_ver"
+    fi
+  fi
+
   body="$(docker compose exec -T ebp curl -fsS -m 5 http://127.0.0.1:8080/api/v1/health 2>/dev/null || true)"
-  printf '%s' "$body" | sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p' | head -n 1
+  http_ver="$(printf '%s' "$body" | sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p' | head -n 1)"
+  printf '%s' "$http_ver" | grep -Eq "$VERSION_RE" || http_ver=""
+
+  if [ -n "$host_ver" ] && [ -n "$http_ver" ]; then
+    if [ "$(version_cmp "$http_ver" "$host_ver")" = 1 ]; then
+      printf '%s' "$http_ver"
+    else
+      printf '%s' "$host_ver"
+    fi
+  elif [ -n "$host_ver" ]; then
+    printf '%s' "$host_ver"
+  else
+    printf '%s' "$http_ver"
+  fi
 }
 
 # The signature checker. Only this project's pinned copy (./bin/cosign) is
@@ -170,9 +237,9 @@ verify_signature() {
   # cosign refuses the image unless its certificate names exactly that commit. (The
   # certificate's commit is not printed by every cosign version or signature format,
   # so asking cosign to enforce it is the check that works for all of them.)
-  git fetch -q --tags origin 2>/dev/null || die "could not fetch the release files from GitHub" fetch_failed
+  safe_git fetch -q --tags origin 2>/dev/null || die "could not fetch the release files from GitHub" fetch_failed
   local want_sha built_sha
-  want_sha="$(git rev-parse -q --verify "refs/tags/${tag}^{commit}" || true)"
+  want_sha="$(safe_git rev-parse -q --verify "refs/tags/${tag}^{commit}" || true)"
   [ -n "$want_sha" ] || die "the release files for $tag are not on GitHub (no such tag)" no_tag
   say "Checking the signature (this asks the public Sigstore service, so it needs internet)..."
   local out
@@ -363,7 +430,7 @@ main() {
   status updating ok
 
   # 5. Switch. The folder's files move to the release's own files first.
-  git -c advice.detachedHead=false checkout -q "$tag" || die "could not switch this folder to the release files (do you have local changes? run: git status)" checkout_failed
+  safe_git -c advice.detachedHead=false checkout -q "$tag" || die "could not switch this folder to the release files (do you have local changes? run: git status)" checkout_failed
   local previous
   previous="$(get_env EBP_IMAGE)"
   set_env EBP_IMAGE "$ref"
@@ -375,6 +442,7 @@ main() {
     status failed start_failed
     exit 1
   fi
+  record_installed_version "$version"
   status "done" ok
   say
   say "Updated to $version. Check that the admin Home page says the wallet is connected."
@@ -390,11 +458,11 @@ main() {
 # except the source and the build's own packages.
 from_source_update() {
   local version="$1" tag="$2" now="$3" check_only="$4" assume_yes="$5"
-  git fetch -q --tags origin 2>/dev/null || die "could not fetch the release files from GitHub"
-  git rev-parse -q --verify "refs/tags/${tag}^{commit}" >/dev/null || die "the release files for $tag are not on GitHub (no such tag)"
+  safe_git fetch -q --tags origin 2>/dev/null || die "could not fetch the release files from GitHub"
+  safe_git rev-parse -q --verify "refs/tags/${tag}^{commit}" >/dev/null || die "the release files for $tag are not on GitHub (no such tag)"
   say "Build $version from source, on this server."
   say "  running now : ${now:-unknown}"
-  say "  source      : $tag ($(git rev-parse --short "refs/tags/${tag}^{commit}"))"
+  say "  source      : $tag ($(safe_git rev-parse --short "refs/tags/${tag}^{commit}"))"
   say "This takes several minutes (10 or more on a small server). No signed image is used."
   if [ -n "$check_only" ]; then say "Check only: nothing was changed."; exit 0; fi
   if [ -z "$assume_yes" ]; then
@@ -404,10 +472,11 @@ from_source_update() {
     read -r answer
     [ "$answer" = "yes" ] || die "you did not type yes"
   fi
-  git -c advice.detachedHead=false checkout -q "$tag" || die "could not switch this folder to the release files (do you have local changes? run: git status)"
+  safe_git -c advice.detachedHead=false checkout -q "$tag" || die "could not switch this folder to the release files (do you have local changes? run: git status)"
   unset_env EBP_IMAGE
   unset EBP_IMAGE
   ./scripts/start.sh
+  record_installed_version "$version"
   say "Updated to $version (built here)."
 }
 

@@ -38,6 +38,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       # A tag pushed before the version bump was merged would publish files
       # that say the old version. Stop here, before anything is built,
@@ -47,6 +48,14 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: scripts/check_release_version.sh "$TAG"
+
+      - name: Check the tag is on main
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "ERROR: release tag ${GITHUB_REF_NAME} (${GITHUB_SHA}) is not an ancestor of origin/main." >&2
+            exit 1
+          fi
 
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
@@ -197,6 +206,12 @@ jobs:
           sbom: true
           tags: |
             ${{ env.IMAGE }}:${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dry-run' }}
+
+      - name: Verify pushed release image hygiene by digest
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          docker pull "${IMAGE}@${{ steps.build.outputs.digest }}"
+          bash scripts/check_image_hygiene.sh "${IMAGE}@${{ steps.build.outputs.digest }}"
 
       - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3 (see the comment above: stay on v3)
         if: startsWith(github.ref, 'refs/tags/v')

@@ -25,6 +25,17 @@ main() {
   [ "$(id -u)" = 0 ] || { echo "Run this as root (for example: sudo $0)." >&2; exit 1; }
   case "$dir" in *[!A-Za-z0-9/._-]*) echo "The EBP folder path has unusual characters: $dir" >&2; exit 1 ;; esac
 
+  # Root helpers execute scripts and git from $dir, so refuse non-root or
+  # group/world-writable install folders (M9).
+  local p mode
+  for p in "$dir" "$dir/scripts" "$dir/.git"; do
+    [ -e "$p" ] || continue
+    [ ! -L "$p" ] || { echo "Refusing symlink $p" >&2; exit 1; }
+    [ "$(stat -c %u "$p" 2>/dev/null || echo 1)" = 0 ] || { echo "$p must be owned by root (run: sudo chown -R root:root $dir)" >&2; exit 1; }
+    mode="$(stat -c %a "$p" 2>/dev/null || echo 777)"
+    (( (8#$mode & 8#022) == 0 )) || { echo "$p must not be group/world-writable (run: sudo chmod go-w $p)" >&2; exit 1; }
+  done
+
   if [ "${1:-}" = "--uninstall" ]; then
     systemctl disable --now ebp-update-helper.path ebp-address-helper.path 2>/dev/null || true
     rm -f "$units/ebp-update-helper.path" "$units/ebp-update-helper.service" \
@@ -63,11 +74,18 @@ main() {
 
   # Run once so the admin page can see the helpers are installed.
   # Under --refresh (called from start.sh or update-helper.sh during an update),
-  # skip re-running update-helper.sh because it is already running and holds the lock.
+  # update-helper.sh already holds the shared lock ($dir/updates/status/.lock),
+  # so skip invoking either helper and announce address-helper.json directly (M10).
   if [ "$refresh" = 0 ]; then
     ./scripts/update-helper.sh || true
+    ./scripts/address-helper.sh || true
+  else
+    local ah_tmp
+    ah_tmp="$(mktemp "$dir/updates/status/.tmp.XXXXXX")"
+    printf '{"helper_version":1,"at":%s}\n' "$(date +%s)" > "$ah_tmp"
+    chmod 0644 "$ah_tmp"
+    mv -f -T "$ah_tmp" "$dir/updates/status/address-helper.json"
   fi
-  ./scripts/address-helper.sh || true
 
   if [ "$refresh" = 0 ]; then
     echo "The update helper is installed. From now on you can update from the admin"

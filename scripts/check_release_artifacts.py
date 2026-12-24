@@ -248,6 +248,19 @@ def check_plugin_zip(
         errors.append(f"{PLUGIN_ZIP}: cannot read archive: {e}")
         return
 
+    for rel in sorted(REQUIRED_PLUGIN_FILES - files.keys()):
+        errors.append(f"{PLUGIN_ZIP}: missing required file {rel}")
+
+    allowed_exts = {".php", ".js", ".css", ".txt", ".json", ".pot", ".po", ".mo", ".png", ".svg"}
+    for rel in sorted(files.keys()):
+        parts = Path(rel).parts
+        if any(p.startswith(".") for p in parts):
+            errors.append(f"{PLUGIN_ZIP}: hidden/dotfile not allowed: {rel}")
+            continue
+        ext = Path(rel).suffix.lower()
+        if ext not in allowed_exts:
+            errors.append(f"{PLUGIN_ZIP}: disallowed file type in plugin zip: {rel}")
+
     if source_plugin and source_plugin.is_dir():
         source: dict[str, bytes] = {}
         for f in sorted(source_plugin.rglob("*")):
@@ -262,9 +275,6 @@ def check_plugin_zip(
         for rel in sorted(source.keys() & files.keys()):
             if source[rel] != files[rel]:
                 errors.append(f"{PLUGIN_ZIP}: {rel} differs from source")
-    else:
-        for rel in sorted(REQUIRED_PLUGIN_FILES - files.keys()):
-            errors.append(f"{PLUGIN_ZIP}: missing required file {rel}")
 
     php = files.get("ebp-bitcoin.php", b"")
     readme = files.get("readme.txt", b"")

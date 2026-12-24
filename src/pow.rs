@@ -23,6 +23,10 @@ const MAX_USED_CHALLENGES: usize = 10_000;
 /// Start asking for PoW once this many public Pay Page invoices are open
 /// (30% of `pay_links::MAX_OPEN_INVOICES`).
 pub const OPEN_INVOICE_THRESHOLD: i64 = 30;
+/// Also start asking for PoW on a single link once this many invoices are open
+/// on that link (30% of `pay_links::MAX_OPEN_INVOICES_PER_LINK`), so a targeted
+/// flood on one link cannot fill its cap before global PoW activates.
+pub const PER_LINK_OPEN_THRESHOLD: i64 = 6;
 /// One IP gets this many free creation attempts per window before PoW is shown.
 pub const IP_ATTEMPTS_BEFORE_POW: u32 = 3;
 const ATTEMPT_WINDOW_SECS: i64 = 900;
@@ -183,7 +187,20 @@ impl PowTracker {
 
     /// Should this GET/POST use the proof-of-work path?
     pub fn needs_challenge(&self, ip: &str, open_invoices: i64, now: i64) -> bool {
+        self.needs_challenge_for_link(ip, open_invoices, 0, now)
+    }
+
+    /// Should this GET/POST use the proof-of-work path, also considering
+    /// per-link open invoice saturation?
+    pub fn needs_challenge_for_link(
+        &self,
+        ip: &str,
+        open_invoices: i64,
+        open_for_link: i64,
+        now: i64,
+    ) -> bool {
         open_invoices >= OPEN_INVOICE_THRESHOLD
+            || open_for_link >= PER_LINK_OPEN_THRESHOLD
             || self.recent_attempts(ip, now) >= IP_ATTEMPTS_BEFORE_POW
     }
 }
@@ -225,6 +242,8 @@ mod tests {
         assert!(!tracker.needs_challenge("a", 0, now));
         assert!(!tracker.needs_challenge("a", OPEN_INVOICE_THRESHOLD - 1, now));
         assert!(tracker.needs_challenge("a", OPEN_INVOICE_THRESHOLD, now));
+        assert!(!tracker.needs_challenge_for_link("a", 0, PER_LINK_OPEN_THRESHOLD - 1, now));
+        assert!(tracker.needs_challenge_for_link("a", 0, PER_LINK_OPEN_THRESHOLD, now));
         for _ in 0..IP_ATTEMPTS_BEFORE_POW {
             tracker.note_attempt("b", now);
         }

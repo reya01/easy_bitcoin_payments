@@ -156,6 +156,12 @@ static_asset!(
     NO_CACHE,
     include_bytes!("../../assets/pay-pow.js")
 );
+static_asset!(
+    EMBED_JS,
+    JS,
+    NO_CACHE,
+    include_bytes!("../../assets/embed.js")
+);
 
 pub async fn checkout_js(headers: HeaderMap) -> Response {
     CHECKOUT_JS.respond(&headers)
@@ -191,6 +197,19 @@ pub async fn pay_css(headers: HeaderMap) -> Response {
 
 pub async fn pay_pow_js(headers: HeaderMap) -> Response {
     PAY_POW_JS.respond(&headers)
+}
+
+/// Optional self-hosted Pay Page button embed script (`/assets/embed.js`).
+/// Explicitly allows cross-origin `<script>` inclusion (`Cross-Origin-Resource-Policy:
+/// cross-origin`) so merchants can embed it on their own website while every other
+/// EBP asset stays `same-origin` and every EBP page keeps `frame-ancestors 'none'`.
+pub async fn embed_js(headers: HeaderMap) -> Response {
+    let mut resp = EMBED_JS.respond(&headers);
+    resp.headers_mut().insert(
+        axum::http::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("cross-origin"),
+    );
+    resp
 }
 
 #[cfg(test)]
@@ -249,5 +268,28 @@ mod tests {
         let upgraded = SAMPLE.respond(&stale);
         assert_eq!(upgraded.status(), StatusCode::OK);
         assert_eq!(upgraded.headers()[ETAG], etag);
+    }
+
+    #[tokio::test]
+    async fn embed_js_allows_cross_origin_script_inclusion_only() {
+        let embed = embed_js(HeaderMap::new()).await;
+        assert_eq!(embed.status(), StatusCode::OK);
+        assert_eq!(embed.headers()[CONTENT_TYPE], JS);
+        assert_eq!(
+            embed
+                .headers()
+                .get("cross-origin-resource-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("cross-origin")
+        );
+
+        let checkout = checkout_js(HeaderMap::new()).await;
+        assert!(
+            checkout
+                .headers()
+                .get("cross-origin-resource-policy")
+                .is_none(),
+            "checkout_js must defer to security_headers same-origin default"
+        );
     }
 }

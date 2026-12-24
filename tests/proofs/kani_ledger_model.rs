@@ -271,11 +271,32 @@ impl LedgerModel {
         false
     }
 
+    /// Global check across `payments` (`src/invoice.rs:608-611` cross-table guard
+    /// used by `record_unmatched` so an already-credited coin is never also parked).
     pub fn already_in_payments(&self, key: CoinKey) -> bool {
         let mut i = 0;
         while i < self.payments_len {
             if let Some(row) = self.payments[i] {
                 if row.key.collides_with(key) {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Per-table dedupe check matching SQLite `payments` partial UNIQUE indexes:
+    /// `vtxo_id` is globally unique, while `txid` is unique per `(invoice_id, txid)`
+    /// (`migrations/0002_payments_txid_guard.sql`) so multi-output transactions
+    /// can credit multiple invoices.
+    pub fn already_in_payments_for_invoice(&self, invoice_id: u8, key: CoinKey) -> bool {
+        let mut i = 0;
+        while i < self.payments_len {
+            if let Some(row) = self.payments[i] {
+                if (key.vtxo_id != 0 && row.key.vtxo_id == key.vtxo_id)
+                    || (key.txid != 0 && row.invoice_id == invoice_id && row.key.txid == key.txid)
+                {
                     return true;
                 }
             }
@@ -333,9 +354,10 @@ impl LedgerModel {
         None
     }
 
-    /// Mirrors `invoice::record_unmatched`.
+    /// Mirrors `invoice::record_unmatched`: refuses idless or negative-sat
+    /// events, while allowing keyed 0-sat entries to park under Alerts.
     fn record_unmatched(&mut self, coin: IncomingCoin) -> HandleOutcome {
-        if !coin.key.has_id() || coin.amount_sats <= 0 {
+        if !coin.key.has_id() || coin.amount_sats < 0 {
             return HandleOutcome::IgnoredInvalid;
         }
         // Cross-table guard (`src/invoice.rs`): a coin already credited in `payments`
@@ -363,8 +385,13 @@ impl LedgerModel {
     /// Mirrors `watcher::PollingWatcher::handle_payment` + `invoice::record_payment`
     /// + `invoice::record_unmatched`.
     pub fn handle_payment(&mut self, coin: IncomingCoin) -> HandleOutcome {
-        if !coin.key.has_id() || coin.amount_sats <= 0 {
+        if !coin.key.has_id() || coin.amount_sats < 0 {
             return HandleOutcome::IgnoredInvalid;
+        }
+        // Keyed 0-sat events are refused by `record_payment` and parked by the
+        // watcher under Alerts (`could_not_be_recorded`) so nothing is skipped.
+        if coin.amount_sats == 0 {
+            return self.record_unmatched(coin);
         }
         // EBP takes no on-chain payments: always parked in unmatched_payments.
         if coin.onchain {
@@ -424,8 +451,9 @@ impl LedgerModel {
             return HandleOutcome::DuplicateUnmatched;
         }
 
-        // Dedupe check (`payments` partial UNIQUE indexes on vtxo_id / txid).
-        if self.already_in_payments(coin.key) {
+        // Dedupe check (`payments` partial UNIQUE indexes: global `vtxo_id`,
+        // per-invoice `(invoice_id, txid)`).
+        if self.already_in_payments_for_invoice(inv.id, coin.key) {
             return HandleOutcome::DuplicatePayment;
         }
 
@@ -568,9 +596,10 @@ mod kani_proofs {
         db
     }
 
-    /// Proof 1: Replaying the same coin (same `vtxo_id` or same `txid`), even after
-    /// invoice settlement, expiry, or cancellation, never counts it twice and never
-    /// writes a duplicate row into `payments` or `unmatched_payments`.
+    /// Proof 1: Replaying the same coin (same `vtxo_id` globally, or same `txid`
+    /// to the same address/invoice), even after invoice settlement, expiry, or
+    /// cancellation, never counts it twice and never writes a duplicate row into
+    /// `payments` or `unmatched_payments`.
     #[kani::proof]
     fn a_coin_is_never_counted_twice_across_payments_or_unmatched() {
         let mut db = two_distinct_invoices();
@@ -591,10 +620,14 @@ mod kani_proofs {
         let unm_before = db.total_unmatched_sats();
         let unm_rows_before = db.unmatched_len;
 
-        // Replay the same coin (sharing non-zero vtxo_id or non-zero txid),
-        // even with different timestamp or rail.
+        // Replay the same coin (sharing non-zero vtxo_id globally, or non-zero txid
+        // on the same address/invoice), even with different timestamp or rail.
         let replay = any_valid_coin();
         kani::assume(replay.key.collides_with(first.key));
+        kani::assume(
+            replay.address == first.address
+                || (replay.key.vtxo_id != 0 && replay.key.vtxo_id == first.key.vtxo_id),
+        );
         let outcome = db.handle_payment(replay);
 
         assert!(matches!(
@@ -696,7 +729,8 @@ mod kani_proofs {
     }
 
     /// Proof 4: Coins without a dedupe id (`vtxo_id == 0 && txid == 0`) or with
-    /// non-positive amounts are always refused and never mutate any table.
+    /// negative amounts are always refused and never mutate any table; keyed
+    /// 0-sat events never credit an invoice and park once under `unmatched_payments`.
     #[kani::proof]
     fn invalid_or_idless_coins_never_mutate_ledger() {
         let mut db = two_distinct_invoices();
@@ -711,10 +745,16 @@ mod kani_proofs {
         kani::assume(!coin.key.has_id() || coin.amount_sats <= 0);
 
         let outcome = db.handle_payment(coin);
-        assert!(outcome == HandleOutcome::IgnoredInvalid);
         assert!(db.total_invoice_paid_sats() == 0);
         assert!(db.payments_len == 0);
-        assert!(db.unmatched_len == 0);
+        if !coin.key.has_id() || coin.amount_sats < 0 {
+            assert!(outcome == HandleOutcome::IgnoredInvalid);
+            assert!(db.unmatched_len == 0);
+        } else {
+            assert!(outcome == HandleOutcome::ParkedUnmatched);
+            assert!(db.unmatched_len == 1);
+            assert!(db.total_unmatched_sats() == 0);
+        }
     }
 
     /// Proof 5: On-chain coins, coins arriving at a cancelled invoice, and late
@@ -841,6 +881,59 @@ mod kani_proofs {
                 assert!(inv.status == Status::Overpaid);
             }
         }
+    }
+
+    /// Proof 8: A multi-output transaction sharing one non-zero `txid` across two
+    /// distinct invoices credits each owning invoice once (mirroring SQLite's
+    /// per-invoice `(invoice_id, txid)` guard), conserves exact `received_sats`,
+    /// and rejects any replay of either output.
+    #[kani::proof]
+    fn multi_output_same_txid_credits_each_owning_invoice_once() {
+        let mut db = two_distinct_invoices();
+        let inv_a = db.invoices[0].unwrap();
+        let inv_b = db.invoices[1].unwrap();
+        let shared_txid: u8 = kani::any();
+        kani::assume(shared_txid != 0);
+
+        let mut c1 = any_valid_coin();
+        c1.address = inv_a.address;
+        c1.onchain = false;
+        c1.key = CoinKey {
+            vtxo_id: 0,
+            txid: shared_txid,
+        };
+        kani::assume(c1.detected_at <= inv_a.expires_at);
+
+        let mut c2 = any_valid_coin();
+        c2.address = inv_b.address;
+        c2.onchain = false;
+        c2.key = CoinKey {
+            vtxo_id: 0,
+            txid: shared_txid,
+        };
+        kani::assume(c2.detected_at <= inv_b.expires_at);
+
+        assert!(db.handle_payment(c1) == HandleOutcome::Credited { invoice_id: 1 });
+        assert!(db.handle_payment(c2) == HandleOutcome::Credited { invoice_id: 2 });
+        assert!(db.payments_len == 2);
+        assert!(db.unmatched_len == 0);
+        assert!(db.total_payments_table_sats() == db.total_invoice_paid_sats());
+        assert!(
+            db.total_payments_received_sats() == c1.amount_sats as i128 + c2.amount_sats as i128
+        );
+
+        let paid_before = db.total_invoice_paid_sats();
+        assert!(matches!(
+            db.handle_payment(c1),
+            HandleOutcome::DuplicatePayment | HandleOutcome::DuplicateUnmatched
+        ));
+        assert!(matches!(
+            db.handle_payment(c2),
+            HandleOutcome::DuplicatePayment | HandleOutcome::DuplicateUnmatched
+        ));
+        assert!(db.total_invoice_paid_sats() == paid_before);
+        assert!(db.payments_len == 2);
+        assert!(db.unmatched_len == 0);
     }
 }
 
@@ -1042,6 +1135,88 @@ mod tests {
         };
         assert_eq!(db.handle_payment(overflow), HandleOutcome::TableFull);
         assert_eq!(db.unmatched_len, MAX_LEDGER_ROWS);
+    }
+
+    #[test]
+    fn multi_output_same_txid_and_zero_vs_negative_amounts() {
+        let mut db = LedgerModel::new();
+        assert!(db.insert_invoice(InvoiceRow::pending(1, 10, 2_000, 10_000)));
+        assert!(db.insert_invoice(InvoiceRow::pending(2, 20, 3_000, 10_000)));
+
+        let out_a = IncomingCoin {
+            address: 10,
+            amount_sats: 2_000,
+            onchain: false,
+            lightning: false,
+            key: CoinKey {
+                vtxo_id: 0,
+                txid: 42,
+            },
+            detected_at: 5_000,
+        };
+        let out_b = IncomingCoin {
+            address: 20,
+            amount_sats: 3_000,
+            onchain: false,
+            lightning: false,
+            key: CoinKey {
+                vtxo_id: 0,
+                txid: 42,
+            },
+            detected_at: 5_000,
+        };
+        assert_eq!(
+            db.handle_payment(out_a),
+            HandleOutcome::Credited { invoice_id: 1 }
+        );
+        assert_eq!(
+            db.handle_payment(out_b),
+            HandleOutcome::Credited { invoice_id: 2 }
+        );
+        assert_eq!(db.paid_sats_for(1), 2_000);
+        assert_eq!(db.paid_sats_for(2), 3_000);
+        assert!(matches!(
+            db.handle_payment(out_a),
+            HandleOutcome::DuplicatePayment | HandleOutcome::DuplicateUnmatched
+        ));
+        assert!(matches!(
+            db.handle_payment(out_b),
+            HandleOutcome::DuplicatePayment | HandleOutcome::DuplicateUnmatched
+        ));
+
+        // Keyed 0-sat event parks in unmatched_payments (never credits); negative is ignored.
+        let zero_sat = IncomingCoin {
+            address: 10,
+            amount_sats: 0,
+            onchain: false,
+            lightning: false,
+            key: CoinKey {
+                vtxo_id: 77,
+                txid: 0,
+            },
+            detected_at: 5_100,
+        };
+        assert_eq!(db.handle_payment(zero_sat), HandleOutcome::ParkedUnmatched);
+        assert_eq!(db.unmatched_len, 1);
+        assert_eq!(db.total_unmatched_sats(), 0);
+        assert_eq!(
+            db.handle_payment(zero_sat),
+            HandleOutcome::DuplicateUnmatched
+        );
+
+        let negative = IncomingCoin {
+            address: 10,
+            amount_sats: -5,
+            onchain: false,
+            lightning: false,
+            key: CoinKey {
+                vtxo_id: 78,
+                txid: 0,
+            },
+            detected_at: 5_100,
+        };
+        assert_eq!(db.handle_payment(negative), HandleOutcome::IgnoredInvalid);
+        assert_eq!(db.unmatched_len, 1);
     }
 
     #[test]

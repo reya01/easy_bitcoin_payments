@@ -737,6 +737,12 @@ def main():
             if not p.is_visible("#brand-preview"): pr.append("Settings shows a live checkout preview card")
             p.evaluate("var c=document.getElementById('brand-accent'); c.value='#f9f9f9'; c.dispatchEvent(new Event('input'))")
             if not p.is_visible("#brand-contrast-note"): pr.append("a very light colour shows a low-contrast hint")
+            p.evaluate("var c=document.getElementById('brand-accent'); c.value='#7c7c7c'; c.dispatchEvent(new Event('input'))")
+            if p.evaluate("() => getComputedStyle(document.getElementById('brand-preview').querySelector('.brand-pv-btn')).color") != "rgb(29, 21, 48)":
+                pr.append("mid-tone #7c7c7c preview button must pick dark ink #1d1530")
+            p.click("#brand-accent-save"); p.wait_for_timeout(400)
+            if p.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--on-accent').trim()") != "#1d1530":
+                pr.append("mid-tone #7c7c7c accent must pick #1d1530 button text")
             p.evaluate("var c=document.getElementById('brand-accent'); c.value='#1a3f8f'; c.dispatchEvent(new Event('input'))")
             if p.is_visible("#brand-contrast-note"): pr.append("a readable colour hides the low-contrast hint")
             p.click("#brand-accent-save"); p.wait_for_timeout(400)
@@ -2389,6 +2395,24 @@ def main():
                     return 500, {"error": {"message": "Temporary DB error."}}
                 sad_state["resolved"] = True
                 return 200, {"resolved": True}
+            if path == "/api/v1/payout":
+                return 200, {
+                    "kind": "onchain",
+                    "address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+                    "live": True,
+                    "pool": {
+                        "active_total": 2,
+                        "active_remaining": 0,
+                        "active_used": 2,
+                        "exhausted": True,
+                        "low": False,
+                        "pending_count": 1,
+                        "pending_effective_at": 1,
+                        "decrypt_error": True,
+                        "active_decrypt_error": False,
+                        "pending_decrypt_error": True,
+                    },
+                }
             if path == "/api/v1/admin/status":
                 return 200, {
                     "checks": [], "counters": {"unmatched_payments_open": 0 if sad_state["resolved"] else 1},
@@ -2428,6 +2452,13 @@ def main():
             want(pr, "empty backup password validated client-side", p.inner_text("#bk-msg"), "Type your admin password first.")
             if count(calls, "POST", "/admin/backup") != 0:
                 pr.append("empty backup password must not POST /admin/backup")
+            # 6. Settings: exhausted active pool + pending-only decrypt error must not falsely say active list is still active.
+            p.evaluate("document.getElementById('fold-payout').open = true"); p.wait_for_timeout(200)
+            ptxt = p.inner_text("#po-pool-banner")
+            want(pr, "pending-only decrypt error named", ptxt, "Your pending on-chain address list could not be read")
+            want(pr, "exhausted active list accurately described", ptxt, "Your current address list is readable but used up")
+            if "still active" in ptxt.lower():
+                pr.append("exhausted active pool must not claim it is still active")
 
         ok &= run_case(pw, "sad paths: upkeep empty state, alerts & phone error recovery, live badge, empty backup password",
                        sad_paths_handler, c_sad_paths)

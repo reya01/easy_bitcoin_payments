@@ -203,15 +203,27 @@ function setTotals() {
 // The shop's own look, if the owner set one: an accent colour (checked by the server to be a plain
 // colour code) and a logo served by this server. Text on the colour turns light or dark so it stays
 // readable. Design only; anything odd leaves the standard look.
+function wcagLum(hex) {
+  var n = parseInt(hex.slice(1), 16);
+  var lin = function (b) {
+    var c = b / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
+}
+var DARK_INK_L = wcagLum("#1d1530");
+function wcagOnAccent(hex) {
+  var l = wcagLum(hex);
+  return (1.05 / (l + 0.05)) >= ((l + 0.05) / (DARK_INK_L + 0.05)) ? "#ffffff" : "#1d1530";
+}
 function applyBrand(b) {
   try {
     if (!b) return;
     var a = typeof b.accent === "string" && /^#[0-9a-f]{6}$/i.test(b.accent) ? b.accent : null;
     if (a) {
-      var n = parseInt(a.slice(1), 16), r = (n >> 16) & 255, g = (n >> 8) & 255, bl = n & 255;
-      var lum = (0.2126 * r + 0.7152 * g + 0.0722 * bl) / 255;
+      var on = (b.on_accent === "#ffffff" || b.on_accent === "#1d1530") ? b.on_accent : wcagOnAccent(a);
       document.documentElement.style.setProperty("--accent", a);
-      document.documentElement.style.setProperty("--on-accent", lum < 0.55 ? "#ffffff" : "#1d1530");
+      document.documentElement.style.setProperty("--on-accent", on);
     }
     if (typeof b.logo === "string" && b.logo.indexOf("/brand/logo") === 0) {
       var img = document.createElement("img");

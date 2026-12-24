@@ -82,11 +82,13 @@
     return 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
   }
 
+  var DARK_INK_L = wcagLum("#1d1530");
+
   function buttonColors(hex) {
     var bg = hex && HEX_RE.test(hex) ? hex.toLowerCase() : DEFAULT_BG;
     var l = wcagLum(bg);
     var vsWhite = (1.0 + 0.05) / (l + 0.05);
-    var vsDark = (l + 0.05) / (0.01142048411958021 + 0.05);
+    var vsDark = (l + 0.05) / (DARK_INK_L + 0.05);
     return { bg: bg, fg: vsWhite >= vsDark ? "#ffffff" : "#1d1530" };
   }
 

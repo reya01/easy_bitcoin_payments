@@ -734,9 +734,9 @@ pub const TOPICS: &[Topic] = &[
             step(SHOP, "Open WooCommerce → Settings → Payments → Bitcoin and copy the address shown under Your shop's notification address. It ends in ?wc-api=ebp_bitcoin."),
             step(SERVER, "Open Connect → 3. Payment notifications to your shop, paste that exact address into Your shop's webhook address and press Save address. Copy the signing secret shown once."),
             step(SHOP, "Paste the signing secret into the Signing secret box in the plugin settings, tick Enable and press Save changes. Then on your payment server open Connect → 4. Test it and press Send a test notification."),
-            step(SERVER, "If a notice failed, scroll to Shop notification log on the Connect tab and press Resend next to the failed notice, then place a small test order on your WooCommerce site."),
+            step(SERVER, "If a notice failed, scroll to Notification log on the Connect tab and press Resend next to the failed notice, then place a small test order on your WooCommerce site."),
         ],
-        existing_action: Some("On your payment server: Connect → Save address, New signing secret, Send a test notification, and Resend in the Shop notification log."),
+        existing_action: Some("On your payment server: Connect → Save address, New signing secret, Send a test notification, and Resend in the Notification log."),
         details: "Notices go out from a durable queue; one that still fails after 6 attempts stays in the log with a Resend button. The notification address must be the plugin's exact address; a shop home page gets an OK web page back and marks nothing paid. When saving a webhook address the server checks that it is public, and when connecting a website name must resolve to a public address. The API key and signing secret are separate from the webhook address; rotate both from the Connect tab if they may have leaked.",
         related: &["test-order-on-hold", "custom-webhooks", "api-key-leaked", "woocommerce-plugin"],
         source: "EBP guides: docs/WOOCOMMERCE.md, docs/IF_SOMETHING_LOOKS_WRONG.md section 4 and docs/KNOWN_ISSUES.md",
@@ -787,10 +787,10 @@ pub const TOPICS: &[Topic] = &[
             step(SERVER, "Open Connect → card 3. Your shop's webhook address must exactly match the address shown in the plugin on your WooCommerce site under Your shop's notification address, ending in ?wc-api=ebp_bitcoin. Copy it again from the plugin, paste it into the payment server, and press Save address."),
             step(SHOP, "Open WooCommerce → Settings → Payments → Bitcoin. If you made a new signing secret, paste the new one here and press Save changes."),
             step(SHOP, "Open WooCommerce → Status → Logs and open the ebp-bitcoin log for that day to see what happened to each notice."),
-            step(SERVER, "Open Connect → 4. Test it and press Send a test notification, then open the Shop notification log on the same tab and press Resend next to any failed notice."),
+            step(SERVER, "Open Connect → 4. Test it and press Send a test notification, then open the Notification log on the same tab and press Resend next to any failed notice."),
             step(WALLET, "If the shop and payment server still disagree, trust your own wallet: if the money arrived there, mark the order paid by hand in WooCommerce."),
         ],
-        existing_action: Some("On your payment server: Connect → Save address, Send a test notification, and Resend on the Shop notification log. On your WooCommerce site: WooCommerce → Status → Logs."),
+        existing_action: Some("On your payment server: Connect → Save address, Send a test notification, and Resend on the Notification log. On your WooCommerce site: WooCommerce → Status → Logs."),
         details: "Check the order's notes in WooCommerce too: notes say when a payment arrived late or for a different amount, in which case the order is left for you to decide. A payment that arrived after the invoice expired also shows on your payment server under Alerts with its amount. The plugin logs are named ebp-bitcoin; remove any secrets before sharing logs.",
         related: &["shop-not-connected", "api-key-leaked", "payments-needing-you"],
         source: "EBP guides: docs/IF_SOMETHING_LOOKS_WRONG.md section 4 and docs/WOOCOMMERCE.md",
@@ -1146,7 +1146,7 @@ pub const TOPICS: &[Topic] = &[
         cause: "EBP has no telemetry or analytics and loads no outside scripts, fonts or images. The only outside services it may contact are the Bitcoin price sources you choose, the update check (if on), your phone-alert service (if on), Branta (if on), your shop's notification address, and any custom webhook addresses you add for Pay Pages or invoices. It never sends your passwords, API keys or recovery words. Custom webhook addresses you add receive the signed payment event details you subscribed to (amounts, Pay Page title and slug, and any optional note the buyer typed).",
         steps: &[
             step(SERVER, "Open Settings → Get help and press Make the report."),
-            step(SERVER, "Look at the Connections and privacy section: it lists the price sources, update check, phone alerts, Branta, shop notices, and custom webhook addresses, and says when each is off."),
+            step(SERVER, "Look at the Connections and privacy section: it lists the price sources, update check, phone alerts, Branta, shop notices, and custom payment notifications (on/off with the count of active endpoints), and says when each is off."),
         ],
         existing_action: Some("On your payment server: Settings → Get help → Make the report → Connections and privacy."),
         details: "The doctor report is read-only and nothing is sent anywhere. Bitcoin price lookups are needed for fiat prices; if none answers, sats payments still work. Branta receives only encrypted payment destinations and a numeric expiry time. Phone alerts use ntfy (the default service or a server you set) and never carry amounts or addresses. The update check makes one cached anonymous request to the public releases page and never updates anything.",
@@ -1899,6 +1899,28 @@ mod tests {
                         w.id
                     );
                 }
+                assert!(
+                    !a.contains("Shop notification log"),
+                    "warning {} must use current heading 'Notification log': {a}",
+                    w.id
+                );
+            }
+        }
+        for t in TOPICS {
+            if let Some(a) = t.existing_action {
+                assert!(
+                    !a.contains("Shop notification log"),
+                    "topic {} existing_action must use current heading 'Notification log': {a}",
+                    t.id
+                );
+            }
+            for s in t.steps {
+                assert!(
+                    !s.text.contains("Shop notification log"),
+                    "topic {} step must use current heading 'Notification log': {}",
+                    t.id,
+                    s.text
+                );
             }
         }
         let payout = topic_by_id("payout-address")

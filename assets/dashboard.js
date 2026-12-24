@@ -262,6 +262,19 @@ function shrinkLogo(f) {
     fr.readAsDataURL(f);
   });
 }
+function wcagLum(hex) {
+  var n = parseInt(hex.slice(1), 16);
+  var lin = function (b) {
+    var c = b / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
+}
+var DARK_INK_L = wcagLum("#1d1530");
+function wcagOnAccent(hex) {
+  var l = wcagLum(hex);
+  return (1.05 / (l + 0.05)) >= ((l + 0.05) / (DARK_INK_L + 0.05)) ? "#ffffff" : "#1d1530";
+}
 // Apply the shop's logo and button colour on the payment server's own screens too.
 // Design only; invalid or external values leave the standard look.
 function applyDashBrand(b) {
@@ -269,10 +282,9 @@ function applyDashBrand(b) {
     var root = document.documentElement.style;
     var a = b && typeof b.accent === "string" && /^#[0-9a-f]{6}$/i.test(b.accent) ? b.accent : null;
     if (a) {
-      var n = parseInt(a.slice(1), 16), r = (n >> 16) & 255, g = (n >> 8) & 255, bl = n & 255;
-      var lum = (0.2126 * r + 0.7152 * g + 0.0722 * bl) / 255;
+      var on = (b && (b.on_accent === "#ffffff" || b.on_accent === "#1d1530")) ? b.on_accent : wcagOnAccent(a);
       root.setProperty("--accent", a);
-      root.setProperty("--on-accent", lum < 0.55 ? "#ffffff" : "#1d1530");
+      root.setProperty("--on-accent", on);
     } else {
       root.removeProperty("--accent");
       root.removeProperty("--on-accent");
@@ -409,7 +421,7 @@ function renderBrand(b) {
     var a = /^#[0-9a-f]{6}$/i.test(hex) ? hex : "#ff8a00";
     var n = parseInt(a.slice(1), 16), r = (n >> 16) & 255, g = (n >> 8) & 255, bl = n & 255;
     var lum = (0.2126 * r + 0.7152 * g + 0.0722 * bl) / 255;
-    var on = lum < 0.55 ? "#ffffff" : "#1d1530";
+    var on = wcagOnAccent(a);
     pvBtn.style.background = a; pvBtn.style.color = on;
     if (pvDot) pvDot.style.background = a;
     if (lum > 0.88) {
@@ -2545,8 +2557,12 @@ function renderPoPool() {
       if (pool.decrypt_error || activeErr || pendingErr) {
         var deText = (activeErr && pendingErr)
           ? "Your saved and pending on-chain address lists could not be read (the server encryption key may have changed). Automatic payouts are using your fallback address above until you clear these lists or upload a new CSV."
-          : (pendingErr && !activeErr && pool.active_remaining > 0)
-            ? "Your pending on-chain address list could not be read (the server encryption key may have changed). Your current address list is still active; cancel the pending list below or upload a new CSV."
+          : (pendingErr && !activeErr)
+            ? (pool.active_remaining > 0
+                ? "Your pending on-chain address list could not be read (the server encryption key may have changed). Your current address list is still active; cancel the pending list below or upload a new CSV."
+                : (pool.exhausted
+                    ? "Your pending on-chain address list could not be read (the server encryption key may have changed). Your current address list is readable but used up (payouts are using your fallback address above); cancel the pending list below or upload a new CSV."
+                    : "Your pending on-chain address list could not be read (the server encryption key may have changed). Automatic payouts are using your fallback address above; cancel the pending list below or upload a new CSV."))
             : "Your saved on-chain address list could not be read (the server encryption key may have changed). Automatic payouts are using your fallback address above until you remove this list or upload a new CSV.";
         var de = el("p", deText, "msg bad");
         banner.appendChild(de);
@@ -2561,7 +2577,7 @@ function renderPoPool() {
         banner.appendChild(ok);
       }
       if (pool.pending_count > 0) {
-        if (!(pool.decrypt_error && pendingDue)) {
+        if (!pendingErr) {
           var pm = el("p", "A new list of " + pool.pending_count + " fresh addresses takes effect " + when(pool.pending_effective_at * 1000) + ".", "msg bad");
           banner.appendChild(pm);
         }
@@ -3742,20 +3758,9 @@ function plCleanButtonLabel(raw) {
   if (!s) return "Pay with Bitcoin";
   return s.slice(0, 60);
 }
-function plWcagLum(hex) {
-  var n = parseInt(hex.slice(1), 16);
-  var lin = function (b) {
-    var c = b / 255;
-    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
-  };
-  return 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
-}
 function plButtonColors() {
   var bg = (PL.accent && /^#[0-9a-f]{6}$/i.test(PL.accent)) ? PL.accent.toLowerCase() : "#ff8a00";
-  var l = plWcagLum(bg);
-  var vsWhite = (1.0 + 0.05) / (l + 0.05);
-  var vsDark = (l + 0.05) / (0.01142048411958021 + 0.05);
-  return { bg: bg, fg: vsWhite >= vsDark ? "#ffffff" : "#1d1530" };
+  return { bg: bg, fg: wcagOnAccent(bg) };
 }
 function plButtonHtml(url, slug, label) {
   var c = plButtonColors();

@@ -287,6 +287,7 @@ def main():
             "label": "Upgrade Hook",
             "url": f"http://127.0.0.1:{hook_port}/hook",
             "events": ["pay_link.paid", "pay_link.overpaid"],
+            "admin_password": ADMIN_PW,
         }, headers=h)
         assert c2 == 201 and res["webhook_secret"].startswith("whsec_"), (c2, res)
         state["custom_wh_id"] = res["endpoint"]["id"]

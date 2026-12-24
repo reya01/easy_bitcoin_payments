@@ -123,6 +123,7 @@ def main():
         p.locator("#branta-key").fill("branta_live_demo_9876")
         p.locator("#branta-pay-pages").check()
         p.locator("#branta-cap").fill("250")
+        p.locator("#branta-pw").fill("correct horse battery")
         p.locator("#branta-save").click()
         p.locator("#branta-off").wait_for(state="visible")
 
@@ -130,6 +131,7 @@ def main():
         assert posts[-1][1]["api_key"] == "branta_live_demo_9876"
         assert posts[-1][1]["pay_pages"] is True
         assert posts[-1][1]["monthly_cap"] == 250
+        assert posts[-1][1]["admin_password"] == "correct horse battery"
         card_text = p.locator("#branta-card").inner_text()
         assert "Connected to Branta" in card_text, card_text
         assert "12 of 250 codes registered this month" in card_text, card_text
@@ -137,16 +139,18 @@ def main():
         assert "branta_live_demo_9876" not in card_text
         print("PASS branta_save_and_connected")
 
+        p.locator("#branta-pw").fill("correct horse battery")
         p.locator("#branta-off").click()
         p.locator("#branta-off").wait_for(state="detached")
-        assert posts[-1] == ("disable", {"clear_key": False, "code": ""})
+        assert posts[-1] == ("disable", {"clear_key": False, "admin_password": "correct horse battery", "code": ""})
         assert "Currently off. Nothing is sent to Branta." in p.locator("#branta-card").inner_text()
         print("PASS branta_turn_off")
 
+        p.locator("#branta-pw").fill("correct horse battery")
         p.locator("#branta-clear").click()
         p.locator("#dlg-back button.danger").click()
         p.locator("#branta-clear").wait_for(state="detached")
-        assert posts[-1] == ("disable", {"clear_key": True, "code": ""})
+        assert posts[-1] == ("disable", {"clear_key": True, "admin_password": "correct horse battery", "code": ""})
         print("PASS branta_remove_key")
         assert not errs, f"errors: {errs}"
         ctx.close()

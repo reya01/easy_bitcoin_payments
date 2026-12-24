@@ -203,8 +203,8 @@ Shop API routes authenticate with `Authorization: Bearer <api key>`; `/api/v1/he
 | `POST` | `/api/v1/unmatched-payments/{id}/resolve` | Mark a late payment as handled (**admin session only**; the shop's API key is refused) |
 | `GET` | `/api/v1/webhook-deliveries?status=&limit=&offset=` | Webhook delivery log (this store; includes additive `endpoint_id`, `endpoint_label`, `endpoint_active`) (**admin session only**) |
 | `POST` | `/api/v1/webhook-deliveries/{id}/resend` | Queue a delivery again (refused if a custom endpoint is paused or deleted) (**admin session only**) |
-| `GET`, `POST` | `/api/v1/admin/webhook-endpoints` | List or create opt-in custom HTTPS webhook endpoints (up to 5 per store; signing secret returned once) (**admin session only**) |
-| `POST`, `DELETE` | `/api/v1/admin/webhook-endpoints/{id}/{toggle,rotate,test}`, `/api/v1/admin/webhook-endpoints/{id}` | Pause/resume, rotate secret, send test ping (returns additive `delivery_id`), or delete a custom webhook endpoint (**admin session only**) |
+| `GET`, `POST` | `/api/v1/admin/webhook-endpoints` | List or create opt-in custom HTTPS webhook endpoints (up to 5 per store; signing secret returned once; **admin session only**, `POST` requires admin password + 2FA / passkey step-up and sits behind the password brake) |
+| `POST`, `DELETE` | `/api/v1/admin/webhook-endpoints/{id}/{toggle,rotate,test}`, `/api/v1/admin/webhook-endpoints/{id}` | Pause/resume, rotate secret (requires admin password + 2FA / passkey step-up behind the password brake), send test ping (returns additive `delivery_id`), or delete a custom webhook endpoint (**admin session only**) |
 | `GET` | `/api/v1/audit-log?limit=&offset=` | Security trail: key/webhook changes, resends, resolved late payments (**admin session only**) |
 | `PUT` | `/api/v1/stores/webhook` | (**admin session only**) Set/clear the store's webhook URL; issues the signing secret once (`rotate_secret` to replace) |
 | `GET` | `/api/v1/admin/version` | Current version, whether a newer release exists, open-order count |
@@ -222,7 +222,7 @@ Shop API routes authenticate with `Authorization: Bearer <api key>`; `/api/v1/he
 | `GET` | `/i/{id}/qr/{rail}` | QR SVG for the selected rail (cached; ETag/304 supported) |
 | `GET` | `/i/{id}/json` | Full invoice JSON (fetched once by the checkout page; `Cache-Control: private, no-store`) |
 | `GET` | `/i/{id}/status` | Checkout status JSON (polled by the page; woken per invoice when something changes; `Cache-Control: private, no-store`) |
-| `GET` | `/i/{id}/rails` | Which ways to pay this order offers (Lightning, Ark; `Cache-Control: private, no-store`) |
+| `GET` | `/i/{id}/rails` | Backwards-compatible public JSON of which ways to pay this order offers (Lightning, Ark; `Cache-Control: private, no-store`; the built-in checkout page reads `/i/{id}` and `/i/{id}/json`) |
 | `GET` | `/r/{token}` | Permanent printable buyer receipt page (256-bit capability token, `private, no-store`, `noindex, nofollow`, uniform 404 when unknown/revoked/unpaid) |
 | `GET` | `/assets/embed.js` | Optional zero-dependency Pay Page button helper served with `Cross-Origin-Resource-Policy: cross-origin` (all other assets stay `same-origin`) |
 | `GET` | `/brand/logo` | Public shop logo (ETag/304 supported; 404 when no logo is uploaded) |
@@ -235,7 +235,7 @@ Shop API routes authenticate with `Authorization: Bearer <api key>`; `/api/v1/he
 
 ### Admin page routes
 
-Unless noted, all are `POST` and need a signed-in session and the CSRF header. Anything that changes who can sign in, changes where money goes, or starts/claims an emergency withdrawal also needs the admin password and a second step (an app code, a recovery code, or `pk:<ticket>` from a passkey approval; in opt-in Passkey-only mode a one-tap passkey approval with WebAuthn User Verification satisfies it, with password + app code still available as the fallback). By design, `/admin/sweep` ("Move my money now") requires only a signed-in session and CSRF (no password/second step) because funds can only go to the owner's already-saved payout address, never to a new address. Every route that checks the password sits behind the password brake (`tests/password_brake_guard.rs` fails the build if one does not). `GET /admin/session` reports login state.
+Unless noted, all are `POST` and need a signed-in session and the CSRF header. Anything that changes who can sign in, changes where money goes, starts/claims an emergency withdrawal, adds/rotates custom webhook endpoints, or changes/disables Branta also needs the admin password and a second step (an app code, a recovery code, or `pk:<ticket>` from a passkey approval; in opt-in Passkey-only mode a one-tap passkey approval with WebAuthn User Verification satisfies it, with password + app code still available as the fallback). By design, `/admin/sweep` ("Move my money now") requires only a signed-in session and CSRF (no password/second step) because funds can only go to the owner's already-saved payout address, never to a new address. Every route that checks the password sits behind the password brake (`tests/password_brake_guard.rs` fails the build if one does not). `GET /admin/session` reports login state.
 
 | Group | Routes |
 | --- | --- |

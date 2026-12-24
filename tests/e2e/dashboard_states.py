@@ -268,6 +268,7 @@ def main():
                 pr.append(f"custom webhook option rows must be at least 44px tall, saw {label_box}")
             p.fill("#wh-label", "Zapier")
             p.fill("#wh-url", "https://hooks.example.com/ebp")
+            p.fill("#wh-pw", "correct horse battery")
             p.click("#wh-add")
             p.wait_for_timeout(300)
             want(pr, "one-time secret shown", p.inner_text("#wh-secret"), "whsec_test_custom_once")

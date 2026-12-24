@@ -4,7 +4,7 @@ Your server starts on a free address made from its IP, like `https://203-0-113-7
 comfortable with EBP, you can move to your own domain, like `https://pay.myshop.com`.
 
 **Get your shop running first.** Domains are a common place for things to go wrong, so this is
-off until you turn it on: Settings, **Use your own address**.
+off until you turn it on **on your payment server**: Settings, **Use your own address**.
 
 Nothing changes on your server until a check passes. The old address keeps working the whole time as a backup,
 and you can go back to it with one tap.
@@ -26,7 +26,7 @@ Cloudflare password or any key.
 
 1. **Optional but recommended on DigitalOcean: keep the IP.** In DigitalOcean, open **Networking**, then
    **Reserved IPs**, and reserve your Droplet's IP. Then rebuilding the server never changes its address.
-2. On your server's admin page, open **Settings**, then **Use your own address**, and tap **Turn
+2. On your payment server's admin page, open **Settings**, then **Use your own address**, and tap **Turn
    this on**.
 3. Type the name, for example `pay.myshop.com`. The page shows the one record to add, with Copy buttons.
 4. In Cloudflare: open [dash.cloudflare.com](https://dash.cloudflare.com), pick your domain, open **DNS**, then
@@ -37,7 +37,7 @@ Cloudflare password or any key.
    - **Proxy status:** turn the orange cloud **off**, so it says **DNS only**. This matters: your server gets
      its own padlock certificate, and the proxy would get in the way.
    - Save.
-5. Back on the admin page, tap **Check**. It tells you, in plain words, what it found:
+5. Back on your payment server's admin page, tap **Check**. It tells you, in plain words, what it found:
    - **Ready.**
    - **Not there yet:** wait a few minutes and check again. A brand-new Cloudflare domain can take up to 24 hours.
    - **Goes through Cloudflare's proxy:** turn the orange cloud off.
@@ -48,9 +48,9 @@ Cloudflare password or any key.
 7. Tap **Make pay.myshop.com my main address**. New payment links and QR codes use it. Links you already sent
    keep working on the old address. **Passkeys you made on the old address only work there:** add a passkey on
    the new address afterwards, or sign in with your authenticator app code.
-8. **Update your shop:** in WordPress, open **WooCommerce**, then **Settings**, then **Payments**, then
-   **Bitcoin**, and change **Server address** to `https://pay.myshop.com`. Until you do, the shop keeps using the
-   old address, which still works.
+8. **Update your shop:** on **your WooCommerce site** (WordPress), open **WooCommerce**, then **Settings**,
+   then **Payments**, then **Bitcoin**, and change **Server address** to `https://pay.myshop.com`. Until you
+   do, the shop keeps using the old address, which still works.
 
 ## What happens next
 

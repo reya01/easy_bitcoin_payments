@@ -478,12 +478,16 @@ impl std::fmt::Debug for MnemonicResponse {
 impl MnemonicResponse {
     /// Words in hand: the once-only display plus the honest "exactly
     /// what happens" text.
-    fn exposed(mnemonic: String) -> Self {
+    fn exposed(mnemonic: String, managed: bool) -> Self {
         let word_count = mnemonic.split_whitespace().count();
-        Self {
-            mnemonic: Some(mnemonic),
-            word_count: Some(word_count),
-            instructions: format!(
+        let instructions = if managed {
+            format!(
+                "Write all {word_count} words down on paper, twice, and keep the two copies \
+                 in two separate safe places. EBP opened this one-time window itself, closed \
+                 it right after reading the words, and never stores or logs them."
+            )
+        } else {
+            format!(
                 "barkd is serving these words over its API only because you \
                  restarted it with --expose-mnemonic. Write all {word_count} \
                  words down on paper, twice, and keep the two copies in two \
@@ -492,24 +496,37 @@ impl MnemonicResponse {
                  recovery words\", restart barkd WITHOUT the flag — \
                  `{UNEXPOSE_MNEMONIC_COMMAND}` — after which they can never \
                  be read from barkd again."
-            ),
+            )
+        };
+        Self {
+            mnemonic: Some(mnemonic),
+            word_count: Some(word_count),
+            instructions,
         }
     }
 
-    /// No words: the ONE command to run, and the promise that nothing is
-    /// ever pasted into EBP.
-    fn not_exposed(reason: &str) -> Self {
-        Self {
-            mnemonic: None,
-            word_count: None,
-            instructions: format!(
+    /// No words: in managed mode explain cleanly without docker CLI commands;
+    /// in external-barkd mode show the single command to run.
+    fn not_exposed(reason: &str, managed: bool) -> Self {
+        let instructions = if managed {
+            format!(
+                "{reason} Try tapping \"Show my recovery words\" again in a moment. \
+                 EBP handles the one-time wallet window automatically and never stores or logs the words."
+            )
+        } else {
+            format!(
                 "{reason} Run this ONE command on your server to restart \
                  barkd with its --expose-mnemonic flag: \
                  `{EXPOSE_MNEMONIC_COMMAND}` — then tap \"Show my recovery \
                  words\" again. You never paste the words anywhere: EBP \
                  reads them straight from barkd, shows them once, and never \
                  stores or logs them."
-            ),
+            )
+        };
+        Self {
+            mnemonic: None,
+            word_count: None,
+            instructions,
         }
     }
 }
@@ -519,6 +536,8 @@ impl MnemonicResponse {
 /// complete or the backup is already confirmed — the words are never
 /// re-read after either.
 pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
+    let managed = crate::managed_barkd::get();
+    let is_managed = managed.is_some();
     let snapshot = match state.db.call(|conn| wizard_snapshot(conn)).await {
         Ok(snapshot) => snapshot,
         Err(_) => {
@@ -526,6 +545,7 @@ pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(MnemonicResponse::not_exposed(
                     "Could not read the setup state.",
+                    is_managed,
                 )),
             )
                 .into_response()
@@ -537,6 +557,7 @@ pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
             Json(MnemonicResponse::not_exposed(
                 "Setup is already complete — the recovery words are never \
                  re-read after setup.",
+                is_managed,
             )),
         )
             .into_response();
@@ -548,6 +569,7 @@ pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
             Json(MnemonicResponse::not_exposed(
                 "The recovery-word backup is already confirmed — the words \
                  are shown exactly once.",
+                is_managed,
             )),
         )
             .into_response();
@@ -558,6 +580,7 @@ pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
             Json(MnemonicResponse::not_exposed(
                 "Create the wallet first — the recovery-words step comes \
                  after the wallet step.",
+                is_managed,
             )),
         )
             .into_response();
@@ -565,7 +588,6 @@ pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
 
     // Managed barkd: EBP opens the one-time window itself (restart WITH
     // --expose-mnemonic), and closes it again right after the single read.
-    let managed = crate::managed_barkd::get();
     if let Some(m) = &managed {
         if let Ok(t) = m.token().await {
             set_runtime_barkd_token(&t);
@@ -577,6 +599,7 @@ pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(MnemonicResponse::not_exposed(
                     "Could not open the one-time recovery-words window. Try again in a moment.",
+                    true,
                 )),
             )
                 .into_response();
@@ -592,6 +615,7 @@ pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(MnemonicResponse::not_exposed(
                     "barkd is not reachable from this server.",
+                    is_managed,
                 )),
             )
                 .into_response();
@@ -603,7 +627,7 @@ pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
     // or auth — VERIFY: whether the endpoint enforces the bearer token;
     // the live probe carried one) is reported honestly with the one
     // command rather than guessed at.
-    let (status, body) =
+    let (status, raw_body) =
         match barkd_get_with_body(&base_url, PATH_WALLET_MNEMONIC, token.as_deref()).await {
             Some(pair) => pair,
             None => {
@@ -611,23 +635,32 @@ pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(MnemonicResponse::not_exposed(
-                        "barkd did not answer — is the sidecar running?",
+                        "barkd did not answer — is the wallet running?",
+                        is_managed,
                     )),
                 )
                     .into_response();
             }
         };
+    let body = zeroize::Zeroizing::new(raw_body);
 
     if !status.is_success() {
         close_mnemonic_window(&managed).await;
-        return (
-            StatusCode::OK,
-            Json(MnemonicResponse::not_exposed(&format!(
+        let reason = if is_managed {
+            format!(
+                "The built-in wallet answered HTTP {status}, so the words could not be read right now."
+            )
+        } else {
+            format!(
                 "barkd answered HTTP {status}, so the words are not exposed. \
                  If you already ran the command below and barkd keeps \
                  answering 401, finish the wizard's token step first, then \
                  come back."
-            ))),
+            )
+        };
+        return (
+            StatusCode::OK,
+            Json(MnemonicResponse::not_exposed(&reason, is_managed)),
         )
             .into_response();
     }
@@ -643,13 +676,14 @@ pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
                 Json(MnemonicResponse::not_exposed(
                     "barkd answered in an unexpected shape — that is a bug \
                      to report, not something to work around.",
+                    is_managed,
                 )),
             )
                 .into_response()
         }
     };
 
-    let mut response = Json(MnemonicResponse::exposed(parsed.mnemonic)).into_response();
+    let mut response = Json(MnemonicResponse::exposed(parsed.mnemonic, is_managed)).into_response();
     // Shown exactly once: nothing between barkd and the merchant's
     // screen may cache it.
     response.headers_mut().insert(
@@ -730,6 +764,7 @@ mod mnemonic_ceremony_tests {
         let response = MnemonicResponse::exposed(
             "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
                 .to_string(),
+            false,
         );
         // The probed wallet generated 12 words; the copy counts them
         // instead of hardcoding a word count.
@@ -743,11 +778,19 @@ mod mnemonic_ceremony_tests {
         // …and the restart WITHOUT the flag ends the exposure for good.
         assert!(instructions.contains("WITHOUT the flag"));
         assert!(instructions.contains(UNEXPOSE_MNEMONIC_COMMAND));
+
+        let managed_resp = MnemonicResponse::exposed(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+                .to_string(),
+            true,
+        );
+        assert!(!managed_resp.instructions.contains("docker"));
+        assert!(!managed_resp.instructions.contains("barkd-exposed"));
     }
 
     #[test]
     fn not_exposed_instructions_carry_the_one_command_and_paste_nothing() {
-        let response = MnemonicResponse::not_exposed("barkd answered HTTP 404.");
+        let response = MnemonicResponse::not_exposed("barkd answered HTTP 404.", false);
         assert!(response.mnemonic.is_none());
         assert!(response.word_count.is_none());
         let instructions = &response.instructions;
@@ -756,6 +799,10 @@ mod mnemonic_ceremony_tests {
         assert!(instructions.contains("--expose-mnemonic"));
         // The merchant pastes nothing, ever.
         assert!(instructions.contains("never paste"));
+
+        let managed_resp = MnemonicResponse::not_exposed("Try again.", true);
+        assert!(!managed_resp.instructions.contains("docker"));
+        assert!(!managed_resp.instructions.contains("barkd-exposed"));
     }
 
     /// VERIFIED (same pass): GET /wallet/connected → {"connected": true}
@@ -834,17 +881,19 @@ pub async fn create_wallet(
     }
 
     // Restoring: tidy and shape-check the words BEFORE anything is sent.
-    let restore_words = match req.mnemonic.as_deref().map(str::trim) {
+    let raw_mnemonic = req.mnemonic.map(zeroize::Zeroizing::new);
+    let restore_words = match raw_mnemonic.as_ref().map(|s| s.trim()) {
         Some(raw) if !raw.is_empty() => {
             if !req.paper_copies_exist {
                 return Err(AppError::BadRequest(
                     "Tick the box to confirm your paper copy of the recovery words still exists, in a safe place. It is your real backup.".into(),
                 ));
             }
-            Some(clean_recovery_words(raw)?)
+            Some(zeroize::Zeroizing::new(clean_recovery_words(raw)?))
         }
         _ => None,
     };
+    drop(raw_mnemonic);
 
     let Some(base_url) = barkd_base_url(&state.config) else {
         return Err(AppError::Internal(
@@ -871,7 +920,7 @@ pub async fn create_wallet(
         &base_url,
         &network,
         &asp_url,
-        restore_words.as_deref(),
+        restore_words.as_deref().map(String::as_str),
         token.as_deref(),
         tried_before,
     )
@@ -943,9 +992,14 @@ pub async fn create_wallet(
             }
             Some(_) => {}
             None => {
-                return Err(AppError::Internal(
-                    "A wallet already exists but its network could not be read, so it was not adopted. Check `docker compose logs barkd` and try again.".into(),
-                ));
+                let hint = if crate::managed_barkd::get().is_some() {
+                    "Restart this server from your hosting dashboard and try again."
+                } else {
+                    "Check `docker compose logs barkd` and try again."
+                };
+                return Err(AppError::Internal(format!(
+                    "A wallet already exists but its network could not be read, so it was not adopted. {hint}"
+                )));
             }
         }
     }
@@ -992,14 +1046,16 @@ pub async fn create_wallet(
     let manual_instructions = if restored {
         None
     } else if outcome.mnemonic.is_none() {
-        Some(
+        Some(if crate::managed_barkd::get().is_some() {
+            "Continue to the recovery-words step: EBP opens a one-time window, shows your words once, and closes it automatically. EBP never stores or logs the words.".to_string()
+        } else {
             "barkd did not return the recovery words in the create response. \
              Continue to the recovery-words step: it runs the one-time \
              --expose-mnemonic ceremony, reads the words from barkd exactly \
              once, shows them once, and then has you restart barkd WITHOUT \
              the flag. EBP never stores or logs the words."
-                .to_string(),
-        )
+                .to_string()
+        })
     } else {
         None
     };
@@ -1518,19 +1574,26 @@ pub async fn check_payout(
     // The wallet's Ark server key decides which Ark addresses belong to it.
     // If the wallet cannot be reached we say "could not verify", never
     // "verified".
-    let reference = match (crate::managed_barkd::get(), barkd_base_url(&state.config)) {
-        (Some(m), Some(base)) => match m.token().await {
-            Ok(token) => {
-                match crate::wallet::barkd::BarkdClient::new(
-                    crate::wallet::barkd::BarkdConfig::new(base, token),
-                ) {
-                    Ok(client) => client.ark_server_pubkey().await.ok().flatten(),
-                    Err(_) => None,
-                }
-            }
-            Err(_) => None,
-        },
-        _ => None,
+    let reference = if let Some(base) = barkd_base_url(&state.config) {
+        let token = match crate::managed_barkd::get() {
+            Some(m) => m
+                .token()
+                .await
+                .ok()
+                .or_else(|| effective_barkd_token(&state.config)),
+            None => effective_barkd_token(&state.config),
+        };
+        match token {
+            Some(tok) if !tok.is_empty() => match crate::wallet::barkd::BarkdClient::new(
+                crate::wallet::barkd::BarkdConfig::new(base, tok),
+            ) {
+                Ok(client) => client.ark_server_pubkey().await.ok().flatten(),
+                Err(_) => None,
+            },
+            _ => None,
+        }
+    } else {
+        None
     };
     let verdict = crate::payout::assess(&req.address, &mode, reference.as_deref());
     Ok(Json(CheckPayoutResponse {

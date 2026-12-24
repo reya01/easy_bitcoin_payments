@@ -1,12 +1,13 @@
 //! Owner-only admin routes for custom webhook endpoints (`/api/v1/admin/webhook-endpoints`).
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::Deserialize;
 
 use crate::auth::OwnerAuth;
 use crate::error::AppError;
+use crate::routes::admin_session::require_password_and_second_step;
 use crate::routes::AppState;
 use crate::util::{now_unix, random_hex};
 use crate::webhook::allow_private_from_env;
@@ -20,6 +21,19 @@ pub struct CreateEndpointRequest {
     pub url: String,
     #[serde(default)]
     pub events: Option<Vec<String>>,
+    #[serde(default)]
+    pub admin_password: String,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RotateEndpointRequest {
+    #[serde(default)]
+    pub admin_password: String,
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -46,12 +60,15 @@ pub async fn list(
 }
 
 /// `POST /api/v1/admin/webhook-endpoints` — create a custom webhook endpoint.
+/// Requires admin password + second step (or passkey-only step-up).
 /// Returns the signing secret once.
 pub async fn create(
     State(state): State<AppState>,
     auth: OwnerAuth,
+    headers: HeaderMap,
     Json(req): Json<CreateEndpointRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
+    require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
     let store_id = auth.store.id.clone();
     let allow_private = allow_private_from_env();
     let now = now_unix();
@@ -109,11 +126,15 @@ pub async fn toggle(
 }
 
 /// `POST /api/v1/admin/webhook-endpoints/{id}/rotate` — rotate signing secret (shown once).
+/// Requires admin password + second step (or passkey-only step-up).
 pub async fn rotate(
     State(state): State<AppState>,
     auth: OwnerAuth,
+    headers: HeaderMap,
     Path(id): Path<String>,
+    Json(req): Json<RotateEndpointRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
     let store_id = auth.store.id.clone();
     let now = now_unix();
     let secret = state

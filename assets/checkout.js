@@ -119,6 +119,16 @@ function select(k) {
 }
 els.pickLn.addEventListener("click", function () { select("ln"); });
 els.pickArk.addEventListener("click", function () { select("ark"); });
+if (els.choice) {
+  els.choice.addEventListener("keydown", function (e) {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    e.preventDefault();
+    var next = s.tab === "ln" ? "ark" : "ln";
+    select(next);
+    var target = next === "ln" ? els.pickLn : els.pickArk;
+    if (target) target.focus();
+  });
+}
 function copyText(t, btn, label) {
   if (!t || t === "—") return;
   var done = function () {

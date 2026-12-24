@@ -6,7 +6,7 @@ Play money only. About 45 minutes, plus one 15-minute wait. Do these on a
 instead and the time. Never paste recovery words, the setup code, API keys or
 signing secrets into a report.
 
-**Use Google Chrome or Brave** (see [CONTRIBUTING.md](../../../CONTRIBUTING.md)). Each
+**Use Google Chrome or Brave** (see [CONTRIBUTING.md](../../../.github/CONTRIBUTING.md)). Each
 step says where it happens: **your payment server** (its `/admin` page or its
 Console), **your WooCommerce site**, **the customer's payment page** (what a
 shopper sees), or **your phone wallet**.

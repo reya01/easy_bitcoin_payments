@@ -125,12 +125,14 @@ that is the one case EBP cannot prevent; the owner's own-wallet check is what ca
 
 **D, a thief of the owner's sign-in.**
 A session cookie is not enough for the risky actions: changing the payout address (including
-uploading or replacing an on-chain CSV sweep address pool), an emergency withdrawal, and turning
-risky settings on or disabling Branta (`src/routes/branta.rs`) also need the admin password and
-the authenticator code or passkey approval (`check_second_step`). In the opt-in Passkey-only mode
-a one-tap passkey approval with WebAuthn User Verification (`pkf:` ticket) satisfies the second
-step, with password + app code kept as the fallback; changing the admin password and
-creating/restoring backups still require the admin password. Every change needs the CSRF header.
+uploading or replacing an on-chain CSV sweep address pool), an emergency withdrawal, adding or
+rotating custom webhook endpoints (`src/routes/webhook_endpoints.rs`), and changing or disabling
+Branta (`src/routes/branta.rs`) also need the admin password and the authenticator code or passkey
+approval (`require_password_and_second_step`, all behind the password brake). In the opt-in
+Passkey-only mode a one-tap passkey approval with WebAuthn User Verification (`pkf:` ticket)
+satisfies both steps, with password + app code kept as the fallback; changing the admin password
+and creating/restoring backups still require the admin password. Every change needs the CSRF
+header.
 A payout-address change (or new CSV payout-pool batch) waits 24 hours
 (`EBP_PAYOUT_CHANGE_DELAY_SECS`, server setting, never taken from a request; on a real-money
 server never shorter than 24 hours, a shorter value is ignored), queues a phone notice and can be
@@ -153,25 +155,34 @@ The owner's money beyond the till is in a wallet the server never touches. API k
 SHA-256 hashes; sensitive values at rest (shop and custom webhook secrets, TOTP secrets, Branta
 API keys, buyer receipt tokens, and payout-pool addresses) are encrypted with `SecretBox`
 (ChaCha20-Poly1305, `src/secrets.rs`) using a key kept apart from the database when
-`EBP_KEY_ENCRYPTION_KEY` is set, and sensitive in-memory buffers use `zeroize`. Backups are locked
-with the admin password (ChaCha20-Poly1305 with a PBKDF2-HMAC-SHA256 key, 600,000 rounds,
-`src/backup.rs`); before encrypting, deleted two-step, passkey, recovery-code and session rows are
-scrubbed from SQLite free pages with `PRAGMA secure_delete = ON` plus a fresh `VACUUM INTO`.
+`EBP_KEY_ENCRYPTION_KEY` is set, and sensitive in-memory buffers (including restore mnemonics and
+admin passwords) use `zeroize`. All cryptographic primitives come from audited crates (`ring`,
+`chacha20poly1305`, `argon2`, `sha2`, `p256`); the small base32 (`src/totp.rs`) and CBOR
+(`src/passkey.rs`) decoders are reviewed non-cryptographic wire-format parsers (strict bounds,
+fuzz-tested). Backups are locked with the admin password (ChaCha20-Poly1305 with a
+PBKDF2-HMAC-SHA256 key, 600,000 rounds, `src/backup.rs`); before encrypting, deleted two-step,
+passkey, recovery-code and session rows are scrubbed from SQLite free pages with
+`PRAGMA secure_delete = ON` plus a fresh `VACUUM INTO`.
 *Left, and said plainly:* someone with root can change the program, the payout address in the
 database or the page customers see, and that looks like "money stopped arriving". Only the owner's
 own-wallet check (weekly card, plugin warnings) catches it; these are tripwires, not proof.
 Moving to the signed image and, later, independent rebuilds narrows what "the program" could be.
 
 **F, supply chain.**
-Releases are built by one workflow (`release.yml`), gated so artifact and Docker image hygiene
-checks must pass before image push or GitHub release publication, and signed with Sigstore
-(keyless). `update.sh` checks, with a pinned `cosign`, that the image was signed by this
-repository's `release.yml` at the exact tag asked for, that the files in the folder come from the
-commit the image was built from, that the version never goes backwards, and then asks the owner to
-type yes (`scripts/update.sh`). The Home tab update goes through a small root helper
-(`scripts/update-helper.sh`): EBP, which runs as an ordinary user, can only drop a request file
-into one folder, and the helper accepts only a version number, a digest and an id that match
-strict patterns, then runs the same `update.sh`. Nothing updates by itself. The `ebp` binary and
+Releases are built by one workflow (`release.yml`), gated so release tags must be ancestors of
+`origin/main`, artifact hygiene and Docker image hygiene checks must pass (including pulling and
+checking the exact pushed digest before Cosign signing and `IMAGE_DIGEST` publication), and signed
+with Sigstore (keyless). `update.sh` checks, with a pinned `cosign`, that the image was signed by
+this repository's `release.yml` at the exact tag asked for, that the files in the folder come from
+the commit the image was built from, that the version never goes backwards (anchored to host-owned
+`updates/status/installed-version` and git tags so a compromised container cannot spoof a low
+health version), rewrites `.env` atomically with `0600` permissions, disables git hooks/fsmonitor,
+and asks the owner to type yes (`scripts/update.sh`). The Home tab update goes through a small root
+helper (`scripts/update-helper.sh`, serialized with `scripts/address-helper.sh` on a shared lock
+and verifying root ownership on the install folder): EBP, which runs as an ordinary user, can only
+drop a request file into one folder, and the helper accepts only a version number, a digest and an
+id that match strict patterns, requires a fresh root-owned `last-check.json` receipt before
+allowing `apply`, and runs the same `update.sh`. Nothing updates by itself. The `ebp` binary and
 the download can be rebuilt byte for byte ([REPRODUCIBLE_BUILDS.md](REPRODUCIBLE_BUILDS.md));
 dependencies are pinned by `Cargo.lock`, audited for known vulnerabilities in CI (`cargo audit`),
 and `cargo deny` checks where crates come from and bans some (`.cargo/deny.toml`).

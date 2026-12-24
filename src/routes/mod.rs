@@ -96,6 +96,9 @@ async fn overall_brake(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    if request.method() == axum::http::Method::GET {
+        return next.run(request).await;
+    }
     let headers = request.headers().clone();
     if has_session(&state, &headers).await {
         return next.run(request).await;
@@ -453,16 +456,8 @@ pub fn router(state: AppState) -> Router {
             post(deliveries::resend),
         )
         .route(
-            "/api/v1/admin/webhook-endpoints",
-            get(webhook_endpoints::list).post(webhook_endpoints::create),
-        )
-        .route(
             "/api/v1/admin/webhook-endpoints/{id}/toggle",
             post(webhook_endpoints::toggle),
-        )
-        .route(
-            "/api/v1/admin/webhook-endpoints/{id}/rotate",
-            post(webhook_endpoints::rotate),
         )
         .route(
             "/api/v1/admin/webhook-endpoints/{id}/test",
@@ -504,8 +499,6 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/alerts/activity", post(alerts::activity))
         .route("/admin/alerts/weekly", post(alerts::weekly))
         .route("/admin/branta/status", post(branta::get))
-        .route("/admin/branta/save", post(branta::save))
-        .route("/admin/branta/disable", post(branta::disable))
         .route("/admin/brand/status", post(brand::get))
         .route("/admin/brand/name", post(brand::set_name))
         .route("/admin/brand/accent", post(brand::set_accent))
@@ -613,6 +606,19 @@ pub fn router(state: AppState) -> Router {
                 .route("/admin/update/verify", post(update_helper::verify))
                 // A new phone-alert topic name checks the admin password and a code too.
                 .route("/admin/alerts/new-topic", post(alerts::new_topic))
+                // Branta Guardrail settings & key changes require admin password + 2FA (L3).
+                .route("/admin/branta/save", post(branta::save))
+                .route("/admin/branta/disable", post(branta::disable))
+                // Adding or rotating a custom webhook requires admin password + 2FA (M6).
+                // Keep GET on the same route entry so Axum has no overlapping path.
+                .route(
+                    "/api/v1/admin/webhook-endpoints",
+                    post(webhook_endpoints::create).get(webhook_endpoints::list),
+                )
+                .route(
+                    "/api/v1/admin/webhook-endpoints/{id}/rotate",
+                    post(webhook_endpoints::rotate),
+                )
                 // BRAKED-GROUP-END
                 // An overall cap that does not depend on trusting any client
                 // address (covers a misconfigured proxy setup). Added first so

@@ -213,6 +213,12 @@
         <label class="chk"><input type="checkbox" id="wh-ev-paylink" checked><span>Pay Page paid (<code>pay_link.paid</code>, <code>pay_link.overpaid</code>)</span></label>
         <label class="chk"><input type="checkbox" id="wh-ev-invoice"><span>Shop &amp; manual invoices paid (<code>invoice.paid</code>, <code>invoice.overpaid</code>)</span></label>
       </div>
+      <label for="wh-pw">Admin password (needed to add a webhook or make a new secret)</label>
+      <input type="password" id="wh-pw" autocomplete="current-password">
+      <div class="needcode hidden">
+        <label for="wh-code">Code from your authenticator app</label>
+        <input type="text" id="wh-code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 digits">
+      </div>
       <div class="btns"><button class="primary" id="wh-add" type="button">Add webhook</button></div>
       <p class="msg hidden" id="wh-msg" role="status"></p>
       <div class="hidden" id="wh-secret-box">

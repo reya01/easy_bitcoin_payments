@@ -993,7 +993,7 @@ pub fn render_directory_html(
     let safe_store = escape_html(store_name);
     let logo = logo_markup(logo_url);
     let test_banner = if is_test_mode {
-        "<div class=\"banner\">TEST MODE: play money (signet)</div>\n"
+        "<div class=\"banner\">TEST MODE: play money (signet). Nothing here is real.</div>\n"
     } else {
         ""
     };
@@ -1106,7 +1106,7 @@ fn render_link_html_inner(
     let safe_title = escape_html(&link.title);
     let logo = logo_markup(logo_url);
     let test_banner = if is_test_mode {
-        "<div class=\"banner\">TEST MODE: play money (signet)</div>\n"
+        "<div class=\"banner\">TEST MODE: play money (signet). Nothing here is real.</div>\n"
     } else {
         ""
     };
@@ -1253,7 +1253,7 @@ pub fn render_notice_html(
     let safe_message = escape_html(message);
     let logo = logo_markup(logo_url);
     let test_banner = if is_test_mode {
-        "<div class=\"banner\">TEST MODE: play money (signet)</div>\n"
+        "<div class=\"banner\">TEST MODE: play money (signet). Nothing here is real.</div>\n"
     } else {
         ""
     };
@@ -2065,7 +2065,7 @@ mod tests {
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html.contains("href=\"/pay\""));
         assert!(html.contains("See other pay pages"));
-        assert!(html.contains("TEST MODE: play money"));
+        assert!(html.contains("TEST MODE: play money (signet). Nothing here is real."));
         assert!(!html.to_ascii_lowercase().contains("<script"));
         assert!(!html.to_ascii_lowercase().contains("style="));
 

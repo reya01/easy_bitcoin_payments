@@ -50,6 +50,33 @@ desktop or multi-app stack) use under ~150 MB RAM, leaving plenty of headroom on
 
 *(Raspberry Pi Zero 2 W at $15 has only 512 MB RAM and no Ethernet port, so it is ruled out.)*
 
+## Hardware approach: stock certified Pi + custom case + optional mini HAT (no custom mainboard)
+
+We deliberately rule out custom ARM/Linux SBCs and custom Raspberry Pi CM4/CM5 carrier
+boards: even when a Compute Module carries a modular radio FCC ID, putting it on a custom
+carrier board creates a new product requiring FCC Part 15 Subpart B ($1.5k–$5k) and EU CE
+EMC/RED ($10k–$25k) testing plus $2k–$8k of board engineering — poor risk/reward for a
+small cost-covering fundraiser.
+
+Instead, if we ever build fundraiser kits, we stick to **Level 3 (zero mainboard changes)**:
+
+- **Stock certified core:** unmodified 1 GB Raspberry Pi 4 ($35) or Pi 5 ($45) + official
+  USB-C power supply + high-endurance 32 GB microSD card. Preserves Raspberry Pi's existing
+  FCC/CE certifications intact.
+- **Custom open-source EBP enclosure:** 3D-printed EBP-branded shell (~$3–$8/unit in small
+  batches, STL/CAD files published open-source in the repo) plus a plain printed 3-step
+  quick-start card in the box (*"1. Plug into router. 2. Plug in power. 3. Open `ebp.local`
+  on your phone."*).
+- **Optional mini GPIO "Status HAT" (open-source KiCad, low-speed I²C only):** a tiny
+  add-on board (~$4–$8 assembled via JLCPCB in batches of 50; no radios, no high-speed
+  buses, no switching regulators) with a small OLED display (`ebp.local`, server status,
+  `"Paid!"` flashes), status LEDs, and a physical **Pause payments** switch wired to EBP's
+  existing pause control.
+- **Zero-inventory batch pre-orders:** take small pre-ordered batches (e.g., 25–50 kits,
+  eventually dogfooding EBP's own `v1.1` stock caps + `v1.3` Pirate Ship CSV export) before
+  buying parts, publishing the exact per-kit cost breakdown alongside the free DIY shopping
+  list and Imager guide. Record sales/expenses cleanly for tax compliance even at $0 profit.
+
 ## Always free and open source — optional cost-covering fundraiser kits (never for profit)
 
 - **EBP will always remain free and open source (MIT).** The exact stock Ubuntu 24.04 +
@@ -95,6 +122,7 @@ Honoring EBP's no-third-party-relay stance:
 ## Non-goals
 
 - No custom Debian/Raspberry Pi OS distro to maintain.
+- No custom ARM/Linux SBCs or CM4/CM5 carrier boards (avoids FCC/CE recertification cost and hardware NRE risk).
 - No third-party relays or central proxy services.
 - No spare Android phone app, no Start9, no RaspiBlitz.
 - No weakening of EBP's reproducible-build, zero-CLI, or small-till guarantees.

@@ -162,7 +162,7 @@ class EBP_Gateway extends WC_Payment_Gateway {
 			is_wp_error( $invoice )
 			|| empty( $invoice['checkout_url'] )
 			|| empty( $invoice['id'] )
-			|| ! EBP_Core::is_safe_checkout_url( $invoice['checkout_url'], $this->get_option( 'server_url' ) )
+			|| ! EBP_Core::is_safe_checkout_url( $invoice['checkout_url'], $this->get_option( 'server_url' ), $invoice['id'] )
 		) {
 			$detail = is_wp_error( $invoice ) ? $invoice->get_error_message() : 'unexpected answer or unsafe checkout URL';
 			wc_get_logger()->error( 'Could not create a Bitcoin invoice for order ' . $order->get_id() . ': ' . $detail, array( 'source' => 'ebp-bitcoin' ) );
@@ -192,7 +192,8 @@ class EBP_Gateway extends WC_Payment_Gateway {
 			return;
 		}
 		$url = $order->get_meta( '_ebp_checkout_url' );
-		if ( $url && $order->has_status( 'on-hold' ) && EBP_Core::is_safe_checkout_url( $url, $this->get_option( 'server_url' ) ) ) {
+		$inv = $order->get_meta( '_ebp_invoice_id' );
+		if ( $url && $order->has_status( 'on-hold' ) && EBP_Core::is_safe_checkout_url( $url, $this->get_option( 'server_url' ), $inv ) ) {
 			echo '<p><a class="button" href="' . esc_url( $url ) . '">' . esc_html__( 'Pay with Bitcoin', 'ebp-bitcoin' ) . '</a></p>';
 		}
 	}

@@ -1,6 +1,7 @@
 # Sovereign commerce: making WooCommerce optional (planned)
 
-**Status: a plan, not built, except the v0.5 step below. Nothing here is a promise of dates.**
+**Status: Stage 1 (v0.5) is built in code (awaiting its mainnet gate); Stages 2–4 remain planned
+for after 1.0. Nothing here is a promise of dates.**
 This is the "after 1.0" commerce track in [ROADMAP.md](../ROADMAP.md). Each stage is a gate
 someone can run, in the same way as the stages before 1.0.
 
@@ -22,23 +23,32 @@ Only then do we look at Shopify, payouts and hosts again. In-person counter POS 
 Shopify. The aim is not to replace an accountant's software or a full storefront platform;
 it is to make the common small-shop case need nothing else.
 
-## What already exists (checked in the code, 22 December 2026)
+## What already exists (checked in the code, 24 December 2026)
 
-- **Pay Pages** (`src/pay_links.rs`, `src/routes/pay_links.rs`, migration 0018): opt-in public
-  `/pay` and `/pay/{slug}` pages, fresh single-use invoices with a 15-minute expiry, strict
-  per-IP, per-link and global caps, PoW, and optional return page.
+- **Pay Pages & Website button** (`src/pay_links.rs`, `src/routes/pay_links.rs`, `assets/embed.js`,
+  `src/routes/page_assets.rs`, migration 0018): opt-in public `/pay` and `/pay/{slug}` pages,
+  fresh single-use invoices with a 15-minute expiry, strict per-IP, per-link and global caps,
+  WebCrypto SHA-256 PoW, optional return page, copy-paste HTML/Markdown buttons, and an optional
+  self-hosted display-only `/assets/embed.js` script.
 - **Hosted checkout** `/i/{id}` with `/i/{id}/json`, `/i/{id}/status`, `/i/{id}/rails`; Lightning
   and Ark, live status, return to the shop link.
-- **Signed webhook outbox** (`src/webhook_outbox.rs`): `X-EBP-Signature`, 5-minute replay
-  window, idempotency key, durable retries and a Resend button. Stores verify the signature,
-  then ask the server (`GET /api/v1/invoices/{id}`) before acting.
+- **Signed webhook outbox & custom webhook endpoints** (`src/webhook_outbox.rs`,
+  `src/webhook_endpoints.rs`, `src/routes/webhook_endpoints.rs`): `X-EBP-Signature`, 5-minute
+  replay window, idempotency key, durable retries, pause/resume, and a Resend button for both the
+  shop webhook and up to five opt-in custom HTTPS endpoints (including `pay_link.paid`). Receivers
+  verify the signature, then ask the server (`GET /api/v1/invoices/{id}`) before acting.
+- **Permanent buyer receipt links** (`src/receipts.rs`, `src/routes/checkout.rs`): 256-bit
+  OS-random `/r/{token}` capability links shown after payment with no buyer account or admin
+  sign-in, showing a non-capability `RCPT-…` reference (or manual invoice number) and no buyer
+  notes or PII.
 - **Secrets at rest** (`src/secrets.rs`, `SecretBox`, `EBP_KEY_ENCRYPTION_KEY`): ChaCha20-Poly1305
-  with its own key or generated key file, used by webhook, TOTP, Branta and payout-pool secrets.
+  with its own key or generated key file, used by webhook, TOTP, Branta, receipt-token and
+  payout-pool secrets.
 - **Encrypted CSV pool** (`src/payout_pool.rs`, migration 0021): CSV upload, per-row encryption
   with bound AAD, fail-closed decryption and atomic claim. The same pattern fits license codes.
 - **Receipts and exports**: the CSP-safe print/PDF receipt and QuickBooks/Xero/monthly CSVs.
 - **Retention and backup** (`src/retention.rs`, `src/backup.rs`): a place for short retention
-  windows and one encrypted backup file.
+  windows and one encrypted backup file (with SQLite free-page scrubbing).
 
 ## Rules every stage keeps
 
@@ -60,23 +70,27 @@ it is to make the common small-shop case need nothing else.
   with unit, property or simulator, fuzz and mutant tests; arithmetic and status rules get a
   Kani proof statement where one fits. CI stays the judge.
 
-## Stage 1 (v0.5): a Pay Page button for any website
+## Stage 1 (v0.5): a Pay Page button for any website (built; awaiting mainnet gate)
 
 This is the smaller "signed paid event" already listed in v0.5, grown by the bits that need
 no new money rules.
 
-- **Copy-paste button.** Every Pay Page card in the Get Paid tab shows a plain link snippet:
+- **Copy-paste button (built).** Every Pay Page card in the Get Paid tab shows a plain HTML link
+  and Markdown snippet:
   `<a href="https://pay.example.com/pay/coffee">Pay with Bitcoin</a>`. Works in any static
   site, Carrd, Ghost, Webflow, Squarespace, Substack, Linktree, email signature or chat, with
   no JavaScript at all.
-- **Optional self-hosted embed script** (`/assets/embed.js`, no dependencies, strict CSP): opens
-  the existing `/i/{id}` checkout in a small panel or sends the buyer there. Display only.
-- **Signed `pay_link.paid` event** on the existing outbox (`payment received` and `pay page`
-  metadata), using the same signature, replay window, idempotency key, retries and Resend
-  button. A receiver verifies the signature, dedupes, and reads the invoice before doing
-  anything. No new signing scheme.
-- **Buyer receipt link** shown after payment on `/i/{id}`: an unguessable token that opens the
-  receipt view with no admin sign-in and no customer data.
+- **Optional self-hosted embed script (built).** `/assets/embed.js` (no dependencies, display only,
+  `Cross-Origin-Resource-Policy: cross-origin` scoped solely to `embed.js` while keeping
+  `X-Frame-Options: DENY` and `frame-ancestors 'none'` on every EBP page): supports declarative
+  `data-ebp-pay="<slug>"` buttons and an optional `data-ebp-mode="panel"` verified-origin handoff
+  dialog that opens `/pay/{slug}` in a new tab (`noopener noreferrer`).
+- **Signed `pay_link.paid` event (built)** on the existing outbox (`payment received` and
+  `pay page` metadata) through opt-in custom HTTPS webhook endpoints, using the same signature,
+  replay window, idempotency key, retries and Resend button. A receiver verifies the signature,
+  dedupes, and reads the invoice before doing anything. No new signing scheme.
+- **Buyer receipt link (built)** shown after payment on `/i/{id}`: an unguessable `/r/{token}`
+  capability link that opens the receipt view with no admin sign-in and no customer data.
 
 *Gate:* a real website sells through the copy-paste button on mainnet; the signed event is
 verified by an outside receiver; the receipt opens on a phone without signing in; upgrade

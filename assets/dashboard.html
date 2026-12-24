@@ -210,20 +210,20 @@
       <label for="wh-url">Webhook address</label>
       <input type="url" id="wh-url" placeholder="https://hooks.example.com/ebp">
       <div class="checks" id="wh-events">
-        <label class="chk"><input type="checkbox" id="wh-ev-paylink" checked> Pay Page paid (<code>pay_link.paid</code>, <code>pay_link.overpaid</code>)</label>
-        <label class="chk"><input type="checkbox" id="wh-ev-invoice"> Shop &amp; manual invoices paid (<code>invoice.paid</code>, <code>invoice.overpaid</code>)</label>
+        <label class="chk"><input type="checkbox" id="wh-ev-paylink" checked><span>Pay Page paid (<code>pay_link.paid</code>, <code>pay_link.overpaid</code>)</span></label>
+        <label class="chk"><input type="checkbox" id="wh-ev-invoice"><span>Shop &amp; manual invoices paid (<code>invoice.paid</code>, <code>invoice.overpaid</code>)</span></label>
       </div>
       <div class="btns"><button class="primary" id="wh-add" type="button">Add webhook</button></div>
       <p class="msg hidden" id="wh-msg" role="status"></p>
       <div class="hidden" id="wh-secret-box">
-        <p class="muted">Signing secret — shown once. Save it in your password manager and paste it into your receiver:</p>
+        <p class="muted" id="wh-secret-note">Signing secret — shown once. Save it in your password manager and paste it into your receiver:</p>
         <div class="secret" id="wh-secret"></div>
         <button class="small" data-copy="wh-secret" type="button">Copy</button>
       </div>
       <div id="wh-list"></div>
     </div>
   </details>
-  <h2>Shop notification log</h2>
+  <h2>Notification log</h2>
   <p class="msg hidden" id="deliveries-msg" role="status"></p>
   <div class="card" id="deliveries"></div>
 </section>

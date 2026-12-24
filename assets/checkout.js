@@ -150,12 +150,19 @@ function showReceipt(url) {
   wrap.classList.remove("hidden");
 }
 // After a paid (or overpaid) order, gently count down before returning to the shop,
-// with a Stay button so the customer is always in control.
+// with a Stay button so the customer is always in control. Never re-fire when the
+// customer presses Back to come grab their receipt, and cancel if they open the receipt.
 function startAutoReturn(shop, delaySecs) {
   var box = $("auto-return");
   if (!box || s.autoRetStarted) return;
   var href = s.back && els.backLink ? els.backLink.getAttribute("href") : "";
   if (!href || !/^https?:\/\//i.test(href)) return;
+  var retKey = "ebp_auto_ret_" + id;
+  try {
+    if (window.sessionStorage && window.sessionStorage.getItem(retKey)) return;
+    var nav = window.performance && window.performance.getEntriesByType ? window.performance.getEntriesByType("navigation")[0] : null;
+    if (nav && nav.type === "back_forward") return;
+  } catch (e) {}
   s.autoRetStarted = true;
   var secs = typeof delaySecs === "number" && delaySecs > 0 ? delaySecs : 6;
   var msg = document.createElement("span");
@@ -167,15 +174,20 @@ function startAutoReturn(shop, delaySecs) {
     secs--;
     if (secs <= 0) {
       clearInterval(timer);
+      try { if (window.sessionStorage) window.sessionStorage.setItem(retKey, "1"); } catch (e) {}
       try { window.location.assign(href); } catch (e) {}
     } else {
       draw();
     }
   }, 1000);
-  stay.addEventListener("click", function () {
+  function cancel() {
     clearInterval(timer);
     box.classList.add("hidden");
-  });
+    try { if (window.sessionStorage) window.sessionStorage.setItem(retKey, "1"); } catch (e) {}
+  }
+  stay.addEventListener("click", cancel);
+  var rcpt = $("receipt-link");
+  if (rcpt) rcpt.addEventListener("click", cancel, { once: true });
 }
 // The big amount: the whole price, or (while part-paid) only what is still missing.
 function setTotals() {

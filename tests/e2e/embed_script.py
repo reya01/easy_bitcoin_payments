@@ -169,6 +169,31 @@ def main():
                     pr.append("Escape did not close panel dialog")
             check("panel mode opens accessible verified-origin dialog and closes on Escape", pr)
 
+            # Loading embed.js a second time (e.g. merchant pasted two snippets)
+            # must keep window.EbpEmbed.close() working for buttons enhanced earlier.
+            pr = []
+            loaded_again = p.evaluate(
+                """(url) => new Promise((ok) => {
+                    const s = document.createElement('script');
+                    s.onload = () => ok(true);
+                    s.onerror = () => ok(false);
+                    s.src = url;
+                    document.body.appendChild(s);
+                })""",
+                ebp.origin + "/assets/embed.js",
+            )
+            if not loaded_again:
+                pr.append("second embed.js tag failed to load")
+            p.click("#panel")
+            p.wait_for_timeout(120)
+            if p.locator("[role='dialog']").count() != 1:
+                pr.append("panel did not open after duplicate embed.js include")
+            p.evaluate("window.EbpEmbed.close()")
+            p.wait_for_timeout(120)
+            if p.locator("[role='dialog']").count() != 0:
+                pr.append("window.EbpEmbed.close() failed after duplicate embed.js include")
+            check("duplicate embed.js script tags keep unified modal state and close()", pr)
+
             b.close()
     finally:
         site.stop()

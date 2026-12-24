@@ -45,6 +45,18 @@
   var ORIGIN = resolveOrigin();
   if (!ORIGIN) return;
 
+  // Idempotency guard: merchants who paste two or more Pay Page button snippets
+  // onto the same page include this script tag multiple times. Reuse the first
+  // instance so modal state and window.EbpEmbed.close() stay unified.
+  if (window.EbpEmbed && window.EbpEmbed.origin === ORIGIN && typeof window.EbpEmbed.enhance === "function") {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", function () { window.EbpEmbed.enhance(document); });
+    } else {
+      window.EbpEmbed.enhance(document);
+    }
+    return;
+  }
+
   var ORIGIN_HOST = (function () {
     try {
       return new URL(ORIGIN).host;
@@ -148,9 +160,11 @@
     title.id = "ebp-embed-title";
     title.textContent = label;
     title.style.margin = "0";
+    title.style.color = "#1d1530";
     title.style.fontSize = "20px";
     title.style.lineHeight = "1.25";
     title.style.fontWeight = "700";
+    title.style.overflowWrap = "anywhere";
 
     var closeBtn = document.createElement("button");
     closeBtn.type = "button";
@@ -162,6 +176,10 @@
     closeBtn.style.borderRadius = "8px";
     closeBtn.style.width = "36px";
     closeBtn.style.height = "36px";
+    closeBtn.style.padding = "0";
+    closeBtn.style.margin = "0";
+    closeBtn.style.flexShrink = "0";
+    closeBtn.style.fontFamily = "inherit";
     closeBtn.style.fontSize = "22px";
     closeBtn.style.lineHeight = "1";
     closeBtn.style.cursor = "pointer";
@@ -174,9 +192,11 @@
     var hostLine = document.createElement("p");
     hostLine.textContent = "Opens directly on " + ORIGIN_HOST + " (Lightning or Ark).";
     hostLine.style.margin = "0 0 8px";
+    hostLine.style.color = "#1d1530";
     hostLine.style.fontSize = "15px";
     hostLine.style.lineHeight = "1.45";
     hostLine.style.fontWeight = "600";
+    hostLine.style.overflowWrap = "anywhere";
     dialog.appendChild(hostLine);
 
     var note = document.createElement("p");
@@ -218,6 +238,8 @@
     cancel.textContent = "Cancel";
     cancel.style.minHeight = "44px";
     cancel.style.padding = "0 16px";
+    cancel.style.margin = "0";
+    cancel.style.fontFamily = "inherit";
     cancel.style.borderRadius = "10px";
     cancel.style.border = "1.5px solid #d0cadb";
     cancel.style.background = "#ffffff";
@@ -262,7 +284,8 @@
     if (tag === "A") {
       // Always pin href to the canonical validated /pay/<slug> URL on our own origin.
       el.setAttribute("href", url);
-      if (el.getAttribute("target") === "_blank") {
+      var targetVal = String(el.getAttribute("target") || "").trim().toLowerCase();
+      if (targetVal && targetVal !== "_self") {
         el.setAttribute("rel", "noopener noreferrer");
       }
       if (mode === "panel") {

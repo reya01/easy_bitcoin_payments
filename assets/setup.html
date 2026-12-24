@@ -146,9 +146,12 @@
 
   <section id="step-token" class="hidden">
     <h1>Connect to the wallet</h1>
-    <p class="sub">The payments server talks to the wallet with a token. Run this on the machine running barkd and paste the result:</p>
+    <p class="sub">The payments server talks to your wallet with a token. Paste your wallet token below.</p>
     <div class="card">
-      <code class="cmd">docker compose exec barkd barkd --datadir /data secret show</code>
+      <details><summary>Where to get the token (separate wallet server)</summary>
+        <p class="note">Run this on the machine running barkd and paste the output below:</p>
+        <code class="cmd">docker compose exec barkd barkd --datadir /data secret show</code>
+      </details>
       <label for="token">barkd token</label>
       <input type="password" id="token" autocomplete="new-password">
       <button class="primary" id="btn-token" type="button">Verify and save</button>

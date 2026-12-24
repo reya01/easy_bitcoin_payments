@@ -529,7 +529,7 @@ pub const TOPICS: &[Topic] = &[
             step(SERVER, "Open Home → Is everything OK? and refresh the page after a minute. Do not take new payments until the wallet line is green."),
             step(HOST, "If it stays red, restart the server from your hosting company's dashboard and wait about a minute, then check Home again."),
             step(SERVER, "If the wallet answers but says the payment network is unreachable, wait a few minutes and check again; the Ark server may be having a short outage."),
-            step(SERVER, "If it is still red after a longer wait, open Settings → Downloads and Backups → Get help: a report for whoever helps you, press Make the report, and send it to your helper without sharing any passwords, keys or recovery words."),
+            step(SERVER, "If it is still red after a longer wait, open Settings → Backups → Get help: a report for whoever helps you, press Make the report, and send it to your helper without sharing any passwords, keys or recovery words."),
         ],
         existing_action: None,
         details: "barkd is the wallet daemon that runs next to the payment server on the same machine. The payment watcher reads the wallet's history every few seconds; if barkd is not answering, the server cannot see new Lightning or Ark payments and cannot send payouts. This check is about reachability, not funds: money already received stays in the wallet. Phone alerts also send a wallet_down message after about five minutes.",
@@ -862,7 +862,7 @@ pub const TOPICS: &[Topic] = &[
         steps: &[
             step(SERVER, "Open Home → Is everything OK? and wait a minute, then refresh. It usually clears by itself."),
             step(HOST, "If it stays for more than a few minutes, restart the server from your hosting company's dashboard and wait about a minute."),
-            step(SERVER, "Open Home again. If the line is still there, open Settings → Downloads and Backups → Get help: a report for whoever helps you, make the report and send it to your helper."),
+            step(SERVER, "Open Home again. If the line is still there, open Settings → Backups → Get help: a report for whoever helps you, make the report and send it to your helper."),
             step(SERVER, "Do not ask the customer to pay again; the money is already in the wallet and the server keeps trying to save it."),
         ],
         existing_action: None,

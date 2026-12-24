@@ -165,9 +165,12 @@ function apiCall(method, path, body) {
 // click. Any mutation (non-GET request other than read-only `*/status` probes)
 // or sign-out clears this map immediately so edits always show up fresh.
 var FRESH = {};
+var GEN = { home: 0, payout: 0, brand: 0 };
+var LAST_VERSION = null;
 var TAB_FRESH_MS = 30000;
 function clearFresh() { FRESH = {}; }
 var customHookSecretEpId = null;
+var PHONE_TOPIC_DOTS = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
 function clearOneTimeSecrets(opts) {
   opts = opts || {};
   if (!opts.keepHooks) {
@@ -178,6 +181,10 @@ function clearOneTimeSecrets(opts) {
     customHookSecretEpId = null;
     var copyWh = document.querySelector('#wh-secret-box button[data-copy="wh-secret"]');
     if (copyWh) copyWh.textContent = "Copy";
+  }
+  if (!opts.keepAlerts && $("phone-topic")) {
+    $("phone-topic").textContent = PHONE_TOPIC_DOTS;
+    if ($("phone-topic-show")) $("phone-topic-show").textContent = "Show topic name";
   }
   if (!opts.keepTwofa && $("tf-key")) {
     twofaBusy = false;
@@ -321,7 +328,12 @@ function applyDashBrand(b) {
 }
 function loadBrand() {
   var box = $("brand-card"); if (!box) return;
-  return api("POST", "/admin/brand/status", {}).then(function (b) { renderBrand(b || {}); }).catch(function (e) {
+  var g = ++GEN.brand;
+  return api("POST", "/admin/brand/status", {}).then(function (b) {
+    if (g !== GEN.brand) return;
+    renderBrand(b || {});
+  }).catch(function (e) {
+    if (g !== GEN.brand) return;
     delete FRESH.brand;
     clear(box); box.appendChild(el("p", e.message, "bad"));
   });
@@ -422,10 +434,15 @@ function renderBrand(b) {
     var n = parseInt(a.slice(1), 16), r = (n >> 16) & 255, g = (n >> 8) & 255, bl = n & 255;
     var lum = (0.2126 * r + 0.7152 * g + 0.0722 * bl) / 255;
     var on = wcagOnAccent(a);
+    var l = wcagLum(a);
+    var ratio = on === "#ffffff" ? (1.05 / (l + 0.05)) : ((l + 0.05) / (DARK_INK_L + 0.05));
     pvBtn.style.background = a; pvBtn.style.color = on;
     if (pvDot) pvDot.style.background = a;
     if (lum > 0.88) {
       cnote.textContent = "This colour is very light and may look faint on white cards. A darker shade is easier to see.";
+      cnote.classList.remove("hidden");
+    } else if (ratio < 4.5) {
+      cnote.textContent = "Button text contrast is below the recommended reading standard (4.5:1). A slightly darker or brighter shade is easier to read.";
       cnote.classList.remove("hidden");
     } else {
       cnote.classList.add("hidden");
@@ -474,11 +491,16 @@ function foldSettings() {
 }
 function show(name) {
   if (name !== "set") foldSettings();
-  clearOneTimeSecrets({ keepHooks: name === "hooks", keepTwofa: name === "set", keepRecoveryCodes: true });
+  clearOneTimeSecrets({ keepHooks: name === "hooks", keepTwofa: name === "set", keepAlerts: name === "alerts", keepRecoveryCodes: true });
   if (name !== "alerts") phoneStepsWanted = false;
   views.forEach(function (v) { $("v-" + v).classList.toggle("hidden", v !== name); });
   var tabs = document.querySelectorAll("#tabs button");
-  for (var i = 0; i < tabs.length; i++) tabs[i].classList.toggle("on", tabs[i].getAttribute("data-v") === name);
+  for (var i = 0; i < tabs.length; i++) {
+    var active = tabs[i].getAttribute("data-v") === name;
+    tabs[i].classList.toggle("on", active);
+    if (active) tabs[i].setAttribute("aria-current", "page");
+    else tabs[i].removeAttribute("aria-current");
+  }
   if (name === "home") { PAGE.sweeps = 0; PAGE.upkeep = 0; loadHome(); cheerCheck(); } else { if ($("fold-upkeep")) $("fold-upkeep").open = false; if ($("health-details") && !$("health-details").dataset.hasWarn) $("health-details").open = false; }
   if (name === "help") helpOnShow();
   if (name === "orders") { PAGE.orders = 0; loadOrders(); }
@@ -511,7 +533,7 @@ function applyLoginPasskeyFirst() {
   $("login-form").classList.toggle("hidden", showFirst);
   $("login-pw-toggle").classList.toggle("hidden", !showFirst);
 }
-function signedOut() { LAST_PHONE = null; clearFresh(); twofaBusy = false; clearOneTimeSecrets(); if ($("twofa-card")) clear($("twofa-card")); var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null; INV.enabled = false; PL.enabled = false; PL.links = []; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false; $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); applyLoginPasskeyFirst(); show("login"); }
+function signedOut() { LAST_PHONE = null; LAST_VERSION = null; GEN.home++; GEN.payout++; GEN.brand++; clearFresh(); twofaBusy = false; clearOneTimeSecrets(); if ($("twofa-card")) clear($("twofa-card")); var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null; INV.enabled = false; PL.enabled = false; PL.links = []; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false; $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); applyLoginPasskeyFirst(); show("login"); }
 function signedIn(token) { clearFresh(); csrf = token; staleLoad("invSettings", loadInvSettings); staleLoad("payLinks", loadPayLinks); renderSoundCard(); $("tabs").classList.remove("hidden"); $("logout").classList.remove("hidden"); $("base").textContent = location.origin; show(location.hash === "#test" ? "orders" : "home"); if (location.hash === "#test") { try { $("tp-sats").focus(); } catch (e) {} } }
 
 function boot() {
@@ -584,6 +606,7 @@ var UPD_REASONS = {
   arch: "The signed image is only built for x86-64 servers. Update from the Console: run cd /opt/ebp, then ./scripts/update.sh --from-source.",
   checkout_failed: "The EBP folder could not switch to the release's files (it may have local changes). Update from the Console to see why.",
   start_failed: "The new version did not start, so the old image setting was put back. In the Console run ./scripts/start.sh, then ask for help.",
+  check_required: "Press Start update to check this release again before updating.",
   unexpected: "The update helper stopped before it finished. Try again in a minute."
 };
 function updReason(code) { return UPD_REASONS[code] || ("The update helper stopped (" + (code || "unknown reason") + ")."); }
@@ -592,6 +615,7 @@ function updStop() { if (UPD.timer) { clearTimeout(UPD.timer); UPD.timer = null;
 
 function loadVersion() {
   return api("GET", "/api/v1/admin/version").then(function (v) {
+    LAST_VERSION = v;
     renderVersionRow(v);
     if (!UPD.busy) renderUpdate(v);
   }).catch(function () { delete FRESH.version; if (!UPD.busy) retryCard($("update"), "We couldn't check for updates.", loadVersion); });
@@ -1066,7 +1090,7 @@ function loadRecon() {
     box.appendChild(btns);
     var d = document.createElement("details");
     d.appendChild(el("summary", "It doesn't match"));
-    d.appendChild(el("p", "1. In Settings, press \"Pause new payments\". Then in your shop, turn off the Bitcoin payment method (WooCommerce: Settings, Payments, Bitcoin, untick Enable).", "muted"));
+    d.appendChild(el("p", "1. On your payment server, open Settings and press \"Pause new payments\". Then on your WooCommerce site, turn off the Bitcoin payment method (WooCommerce: Settings, Payments, Bitcoin, untick Enable).", "muted"));
     d.appendChild(el("p", "2. Do not delete anything on the server; it may help work out what happened.", "muted"));
     var p3 = el("p", "3. Turn the server off at your hosting company, then follow ", "muted");
     p3.appendChild(docLink("wrong", "\"If something looks wrong\""));
@@ -1663,7 +1687,9 @@ function celebrate(kind, title, subtitle) {
 }
 
 function loadHome() {
+  var g = ++GEN.home;
   api("GET", "/api/v1/admin/status").then(function (s) {
+    if (g !== GEN.home) return;
     var prevDetails = $("health-details");
     var keepHealthOpen = !!(prevDetails && prevDetails.open && !prevDetails.dataset.hasWarn);
     var h = $("health"); clear(h);
@@ -1768,6 +1794,7 @@ function loadHome() {
       det.appendChild(d);
     });
     h.appendChild(det);
+    if (LAST_VERSION) renderVersionRow(LAST_VERSION);
     // The balance, wallet style: big sats, fiat under it, one calm status line, and all-time total.
     var bal = $("balance"); clear(bal);
     if (w.offchain_sats !== undefined) {
@@ -2321,6 +2348,14 @@ function loadCustomWebhooks() {
           .then(function () { btn.disabled = false; });
       }, "small"));
       acts.appendChild(button("New secret", function (btn) {
+        var pwEl = $("wh-pw"), codeEl = $("wh-code");
+        var pwVal = pwEl ? pwEl.value : "";
+        var codeVal = codeEl ? codeEl.value.trim() : "";
+        if (!pwVal && codeVal.indexOf("pkf:") !== 0) {
+          say("wh-msg", "Enter your admin password above (or approve with your passkey) before making a new signing secret.", true);
+          if (pwEl) try { pwEl.focus(); } catch (e) {}
+          return;
+        }
         askConfirm({
           title: "Make a new signing secret for \"" + ep.label + "\"?",
           body: "The current secret stops working right away. Update your receiver with the new secret.",
@@ -2329,8 +2364,14 @@ function loadCustomWebhooks() {
         }).then(function (yes) {
           if (!yes) return;
           btn.disabled = true;
-          api("POST", "/api/v1/admin/webhook-endpoints/" + encodeURIComponent(ep.id) + "/rotate", {})
-            .then(function (res) { showCustomHookSecret(res && res.webhook_secret, ep.label, ep.id); say("wh-msg", "New signing secret created for " + ep.label + ". Copy it below — it is shown once."); })
+          api("POST", "/api/v1/admin/webhook-endpoints/" + encodeURIComponent(ep.id) + "/rotate", { admin_password: pwVal, code: codeVal })
+            .then(function (res) {
+              if (pwEl) pwEl.value = "";
+              if (codeEl) codeEl.value = "";
+              resetPkInputs();
+              showCustomHookSecret(res && res.webhook_secret, ep.label, ep.id);
+              say("wh-msg", "New signing secret created for " + ep.label + ". Copy it below — it is shown once.");
+            })
             .catch(function (e) { say("wh-msg", e.message, true); })
             .then(function () { btn.disabled = false; });
         });
@@ -2360,16 +2401,27 @@ if ($("wh-add")) {
     var btn = $("wh-add");
     var url = ($("wh-url").value || "").trim();
     var label = ($("wh-label").value || "").trim();
+    var pwEl = $("wh-pw"), codeEl = $("wh-code");
+    var pwVal = pwEl ? pwEl.value : "";
+    var codeVal = codeEl ? codeEl.value.trim() : "";
     if (!url) return say("wh-msg", "Enter a webhook address first.", true);
     var events = [];
     if ($("wh-ev-paylink") && $("wh-ev-paylink").checked) events.push("pay_link.paid", "pay_link.overpaid");
     if ($("wh-ev-invoice") && $("wh-ev-invoice").checked) events.push("invoice.paid", "invoice.overpaid");
     if (!events.length) return say("wh-msg", "Choose at least one event to send.", true);
+    if (!pwVal && codeVal.indexOf("pkf:") !== 0) {
+      say("wh-msg", "Enter your admin password (or approve with your passkey) first.", true);
+      if (pwEl) try { pwEl.focus(); } catch (e) {}
+      return;
+    }
     btn.disabled = true;
-    api("POST", "/api/v1/admin/webhook-endpoints", { label: label, url: url, events: events })
+    api("POST", "/api/v1/admin/webhook-endpoints", { label: label, url: url, events: events, admin_password: pwVal, code: codeVal })
       .then(function (res) {
         $("wh-label").value = "";
         $("wh-url").value = "";
+        if (pwEl) pwEl.value = "";
+        if (codeEl) codeEl.value = "";
+        resetPkInputs();
         var savedLabel = (res && res.endpoint && res.endpoint.label) || label;
         var savedId = res && res.endpoint && res.endpoint.id;
         showCustomHookSecret(res && res.webhook_secret, savedLabel, savedId);
@@ -2484,7 +2536,9 @@ $("sweep-go").addEventListener("click", function () {
 });
 
 function loadPayout() {
+  var g = ++GEN.payout;
   api("GET", "/api/v1/payout").then(function (p) {
+    if (g !== GEN.payout) return;
     // Where it goes now: a type pill and the address in groups of four (easier to check
     // against your wallet). The groups are spaced by style only, so a copy has no spaces.
     var pillTxt = { ark: "Ark", onchain: "On-chain" }, kp = $("po-kind-pill"), now = $("po-now");
@@ -2622,6 +2676,17 @@ function renderPoKinds() {
     b.appendChild(t);
     var ul = el("ul", "", "pk-list"); c[3].forEach(function (x) { ul.appendChild(el("li", x)); }); b.appendChild(ul);
     b.addEventListener("click", function () { PO.kind = c[0]; $("po-switched").className = "msg hidden"; renderPoKinds(); renderPoPool(); });
+    b.addEventListener("keydown", function (e) {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      e.preventDefault();
+      var next = c[0] === "ark" ? "onchain" : "ark";
+      PO.kind = next;
+      $("po-switched").className = "msg hidden";
+      renderPoKinds();
+      renderPoPool();
+      var target = $("po-kind-" + next);
+      if (target) target.focus();
+    });
     box.appendChild(b);
   });
   var ex = PO.kind === "ark" ? (PO.live ? "ark1" : "tark1") : (PO.live ? "bc1 (older wallets: 1 or 3)" : "tb1");
@@ -4281,7 +4346,7 @@ function odHelpBox() {
     ["Check says \"Points somewhere else\" or mentions an IPv6 (AAAA) record", "Make sure your A record's IPv4 address matches the exact server IP shown above (with no extra spaces). Also check for any AAAA (IPv6) record on the same name pointing to another server and delete it."],
     ["What do I type in the Name / Host box?", "For pay.myshop.com, type just pay (most DNS providers add .myshop.com automatically). For a bare root domain like myshop.com with no prefix, type @. Never include https:// or a trailing slash."],
     ["Padlock certificate (HTTPS) won't appear", "If your domain has CAA records, make sure one allows letsencrypt.org. Also check that no proxy, firewall, or CDN is sitting in front of ports 80 and 443 on your server."],
-    ["Will my shop, old links, or passkeys break?", "Your old sslip.io address stays active as a backup (for 30 days by default), so old links keep working and you can switch back in one tap. After switching, update Server address in WordPress (WooCommerce → Settings → Payments → Bitcoin) to your new https:// address. Passkeys only work on the address where you created them: sign in at the new address with your 6-digit authenticator app code (or a backup code), then add a new passkey under Settings → Two-step sign-in."],
+    ["Will my shop, old links, or passkeys break?", "Your old sslip.io address stays active as a backup (for 30 days by default), so old links keep working and you can switch back in one tap. After switching, update Server address on your WooCommerce site (WordPress → WooCommerce → Settings → Payments → Bitcoin) to your new https:// address. Passkeys only work on the address where you created them: sign in on your payment server at the new address with your 6-digit authenticator app code (or a backup code), then add a new passkey under Settings → Two-step sign-in."],
     ["Should I move my whole domain to Cloudflare?", "No. If your domain is at GoDaddy, Namecheap, or another provider, just add the single A record there. Moving your whole domain's DNS can accidentally break your website or email."],
     ["Tip for DigitalOcean: keep your server's IP", "In DigitalOcean → Networking → Reserved IPs, you can reserve your server's IP address so rebuilding your server later never changes the IP your DNS points to."]
   ];
@@ -4403,7 +4468,7 @@ function odMain(box, st, msgId) {
   if (st.backups && st.backups.length) box.appendChild(el("p", good
     ? "The free backup address (" + st.backups.join(", ") + ") is given up in " + d.backup + " day" + (d.backup === 1 ? "" : "s") + " if all stays well, so a free service is not held for nothing."
     : "The backup address is not given up while there are problems.", "muted"));
-  if (st.shop_moved === false) box.appendChild(el("p", "Your shop still uses the old address. In WordPress, open WooCommerce, Settings, Payments, Bitcoin, and change Server address to https://" + st.name + ". Then come back here, open the Connect tab, and press Send a test notification to confirm it works. The backup is kept until your shop uses the new address.", "msg warn"));
+  if (st.shop_moved === false) box.appendChild(el("p", "Your shop still uses the old address. On your WooCommerce site (WordPress), open WooCommerce, Settings, Payments, Bitcoin, and change Server address to https://" + st.name + ". Then come back to your payment server, open the Connect tab, and press Send a test notification to confirm it works. The backup is kept until your shop uses the new address.", "msg warn"));
   var b = el("div", "", "btns");
   if (st.backups && st.backups.length && d.backup <= 3) b.appendChild(button("Keep the backup a little longer", function (btn) { odPost("/api/v1/admin/address/keep-backup", {}, msgId, btn); }));
   if (st.backups && st.backups.length) b.appendChild(button("Go back to the backup address", function (btn) {
@@ -5206,12 +5271,28 @@ function renderBranta(d) {
     "muted"
   ));
 
+  var pwLbl = el("label", "Admin password"); pwLbl.htmlFor = "branta-pw";
+  var pwInp = document.createElement("input");
+  pwInp.type = "password"; pwInp.id = "branta-pw"; pwInp.autocomplete = "current-password";
+  box.appendChild(pwLbl);
+  box.appendChild(pwInp);
+
   var cw = el("div"); cw.className = "needcode" + (twofaOn ? "" : " hidden");
   var cl = el("label", "Code from your authenticator app"); cl.htmlFor = "branta-code";
   var ci = document.createElement("input");
   ci.type = "text"; ci.id = "branta-code"; ci.inputMode = "numeric"; ci.autocomplete = "off"; ci.placeholder = "6 digits";
   cw.appendChild(cl); cw.appendChild(ci);
   box.appendChild(cw);
+
+  function brantaNeedsPw() {
+    var codeVal = (ci.value || "").trim();
+    if (!pwInp.value && codeVal.indexOf("pkf:") !== 0) {
+      say("branta-msg", "Enter your admin password (or approve with your passkey) first.", true);
+      try { pwInp.focus(); } catch (e) {}
+      return true;
+    }
+    return false;
+  }
 
   var btns = el("div", "", "btns");
   var saveBtn = el("button", d.enabled ? "Save changes" : "Save and turn on");
@@ -5223,9 +5304,10 @@ function renderBranta(d) {
     offBtn.type = "button"; offBtn.id = "branta-off";
     btns.appendChild(offBtn);
     offBtn.addEventListener("click", function () {
+      if (brantaNeedsPw()) return;
       offBtn.disabled = true;
       say("branta-msg", "Turning off…");
-      api("POST", "/admin/branta/disable", { clear_key: false, code: ci.value }).then(function (r) {
+      api("POST", "/admin/branta/disable", { clear_key: false, admin_password: pwInp.value, code: ci.value }).then(function (r) {
         renderBranta(r);
         say("branta-msg", "Turned off. Nothing will be sent to Branta.");
       }).catch(function (e) { offBtn.disabled = false; say("branta-msg", e.message, true); });
@@ -5237,6 +5319,7 @@ function renderBranta(d) {
     delBtn.type = "button"; delBtn.id = "branta-clear";
     btns.appendChild(delBtn);
     delBtn.addEventListener("click", function () {
+      if (brantaNeedsPw()) return;
       askConfirm({
         title: "Remove saved Branta API key?",
         body: "This turns off Branta wallet verification and deletes your saved API key from this server.",
@@ -5246,7 +5329,7 @@ function renderBranta(d) {
         if (!yes) return;
         delBtn.disabled = true;
         say("branta-msg", "Removing…");
-        api("POST", "/admin/branta/disable", { clear_key: true, code: ci.value }).then(function (r) {
+        api("POST", "/admin/branta/disable", { clear_key: true, admin_password: pwInp.value, code: ci.value }).then(function (r) {
           renderBranta(r);
           say("branta-msg", "Removed. Branta is off.");
         }).catch(function (e) { delBtn.disabled = false; say("branta-msg", e.message, true); });
@@ -5269,12 +5352,14 @@ function renderBranta(d) {
       say("branta-msg", "Monthly safety cap must be between 1 and 100,000.", true);
       return;
     }
+    if (brantaNeedsPw()) return;
     saveBtn.disabled = true;
     say("branta-msg", rawKey ? "Checking key with Branta…" : "Saving…");
     var payload = {
       enabled: true,
       pay_pages: !!ppChk.checked,
       monthly_cap: capVal,
+      admin_password: pwInp.value,
       code: ci.value
     };
     if (rawKey) payload.api_key = rawKey;

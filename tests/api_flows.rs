@@ -8569,6 +8569,35 @@ async fn custom_webhook_endpoints_deliver_signed_pay_link_paid_without_touching_
         .unwrap();
     assert_eq!(t_resp.status(), 200);
 
+    // Creating or rotating a custom webhook without the admin password is refused (M6).
+    let no_pw_create = client
+        .post(format!("{base}/api/v1/admin/webhook-endpoints"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "label": "No PW",
+            "url": "https://hooks.example.com/no-pw"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_pw_create.status(), 400);
+
+    let no_pw_rotate = client
+        .post(format!(
+            "{base}/api/v1/admin/webhook-endpoints/{}/rotate",
+            ep.id
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_pw_rotate.status(), 400);
+
     let r_resp: serde_json::Value = client
         .post(format!(
             "{base}/api/v1/admin/webhook-endpoints/{}/rotate",
@@ -8577,6 +8606,7 @@ async fn custom_webhook_endpoints_deliver_signed_pay_link_paid_without_touching_
         .header("host", "localhost")
         .header("cookie", &cookie)
         .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "admin_password": "a good long password" }))
         .send()
         .await
         .unwrap()

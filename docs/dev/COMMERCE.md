@@ -30,13 +30,15 @@ it is to make the common small-shop case need nothing else.
   fresh single-use invoices with a 15-minute expiry, strict per-IP, per-link and global caps,
   WebCrypto SHA-256 PoW, optional return page, copy-paste HTML/Markdown buttons, and an optional
   self-hosted display-only `/assets/embed.js` script.
-- **Hosted checkout** `/i/{id}` with `/i/{id}/json`, `/i/{id}/status`, `/i/{id}/rails`; Lightning
-  and Ark, live status, return to the shop link.
+- **Hosted checkout** `/i/{id}` with `/i/{id}/json`, `/i/{id}/status`, and backwards-compatible
+  `/i/{id}/rails`; Lightning and Ark, live status, return to the shop link.
 - **Signed webhook outbox & custom webhook endpoints** (`src/webhook_outbox.rs`,
   `src/webhook_endpoints.rs`, `src/routes/webhook_endpoints.rs`): `X-EBP-Signature`, 5-minute
   replay window, idempotency key, durable retries, pause/resume, and a Resend button for both the
-  shop webhook and up to five opt-in custom HTTPS endpoints (including `pay_link.paid`). Receivers
-  verify the signature, then ask the server (`GET /api/v1/invoices/{id}`) before acting.
+  shop webhook and up to five opt-in custom HTTPS endpoints (including `pay_link.paid`; adding or
+  rotating a custom endpoint requires admin password + 2FA / passkey step-up behind the password
+  brake). Shop API keys are scoped to `source = 'shop'` invoices only. Receivers verify the
+  signature, then ask the server (`GET /api/v1/invoices/{id}`) before acting.
 - **Permanent buyer receipt links** (`src/receipts.rs`, `src/routes/checkout.rs`): 256-bit
   OS-random `/r/{token}` capability links shown after payment with no buyer account or admin
   sign-in, showing a non-capability `RCPT-…` reference (or manual invoice number) and no buyer

@@ -15,6 +15,9 @@
       --fg: #f2f4f8;
       --muted: #9aa4b2;
       --line: #242a33;
+      --ok: #2dd4a7;
+      --warn: #f59e0b;
+      --err: #f87171;
     }
   }
   * { box-sizing: border-box; }

@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::branta as br;
 use crate::error::AppError;
-use crate::routes::admin_session::{check_second_step, require_session};
+use crate::routes::admin_session::{require_password_and_second_step, require_session};
 use crate::routes::AppState;
 
 async fn view(state: &AppState) -> Result<Json<Value>, AppError> {
@@ -49,12 +49,16 @@ pub struct SaveRequest {
     /// (1..=100_000, default 500).
     #[serde(default)]
     pub monthly_cap: Option<i64>,
-    /// Optional 2FA code or passkey step-up token when changing key or turning on.
+    /// Admin password (or omitted when approving with a passkey-only ticket).
+    #[serde(default)]
+    pub admin_password: String,
+    /// Optional 2FA code or passkey step-up token.
     #[serde(default)]
     pub code: Option<String>,
 }
 
 /// `POST /admin/branta/save` — verify any new API key with Branta, then save.
+/// Requires admin password + second step (or passkey-only step-up).
 pub async fn save(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -69,7 +73,7 @@ pub async fn save(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    check_second_step(&state, &headers, req.code.clone()).await?;
+    require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
 
     // Verify a newly supplied key against Branta before saving it so typos are
     // caught right away instead of failing silently in the background.
@@ -106,20 +110,20 @@ pub struct DisableRequest {
     #[serde(default)]
     pub clear_key: bool,
     #[serde(default)]
+    pub admin_password: String,
+    #[serde(default)]
     pub code: Option<String>,
 }
 
 /// `POST /admin/branta/disable` — turn off Branta (and optionally forget the key).
+/// Requires admin password + second step (or passkey-only step-up).
 pub async fn disable(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<DisableRequest>,
 ) -> Result<Json<Value>, AppError> {
     require_session(&state, &headers).await?;
-    let was_enabled = state.db.call(|c| br::is_enabled(c)).await?;
-    if was_enabled || req.clear_key {
-        check_second_step(&state, &headers, req.code).await?;
-    }
+    require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
     let clear_key = req.clear_key;
     state
         .db

@@ -105,7 +105,7 @@ async fn branta_save_requires_second_step_when_turning_branta_off() {
         .await
         .unwrap();
 
-    // Disabling via /admin/branta/save without a 2FA code must be refused.
+    // Disabling via /admin/branta/save without password or 2FA code must be refused.
     let res = client
         .post(format!("{base}/admin/branta/save"))
         .header("host", "localhost")
@@ -118,23 +118,28 @@ async fn branta_save_requires_second_step_when_turning_branta_off() {
     assert_eq!(res.status(), 400);
     assert!(
         state.db.call(|c| br::is_enabled(c)).await.unwrap(),
-        "Branta must stay enabled when second step is missing"
+        "Branta must stay enabled when step-up auth is missing"
     );
 
-    // Changing monthly_cap or pay_pages while enabled without a 2FA code must also be refused.
+    // Valid TOTP code WITHOUT admin_password must also be refused.
+    let good_code = totp::code_for_step(&key, now / 30);
     let res = client
         .post(format!("{base}/admin/branta/save"))
         .header("host", "localhost")
         .header("cookie", &cookie)
         .header("x-ebp-csrf", &csrf)
-        .json(&json!({"enabled": true, "pay_pages": true, "monthly_cap": 1}))
+        .json(&json!({
+            "enabled": true,
+            "pay_pages": true,
+            "monthly_cap": 1,
+            "code": good_code,
+        }))
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), 400);
 
-    // Supplying a valid TOTP code succeeds and turns Branta off.
-    let good_code = totp::code_for_step(&key, now / 30);
+    // Supplying valid admin_password + TOTP code succeeds and turns Branta off.
     let res = client
         .post(format!("{base}/admin/branta/save"))
         .header("host", "localhost")
@@ -144,6 +149,7 @@ async fn branta_save_requires_second_step_when_turning_branta_off() {
             "enabled": false,
             "pay_pages": false,
             "monthly_cap": 500,
+            "admin_password": "a good long password",
             "code": good_code,
         }))
         .send()
@@ -152,10 +158,10 @@ async fn branta_save_requires_second_step_when_turning_branta_off() {
     assert_eq!(res.status(), 200);
     assert!(
         !state.db.call(|c| br::is_enabled(c)).await.unwrap(),
-        "Branta turns off once second step passes"
+        "Branta turns off once password + second step pass"
     );
 
-    // Clearing the saved key while Branta is already off still requires 2FA.
+    // Clearing the saved key while Branta is already off still requires password + 2FA.
     let res = client
         .post(format!("{base}/admin/branta/disable"))
         .header("host", "localhost")

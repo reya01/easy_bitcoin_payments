@@ -282,9 +282,9 @@ pwHelper("admin-pw", "admin-pw-show", "admin-pw-count");
     // (A separate wallet container needs its token step first: the backup
     // marks setup as finished, so that step would never come round again.)
     if (status.wallet_restored && !skipRestoreFile && (status.managed || status.config_written)) { markStep(2); show("restorefile"); return; }
-    if (!status.config_written && status.managed && !autoTokenTried) {
-      // Managed install: the server already holds the wallet token; no
-      // copying needed. Fall back to the manual step if this fails.
+    if (!status.config_written && (status.managed || status.barkd_token_present) && !autoTokenTried) {
+      // Managed install or pre-configured EBP_BARKD_TOKEN: verify the token
+      // automatically; fall back to the manual step if verification fails.
       autoTokenTried = true;
       api("POST", "/setup/token", {})
         .then(function () { return api("GET", "/setup/status"); })
@@ -639,8 +639,9 @@ pwHelper("admin-pw", "admin-pw-show", "admin-pw-count");
           : "Not verified.";
         els.tokenNote.classList.remove("hidden");
         els.tokenInput.value = "";
-        markStep(3);
-        show("store");
+        return api("GET", "/setup/status")
+          .then(function (s) { resume(s, true); })
+          .catch(function () { markStep(3); show("store"); });
       })
       .catch(function (err) { fail(els.tokenError, err.message); })
       .finally(function () { els.btnToken.disabled = false; });

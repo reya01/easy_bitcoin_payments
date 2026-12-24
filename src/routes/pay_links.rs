@@ -210,11 +210,30 @@ fn is_lan_hostname(host: &str) -> bool {
     if lower.is_empty() || crate::config::is_loopback_host(&lower) {
         return false;
     }
-    if is_private_lan_ip(&lower) {
-        return true;
+    // Check IP literals FIRST (both bare and bracketed IPv6). A public IPv6
+    // literal like `2606:4700:4700::1111` or `[2001:db8::1]` contains no dots
+    // and must NEVER fall through to the single-label hostname check below.
+    let unbracketed = lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower);
+    if unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        return is_private_lan_ip(&lower);
     }
-    !lower.contains('.')
-        || lower.ends_with(".local")
+    // Reject anything that is not a valid ASCII hostname (e.g. colons, brackets,
+    // slashes, or whitespace).
+    if !lower
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    if !lower.contains('.') {
+        // Single-label hostnames (e.g. `shopbox`, `umbrel`) must contain at
+        // least one letter so decimal IPv4 literals like `3232235777` are rejected.
+        return lower.bytes().any(|b| b.is_ascii_lowercase());
+    }
+    lower.ends_with(".local")
         || lower.ends_with(".lan")
         || lower.ends_with(".home.arpa")
         || lower.ends_with(".internal")
@@ -237,13 +256,16 @@ fn configured_public_host_is_public(public_base_url: &str) -> bool {
 /// - the server is not configured for HTTPS or a public internet hostname
 ///   (preventing a spoofed `Host: 192.168.x.x` behind Docker bridge NAT from
 ///   bypassing PoW for internet visitors),
-/// - no reverse-proxy forwarding headers are present,
+/// - no reverse-proxy forwarding headers are present (and `trust_proxy_headers` is off),
 /// - the `Host` header is a private/link-local LAN IP or LAN hostname
 ///   (single-label, `.local`, `.lan`, `.home.arpa`, `.internal`), and
 /// - the client IP (including IPv6 `/64` buckets) is private/link-local LAN.
 ///
 /// Loopback clients still run PoW so local tests exercise the full flow.
 fn is_plain_http_lan(config: &crate::config::Config, headers: &HeaderMap, ip: &str) -> bool {
+    if config.trust_proxy_headers {
+        return false;
+    }
     if config
         .public_base_url
         .trim()
@@ -256,6 +278,8 @@ fn is_plain_http_lan(config: &crate::config::Config, headers: &HeaderMap, ip: &s
         return false;
     }
     if headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-forwarded-host")
+        || headers.contains_key("x-real-ip")
         || headers.contains_key("forwarded")
         || headers.contains_key("x-forwarded-proto")
     {
@@ -507,7 +531,6 @@ pub async fn public_submit(
     }
     let is_test = state.config.mode == "test";
     let now = now_unix();
-    state.pow.note_attempt(&ip, now);
     let (enabled, store_opt, link_opt, brand, paused, open_count, has_other_active, open_for_link) =
         state
             .db
@@ -617,12 +640,17 @@ pub async fn public_submit(
         ));
     };
 
-    let pow_required = !paused
-        && !is_plain_http_lan(&state.config, &headers, &ip)
-        && state.pow.needs_challenge(&ip, open_count, now);
+    // Evaluate PoW against the pre-attempt count (matching what GET /pay/{slug}
+    // rendered for this visitor), then record the attempt so subsequent retries
+    // cross the threshold cleanly.
+    let plain_lan = is_plain_http_lan(&state.config, &headers, &ip);
+    let pow_required = !paused && !plain_lan && state.pow.needs_challenge(&ip, open_count, now);
+    state.pow.note_attempt(&ip, now);
 
     let render_err = |status: StatusCode, msg: &str| {
-        let challenge = pow_required.then(|| crate::pow::issue(&link.slug, now));
+        let next_pow_required =
+            !paused && !plain_lan && state.pow.needs_challenge(&ip, open_count, now);
+        let challenge = next_pow_required.then(|| crate::pow::issue(&link.slug, now));
         let html = pay_links::render_link_html_with_pow(
             &s.name,
             brand["logo"].as_str(),
@@ -1247,5 +1275,44 @@ mod cross_site_tests {
         let mut spoof = HeaderMap::new();
         spoof.insert(header::HOST, HeaderValue::from_static("192.168.1.5"));
         assert!(!super::is_plain_http_lan(&pub_cfg, &spoof, "172.17.0.1"));
+
+        // Public IPv6 literals must NEVER be misclassified as LAN hostnames.
+        let pub_v6_cfg = crate::config::Config {
+            public_base_url: "http://[2001:db8::1]:8080".into(),
+            ..Default::default()
+        };
+        assert!(!super::is_plain_http_lan(&pub_v6_cfg, &spoof, "172.17.0.1"));
+        for bad_host in [
+            "[2606:4700:4700::1111]:8080",
+            "2606:4700:4700::1111",
+            "3232235777",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_str(bad_host).unwrap());
+            assert!(
+                !super::is_plain_http_lan(&lan_cfg, &h, "192.168.1.10"),
+                "public IPv6 / decimal IPv4 host={bad_host} must not skip PoW"
+            );
+        }
+
+        // Proxy headers or trust_proxy_headers must disable plain-HTTP LAN bypass.
+        let proxy_cfg = crate::config::Config {
+            public_base_url: "http://localhost:8080".into(),
+            trust_proxy_headers: true,
+            ..Default::default()
+        };
+        assert!(!super::is_plain_http_lan(
+            &proxy_cfg,
+            &spoof,
+            "192.168.1.10"
+        ));
+        for hdr in ["x-forwarded-host", "x-real-ip"] {
+            let mut h = spoof.clone();
+            h.insert(
+                axum::http::header::HeaderName::from_static(hdr),
+                HeaderValue::from_static("pay.example.com"),
+            );
+            assert!(!super::is_plain_http_lan(&lan_cfg, &h, "192.168.1.10"));
+        }
     }
 }

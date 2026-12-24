@@ -449,7 +449,7 @@ pub fn build(f: &Facts) -> Vec<Check> {
             "Your shop is receiving payment notices",
             "No failed notifications.",
         );
-    } else {
+    } else if f.custom_webhooks_failed == 0 {
         push(
             "webhooks",
             Level::Ok,

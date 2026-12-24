@@ -286,11 +286,11 @@ pub fn database_entry(conn: &rusqlite::Connection) -> Result<Entry, AppError> {
         })
         .filter(|p| p.is_dir())
         .unwrap_or_else(std::env::temp_dir);
-    let tmp = dir.join(format!(".ebp-backup-{}.tmp", crate::util::random_hex(8)));
-    let clean = dir.join(format!(
-        ".ebp-backup-clean-{}.tmp",
-        crate::util::random_hex(8)
-    ));
+    let scratch = dir.join(format!(".ebp-backup-{}", crate::util::random_hex(8)));
+    crate::db::create_private_dir(&scratch)
+        .map_err(|e| AppError::Internal(format!("backup scratch dir failed: {e}")))?;
+    let tmp = scratch.join("raw.sqlite3");
+    let clean = scratch.join("clean.sqlite3");
     let result = (|| -> Result<Vec<u8>, AppError> {
         conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])?;
         {
@@ -311,12 +311,29 @@ pub fn database_entry(conn: &rusqlite::Connection) -> Result<Entry, AppError> {
             // Passkeys are the same kind of second step, and are tied to this
             // server's web address, which a restored server may not share.
             copy.execute("DELETE FROM admin_passkeys", [])?;
+            let has_table = |name: &str| -> Result<bool, rusqlite::Error> {
+                let n: i64 = copy.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [name],
+                    |r| r.get(0),
+                )?;
+                Ok(n > 0)
+            };
+            if has_table("settings")? {
+                copy.execute("DELETE FROM settings WHERE key = 'passkey_first'", [])?;
+            }
+            // Never replay transient in-flight test pings if this backup is restored later.
+            if has_table("webhook_deliveries")? {
+                copy.execute(
+                    "DELETE FROM webhook_deliveries WHERE status = 'pending' AND event = 'webhook.test'",
+                    [],
+                )?;
+            }
             copy.execute("VACUUM INTO ?1", [clean.to_string_lossy().as_ref()])?;
         }
         std::fs::read(&clean).map_err(|e| AppError::Internal(format!("backup read failed: {e}")))
     })();
-    let _ = std::fs::remove_file(&tmp);
-    let _ = std::fs::remove_file(&clean);
+    let _ = std::fs::remove_dir_all(&scratch);
     Ok(Entry {
         name: "ebp.sqlite3".into(),
         data: result?,

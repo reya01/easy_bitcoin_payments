@@ -216,7 +216,7 @@ const PRIVATE_NAME_REFUSED: &str =
 /// A plain reason for a failed connection. `reqwest` keeps the real cause (a refused name, a
 /// closed port, a timeout) in the error's chain of causes and prints only "error sending
 /// request" on top; this walks the chain so the delivery log says what actually happened.
-pub(crate) fn transport_reason(e: &reqwest::Error) -> String {
+pub(crate) fn transport_reason(e: reqwest::Error) -> String {
     use std::error::Error as _;
     let mut causes = Vec::new();
     let mut cur = e.source();
@@ -231,7 +231,7 @@ pub(crate) fn transport_reason(e: &reqwest::Error) -> String {
         return "the address took too long to answer".to_string();
     }
     if causes.is_empty() {
-        return e.to_string();
+        return e.without_url().to_string();
     }
     format!("could not connect: {}", causes.join(": "))
 }
@@ -298,7 +298,7 @@ fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<i64> {
 }
 
 fn looks_like_html_document(body: &[u8]) -> bool {
-    let prefix = String::from_utf8_lossy(&body[..body.len().min(512)]).to_ascii_lowercase();
+    let prefix = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_ascii_lowercase();
     let trimmed = prefix.trim_start();
     trimmed.starts_with("<!doctype html")
         || trimmed.starts_with("<html")
@@ -394,7 +394,7 @@ impl WebhookEmitter {
             .body(body)
             .send()
             .await
-            .map_err(|e| WebhookError::Transport(transport_reason(&e)))?;
+            .map_err(|e| WebhookError::Transport(transport_reason(e)))?;
 
         let status = response.status();
         if status.is_success() {
@@ -415,7 +415,8 @@ impl WebhookEmitter {
                             let take = (4096 - sample.len()).min(chunk.len());
                             sample.extend_from_slice(&chunk[..take]);
                         }
-                        _ => break,
+                        Ok(None) => break,
+                        Err(e) => return Err(WebhookError::Transport(transport_reason(e))),
                     }
                 }
                 if looks_like_html_document(&sample) {

@@ -121,6 +121,18 @@ async fn branta_save_requires_second_step_when_turning_branta_off() {
         "Branta must stay enabled when second step is missing"
     );
 
+    // Changing monthly_cap or pay_pages while enabled without a 2FA code must also be refused.
+    let res = client
+        .post(format!("{base}/admin/branta/save"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&json!({"enabled": true, "pay_pages": true, "monthly_cap": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+
     // Supplying a valid TOTP code succeeds and turns Branta off.
     let good_code = totp::code_for_step(&key, now / 30);
     let res = client
@@ -142,6 +154,18 @@ async fn branta_save_requires_second_step_when_turning_branta_off() {
         !state.db.call(|c| br::is_enabled(c)).await.unwrap(),
         "Branta turns off once second step passes"
     );
+
+    // Clearing the saved key while Branta is already off still requires 2FA.
+    let res = client
+        .post(format!("{base}/admin/branta/disable"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&json!({"clear_key": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
 }
 
 #[tokio::test]
@@ -205,4 +229,206 @@ async fn saturated_long_poll_waiters_do_not_exhaust_global_admission_slots() {
     for h in handles {
         let _ = h.await;
     }
+}
+
+#[tokio::test]
+async fn pre_release_security_headers_unmatched_guard_and_webhook_delete_resend() {
+    use easy_bitcoin_payments::{
+        invoice, store, util::now_unix, webhook_endpoints, webhook_outbox,
+    };
+
+    let (base, state, api_key) = serve(1000).await;
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let client = reqwest::Client::new();
+
+    // 1. `/dashboard` returns `Cache-Control: no-store`.
+    let dash = client
+        .get(format!("{base}/dashboard"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dash.status(), 200);
+    assert_eq!(
+        dash.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    // 2. `/i/{id}` returns `Cache-Control: private, no-store`.
+    let created = client
+        .post(format!("{base}/api/v1/invoices"))
+        .header("host", "localhost")
+        .bearer_auth(&api_key)
+        .json(&json!({"order_id": "hdr-1", "sats": 5000}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let inv_id = created.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let page = client
+        .get(format!("{base}/i/{inv_id}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 200);
+    assert_eq!(
+        page.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+
+    // 3. `invoice::record_unmatched` rejects negative amounts.
+    let neg_recorded = state
+        .db
+        .call(|c| {
+            invoice::record_unmatched(
+                c,
+                &invoice::UnmatchedInput {
+                    address: "tark1neg",
+                    rail: "ark",
+                    amount_sats: -5,
+                    vtxo_id: Some("vtxo_neg_1"),
+                    txid: None,
+                    detected_at: now_unix(),
+                    reason_override: None,
+                },
+            )
+        })
+        .await
+        .unwrap();
+    assert!(
+        !neg_recorded,
+        "negative-sat event must never be recorded as unmatched"
+    );
+
+    // 4. Custom webhook pause/delete + resend + ghost-alarm checks.
+    let (ep_id, deliv_failed_id, deliv_pending_id) = state
+        .db
+        .call(|c| {
+            let s = store::first(c)?.unwrap();
+            let now = now_unix();
+            let events = vec!["pay_link.paid".to_string()];
+            let (ep, _sec) = webhook_endpoints::create(
+                c,
+                &s.id,
+                "Hooks",
+                "https://hooks.example.com/ebp",
+                Some(&events),
+                false,
+                now,
+            )?;
+            webhook_outbox::enqueue_for_endpoint(
+                c,
+                &s.id,
+                "inv_x",
+                Some(&ep.id),
+                "pay_link.paid",
+                "k_fail_1",
+                &json!({"event": "pay_link.paid"}),
+            )?;
+            let failed_id: String = c.query_row(
+                "SELECT id FROM webhook_deliveries WHERE idempotency_key = ?1",
+                rusqlite::params!["k_fail_1"],
+                |r| r.get(0),
+            )?;
+            c.execute(
+                "UPDATE webhook_deliveries SET status = 'failed', last_error = 'HTTP 500' WHERE id = ?1",
+                rusqlite::params![failed_id],
+            )?;
+            webhook_outbox::enqueue_for_endpoint(
+                c,
+                &s.id,
+                "inv_y",
+                Some(&ep.id),
+                "pay_link.paid",
+                "k_pend_1",
+                &json!({"event": "pay_link.paid"}),
+            )?;
+            let pending_id: String = c.query_row(
+                "SELECT id FROM webhook_deliveries WHERE idempotency_key = ?1",
+                rusqlite::params!["k_pend_1"],
+                |r| r.get(0),
+            )?;
+            webhook_endpoints::set_active(c, &s.id, &ep.id, false, now)?;
+            Ok((ep.id, failed_id, pending_id))
+        })
+        .await
+        .unwrap();
+
+    // Resending a delivery for a paused endpoint must be refused with 400.
+    let paused_resend = client
+        .post(format!(
+            "{base}/api/v1/webhook-deliveries/{deliv_failed_id}/resend"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(paused_resend.status(), 400);
+
+    // Deleting the endpoint cleans pending deliveries and clears custom_webhooks_failed.
+    let del_res = client
+        .delete(format!("{base}/api/v1/admin/webhook-endpoints/{ep_id}"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), 200);
+
+    let pending_left: i64 = state
+        .db
+        .call(move |c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM webhook_deliveries WHERE id = ?1",
+                rusqlite::params![deliv_pending_id],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        pending_left, 0,
+        "deleting endpoint must remove its pending deliveries"
+    );
+
+    let status = client
+        .get(format!("{base}/api/v1/admin/status"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        status["counters"]["custom_webhooks_failed"].as_i64(),
+        Some(0),
+        "deleted custom endpoint must not leave a ghost Home failure counter"
+    );
+
+    // Resending a delivery for a deleted endpoint must be refused with 400.
+    let deleted_resend = client
+        .post(format!(
+            "{base}/api/v1/webhook-deliveries/{deliv_failed_id}/resend"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted_resend.status(), 400);
 }

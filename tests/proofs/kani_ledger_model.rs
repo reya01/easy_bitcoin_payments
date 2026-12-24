@@ -27,8 +27,8 @@ use credit_rule::{
 
 /// Matches `invoice::TOPUP_WINDOW_SECS` (15 minutes).
 pub const TOPUP_WINDOW_SECS: i64 = 15 * 60;
-/// Matches `invoice::LATE_PAYMENT_GRACE_SECS` (15 seconds).
-pub const LATE_PAYMENT_GRACE_SECS: i64 = 15;
+/// Matches `invoice::LATE_PAYMENT_GRACE_SECS` (120 seconds).
+pub const LATE_PAYMENT_GRACE_SECS: i64 = 120;
 /// Matches `invoice::MAX_INVOICE_SATS` (21M BTC in sats).
 pub const MAX_INVOICE_SATS: i64 = 2_100_000_000_000_000;
 
@@ -48,8 +48,11 @@ impl CoinKey {
         self.vtxo_id != 0 || self.txid != 0
     }
 
-    /// Mirrors SQLite's two partial UNIQUE indexes on `(vtxo_id)` and `(txid)`
-    /// (`WHERE vtxo_id IS NOT NULL` / `WHERE txid IS NOT NULL`).
+    /// Models coin identity collision across `payments` and `unmatched_payments`
+    /// (on Ark/Lightning every coin carries a distinct `vtxo_id` or payment hash
+    /// `txid`; note that SQLite's `payments` table scopes `txid` to
+    /// `UNIQUE(invoice_id, txid)` for legacy multi-output compatibility while
+    /// `vtxo_id` and `unmatched_payments` are globally unique).
     pub fn collides_with(self, other: Self) -> bool {
         (self.vtxo_id != 0 && self.vtxo_id == other.vtxo_id)
             || (self.txid != 0 && self.txid == other.txid)
@@ -380,9 +383,10 @@ impl LedgerModel {
                 let updated = self.invoices[idx].as_mut().expect("invoice exists");
                 updated.paid_sats = paid_total;
                 updated.status = next;
-                if updated.first_paid_at.is_none() {
-                    updated.first_paid_at = Some(coin.detected_at);
-                }
+                updated.first_paid_at = Some(match updated.first_paid_at {
+                    Some(prev) => prev.min(coin.detected_at),
+                    None => coin.detected_at,
+                });
                 HandleOutcome::Credited { invoice_id: inv.id }
             }
             Applied::Overflow | Applied::Illegal(_) => self.record_unmatched(coin),

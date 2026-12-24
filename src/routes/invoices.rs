@@ -56,6 +56,10 @@ pub struct InvoiceResponse {
     pub paid_at: Option<String>,
     pub order_id: Option<String>,
     pub metadata: serde_json::Value,
+    /// Non-capability buyer receipt reference (`RCPT-XXXXXXXX`) when a receipt
+    /// has been issued for this paid invoice (additive).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_ref: Option<String>,
 }
 
 fn to_response(
@@ -88,6 +92,7 @@ fn to_response(
         paid_at: invoice.paid_at.map(to_rfc3339),
         order_id: invoice.order_id.clone(),
         metadata,
+        receipt_ref: None,
     }
 }
 
@@ -846,16 +851,18 @@ pub async fn get_one(
         .ok_or(AppError::NotFound)?;
 
     let invoice_id = invoice.id.clone();
-    let lightning_invoice = state
+    let (lightning_invoice, receipt_ref) = state
         .db
-        .call(move |conn| invoice::get_lightning_invoice(conn, &invoice_id))
+        .call(move |conn| {
+            let ln = invoice::get_lightning_invoice(conn, &invoice_id)?;
+            let rref = crate::receipts::reference_for_invoice(conn, &invoice_id)?;
+            Ok((ln, rref))
+        })
         .await?;
 
-    Ok(Json(to_response(
-        &invoice,
-        &state.config,
-        lightning_invoice,
-    )))
+    let mut resp = to_response(&invoice, &state.config, lightning_invoice);
+    resp.receipt_ref = receipt_ref;
+    Ok(Json(resp))
 }
 
 #[derive(Debug, Deserialize)]
@@ -885,16 +892,25 @@ pub async fn list(
     let limit = query.limit.unwrap_or(50);
     let offset = query.offset.unwrap_or(0);
 
-    let invoices = state
+    let (invoices, receipt_refs) = state
         .db
-        .call(move |conn| invoice::list(conn, &store_id, status, since, limit, offset))
+        .call(move |conn| {
+            let list = invoice::list(conn, &store_id, status, since, limit, offset)?;
+            let ids: Vec<String> = list.iter().map(|i| i.id.clone()).collect();
+            let refs = crate::receipts::references_for_invoices(conn, &ids)?;
+            Ok((list, refs))
+        })
         .await?;
 
     let config = &state.config;
     Ok(Json(
         invoices
             .iter()
-            .map(|invoice| to_response(invoice, config, None))
+            .map(|invoice| {
+                let mut r = to_response(invoice, config, None);
+                r.receipt_ref = receipt_refs.get(&invoice.id).cloned();
+                r
+            })
             .collect(),
     ))
 }

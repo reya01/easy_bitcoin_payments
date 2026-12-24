@@ -717,7 +717,7 @@ pub async fn send(
         .body(body.to_string())
         .send()
         .await
-        .map_err(|e| crate::webhook::transport_reason(&e))?;
+        .map_err(crate::webhook::transport_reason)?;
     if resp.status().is_success() {
         Ok(())
     } else {

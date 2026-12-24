@@ -454,7 +454,7 @@ pub async fn login_passkey_finish(
         .db
         .call(|c| {
             let s = aa::create_session(c)?;
-            audit(c, "admin.login", "signed in with a passkey (passkey-first)");
+            audit(c, "admin.login", "signed in with a passkey (passkey-only)");
             Ok(s)
         })
         .await?;

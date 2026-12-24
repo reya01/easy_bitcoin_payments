@@ -148,6 +148,59 @@ pub struct BuyerReceiptView {
     pub item_label: Option<String>,
 }
 
+/// Non-capability human reference printed on buyer receipts (`RCPT-XXXXXXXX`)
+/// and surfaced to the merchant in the admin invoice API so support inquiries
+/// can match a buyer's receipt without exposing the raw `invoice_id` or
+/// capability token.
+pub fn format_reference(receipt_id: &str) -> String {
+    let short: String = receipt_id
+        .strip_prefix("br_")
+        .unwrap_or(receipt_id)
+        .chars()
+        .take(8)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    format!("RCPT-{short}")
+}
+
+/// Look up the active buyer receipt reference (`RCPT-XXXXXXXX`) for one invoice.
+pub fn reference_for_invoice(
+    conn: &Connection,
+    invoice_id: &str,
+) -> Result<Option<String>, AppError> {
+    let receipt_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM buyer_receipts WHERE invoice_id = ?1 AND revoked_at IS NULL",
+            params![invoice_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(receipt_id.map(|id| format_reference(&id)))
+}
+
+/// Batch-fetch active buyer receipt references (`invoice_id -> RCPT-XXXXXXXX`)
+/// for a list of invoices using a single static prepared statement.
+pub fn references_for_invoices(
+    conn: &Connection,
+    invoice_ids: &[String],
+) -> Result<std::collections::HashMap<String, String>, AppError> {
+    let mut out = std::collections::HashMap::new();
+    if invoice_ids.is_empty() {
+        return Ok(out);
+    }
+    let mut stmt =
+        conn.prepare("SELECT id FROM buyer_receipts WHERE invoice_id = ?1 AND revoked_at IS NULL")?;
+    for inv_id in invoice_ids {
+        if let Some(receipt_id) = stmt
+            .query_row(params![inv_id], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            out.insert(inv_id.clone(), format_reference(&receipt_id));
+        }
+    }
+    Ok(out)
+}
+
 /// Look up an active, paid buyer receipt by its capability token.
 pub fn lookup_by_token(
     conn: &Connection,
@@ -252,16 +305,7 @@ pub fn lookup_by_token(
             .filter(|s| !s.is_empty()),
     ) {
         ("manual", Some(num)) => num.to_string(),
-        _ => {
-            let short: String = receipt_id
-                .strip_prefix("br_")
-                .unwrap_or(&receipt_id)
-                .chars()
-                .take(8)
-                .collect::<String>()
-                .to_ascii_uppercase();
-            format!("RCPT-{short}")
-        }
+        _ => format_reference(&receipt_id),
     };
 
     Ok(Some(BuyerReceiptView {

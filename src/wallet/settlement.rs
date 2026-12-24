@@ -435,42 +435,63 @@ async fn load_already_sent(db: &Db, u: &UnsettledSend) -> Result<Vec<SentTransfe
 }
 
 /// Remove at most one matching history entry per already-recorded broadcast
-/// transfer to the same destination. One earlier send cannot mask a second real
-/// send of the same amount, yet no longer blocks clearing a later unclear send
-/// that never went out.
+/// transfer to the same destination. Entries are matched chronologically
+/// (oldest first, closest timestamp) within a bounded window around each
+/// recorded send so newest-first history ordering or an older broadcast send
+/// can never greedily claim a newer real send and defeat the double-send guard.
 fn unclaimed_entries<'a>(
     u: &UnsettledSend,
     entries: &'a [crate::wallet::barkd::HistoryEntry],
     already_sent: &[SentTransfer],
 ) -> Vec<&'a crate::wallet::barkd::HistoryEntry> {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|&i| entries[i].detected_at_unix().unwrap_or(i64::MAX));
+
+    let u_floor = u.created_at - HISTORY_MATCH_SLACK_SECS;
     let mut used = vec![false; already_sent.len()];
-    let mut out = Vec::with_capacity(entries.len());
-    for e in entries {
-        let claimed = if e.sent_to_contains(&u.destination) {
-            already_sent
-                .iter()
-                .enumerate()
-                .position(|(i, (amount, created_at))| {
-                    !used[i]
-                        && e.status
-                            .as_deref()
-                            .is_none_or(|s| s.eq_ignore_ascii_case("successful"))
-                        && e.outbound_sats().is_some_and(|n| {
-                            n >= *amount && n <= amount + HISTORY_MATCH_FEE_ROOM_SATS
-                        })
-                        && e.detected_at_unix()
-                            .is_some_and(|t| t >= created_at - HISTORY_MATCH_SLACK_SECS)
-                })
-        } else {
-            None
+    let mut claimed_entry = vec![false; entries.len()];
+
+    for idx in order {
+        let e = &entries[idx];
+        if !e.sent_to_contains(&u.destination)
+            || !e
+                .status
+                .as_deref()
+                .is_none_or(|s| s.eq_ignore_ascii_case("successful"))
+        {
+            continue;
+        }
+        let (Some(n), Some(t)) = (e.outbound_sats(), e.detected_at_unix()) else {
+            continue;
         };
-        if let Some(idx) = claimed {
-            used[idx] = true;
-        } else {
-            out.push(e);
+        let best = already_sent
+            .iter()
+            .enumerate()
+            .filter(|&(i, (amount, created_at))| {
+                !used[i]
+                    && n >= *amount
+                    && n <= amount.saturating_add(HISTORY_MATCH_FEE_ROOM_SATS)
+                    && t >= created_at.saturating_sub(HISTORY_MATCH_SLACK_SECS)
+                    && t <= created_at.saturating_add(HISTORY_MATCH_SLACK_SECS)
+                    // An older broadcast send from before this unclear send's
+                    // window must never claim an entry inside this unclear
+                    // send's window.
+                    && !(*created_at < u_floor && t >= u_floor)
+            })
+            .min_by_key(|&(_, (_, created_at))| t.abs_diff(*created_at))
+            .map(|(i, _)| i);
+        if let Some(sent_idx) = best {
+            used[sent_idx] = true;
+            claimed_entry[idx] = true;
         }
     }
-    out
+
+    entries
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| !claimed_entry[i])
+        .map(|(_, e)| e)
+        .collect()
 }
 
 pub async fn unsettled_shows_in_history(
@@ -597,10 +618,12 @@ pub(crate) fn count_unclaimed_history_matches(
         .filter(|e| count_history_matches(u, std::slice::from_ref(e), now) == 1)
         .filter(|e| {
             !already_sent.iter().any(|(amount, created_at)| {
-                e.outbound_sats()
-                    .is_some_and(|n| n >= *amount && n <= amount + HISTORY_MATCH_FEE_ROOM_SATS)
-                    && e.detected_at_unix()
-                        .is_some_and(|t| t >= created_at - HISTORY_MATCH_SLACK_SECS)
+                e.outbound_sats().is_some_and(|n| {
+                    n >= *amount && n <= amount.saturating_add(HISTORY_MATCH_FEE_ROOM_SATS)
+                }) && e.detected_at_unix().is_some_and(|t| {
+                    t >= created_at.saturating_sub(HISTORY_MATCH_SLACK_SECS)
+                        && t <= created_at.saturating_add(HISTORY_MATCH_SLACK_SECS)
+                })
             })
         })
         .count()

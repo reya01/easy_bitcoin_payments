@@ -449,7 +449,7 @@ pub async fn page(
     respond_dynamic(
         &headers,
         "text/html; charset=utf-8",
-        "no-cache",
+        "private, no-store",
         html.into_bytes(),
     )
 }

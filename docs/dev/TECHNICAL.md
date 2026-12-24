@@ -466,7 +466,7 @@ conversion, database migrations, and the watcher's payment application path.
   (`passkeys::ticket_binding`), handed back as `pk:<ticket>` in the action's code
   field. Passkeys sit on top of the app code (it must be on first); the recovery
   codes cover both, and `ebp admin reset-2fa` removes passkeys too. An opt-in
-  **Passkey-first** mode lets sign-in and protected approvals use a passkey with
+  **Passkey-only** mode lets sign-in and protected approvals use a passkey with
   WebAuthn User Verification in one tap, keeping password + app code available
   behind a fallback control so the owner is never locked out.
 - **The container is locked down.** Read-only filesystem, no extra Linux powers,

@@ -8684,16 +8684,20 @@ async fn embed_js_route_serves_cross_origin_script_without_relaxing_other_routes
             easy_bitcoin_payments::pay_links::create(
                 conn,
                 &store_id,
-                &easy_bitcoin_payments::pay_links::NewPayLink {
+                easy_bitcoin_payments::pay_links::CreatePayLink {
                     slug: "coffee".into(),
                     title: "Coffee".into(),
-                    description: None,
+                    description: String::new(),
                     currency: "SATS".into(),
-                    amount: Some("1000".into()),
-                    allow_custom_amount: false,
-                    ask_note: false,
+                    fixed_amount: Some("1000".into()),
+                    presets: vec![],
+                    allow_custom: false,
+                    min_sats: None,
+                    max_sats: None,
+                    allow_note: false,
                     return_url: None,
                 },
+                now_unix(),
             )?;
             Ok(())
         })

@@ -1,12 +1,12 @@
 # Threat model
 
-**Status: first version, written by the project (not by an independent reviewer), 28 November
-2026.** It is the "current threat model" the [roadmap](../ROADMAP.md) promises for the 0.5
-independent review. It says what we are protecting, who we think might attack it, what stops
-them today, and what is left. If the code and this page disagree, the code wins, and please tell
-us: that is a finding too. [REVIEWING.md](REVIEWING.md) lists what the code already guards;
-[KNOWN_ISSUES.md](../KNOWN_ISSUES.md) lists the limits we have decided to live with; report
-anything serious privately ([.github/SECURITY.md](../../.github/SECURITY.md)).
+**Status: refreshed for the 0.5 audit pack, written by the project (not by an independent
+reviewer), 24 December 2026.** It is the "current threat model" the [roadmap](../ROADMAP.md)
+promises for the 0.5 independent review. It says what we are protecting, who we think might attack
+it, what stops them today, and what is left. If the code and this page disagree, the code wins,
+and please tell us: that is a finding too. [REVIEWING.md](REVIEWING.md) lists what the code
+already guards; [KNOWN_ISSUES.md](../KNOWN_ISSUES.md) lists the limits we have decided to live
+with; report anything serious privately ([.github/SECURITY.md](../../.github/SECURITY.md)).
 
 Read this page for the **why**. Every claim that is about code names where it lives.
 
@@ -26,8 +26,9 @@ In order of how bad it is to lose:
 4. **Access to the admin page** (password, two-step sign-in, passkeys, the session cookie).
 5. **What runs.** The released program and the scripts that install and update it.
 6. **Privacy.** EBP needs no customer details. Invoices made by hand can hold an invoice number
-   and a customer name; those stay in the server's database and its encrypted backups, and are
-   kept out of logs and phone alerts.
+   and a customer name, and Pay Pages can accept an optional short buyer note; those stay in the
+   server's database and its encrypted backups, and are kept out of logs, phone alerts, and
+   buyer receipt pages (`/r/{token}`).
 
 ## 2. The pieces and what each is trusted with
 
@@ -40,7 +41,7 @@ In order of how bad it is to lose:
 | **The Ark server** (`ark.second.tech` on real money) | Second | Being online for fast payments and coin renewals; Bark's own security assumptions | Not assumed honest forever: the emergency withdrawal exists for when it is unavailable |
 | **The host company** (DigitalOcean and similar) | A company | Running the machine | It can see the disk: the till, the database, the `.env` file ([OTHER_HOSTS.md](../OTHER_HOSTS.md)) |
 | **GitHub, the release workflow, Sigstore** | GitHub, the project | Building and signing releases; telling the server a newer release exists | The update is only applied after a signature and commit check (section 6) |
-| **Outside websites the server calls** | Third parties | Price quotes (five public sites by default; owner-configurable, at least two); update check (GitHub API); phone alerts (ntfy.sh, or the owner's own ntfy server, opt-in); Branta Guardrail (`guardrail.branta.pro` on real-money servers; `staging.guardrail.branta.pro` on play-money servers; opt-in, off by default, receives only derived-key encrypted Ark/Lightning destinations + TTL with zero customer PII); the server's own IP (ipify.org, ifconfig.me, only when `start.sh` runs) | Any of their answers deciding money (a price needs two sources to agree; an alert carries no amounts; Branta runs strictly in the background and never affects checkout or settlement). **Branta scope note:** Branta helps customer wallets spot fake or tampered checkout pages and address-swapping attacks outside EBP, but it does **not** protect against a compromised EBP server itself (which holds the Branta API key). |
+| **Outside websites the server calls** | Third parties | Price quotes (five public sites by default; owner-configurable, at least two); update check (GitHub API); phone alerts (ntfy.sh, or the owner's own ntfy server, opt-in); custom webhook endpoints (up to five owner-configured HTTPS receivers, opt-in, off by default, for `invoice.paid`, `pay_link.paid`, etc.); Branta Guardrail (`guardrail.branta.pro` on real-money servers; `staging.guardrail.branta.pro` on play-money servers; opt-in, off by default, receives only derived-key encrypted Ark/Lightning destinations + TTL with zero customer PII, claimed atomically before POST under a monthly cap); the server's own IP (ipify.org, ifconfig.me, only when `start.sh` runs) | Any of their answers deciding money (a price needs two sources to agree; an alert carries no amounts; custom webhooks are strictly a signed nudge; Branta runs strictly in the background and never affects checkout or settlement). **Branta scope note:** Branta helps customer wallets spot fake or tampered checkout pages and address-swapping attacks outside EBP, but it does **not** protect against a compromised EBP server itself (which holds the Branta API key). |
 
 What the server sends out, and to whom, is deliberately short. There is no analytics, no error
 reporting and no phone-home beyond the lines above.
@@ -49,7 +50,7 @@ reporting and no phone-home beyond the lines above.
 
 | # | Attacker | Wants |
 |---|---|---|
-| A | **Anyone on the internet** (no account, no key) | Break in through the public surface: checkout pages, `/api/v1/health`, the sign-in page, `/setup` before setup is done |
+| A | **Anyone on the internet** (no account, no key) | Break in through the public surface: checkout pages (`/i/{id}`), public Pay Pages (`/pay`, `/pay/{slug}`), buyer receipt links (`/r/{token}`), static assets (including optional `/assets/embed.js`), `/api/v1/health`, the sign-in page, `/setup` before setup is done |
 | B | **A customer** | Free goods; make a payment count twice; confuse the server about which order was paid; pay late or short and still get the goods |
 | C | **A hacked shop** (WordPress, PHP or a plugin taken over) | Money, free goods, the owner's customers sent to an attacker's address |
 | D | **A thief of the owner's sign-in** (stolen session, guessed or reused password, phishing, malware on the owner's device) | Change the payout address, start an emergency withdrawal, read the 12 words |
@@ -62,22 +63,37 @@ reporting and no phone-home beyond the lines above.
 ## 4. What stops each one today
 
 **A, anyone on the internet.**
-Checkout pages and public Pay Pages are rate-limited ([REVIEWING.md](REVIEWING.md)). The sign-in password has a brake:
-5 wrong tries a minute and 30 an hour per device, 20 a minute for everyone not signed in
-(`ratelimit::limit_failed_tries`); a test fails the build if a route that checks the password is
-outside the braked group (`tests/password_brake_guard.rs`). The admin password must be 16
-characters or more and not on a small block list (`admin_auth.rs`, `weak_password.rs`). New
-password hashes use Argon2id (OWASP 19 MiB / t=2 / p=1); older PBKDF2-HMAC-SHA256 600k hashes
-still verify. Argon2id is memory-hard, so every guess must spend RAM as well as CPU, making
-GPU/ASIC cracking expensive and limiting parallel quantum speed-ups; quantum brute force would
-still halve the work per guess (Grover's algorithm), so strong passwords, rate limits and two-step
-sign-in still matter. Brief summary of
+Checkout pages, public Pay Pages, and buyer receipt links are rate-limited ([REVIEWING.md](REVIEWING.md)).
+Public Pay Pages (`/pay`, `/pay/{slug}`) enforce per-IP, per-link, and global open-invoice caps
+plus progressive WebCrypto SHA-256 proof-of-work (`src/pow.rs`, `src/routes/pay_links.rs`), and
+`/i/{id}/json` and `/i/{id}/status` send `Cache-Control: private, no-store`. Permanent buyer
+receipt links (`/r/{token}`, `src/receipts.rs`) use a 256-bit OS-random capability token (hashed
+for lookup and `SecretBox`-encrypted for display), send `Cache-Control: private, no-store` and
+`X-Robots-Tag: noindex, nofollow`, show a non-capability reference (`RCPT-…` or the manual invoice
+number) instead of the raw `invoice_id`, omit buyer-entered Pay Page notes, and return a uniform
+HTML 404 when unknown, revoked, or unpaid. Checkout and invoice long-poll waiters release global
+admission slots before parking (`src/routes/checkout.rs`, `src/routes/manual_invoices.rs`) so idle
+waiters cannot starve other visitors or admins.
+The sign-in password has a brake: 5 wrong tries a minute and 30 an hour per device, 20 a minute
+for everyone not signed in (`ratelimit::limit_failed_tries`); a test fails the build if a route
+that checks the password is outside the braked group (`tests/password_brake_guard.rs`). The admin
+password must be 16 characters or more and not on a small block list (`admin_auth.rs`,
+`weak_password.rs`). New password hashes use Argon2id (OWASP 19 MiB / t=2 / p=1); older
+PBKDF2-HMAC-SHA256 600k hashes still verify. Argon2id is memory-hard, so every guess must spend
+RAM as well as CPU, making GPU/ASIC cracking expensive and limiting parallel quantum speed-ups;
+quantum brute force would still halve the work per guess (Grover's algorithm), so strong
+passwords, rate limits and two-step sign-in still matter. Brief summary of
 [OnlineHashCrack's Argon2 explainer](https://www.onlinehashcrack.com/guides/post-quantum-crypto/post-quantum-password-hashes-argon2-fate.php).
-Setup needs a one-time setup code and refuses plain http away from localhost. The pages carry a
-Content-Security-Policy with no inline code, and public pages accept no uploads; the limited
-admin/setup uploads (shop logo, payout CSV, backup check/restore) are authenticated and
-size-capped ([TECHNICAL.md](TECHNICAL.md), "Security notes"). The container is read-only, drops Linux
-powers and cannot gain more (`docker-compose.yml`); EBP's own port is bound to the server's local
+Setup needs a one-time setup code and refuses plain http away from localhost. Every page carries a
+Content-Security-Policy with no inline code, `X-Frame-Options: DENY`, `frame-ancestors 'none'`,
+`Cross-Origin-Opener-Policy: same-origin`, and `Cross-Origin-Resource-Policy: same-origin`
+(`src/routes/mod.rs`); only the optional display-only `/assets/embed.js` script sets
+`Cross-Origin-Resource-Policy: cross-origin` so third-party websites can load the button helper
+without relaxing framing protection on `/pay/*` or `/i/*` or exposing any other asset
+(`src/routes/page_assets.rs`). Public pages accept no uploads; the limited admin/setup uploads
+(shop logo, payout CSV, backup check/restore) are authenticated and size-capped
+([TECHNICAL.md](TECHNICAL.md), "Security notes"). The container is read-only, drops Linux powers
+and cannot gain more (`docker-compose.yml`); EBP's own port is bound to the server's local
 address, and Caddy is the only thing facing the internet.
 *Left:* the code itself. This is what the independent review is for.
 
@@ -90,8 +106,10 @@ whole amount on an instant rail within 3 hours (`late_full_payment_ok`); anythin
 under **Alerts** with a reason instead of being dropped. Payments are final and there are no
 refunds, so there is no refund path to abuse. A price is fixed in sats when the request is made.
 The plugin trusts the server's answer, not the notice (see "Incoming payments" in
-[REVIEWING.md](REVIEWING.md)). Property tests exercise these rules with random inputs
-(`src/money_properties.rs`).
+[REVIEWING.md](REVIEWING.md)). Property tests (`src/money_properties.rs`), the whole-server
+simulator (`src/watcher/simulation.rs`), and machine-checked Kani proofs
+(`tests/proofs/kani_credit_rule.rs`, `tests/proofs/kani_payout_rule.rs`, and the database-model
+coin-attribution proofs in `tests/proofs/kani_ledger_model.rs`) verify these rules.
 *Left:* the rules are intricate. Part payments, late payments and the 24-hour invoices from the
 Invoices tab are the newest and least-used.
 
@@ -103,16 +121,20 @@ that is the one case EBP cannot prevent; the owner's own-wallet check is what ca
 *Left:* the fake-payment-page attack (partly mitigated by the opt-in Branta wallet checkmark for Branta-aware wallets, which is not a guarantee and does not protect a compromised server); free goods.
 
 **D, a thief of the owner's sign-in.**
-A session cookie is not enough for the risky actions: changing the payout address, an emergency
-withdrawal and turning risky settings on also need the admin password and the authenticator code
-or passkey approval (`check_second_step`). In the opt-in Passkey-only mode a one-tap passkey
-approval with WebAuthn User Verification satisfies the second step, with password + app code kept
-as the fallback. Every change needs the CSRF header. A payout-address change
-waits 24 hours (`EBP_PAYOUT_CHANGE_DELAY_SECS`, server setting, never taken from a request; on a real-money server never shorter than 24 hours, a shorter value is ignored), queues a
-phone notice and can be cancelled. The 12 recovery words are shown for 60 seconds, never kept
-by the page or the server, and the owner must prove they saved them (checked by the server).
-Two-step sign-in secrets and passkeys are left out of backups, so the backup password alone cannot
-undo the second step (`backup.rs`).
+A session cookie is not enough for the risky actions: changing the payout address (including
+uploading or replacing an on-chain CSV sweep address pool), an emergency withdrawal, and turning
+risky settings on or disabling Branta (`src/routes/branta.rs`) also need the admin password and
+the authenticator code or passkey approval (`check_second_step`). In the opt-in Passkey-only mode
+a one-tap passkey approval with WebAuthn User Verification (`pkf:` ticket) satisfies the second
+step, with password + app code kept as the fallback; changing the admin password and
+creating/restoring backups still require the admin password. Every change needs the CSRF header.
+A payout-address change (or new CSV payout-pool batch) waits 24 hours
+(`EBP_PAYOUT_CHANGE_DELAY_SECS`, server setting, never taken from a request; on a real-money
+server never shorter than 24 hours, a shorter value is ignored), queues a phone notice and can be
+cancelled. The 12 recovery words are shown for 60 seconds, never kept by the page or the server,
+and the owner must prove they saved them (checked by the server). Two-step sign-in secrets and
+passkeys are left out of backups, so the backup password alone cannot undo the second step
+(`backup.rs`).
 *Left:* malware on the owner's device can read words while they are shown; a stolen password and
 authenticator together; a phone alert is opt-in.
 
@@ -121,27 +143,35 @@ This is a case we limit rather than prevent. The server keeps almost nothing: on
 a minimum (1,500 sats to an Ark address, 50,000 to an on-chain one) all of it is sent on, so a
 thief of the server gets what is in the till at that moment, plus fee money if the emergency
 withdrawal is on. Every automatic send checks the payout address again (checksum, form, network
-and Ark server: `payout::check`, `payout::ark_address_on_server`). The owner's money beyond the till
-is in a wallet the server never touches. API keys are stored as SHA-256 hashes; webhook secrets are
-encrypted with a key kept apart from the database when `EBP_KEY_ENCRYPTION_KEY` is set. Backups are
-locked with the admin password (ChaCha20-Poly1305 with a PBKDF2-HMAC-SHA256 key,
-600,000 rounds, `backup.rs`).
+and Ark server: `payout::check`, `payout::ark_address_on_server`); rows in an opt-in CSV on-chain
+sweep address pool (`src/payout_pool.rs`) are encrypted with `SecretBox` using per-row AAD and
+fail closed on decryption errors (falling back safely rather than sending to a corrupted address).
+The owner's money beyond the till is in a wallet the server never touches. API keys are stored as
+SHA-256 hashes; sensitive values at rest (shop and custom webhook secrets, TOTP secrets, Branta
+API keys, buyer receipt tokens, and payout-pool addresses) are encrypted with `SecretBox`
+(ChaCha20-Poly1305, `src/secrets.rs`) using a key kept apart from the database when
+`EBP_KEY_ENCRYPTION_KEY` is set, and sensitive in-memory buffers use `zeroize`. Backups are locked
+with the admin password (ChaCha20-Poly1305 with a PBKDF2-HMAC-SHA256 key, 600,000 rounds,
+`src/backup.rs`); before encrypting, deleted two-step, passkey, recovery-code and session rows are
+scrubbed from SQLite free pages with `PRAGMA secure_delete = ON` plus a fresh `VACUUM INTO`.
 *Left, and said plainly:* someone with root can change the program, the payout address in the
 database or the page customers see, and that looks like "money stopped arriving". Only the owner's
 own-wallet check (weekly card, plugin warnings) catches it; these are tripwires, not proof.
 Moving to the signed image and, later, independent rebuilds narrows what "the program" could be.
 
 **F, supply chain.**
-Releases are built by one workflow and signed with Sigstore (keyless). `update.sh` checks, with a
-pinned `cosign`, that the image was signed by this repository's `release.yml` at the exact tag
-asked for, that the files in the folder come from the commit the image was built from, that the
-version never goes backwards, and then asks the owner to type yes (`scripts/update.sh`). The Home
-tab update goes through a small root helper (`scripts/update-helper.sh`): EBP, which runs as an
-ordinary user, can only drop a request file into one folder, and the helper accepts only a version
-number, a digest and an id that match strict patterns, then runs the same `update.sh`. Nothing
-updates by itself. The `ebp` binary and the download can be rebuilt byte for byte
-([REPRODUCIBLE_BUILDS.md](REPRODUCIBLE_BUILDS.md)); dependencies are pinned by `Cargo.lock`, audited
-for known vulnerabilities in CI (`cargo audit`), and `cargo deny` checks where crates come from and bans some (`.cargo/deny.toml`).
+Releases are built by one workflow (`release.yml`), gated so artifact and Docker image hygiene
+checks must pass before image push or GitHub release publication, and signed with Sigstore
+(keyless). `update.sh` checks, with a pinned `cosign`, that the image was signed by this
+repository's `release.yml` at the exact tag asked for, that the files in the folder come from the
+commit the image was built from, that the version never goes backwards, and then asks the owner to
+type yes (`scripts/update.sh`). The Home tab update goes through a small root helper
+(`scripts/update-helper.sh`): EBP, which runs as an ordinary user, can only drop a request file
+into one folder, and the helper accepts only a version number, a digest and an id that match
+strict patterns, then runs the same `update.sh`. Nothing updates by itself. The `ebp` binary and
+the download can be rebuilt byte for byte ([REPRODUCIBLE_BUILDS.md](REPRODUCIBLE_BUILDS.md));
+dependencies are pinned by `Cargo.lock`, audited for known vulnerabilities in CI (`cargo audit`),
+and `cargo deny` checks where crates come from and bans some (`.cargo/deny.toml`).
 *Left:* the single point of trust is the GitHub account and the release workflow; the signature
 proves "this project's workflow built it", not that a named person vouches for it. Planned (0.5): an
 outside rebuild and a maintainer-held signing key. The update check and the installer talk to
@@ -159,10 +189,12 @@ payment is only as safe as that server; we state it in [KNOWN_ISSUES.md](../KNOW
 **H, a network attacker.**
 Customers and the owner reach the server over https (Caddy's automatic certificates; setup refuses plain
 http away from localhost; the session cookie uses the `__Host-` form on https). Payment notices
-to the shop are signed (HMAC with a timestamp, refused if the two clocks differ by more than five
-minutes) and only a nudge. The server refuses to send notices to a private address and checks
-again when it connects, so a changed DNS answer cannot aim it at the server's own network
-(`webhook.rs`). Outside price quotes and the update check are https.
+to the shop and to opt-in custom webhook endpoints (`src/webhook_endpoints.rs`) are signed
+(HMAC-SHA256 with a timestamp, refused if the two clocks differ by more than five minutes) and
+only a nudge; custom webhook endpoints require `https://` when private targets are off and never
+replay historical payments created before the endpoint existed. The server refuses to send notices
+to a private address and checks again when it connects, so a changed DNS answer cannot aim it at
+the server's own network (`src/webhook.rs`). Outside price quotes and the update check are https.
 *Left:* a shop connected over plain http (allowed, https recommended) can be read or changed on the way; the
 notice is still only a nudge. Invoices sent by email or chat can be swapped by whoever controls
 that account: EBP says so under every invoice.
@@ -190,19 +222,31 @@ owner controls the address they typed.
 
 The reviewer chooses, but if time is short these are where a bug costs the most:
 
-1. **Payout address handling:** `payout::check`, the payout change flow and settlement
-   (`src/payout.rs`, `src/routes/payout.rs`, `src/wallet/settlement.rs`). Anything that lets an
-   address reach a transfer without passing the checks.
-2. **The crediting rules:** `watcher.rs` (which payment goes to which invoice, late and top-up
-   rules), `invoice.rs`. Two ways a payment could count twice, or an unpaid order count as paid.
-3. **Sign-in and risky actions:** `admin_auth.rs`, `routes/admin_session.rs`, `totp.rs`,
-   `passkey.rs`, `routes/twofa.rs`. Anything that skips the password or second step.
+1. **Payout address handling & CSV sweep pool:** `payout::check`, the payout change flow,
+   encrypted CSV address pool, and settlement (`src/payout.rs`, `src/payout_pool.rs`,
+   `src/payout_rule.rs`, `src/routes/payout.rs`, `src/wallet/settlement.rs`,
+   `tests/proofs/kani_payout_rule.rs`). Anything that lets an address reach a transfer without
+   passing the checks.
+2. **The crediting rules & ledger invariants:** `src/credit_rule.rs`, `src/watcher.rs` (which
+   payment goes to which invoice, late and top-up rules), `src/invoice.rs`, `src/reconcile.rs`,
+   `src/watcher/simulation.rs`, `tests/proofs/kani_credit_rule.rs`,
+   `tests/proofs/kani_ledger_model.rs`. Two ways a payment could count twice, or an unpaid order
+   count as paid.
+3. **Sign-in and risky actions:** `src/admin_auth.rs`, `src/routes/admin_session.rs`, `src/totp.rs`,
+   `src/passkey.rs`, `src/routes/twofa.rs`, `src/routes/passkeys.rs`, `src/routes/branta.rs`.
+   Anything that skips the password or second step.
 4. **The root helpers and update scripts:** `scripts/update-helper.sh`, `scripts/update.sh`,
-   `scripts/install-update-helper.sh`, and `scripts/address-helper.sh` (the own-domain helper).
-   The places where requests written by the unprivileged server lead to commands run as root.
-5. **The outgoing webhook guard:** `webhook.rs` (private addresses, DNS changes between check and use).
-6. **Backups and secrets:** `backup.rs`, `secrets.rs`, `aead.rs`. What a backup file reveals and
-   what a restore trusts.
+   `scripts/install-update-helper.sh`, `scripts/address-helper.sh`, `src/host_helper.rs`, and
+   `src/own_domain.rs`. The places where requests written by the unprivileged server lead to
+   commands run as root.
+5. **Public Pay Pages, buyer receipts, and outgoing webhooks:** `src/pay_links.rs`, `src/pow.rs`,
+   `src/receipts.rs`, `src/routes/pay_links.rs`, `src/routes/checkout.rs`,
+   `src/routes/page_assets.rs`, `assets/embed.js`, `src/webhook.rs`, `src/webhook_endpoints.rs`,
+   `src/webhook_outbox.rs`, `src/routes/webhook_endpoints.rs`. DoS caps, capability tokens,
+   cross-origin isolation, private-address blocks, and DNS changes between check and use.
+6. **Backups, secrets, and opt-in integrations:** `src/backup.rs`, `src/secrets.rs`, `src/aead.rs`,
+   `src/branta.rs`. What a backup file reveals, free-page scrubbing, what a restore trusts, and
+   atomic background claims.
 7. **The WooCommerce plugin:** `integrations/` (signature check, trust of the server's answer,
    hourly catch-up).
 

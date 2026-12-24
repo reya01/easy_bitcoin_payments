@@ -43,10 +43,10 @@ Rules that shape every stage:
 
 *The goal: you do not have to take our word for it.*
 
-1. **An independent security review** of the code that handles money, keys and sign-in, plus a current threat model ([first version](dev/THREAT_MODEL.md)). Every finding is fixed or written in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+1. **An independent security review** of the code that handles money, keys and sign-in, plus a current threat model ([THREAT_MODEL.md](dev/THREAT_MODEL.md), refreshed for the audit pack). Every finding is fixed or written in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 2. **Someone else rebuilds a release** and gets the same files, and releases are also signed with a key the maintainer holds. (Releases already rebuild byte for byte on two machines inside GitHub; this adds a person outside it.)
-3. Smaller: a signed "paid" event for people who connect their own tools, a copy-paste "Pay with Bitcoin" link and button for any website, and a buyer receipt link. (Invoice duplicate and Print / Save PDF shipped in 0.3.6.) This is the first step of the [after-1.0 commerce track](dev/COMMERCE.md).
-4. Machine-checked money logic: extend the existing fuzz, whole-server simulator and Kani proofs to prove that a coin is counted once and only to its own invoice (needs a model of the database).
+3. Smaller: a signed "paid" event for people who connect their own tools, a copy-paste "Pay with Bitcoin" link and button for any website (plus optional self-hosted `/assets/embed.js`), and a buyer receipt link (`/r/{token}`). All built in code and awaiting the mainnet gate below. (Invoice duplicate and Print / Save PDF shipped in 0.3.6.) This is the first step of the [after-1.0 commerce track](dev/COMMERCE.md).
+4. Machine-checked money logic: extend the existing fuzz, whole-server simulator and Kani proofs to prove that a coin is counted once and only to its own invoice (`tests/proofs/kani_ledger_model.rs`, built and wired into the Kani workflow).
 
 *Gate:* review done and findings closed; two independent rebuilds match the published image; a Pay Page button and the signed event tried on a real website; 2,000,000 sats received in total.
 

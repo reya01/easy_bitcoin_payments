@@ -8989,5 +8989,5 @@ async fn public_checkout_read_after_expiry_does_not_mutate_db_before_watcher_cre
         credited.is_some(),
         "on-time partial payment must credit cleanly"
     );
-    assert_eq!(credited.unwrap().status.as_str(), "underpaid");
+    assert_eq!(credited.unwrap().0.status.as_str(), "underpaid");
 }

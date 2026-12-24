@@ -644,6 +644,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/assets/pay.css", get(page_assets::pay_css))
         .route("/assets/pay-pow.js", get(page_assets::pay_pow_js))
+        .route("/assets/embed.js", get(page_assets::embed_js))
         .route("/assets/setup.js", get(page_assets::setup_js))
         .route("/assets/setup.css", get(page_assets::setup_css))
         .route("/assets/mascot/{name}", get(checkout::mascot))

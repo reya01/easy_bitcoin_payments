@@ -614,7 +614,19 @@ def main():
                 pr.append("Copy Markdown did not copy the shown Markdown snippet")
             if "Markdown link copied." not in p.inner_text("#pl-msg"):
                 pr.append("missing Markdown copy confirmation")
-        ok &= run(pw, "Pay Pages offer a copy-paste Website button (HTML and Markdown)", s_website_button)
+            # Optional panel embed fold carries data-ebp-mode="panel" and self-hosted /assets/embed.js.
+            p.locator("[data-pl-button-box='coffee'] details.fold summary").click(); p.wait_for_timeout(150)
+            emb_snip = p.inner_text("[data-pl-embed='coffee']")
+            if 'data-ebp-mode="panel"' not in emb_snip or 'src="https://pay.myshop.com/assets/embed.js"' not in emb_snip:
+                pr.append(f"unexpected panel embed snippet: {emb_snip!r}")
+            if "&lt;script&gt;alert(1)&lt;/script&gt;" not in emb_snip:
+                pr.append(f"panel embed did not escape custom label: {emb_snip!r}")
+            p.locator("[data-pl-button-box='coffee'] button", has_text="Copy panel embed").click(); p.wait_for_timeout(200)
+            if p.evaluate("navigator.clipboard.readText()") != emb_snip:
+                pr.append("Copy panel embed did not copy the shown embed snippet")
+            if "Panel embed copied." not in p.inner_text("#pl-msg"):
+                pr.append("missing panel embed copy confirmation")
+        ok &= run(pw, "Pay Pages offer a copy-paste Website button (HTML, Markdown, and optional panel embed)", s_website_button)
 
         def s_website_button_mutations(p, pr, st, posts):
             st["enabled"] = True

@@ -8615,3 +8615,112 @@ async fn custom_webhook_endpoints_deliver_signed_pay_link_paid_without_touching_
         200
     );
 }
+
+#[tokio::test]
+async fn embed_js_route_serves_cross_origin_script_without_relaxing_other_routes() {
+    let (base, state, store_id, _shop_key) = serve().await;
+    let client = reqwest::Client::new();
+
+    // 1. `/assets/embed.js` serves JS with `Cross-Origin-Resource-Policy: cross-origin` and ETag/304.
+    let res = client
+        .get(format!("{base}/assets/embed.js"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(res.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("application/javascript"));
+    assert_eq!(
+        res.headers()
+            .get("cross-origin-resource-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("cross-origin")
+    );
+    let etag = res.headers()["etag"].to_str().unwrap().to_string();
+    let body = res.text().await.unwrap();
+    assert!(body.contains("EbpEmbed"));
+    assert!(body.contains("data-ebp-pay"));
+
+    let cached = client
+        .get(format!("{base}/assets/embed.js"))
+        .header("host", "localhost")
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cached.status(), 304);
+    assert_eq!(
+        cached
+            .headers()
+            .get("cross-origin-resource-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("cross-origin")
+    );
+
+    // 2. Other assets stay `same-origin` (never widened).
+    let checkout_js = client
+        .get(format!("{base}/assets/checkout.js"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(checkout_js.status(), 200);
+    assert_eq!(
+        checkout_js
+            .headers()
+            .get("cross-origin-resource-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("same-origin")
+    );
+
+    // 3. Pay Pages keep `X-Frame-Options: DENY` and `frame-ancestors 'none'`.
+    state
+        .db
+        .call(move |conn| {
+            easy_bitcoin_payments::pay_links::set_enabled(conn, true)?;
+            easy_bitcoin_payments::pay_links::create(
+                conn,
+                &store_id,
+                easy_bitcoin_payments::pay_links::CreatePayLink {
+                    slug: "coffee".into(),
+                    title: "Coffee".into(),
+                    description: String::new(),
+                    currency: "SATS".into(),
+                    fixed_amount: Some("1000".into()),
+                    presets: vec![],
+                    allow_custom: false,
+                    min_sats: None,
+                    max_sats: None,
+                    allow_note: false,
+                    return_url: None,
+                },
+                now_unix(),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let pay_page = client
+        .get(format!("{base}/pay/coffee"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pay_page.status(), 200);
+    assert_eq!(
+        pay_page
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert!(pay_page
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("frame-ancestors 'none'"));
+}

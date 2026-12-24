@@ -36,6 +36,7 @@ TASKS = [
     ("Payout form", ["tests/e2e/payout_form.py"], None),
     ("Branta settings", ["tests/e2e/branta_settings.py"], None),
     ("Payout CSV pool", ["tests/e2e/payout_pool.py"], None),
+    ("Pay Page embed script", ["tests/e2e/embed_script.py"], None),
 ]
 
 EXPECTED_SHARDS = {

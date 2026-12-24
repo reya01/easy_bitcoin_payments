@@ -3656,6 +3656,17 @@ function plButtonHtml(url, slug, label) {
     ";font-family:system-ui,-apple-system,sans-serif;font-weight:600;font-size:16px;line-height:1.2;border-radius:10px;text-decoration:none\">" +
     text + "</a>";
 }
+function plButtonPanelEmbed(base, url, slug, label) {
+  var c = plButtonColors();
+  var text = plEscapeHtml(plCleanButtonLabel(label));
+  var safeSlug = String(slug || "").replace(/[^a-z0-9-]/g, "");
+  var btn = "<a href=\"" + plEscapeHtml(url) + "\" target=\"_blank\" rel=\"noopener noreferrer\" data-ebp-pay=\"" + safeSlug +
+    "\" data-ebp-mode=\"panel\" data-ebp-color=\"" + c.bg +
+    "\" style=\"display:inline-block;padding:12px 20px;background:" + c.bg + ";color:" + c.fg +
+    ";font-family:system-ui,-apple-system,sans-serif;font-weight:600;font-size:16px;line-height:1.2;border-radius:10px;text-decoration:none\">" +
+    text + "</a>";
+  return btn + "\n<script src=\"" + plEscapeHtml(base + "/assets/embed.js") + "\" defer></script>";
+}
 function plButtonMarkdown(url, label) {
   var text = plCleanButtonLabel(label).replace(/[\\[\]]/g, "\\$&");
   return "[" + text + "](" + url + ")";
@@ -3829,11 +3840,28 @@ function renderPayLinksList() {
         }, "small"));
         bbox.appendChild(mdActs);
 
+        var embFold = document.createElement("details");
+        embFold.className = "fold";
+        var embSum = document.createElement("summary");
+        embSum.textContent = "Optional: checkout panel script (embed.js)";
+        embFold.appendChild(embSum);
+        embFold.appendChild(el("p", "Optional, served from your own server with no third-party code. Shows a quick confirmation panel before opening your Pay Page, and still works as a plain button if scripts are blocked.", "muted"));
+        var embCode = el("pre", plButtonPanelEmbed(PL.base, url, l.slug, curLabel), "pl-code");
+        embCode.setAttribute("data-pl-embed", l.slug);
+        embFold.appendChild(embCode);
+        var embActs = el("div", "", "btns");
+        embActs.appendChild(button("Copy panel embed", function () {
+          plCopySnippet(embCode.textContent, "Panel embed copied.");
+        }, "small"));
+        embFold.appendChild(embActs);
+        bbox.appendChild(embFold);
+
         lblIn.addEventListener("input", function () {
           PL.buttonLabels[l.id] = lblIn.value;
           prevA.textContent = plCleanButtonLabel(lblIn.value);
           htmlCode.textContent = plButtonHtml(url, l.slug, lblIn.value);
           mdCode.textContent = plButtonMarkdown(url, lblIn.value);
+          embCode.textContent = plButtonPanelEmbed(PL.base, url, l.slug, lblIn.value);
         });
         item.appendChild(bbox);
       }

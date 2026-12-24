@@ -72,7 +72,7 @@ Rules that shape every stage:
 
 *The goal: not tied to one host or one kind of server.*
 
-1. **Sovereign Hybrid Compute: a tested guide for advanced users.** A written, step-by-step install on a Sovereign Hybrid Compute server, tried from scratch and by update from the previous release. DigitalOcean stays the easy path unless the provider offers a paste-in script or an API. First we find out what they offer (server locations, a standard Linux image, startup scripts, an API, whether they accept bitcoin); their site does not say.
+1. **Sovereign Hybrid Compute: a tested guide for advanced users.** A written, step-by-step install on a Sovereign Hybrid Compute server, tried from scratch and by update from the previous release. DigitalOcean stays the easy path unless the provider offers a paste-in script or a first-boot user-data API. Research (24 December 2026): SHC is Bitcoin-only, runs servers in Texas and Kansas, offers Ubuntu 24.04, and says every image is cloud-init ready, but its web order form has no user-data/initialization-script box and its ordering API does not accept cloud-init at order time; newer API versions offer post-provision cloud-init only. A rough draft for advanced users and AI helpers is [dev/SHC_START_HERE_DRAFT.md](dev/SHC_START_HERE_DRAFT.md); it is not tested yet.
 2. **ARM servers return** (smaller, cheaper hosts), installed and tried.
 
 *Gate:* the guide followed from scratch by someone other than its writer, ending in a paid test order, and an ARM install that does the same; 5,000,000 sats received in total.

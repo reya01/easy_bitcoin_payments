@@ -93,6 +93,7 @@ def main():
   <a id="plain" href="{ebp.origin}/pay/coffee" target="_blank" rel="noopener noreferrer" data-ebp-pay="coffee">Buy coffee</a>
   <a id="panel" href="{ebp.origin}/pay/coffee" target="_blank" rel="noopener noreferrer" data-ebp-pay="coffee" data-ebp-mode="panel" data-ebp-color="#1a7f5a">Panel coffee</a>
   <div id="decl" data-ebp-pay="tips" data-ebp-label="Leave a tip" data-ebp-color="#ff8a00"></div>
+  <div id="midtone" data-ebp-pay="tips" data-ebp-label="Midtone test" data-ebp-color="#7c7c7c"></div>
   <div id="bad1" data-ebp-pay="../admin"></div>
   <div id="bad2" data-ebp-pay="javascript:alert(1)"></div>
   <script src="{ebp.origin}/assets/embed.js" defer></script>
@@ -151,6 +152,9 @@ def main():
                     pr.append(f"expected noopener noreferrer, got {decl_a.get_attribute('rel')!r}")
                 if decl_a.inner_text() != "Leave a tip":
                     pr.append(f"unexpected label: {decl_a.inner_text()!r}")
+            mid_color = p.evaluate("() => { const a = document.querySelector('#midtone a'); return a ? getComputedStyle(a).color : ''; }")
+            if mid_color != "rgb(29, 21, 48)":
+                pr.append(f"expected #7c7c7c button to pick dark ink rgb(29, 21, 48), got {mid_color!r}")
             if p.locator("#bad1 a").count() != 0 or p.locator("#bad2 a").count() != 0:
                 pr.append("invalid slugs must never render links")
             check("declarative containers render safe links, #plain stays direct, and invalid slugs are ignored", pr)

@@ -947,6 +947,28 @@ impl PollingWatcher {
 /// amount pays the order exactly. Anything further off is counted as what
 /// actually arrived, like every other payment, so a wildly wrong amount can
 /// never mark an order paid.
+/// Pure crediting calculation shared with verification parity tests: a
+/// Lightning payment within `quoted_fee + max(invoice_amount / 100, 10)` sats
+/// of `invoice_amount` credits `invoice_amount` exactly; anything further off
+/// (and all non-Lightning payments) credits `received_sats`.
+pub fn credited_amount_for_sats(
+    received_sats: i64,
+    is_lightning: bool,
+    invoice_amount_sats: i64,
+    quoted_fee_sats: i64,
+) -> i64 {
+    if !is_lightning {
+        return received_sats;
+    }
+    let quoted_fee = quoted_fee_sats.max(0);
+    let margin = quoted_fee.saturating_add((invoice_amount_sats / 100).max(10));
+    if received_sats.abs_diff(invoice_amount_sats) <= (margin as u64) {
+        invoice_amount_sats
+    } else {
+        received_sats
+    }
+}
+
 fn credited_amount(
     payment: &crate::wallet::WalletPayment,
     invoice: &crate::models::Invoice,
@@ -963,8 +985,9 @@ fn credited_amount(
         .and_then(|m| m.get("lightning_fee_estimate_sat").and_then(|v| v.as_i64()))
         .unwrap_or(0)
         .max(0);
-    let margin = quoted_fee + (invoice.amount_sats / 100).max(10);
-    if (payment.amount_sats - invoice.amount_sats).abs() <= margin {
+    let credited =
+        credited_amount_for_sats(payment.amount_sats, true, invoice.amount_sats, quoted_fee);
+    if credited == invoice.amount_sats {
         if payment.amount_sats != invoice.amount_sats {
             tracing::info!(
                 invoice_id = %invoice.id,
@@ -973,7 +996,6 @@ fn credited_amount(
                 "lightning payment within the fee margin counted as paying the order in full"
             );
         }
-        invoice.amount_sats
     } else {
         tracing::warn!(
             invoice_id = %invoice.id,
@@ -981,8 +1003,8 @@ fn credited_amount(
             order_sats = invoice.amount_sats,
             "lightning payment far from the order amount; counting what arrived"
         );
-        payment.amount_sats
     }
+    credited
 }
 
 fn upsert_vtxo_expiry(

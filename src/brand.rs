@@ -521,12 +521,11 @@ fn wcag_luminance(accent: &str) -> Option<f64> {
 /// WCAG 2.1 contrast ratio between `#ffffff` and `#1d1530`.
 pub fn on_accent(accent: &str) -> &'static str {
     const WHITE_L: f64 = 1.0;
-    // WCAG relative luminance of `#1d1530` (29, 21, 48).
-    const DARK_L: f64 = 0.011_420_484_119_580_21;
+    let dark_l = wcag_luminance("#1d1530").unwrap_or(0.010_109_418_588_405_47);
     match wcag_luminance(accent) {
         Some(l) => {
             let vs_white = (WHITE_L + 0.05) / (l + 0.05);
-            let vs_dark = (l + 0.05) / (DARK_L + 0.05);
+            let vs_dark = (l + 0.05) / (dark_l + 0.05);
             if vs_white >= vs_dark {
                 "#ffffff"
             } else {
@@ -544,8 +543,10 @@ pub fn is_very_light(accent: &str) -> bool {
 
 /// What the checkout page is told.
 pub fn view(conn: &Connection) -> Result<Value, AppError> {
+    let acc = accent(conn)?;
     let logo = logo(conn)?.map(|(_, b)| format!("/brand/logo?v={}", logo_version(&b)));
-    Ok(json!({ "accent": accent(conn)?, "logo": logo }))
+    let on = acc.as_deref().map(on_accent);
+    Ok(json!({ "accent": acc, "logo": logo, "on_accent": on }))
 }
 
 /// Validate and normalise a shop name edited from Settings.
@@ -673,11 +674,15 @@ mod tests {
     #[test]
     fn the_logo_and_colour_are_stored_shown_and_removed() {
         let c = Connection::open_in_memory().unwrap();
-        assert_eq!(view(&c).unwrap(), json!({"accent": null, "logo": null}));
+        assert_eq!(
+            view(&c).unwrap(),
+            json!({"accent": null, "logo": null, "on_accent": null})
+        );
         set_logo(&c, PNG).unwrap();
         set_accent(&c, Some("#1A7F5A")).unwrap();
         let v = view(&c).unwrap();
         assert_eq!(v["accent"], "#1a7f5a");
+        assert_eq!(v["on_accent"], "#ffffff");
         assert_eq!(v["logo"], format!("/brand/logo?v={}", logo_version(PNG)));
         assert_eq!(logo(&c).unwrap(), Some(("image/png", PNG.to_vec())));
         assert!(
@@ -688,14 +693,19 @@ mod tests {
         assert!(set_accent(&c, Some("blue")).is_err());
         clear_logo(&c).unwrap();
         set_accent(&c, None).unwrap();
-        assert_eq!(view(&c).unwrap(), json!({"accent": null, "logo": null}));
+        assert_eq!(
+            view(&c).unwrap(),
+            json!({"accent": null, "logo": null, "on_accent": null})
+        );
     }
 
     #[test]
     fn contrast_and_admin_view_help_the_live_preview() {
         assert_eq!(on_accent("#1a3f8f"), "#ffffff");
         assert_eq!(on_accent("#ff8a00"), "#1d1530");
+        assert_eq!(on_accent("#7c7c7c"), "#1d1530");
         assert_eq!(on_accent("#808080"), "#1d1530");
+        assert_eq!(on_accent("#8a8a8a"), "#1d1530");
         assert_eq!(on_accent("#1a7f5a"), "#ffffff");
         assert_eq!(on_accent("invalid"), "#1d1530");
         assert!(is_very_light("#f8f9fa"));

@@ -446,21 +446,12 @@ pub async fn page(
         }
     }
 
-    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-    use axum::http::StatusCode;
-    use axum::response::IntoResponse;
-    (
-        StatusCode::OK,
-        [
-            (
-                CONTENT_TYPE,
-                HeaderValue::from_static("text/html; charset=utf-8"),
-            ),
-            (CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
-        ],
+    respond_dynamic(
+        &headers,
+        "text/html; charset=utf-8",
+        "private, no-store",
         html.into_bytes(),
     )
-        .into_response()
 }
 
 /// Bounded cache of generated QR SVGs keyed by the exact payload string.

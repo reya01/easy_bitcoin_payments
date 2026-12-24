@@ -315,16 +315,17 @@ async fn pre_release_security_headers_unmatched_guard_and_webhook_delete_resend(
         .call(|c| {
             let s = store::first(c)?.unwrap();
             let now = now_unix();
+            let events = vec!["pay_link.paid".to_string()];
             let (ep, _sec) = webhook_endpoints::create(
                 c,
                 &s.id,
                 "Hooks",
                 "https://hooks.example.com/ebp",
-                &["pay_link.paid".to_string()],
+                Some(&events),
                 false,
                 now,
             )?;
-            let failed_id = webhook_outbox::enqueue_for_endpoint(
+            webhook_outbox::enqueue_for_endpoint(
                 c,
                 &s.id,
                 "inv_x",
@@ -333,11 +334,16 @@ async fn pre_release_security_headers_unmatched_guard_and_webhook_delete_resend(
                 "k_fail_1",
                 &json!({"event": "pay_link.paid"}),
             )?;
+            let failed_id: String = c.query_row(
+                "SELECT id FROM webhook_deliveries WHERE idempotency_key = ?1",
+                rusqlite::params!["k_fail_1"],
+                |r| r.get(0),
+            )?;
             c.execute(
                 "UPDATE webhook_deliveries SET status = 'failed', last_error = 'HTTP 500' WHERE id = ?1",
                 rusqlite::params![failed_id],
             )?;
-            let pending_id = webhook_outbox::enqueue_for_endpoint(
+            webhook_outbox::enqueue_for_endpoint(
                 c,
                 &s.id,
                 "inv_y",
@@ -345,6 +351,11 @@ async fn pre_release_security_headers_unmatched_guard_and_webhook_delete_resend(
                 "pay_link.paid",
                 "k_pend_1",
                 &json!({"event": "pay_link.paid"}),
+            )?;
+            let pending_id: String = c.query_row(
+                "SELECT id FROM webhook_deliveries WHERE idempotency_key = ?1",
+                rusqlite::params!["k_pend_1"],
+                |r| r.get(0),
             )?;
             webhook_endpoints::set_active(c, &s.id, &ep.id, false, now)?;
             Ok((ep.id, failed_id, pending_id))

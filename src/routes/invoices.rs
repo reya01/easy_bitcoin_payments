@@ -361,13 +361,16 @@ mod lightning_fee_tests {
                 _ => rng.next() as i64,
             };
             if let Some(fee) = parse_lightning_fee_estimate(&value, amount) {
-                assert!(fee >= 0, "case {case}: value={value} amount={amount}");
+                assert!(
+                    (0..=MAX_LIGHTNING_FEE_ESTIMATE_SAT).contains(&fee),
+                    "case {case}: value={value} amount={amount} fee={fee}"
+                );
             }
         }
-        // Explicit percent edges: invalid shapes and overflow leave no estimate.
+        // Explicit percent edges: invalid shapes and out-of-bounds fees leave no estimate.
         let neg = serde_json::json!({"fee_percent": 1.0});
         assert_eq!(parse_lightning_fee_estimate(&neg, -1_000), None);
-        assert!(parse_lightning_fee_estimate(&neg, i64::MAX).unwrap() >= 0);
+        assert_eq!(parse_lightning_fee_estimate(&neg, i64::MAX), None);
         assert_eq!(
             parse_lightning_fee_estimate(&serde_json::json!({"fee_percent": -0.0}), 1_000),
             Some(0)

@@ -99,6 +99,7 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
   and a breaking change is unavoidable, **stop and ask the owner first.** If it is approved: `BREAKING:`
   at the start of the PR title and CHANGELOG line, say what the owner must do, and put that step in the
   release notes.
+- **Keep new contracts ASP-agnostic (Bark-compatible ASPs).** Second (`ark.second.tech` / `ark.signet.2nd.dev`) is the default easy path today, not a permanent single-operator lock-in (post-v0.5 work will let owners choose other Bark-compatible `captaind` ASPs). Do not bake `"ark.second.tech"` or single-operator assumptions into new database schemas, public API fields, or webhook payloads; keep `barkd` wire/JSON types inside `src/wallet/`; and keep validating Ark payout addresses cryptographically against the wallet's reported ASP pubkey rather than a hardcoded operator key.
 - Prefer keeping the old way working next to the new one for at least a release.
 - Test the update, not only the new code: the `upgrade` CI job starts the last release with real data,
   then this build on the same data (and restores a backup). Add the data your change touches to

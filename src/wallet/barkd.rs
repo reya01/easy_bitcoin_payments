@@ -498,7 +498,8 @@ impl BarkdClient {
         } else {
             "request failed"
         };
-        WalletError::Unavailable(self.scrub(&format!("barkd {kind}: {e}")))
+        let clean = e.without_url();
+        WalletError::Unavailable(self.scrub(&format!("barkd {kind}: {clean}")))
     }
 
     async fn status_error(&self, resp: reqwest::Response) -> WalletError {

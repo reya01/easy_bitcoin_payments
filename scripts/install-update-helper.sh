@@ -25,6 +25,34 @@ main() {
   [ "$(id -u)" = 0 ] || { echo "Run this as root (for example: sudo $0)." >&2; exit 1; }
   case "$dir" in *[!A-Za-z0-9/._-]*) echo "The EBP folder path has unusual characters: $dir" >&2; exit 1 ;; esac
 
+  # Root helpers execute scripts and git from $dir. Refuse container-owned
+  # (uid 10001), symlinked scripts/.git, mixed-owner, world-writable, or
+  # group-writable root-owned directories while staying compatible with
+  # existing non-root installs (M9).
+  local real_dir p uid base_uid="" mode
+  real_dir="$(cd -P "$dir" && pwd -P)"
+  for p in "$real_dir" "$real_dir/scripts" "$real_dir/.git"; do
+    [ -e "$p" ] || continue
+    [ ! -L "$p" ] || { echo "Refusing symlink $p" >&2; exit 1; }
+    uid="$(stat -c %u "$p" 2>/dev/null || echo "$ebp_uid")"
+    [ "$uid" != "$ebp_uid" ] || { echo "Refusing container-owned directory $p" >&2; exit 1; }
+    if [ -z "$base_uid" ]; then
+      base_uid="$uid"
+    elif [ "$uid" != "$base_uid" ] && [ "$uid" != 0 ]; then
+      echo "Refusing mixed-owner directory $p (uid $uid != $base_uid)" >&2
+      exit 1
+    fi
+    mode="$(stat -c %a "$p" 2>/dev/null || echo 777)"
+    if [ "$uid" = 0 ]; then
+      (( (8#$mode & 8#022) == 0 )) || { echo "$p must not be group/world-writable (run: sudo chmod go-w $p)" >&2; exit 1; }
+    else
+      (( (8#$mode & 8#002) == 0 )) || { echo "$p must not be world-writable (run: chmod o-w $p)" >&2; exit 1; }
+    fi
+  done
+  if [ "${base_uid:-0}" != 0 ] && [ "${1:-}" != "--refresh" ] && [ "${1:-}" != "--uninstall" ]; then
+    echo "Note: $real_dir is owned by uid $base_uid; for strongest host isolation, keep it owned by root:root." >&2
+  fi
+
   if [ "${1:-}" = "--uninstall" ]; then
     systemctl disable --now ebp-update-helper.path ebp-address-helper.path 2>/dev/null || true
     rm -f "$units/ebp-update-helper.path" "$units/ebp-update-helper.service" \
@@ -63,11 +91,18 @@ main() {
 
   # Run once so the admin page can see the helpers are installed.
   # Under --refresh (called from start.sh or update-helper.sh during an update),
-  # skip re-running update-helper.sh because it is already running and holds the lock.
+  # update-helper.sh already holds the shared lock ($dir/updates/status/.lock),
+  # so skip invoking either helper and announce address-helper.json directly (M10).
   if [ "$refresh" = 0 ]; then
     ./scripts/update-helper.sh || true
+    ./scripts/address-helper.sh || true
+  else
+    local ah_tmp
+    ah_tmp="$(mktemp "$dir/updates/status/.tmp.XXXXXX")"
+    printf '{"helper_version":1,"at":%s}\n' "$(date +%s)" > "$ah_tmp"
+    chmod 0644 "$ah_tmp"
+    mv -f -T "$ah_tmp" "$dir/updates/status/address-helper.json"
   fi
-  ./scripts/address-helper.sh || true
 
   if [ "$refresh" = 0 ]; then
     echo "The update helper is installed. From now on you can update from the admin"

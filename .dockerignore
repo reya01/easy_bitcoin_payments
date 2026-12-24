@@ -6,7 +6,13 @@ data
 *.sqlite3-wal
 *.sqlite3-shm
 .env
+.env*
 ebp.toml
+updates
+bin
+dist
+dist-repro*
+backups
 docs
 README.md
 LICENSE

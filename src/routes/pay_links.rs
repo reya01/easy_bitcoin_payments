@@ -304,28 +304,51 @@ pub async fn public_link(
 ) -> Result<Response, AppError> {
     let is_test = state.config.mode == "test";
     let now = now_unix();
-    let (enabled, store_opt, link_opt, brand, paused, has_other_active, open_count) = state
-        .db
-        .call(move |conn| {
-            let enabled = pay_links::is_enabled(conn)?;
-            if !enabled {
-                return Ok((false, None, None, serde_json::Value::Null, false, false, 0));
-            }
-            let link = pay_links::get_by_slug(conn, &slug)?;
-            let s = match &link {
-                Some(l) => store::get(conn, &l.store_id)?,
-                None => store::first(conn)?,
-            };
-            let brand = crate::brand::view(conn)?;
-            let paused = crate::shopkey::is_paused(conn)?;
-            let open_count = pay_links::count_open_invoices(conn, now)?;
-            let has_other_active = match &s {
-                Some(st) => !pay_links::list_active_public(conn, &st.id)?.is_empty(),
-                None => false,
-            };
-            Ok((true, s, link, brand, paused, has_other_active, open_count))
-        })
-        .await?;
+    let (enabled, store_opt, link_opt, brand, paused, has_other_active, open_count, open_for_link) =
+        state
+            .db
+            .call(move |conn| {
+                let enabled = pay_links::is_enabled(conn)?;
+                if !enabled {
+                    return Ok((
+                        false,
+                        None,
+                        None,
+                        serde_json::Value::Null,
+                        false,
+                        false,
+                        0,
+                        0,
+                    ));
+                }
+                let link = pay_links::get_by_slug(conn, &slug)?;
+                let s = match &link {
+                    Some(l) => store::get(conn, &l.store_id)?,
+                    None => store::first(conn)?,
+                };
+                let brand = crate::brand::view(conn)?;
+                let paused = crate::shopkey::is_paused(conn)?;
+                let open_count = pay_links::count_open_invoices(conn, now)?;
+                let open_for_link = match &link {
+                    Some(l) => pay_links::count_open_invoices_for_link(conn, &l.id, now)?,
+                    None => 0,
+                };
+                let has_other_active = match &s {
+                    Some(st) => !pay_links::list_active_public(conn, &st.id)?.is_empty(),
+                    None => false,
+                };
+                Ok((
+                    true,
+                    s,
+                    link,
+                    brand,
+                    paused,
+                    has_other_active,
+                    open_count,
+                    open_for_link,
+                ))
+            })
+            .await?;
 
     if !enabled {
         return Ok(html_response(
@@ -391,7 +414,9 @@ pub async fn public_link(
     };
     let challenge = if !paused
         && !is_plain_http_lan(&state.config, &headers, &ip)
-        && state.pow.needs_challenge(&ip, open_count, now)
+        && state
+            .pow
+            .needs_challenge_for_link(&ip, open_count, open_for_link, now)
     {
         Some(crate::pow::issue(&link.slug, now))
     } else {
@@ -644,12 +669,19 @@ pub async fn public_submit(
     // rendered for this visitor), then record the attempt so subsequent retries
     // cross the threshold cleanly.
     let plain_lan = is_plain_http_lan(&state.config, &headers, &ip);
-    let pow_required = !paused && !plain_lan && state.pow.needs_challenge(&ip, open_count, now);
+    let pow_required = !paused
+        && !plain_lan
+        && state
+            .pow
+            .needs_challenge_for_link(&ip, open_count, open_for_link, now);
     state.pow.note_attempt(&ip, now);
 
     let render_err = |status: StatusCode, msg: &str| {
-        let next_pow_required =
-            !paused && !plain_lan && state.pow.needs_challenge(&ip, open_count, now);
+        let next_pow_required = !paused
+            && !plain_lan
+            && state
+                .pow
+                .needs_challenge_for_link(&ip, open_count, open_for_link, now);
         let challenge = next_pow_required.then(|| crate::pow::issue(&link.slug, now));
         let html = pay_links::render_link_html_with_pow(
             &s.name,

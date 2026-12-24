@@ -86,6 +86,12 @@ run
 status | grep -q 'bad_request' || fail "directory request not refused"
 [ ! -e updates/inbox/address-request.json ] || fail "directory request left behind"
 
+# A hostname with a trailing newline is refused cleanly (L18).
+req "{\"action\":\"address\",\"main\":\"pay.myshop.com\\n\",\"others\":[],\"id\":\"$ID\"}"
+run
+status | grep -q 'bad_request' || fail "trailing newline hostname not refused"
+[ ! -e updates/inbox/address-request.json ] || fail "trailing newline request left behind"
+
 # A failed restart is reported, rolls back .env, and replaces a symlink at the log path.
 cp .env "$work/env.before-fail"
 echo "untouched" > "$work/log-victim"

@@ -68,7 +68,7 @@ pub fn verify_signature(
 /// metadata, and IPv6 forms that embed an IPv4 address (mapped `::ffff:`,
 /// compatible, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`), which are checked as the IPv4 they
 /// carry, plus Teredo `2001::/32` and the old site-local `fec0::/10`.
-fn ip_is_private(ip: std::net::IpAddr) -> bool {
+pub(crate) fn ip_is_private(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();

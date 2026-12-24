@@ -18,12 +18,38 @@ use crate::routes::admin_session::require_session;
 use crate::routes::AppState;
 
 static IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static CHECK_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 struct Busy;
 impl Drop for Busy {
     fn drop(&mut self) {
         IN_PROGRESS.store(false, Ordering::SeqCst);
     }
+}
+
+struct CheckBusy;
+impl Drop for CheckBusy {
+    fn drop(&mut self) {
+        CHECK_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Serialize `/admin/backup/check` uploads BEFORE the up-to-51 MiB body is read
+/// into RAM so concurrent backup checks cannot multiply memory pressure.
+pub(crate) async fn limit_check_upload(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if CHECK_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "5")],
+            "a backup check is already running; wait a moment",
+        )
+            .into_response();
+    }
+    let _busy = CheckBusy;
+    next.run(request).await
 }
 
 #[derive(Deserialize)]

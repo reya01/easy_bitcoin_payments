@@ -22,13 +22,15 @@ HELPER_VERSION=1
 
 main() {
   cd "$(dirname "$0")/.."
+  verify_root_dir "$PWD" || exit 1
   local dir="${EBP_UPDATES_DIR:-$PWD/updates}"
   local inbox="$dir/inbox" outdir="$dir/status"
   local req="$inbox/address-request.json" status_file="$outdir/address-status.json"
   [ -d "$inbox" ] && [ -d "$outdir" ] || { echo "address helper: $inbox or $outdir is missing (run scripts/install-update-helper.sh)" >&2; exit 1; }
 
-  exec 9>"$outdir/.address-lock"
-  flock -w 240 9 || exit 0
+  # Shared lock with update-helper.sh so .env writes and git checkouts never race (M10).
+  exec 9>"$outdir/.lock"
+  flock -w 600 9 || exit 0
 
   # Prefer the compiled Rust host-helper when available (zero Python / sed).
   local rust_bin=""
@@ -100,6 +102,34 @@ main() {
   fi
 }
 
+# When running as root, verify the install folder and scripts are not owned by
+# the container uid (10001), symlinked, mixed-owner, or world-writable (and not
+# group-writable when root-owned) before executing from them (M9).
+verify_root_dir() {
+  [ "$(id -u)" = 0 ] || return 0
+  local base="$1" real_base ebp_uid="${EBP_CONTAINER_UID:-10001}" p uid base_uid="" mode
+  real_base="$(cd -P "$base" && pwd -P)"
+  for p in "$real_base" "$real_base/scripts"; do
+    [ -e "$p" ] || continue
+    [ ! -L "$p" ] || { echo "address helper: refusing symlink $p" >&2; return 1; }
+    uid="$(stat -c %u "$p" 2>/dev/null || echo "$ebp_uid")"
+    [ "$uid" != "$ebp_uid" ] || { echo "address helper: refusing container-owned $p" >&2; return 1; }
+    if [ -z "$base_uid" ]; then
+      base_uid="$uid"
+    elif [ "$uid" != "$base_uid" ] && [ "$uid" != 0 ]; then
+      echo "address helper: refusing mixed-owner $p" >&2
+      return 1
+    fi
+    mode="$(stat -c %a "$p" 2>/dev/null || echo 777)"
+    if [ "$uid" = 0 ]; then
+      (( (8#$mode & 8#022) == 0 )) || { echo "address helper: $p must not be group/world-writable" >&2; return 1; }
+    else
+      (( (8#$mode & 8#002) == 0 )) || { echo "address helper: $p must not be world-writable" >&2; return 1; }
+    fi
+  done
+  return 0
+}
+
 # Write or replace KEY=VALUE in .env (0600 temp file, then atomic rename).
 set_env() {
   local tmp rc=0
@@ -124,8 +154,8 @@ parse_request() {
   python3 -I - "$1" <<'PY'
 import json, os, re, stat, sys
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-HOST = re.compile(r"^(?:%s\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$" % LABEL)
-ID = re.compile(r"^[0-9a-f]{16,64}$")
+HOST = re.compile(r"\A(?:%s\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\Z" % LABEL)
+ID = re.compile(r"\A[0-9a-f]{16,64}\Z")
 try:
     fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
@@ -141,13 +171,13 @@ try:
     if not isinstance(d, dict) or d.get("action") != "address":
         sys.exit(1)
     rid, main, others = d.get("id"), d.get("main"), d.get("others")
-    if not isinstance(rid, str) or not ID.match(rid):
+    if not isinstance(rid, str) or not ID.fullmatch(rid):
         sys.exit(1)
     if not isinstance(others, list) or len(others) > 2:
         sys.exit(1)
     names = [main] + others
     for n in names:
-        if not isinstance(n, str) or len(n) > 253 or not HOST.match(n):
+        if not isinstance(n, str) or len(n) > 253 or not HOST.fullmatch(n):
             sys.exit(1)
     if len(set(names)) != len(names):
         sys.exit(1)

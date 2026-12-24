@@ -24,10 +24,13 @@ new_sandbox() {
   chmod +x scripts/*.sh
   printf 'updates/\n' > .gitignore
   git add -A; git commit -q -m one
+  echo two > release.txt
+  git add release.txt; git commit -q -m two
   git tag v0.2.1-rc1
   git remote add origin "$work/origin.git"
   git push -q origin HEAD:refs/heads/main --tags 2>/dev/null
   sha="$(git rev-parse HEAD)"
+  git reset -q --hard HEAD~1
   mkdir -p updates/inbox updates/status
   cat > "$work/bin/docker" <<'F'
 #!/usr/bin/env bash
@@ -77,11 +80,12 @@ request "{\"action\":\"check\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\",\"pad\":
 request "{\"action\":\"rm -rf\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper; expect refused bad_request "unknown action"
 request "{\"action\":\"check\",\"version\":\"0.2.1-rc1; reboot\",\"id\":\"$ID\"}"; helper; expect refused bad_request "bad version"
 request "{\"action\":\"check\",\"version\":\"0.2.1-..\",\"id\":\"$ID\"}"; helper; expect refused bad_request "dot-dot prerelease"
+request "{\"action\":\"check\",\"version\":\"0.2.1-rc1\\n\",\"id\":\"$ID\"}"; helper; expect refused bad_request "trailing newline version"
 request "{\"action\":\"apply\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper; expect refused bad_request "apply without digest"
 mkdir updates/inbox/request.json; helper; expect refused bad_request "directory request"
 no_change garbage
 [ -f updates/status/helper.json ] || fail "helper.json not written"
-echo "ok  bad requests refused and removed (garbage, symlink, directory, oversized, unknown action, bad version, no digest)"
+echo "ok  bad requests refused and removed (garbage, symlink, directory, oversized, unknown action, bad version, trailing newline, no digest)"
 done_sandbox
 
 # 2. Check: a good release is shown with everything the owner needs, nothing changes.
@@ -100,15 +104,23 @@ done_sandbox
 
 # 3. Never backwards, never the same version, never when the running version is unknown.
 new_sandbox; export FAKE_RUNNING=0.3.0
-request "{\"action\":\"apply\",\"version\":\"0.2.1-rc1\",\"digest\":\"$DIGEST_OK\",\"id\":\"$ID\"}"; helper
+request "{\"action\":\"check\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper
 expect refused older downgrade; no_change downgrade
 export FAKE_RUNNING=0.2.1-rc1
-request "{\"action\":\"apply\",\"version\":\"0.2.1-rc1\",\"digest\":\"$DIGEST_OK\",\"id\":\"$ID\"}"; helper
+request "{\"action\":\"check\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper
 expect refused same_version same; no_change same
 export FAKE_RUNNING=""
-request "{\"action\":\"apply\",\"version\":\"0.2.1-rc1\",\"digest\":\"$DIGEST_OK\",\"id\":\"$ID\"}"; helper
+request "{\"action\":\"check\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper
 expect refused no_running_version unknown; no_change unknown
 echo "ok  older, same and unknown running versions are refused, with no override"
+done_sandbox
+
+# 3b. Direct apply without a prior root-verified check is refused (H2).
+new_sandbox
+request "{\"action\":\"apply\",\"version\":\"0.2.1-rc1\",\"digest\":\"$DIGEST_OK\",\"id\":\"$ID\"}"; helper
+expect refused check_required "apply without check"
+no_change direct_apply
+echo "ok  direct apply without a prior check receipt is refused"
 done_sandbox
 
 # 4. update.sh itself refuses the escape hatches when run for the helper.
@@ -129,18 +141,31 @@ expect refused signature_failed signature; no_change signature
 echo "ok  bad signature refused"
 done_sandbox
 
-# 6. Only the digest the owner was shown can be installed.
+# 6. Only the digest the owner was shown can be installed (both receipt mismatch and upstream drift).
 new_sandbox
+request "{\"action\":\"check\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper
+expect ready ok "pre-check for digest test"
 request "{\"action\":\"apply\",\"version\":\"0.2.1-rc1\",\"digest\":\"sha256:$(rep b 64)\",\"id\":\"$ID\"}"; helper
-expect refused digest_changed digest; no_change digest
+expect refused check_required "wrong digest vs check receipt"; no_change digest_receipt
+# Even with a valid check receipt, if upstream IMAGE_DIGEST changed before apply, update.sh refuses.
+request "{\"action\":\"check\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper
+expect ready ok "pre-check for upstream drift"
+FAKE_REF="ghcr.io/reya01/easy_bitcoin_payments@sha256:$(rep b 64)"
+export FAKE_REF
+request "{\"action\":\"apply\",\"version\":\"0.2.1-rc1\",\"digest\":\"$DIGEST_OK\",\"id\":\"$ID\"}"; helper
+expect refused digest_changed "upstream digest drift"; no_change digest
 echo "ok  a different digest than the one approved is refused"
 done_sandbox
 
-# 7. Apply: the exact image is installed and the status says done.
+# 7. Apply: the exact image is installed, status says done, and installed-version is recorded.
 new_sandbox
+request "{\"action\":\"check\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper
+expect ready ok "pre-check for apply"
 request "{\"action\":\"apply\",\"version\":\"0.2.1-rc1\",\"digest\":\"$DIGEST_OK\",\"id\":\"$ID\"}"; helper
 expect "done" ok apply
 grep -q "^EBP_IMAGE=$REF_OK$" .env || fail "exact image not stored"
+[ "$(stat -c %a .env)" = "600" ] || fail ".env permissions $(stat -c %a .env), expected 600"
+[ "$(cat updates/status/installed-version)" = "0.2.1-rc1" ] || fail "installed-version not recorded"
 grep -q "start image=$REF_OK require=1" "$work/start.log" || fail "server not started with the signed image"
 echo "ok  apply installs exactly the approved signed image"
 done_sandbox
@@ -148,6 +173,8 @@ done_sandbox
 # 8. A failed start is reported, and the old image setting is put back.
 new_sandbox; export FAKE_START_FAILS=1
 echo "EBP_IMAGE=old" > .env
+request "{\"action\":\"check\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper
+expect ready ok "pre-check for failed start"
 request "{\"action\":\"apply\",\"version\":\"0.2.1-rc1\",\"digest\":\"$DIGEST_OK\",\"id\":\"$ID\"}"; helper
 expect failed start_failed "failed start"
 grep -q '^EBP_IMAGE=old$' .env || fail "old image setting not restored"

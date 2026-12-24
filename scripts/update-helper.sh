@@ -37,13 +37,14 @@ HELPER_VERSION=2
 
 main() {
   cd "$(dirname "$0")/.."
+  verify_root_dir "$PWD" || exit 1
   local dir="${EBP_UPDATES_DIR:-$PWD/updates}"
   local inbox="$dir/inbox" outdir="$dir/status"
   local req="$inbox/request.json" status_file="$outdir/status.json" verify_file="$outdir/verify.json"
+  local check_file="$outdir/last-check.json"
   [ -d "$inbox" ] && [ -d "$outdir" ] || { echo "update helper: $inbox or $outdir is missing (run scripts/install-update-helper.sh)" >&2; exit 1; }
 
-  # One run at a time (wait rather than exiting immediately so systemd PathExists=
-  # does not trip StartLimitBurst if two requests land back-to-back).
+  # One run at a time (shared with address-helper.sh so .env and git checkout never race; M10).
   exec 9>"$outdir/.lock"
   flock -w 600 9 || exit 0
 
@@ -80,11 +81,17 @@ main() {
   local log="$outdir/last-run.log"
   case "$action" in
     check)
+      rm -f -- "$check_file"
       write_status "$status_file" checking ok "$id" "$version"
       EBP_UPDATE_STATUS="$status_file" EBP_UPDATE_REQUEST_ID="$id" \
         ./scripts/update.sh --check "$version" > "$log" 2>&1 || true
+      record_ready_check "$status_file" "$check_file" || true
       ;;
     apply)
+      if ! consume_ready_check "$check_file" "$version" "$digest"; then
+        write_status "$status_file" refused check_required "$id" "$version"
+        exit 0
+      fi
       write_status "$status_file" checking ok "$id" "$version"
       EBP_UPDATE_STATUS="$status_file" EBP_UPDATE_REQUEST_ID="$id" \
         ./scripts/update.sh --yes --expect-digest "$digest" "$version" > "$log" 2>&1 < /dev/null || true
@@ -112,6 +119,76 @@ main() {
   if grep -Eq '"state":"(checking|updating)"' "$status_file" 2>/dev/null; then
     write_status "$status_file" failed unexpected "$id" "$version"
   fi
+}
+
+# When running as root, verify the install folder, scripts, and .git are not
+# owned by the container uid (10001), symlinked, mixed-owner, or world-writable
+# (and not group-writable when root-owned) before running scripts or git (M9).
+verify_root_dir() {
+  [ "$(id -u)" = 0 ] || return 0
+  local base="$1" real_base ebp_uid="${EBP_CONTAINER_UID:-10001}" p uid base_uid="" mode
+  real_base="$(cd -P "$base" && pwd -P)"
+  for p in "$real_base" "$real_base/scripts" "$real_base/.git"; do
+    [ -e "$p" ] || continue
+    [ ! -L "$p" ] || { echo "update helper: refusing symlink $p" >&2; return 1; }
+    uid="$(stat -c %u "$p" 2>/dev/null || echo "$ebp_uid")"
+    [ "$uid" != "$ebp_uid" ] || { echo "update helper: refusing container-owned $p" >&2; return 1; }
+    if [ -z "$base_uid" ]; then
+      base_uid="$uid"
+    elif [ "$uid" != "$base_uid" ] && [ "$uid" != 0 ]; then
+      echo "update helper: refusing mixed-owner $p" >&2
+      return 1
+    fi
+    mode="$(stat -c %a "$p" 2>/dev/null || echo 777)"
+    if [ "$uid" = 0 ]; then
+      (( (8#$mode & 8#022) == 0 )) || { echo "update helper: $p must not be group/world-writable" >&2; return 1; }
+    else
+      (( (8#$mode & 8#002) == 0 )) || { echo "update helper: $p must not be world-writable" >&2; return 1; }
+    fi
+  done
+  return 0
+}
+
+# Save a root-owned check receipt whenever `check` ends in state "ready" (H2).
+record_ready_check() {
+  local status_file="$1" check_file="$2" out=""
+  [ -f "$status_file" ] && [ ! -L "$status_file" ] || return 1
+  out="$(python3 -I - "$status_file" <<'PY'
+import json, sys, time
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    if d.get("state") == "ready" and d.get("code") == "ok" and d.get("version") and d.get("digest"):
+        print(json.dumps({"version": d["version"], "digest": d["digest"], "at": int(time.time())}, separators=(",", ":")))
+except Exception:
+    pass
+PY
+)"
+  [ -n "$out" ] && write_json "$check_file" "$out"
+}
+
+# Consume the single-use root check receipt before allowing `apply` (H2).
+# Must match the exact version + digest checked within the last 30 minutes.
+consume_ready_check() {
+  local check_file="$1" want_ver="$2" want_dig="$3"
+  [ -f "$check_file" ] && [ ! -L "$check_file" ] || return 1
+  local ok=0
+  if python3 -I - "$check_file" "$want_ver" "$want_dig" <<'PY'
+import json, sys, time
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    now = int(time.time())
+    at = int(d.get("at", 0))
+    if d.get("version") == sys.argv[2] and d.get("digest") == sys.argv[3] and 0 <= now - at <= 1800:
+        sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+PY
+  then
+    ok=1
+  fi
+  rm -f -- "$check_file"
+  [ "$ok" = 1 ]
 }
 
 pick_rust_bin() {
@@ -146,9 +223,9 @@ parse_request() {
   fi
   python3 -I - "$1" <<'PY'
 import json, os, re, stat, sys
-VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$")
-DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
-ID = re.compile(r"^[0-9a-f]{16,64}$")
+VERSION = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?\Z")
+DIGEST = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+ID = re.compile(r"\A[0-9a-f]{16,64}\Z")
 try:
     fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
@@ -167,12 +244,12 @@ try:
     digest = d.get("digest", "")
     if action not in ("check", "apply", "verify"):
         sys.exit(1)
-    if not isinstance(version, str) or len(version) > 64 or not VERSION.match(version):
+    if not isinstance(version, str) or len(version) > 64 or not VERSION.fullmatch(version):
         sys.exit(1)
-    if not isinstance(rid, str) or not ID.match(rid):
+    if not isinstance(rid, str) or not ID.fullmatch(rid):
         sys.exit(1)
     if action == "apply":
-        if not isinstance(digest, str) or not DIGEST.match(digest):
+        if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
             sys.exit(1)
     else:
         digest = ""

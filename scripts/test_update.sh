@@ -24,10 +24,13 @@ new_sandbox() {
   chmod +x scripts/*.sh
   echo one > file.txt
   git add -A; git commit -q -m one
+  echo two >> file.txt
+  git add file.txt; git commit -q -m two
   git tag v0.2.1-rc1
   git remote add origin "$work/origin.git"
   git push -q origin HEAD:refs/heads/main --tags 2>/dev/null
   sha="$(git rev-parse HEAD)"
+  git reset -q --hard HEAD~1
   cat > "$work/bin/docker" <<'F'
 #!/usr/bin/env bash
 case "$*" in
@@ -179,15 +182,27 @@ out="$(run 0.2.1-rc1 </dev/null)"; printf '%s' "$out" | grep -q 'needs a person 
 no_change noyes; echo "ok  never updates without a yes"
 rm -rf "$work"; trap - EXIT
 
-# 11. full success switches to the exact image, with a signed image required
+# 11. full success switches to the exact image, with a signed image required, keeping .env 0600 (M5)
 new_sandbox
 out="$(run --yes 0.2.1-rc1)"
 printf '%s' "$out" | grep -q 'Updated to 0.2.1-rc1' || fail "success not reported: $out"
 grep -qx "EBP_IMAGE=$REF_OK" .env || fail ".env does not hold the exact image"
+[ "$(stat -c %a .env)" = "600" ] || fail ".env mode is $(stat -c %a .env), expected 600"
 grep -q "require=1" "$work/start.log" || fail "start.sh was not told to require the signed image"
 grep -q "image=$REF_OK" "$work/start.log" || fail "start.sh did not get the image"
 [ "$(git rev-parse HEAD)" = "$sha" ] || fail "folder is not at the release tag"
-echo "ok  success: exact image stored, signed image required"
+echo "ok  success: exact image stored (0600), signed image required"
+rm -rf "$work"; trap - EXIT
+
+# 11b. a compromised container spoofing a low /api/v1/health version cannot bypass the downgrade check (H2)
+new_sandbox
+mkdir -p updates/status
+echo "0.3.0" > updates/status/installed-version
+export FAKE_RUNNING="0.0.1"
+out="$(run --yes 0.2.1-rc1)"
+printf '%s' "$out" | grep -q 'OLDER' || fail "spoofed low health version bypassed host installed-version check: $out"
+no_change spoofed_downgrade
+echo "ok  host installed-version blocks spoofed low container health version"
 rm -rf "$work"; trap - EXIT
 
 # 12. a failed start puts the old setting back

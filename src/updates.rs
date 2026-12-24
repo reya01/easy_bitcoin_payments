@@ -176,13 +176,16 @@ pub fn newest_release(list: &Value) -> Option<Latest> {
         .max_by(|a, b| compare_versions(&a.version, &b.version).unwrap_or(Ordering::Equal))
 }
 
+const MAX_RELEASES_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 async fn fetch() -> Option<Latest> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("easy-bitcoin-payments-update-check")
         .build()
         .ok()?;
-    let resp = client
+    let mut resp = client
         .get(RELEASES_URL)
         .header("accept", "application/vnd.github+json")
         .send()
@@ -191,7 +194,21 @@ async fn fetch() -> Option<Latest> {
     if !resp.status().is_success() {
         return None;
     }
-    newest_release(&resp.json::<Value>().await.ok()?)
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_RELEASES_BODY_BYTES as u64)
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > MAX_RELEASES_BODY_BYTES {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let body: Value = serde_json::from_slice(&buf).ok()?;
+    newest_release(&body)
 }
 
 /// The newest published release, cached.

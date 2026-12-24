@@ -272,6 +272,21 @@ impl Finding {
     }
 }
 
+fn format_found_ips(ips: &[IpAddr]) -> Vec<String> {
+    let mut out = Vec::new();
+    for ip in ips {
+        let label = if crate::webhook::ip_is_private(*ip) {
+            "a private network address".to_string()
+        } else {
+            ip.to_string()
+        };
+        if !out.contains(&label) {
+            out.push(label);
+        }
+    }
+    out
+}
+
 /// Classify a failed reachability check from what DNS said.
 pub fn classify(resolved: &[IpAddr], expected: Option<IpAddr>) -> Finding {
     if resolved.is_empty() {
@@ -287,18 +302,21 @@ pub fn classify(resolved: &[IpAddr], expected: Option<IpAddr>) -> Finding {
             .all(|ip| *ip == exp)
             && resolved.contains(&exp);
         if v4_ok {
-            let v6: Vec<String> = resolved
-                .iter()
-                .filter(|ip| ip.is_ipv6())
-                .map(|ip| ip.to_string())
-                .collect();
-            if !v6.is_empty() {
-                return Finding::Ipv6Elsewhere { found: v6 };
+            let v6_ips: Vec<IpAddr> = resolved.iter().copied().filter(|ip| ip.is_ipv6()).collect();
+            if !v6_ips.is_empty() {
+                return Finding::Ipv6Elsewhere {
+                    found: format_found_ips(&v6_ips),
+                };
             }
             return Finding::NoAnswer;
         }
         return Finding::Elsewhere {
-            found: resolved.iter().map(|ip| ip.to_string()).collect(),
+            found: format_found_ips(resolved),
+        };
+    }
+    if resolved.iter().any(|ip| crate::webhook::ip_is_private(*ip)) {
+        return Finding::Elsewhere {
+            found: format_found_ips(resolved),
         };
     }
     Finding::NoAnswer
@@ -317,19 +335,28 @@ pub async fn resolve(name: &str) -> Vec<IpAddr> {
     }
 }
 
-fn client() -> reqwest::Client {
-    reqwest::Client::builder()
+fn client_for_name(name: &str) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_default()
+        .redirect(reqwest::redirect::Policy::none());
+    // Domain names (the only host form accepted in production) connect only to
+    // public IPs at connect time so DNS rebinding cannot reach loopback, LAN,
+    // or cloud metadata endpoints (L7). Direct `ip:port` literals are only used
+    // by localhost unit tests.
+    let is_local_test_addr = cfg!(test) && name.parse::<std::net::SocketAddr>().is_ok();
+    if !is_local_test_addr {
+        builder = builder
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(crate::webhook::PublicOnlyResolver));
+    }
+    builder.build().unwrap_or_default()
 }
 
 /// Does `scheme://name/.well-known/ebp-check/<token>` answer with the token?
 /// Over https this also proves the certificate is valid for the name.
 pub async fn token_answers(scheme: &str, name: &str, token: &str) -> bool {
     let url = format!("{scheme}://{name}/.well-known/ebp-check/{token}");
-    match client().get(&url).send().await {
+    match client_for_name(name).get(&url).send().await {
         Ok(r) if r.status().is_success() => r
             .text()
             .await
@@ -347,6 +374,12 @@ pub async fn precheck(name: &str, token: &str, expected: Option<IpAddr>) -> Find
     }
     if resolved.iter().any(|ip| is_cloudflare_proxy(*ip)) {
         return Finding::CloudflareProxy;
+    }
+    if resolved
+        .iter()
+        .any(|ip| crate::webhook::ip_is_private(*ip) && expected != Some(*ip))
+    {
+        return classify(&resolved, expected);
     }
     if token_answers("http", name, token).await {
         // An IPv6 record elsewhere would make Let's Encrypt fail later.
@@ -814,6 +847,24 @@ mod tests {
             classify(&[ip("198.51.100.4")], None),
             Finding::NoAnswer,
             "without an expected IP we cannot say more"
+        );
+        assert_eq!(
+            classify(&[ip("169.254.169.254"), ip("10.0.0.1")], Some(here)),
+            Finding::Elsewhere {
+                found: vec!["a private network address".into()]
+            }
+        );
+        assert_eq!(
+            classify(&[ip("127.0.0.1")], None),
+            Finding::Elsewhere {
+                found: vec!["a private network address".into()]
+            }
+        );
+        assert_eq!(
+            classify(&[here, ip("::1")], Some(here)),
+            Finding::Ipv6Elsewhere {
+                found: vec!["a private network address".into()]
+            }
         );
     }
 

@@ -96,6 +96,9 @@ async fn overall_brake(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    if request.method() == axum::http::Method::GET {
+        return next.run(request).await;
+    }
     let headers = request.headers().clone();
     if has_session(&state, &headers).await {
         return next.run(request).await;

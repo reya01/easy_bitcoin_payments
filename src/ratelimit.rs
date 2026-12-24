@@ -389,6 +389,12 @@ pub async fn limit_failed_tries(
     req: Request,
     next: Next,
 ) -> Response {
+    // Only mutating requests (POST) check passwords; read-only GET handlers
+    // that share a path entry with a braked POST (e.g. GET /api/v1/admin/webhook-endpoints)
+    // must not consume password-brake tries.
+    if req.method() == axum::http::Method::GET {
+        return next.run(req).await;
+    }
     let key = limiter.client_key(&req);
     let refundable = good_try_is_given_back(req.uri().path());
     let (allowed, bucket, window_start) = limiter.take(&key, now_unix());
@@ -428,10 +434,18 @@ const GOOD_TRY_GIVEN_BACK: &[&str] = &[
     "/admin/password",
     "/admin/update/apply",
     "/admin/alerts/new-topic",
+    "/admin/branta/save",
+    "/admin/branta/disable",
+    "/api/v1/admin/webhook-endpoints",
 ];
 
 fn good_try_is_given_back(path: &str) -> bool {
-    GOOD_TRY_GIVEN_BACK.contains(&path)
+    if GOOD_TRY_GIVEN_BACK.contains(&path) {
+        return true;
+    }
+    path.strip_prefix("/api/v1/admin/webhook-endpoints/")
+        .and_then(|s| s.strip_suffix("/rotate"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
 #[cfg(test)]
@@ -443,6 +457,12 @@ mod tests {
         assert!(good_try_is_given_back("/admin/payout/min"));
         assert!(good_try_is_given_back("/admin/update/apply"));
         assert!(good_try_is_given_back("/admin/alerts/new-topic"));
+        assert!(good_try_is_given_back("/admin/branta/save"));
+        assert!(good_try_is_given_back("/admin/branta/disable"));
+        assert!(good_try_is_given_back("/api/v1/admin/webhook-endpoints"));
+        assert!(good_try_is_given_back(
+            "/api/v1/admin/webhook-endpoints/whe_1/rotate"
+        ));
         // Nothing here proves a password: these keep counting every request.
         for path in [
             "/admin/login",
@@ -453,6 +473,8 @@ mod tests {
             "/admin/2fa/confirm",
             "/admin/passkeys/finish",
             "/admin/payout/min/",
+            "/api/v1/admin/webhook-endpoints//rotate",
+            "/api/v1/admin/webhook-endpoints/a/b/rotate",
             "",
         ] {
             assert!(!good_try_is_given_back(path), "{path} must not refund");

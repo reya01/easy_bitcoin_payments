@@ -230,16 +230,34 @@ def main():
                 custom_hooks_handler.eps = [ep]
                 return 201, {"endpoint": ep, "webhook_secret": "whsec_test_custom_once"}
             if path == "/api/v1/admin/webhook-endpoints/whe_1/test":
-                return 200, {"queued": True}
+                return 200, {"queued": True, "delivery_id": "whd_test_1"}
             if path == "/api/v1/webhook-deliveries":
-                return 200, [{"id": "whd_c", "event": "pay_link.paid", "status": "delivered", "attempts": 1, "created_at": "2026-12-23T10:00:00Z", "endpoint_id": "whe_1", "endpoint_label": "Zapier"}]
+                return 200, [
+                    {"id": "whd_c", "event": "pay_link.paid", "status": "delivered", "attempts": 1, "created_at": "2026-12-23T10:00:00Z", "endpoint_id": "whe_1", "endpoint_label": "Zapier", "endpoint_active": True},
+                    {"id": "whd_p", "event": "pay_link.paid", "status": "pending", "attempts": 0, "created_at": "2026-12-23T09:59:00Z", "endpoint_id": "whe_paused", "endpoint_label": "Paused Hook", "endpoint_active": False},
+                    {"id": "whd_d", "event": "pay_link.paid", "status": "failed", "attempts": 1, "last_error": "HTTP 404", "created_at": "2026-12-23T09:58:00Z", "endpoint_id": "whe_gone", "endpoint_label": None, "endpoint_active": None},
+                ]
+            if path == "/api/v1/invoices":
+                return 200, [{"id": "inv_rcpt1", "order_id": "ORD-9", "status": "paid", "amount_sats": 5000, "paid_sats": 5000, "created_at": "2026-12-23T10:00:00Z", "receipt_ref": "RCPT-ABCDEF12"}]
+            if path == "/admin/2fa/start":
+                return 200, {"secret": "JBSWY3DPEHPK3PXP", "uri": "otpauth://totp/EBP:admin?secret=JBSWY3DPEHPK3PXP&issuer=EBP"}
+            if path == "/admin/2fa/confirm":
+                return 200, {"enabled": True, "recovery_codes": ["AAAA-1111", "BBBB-2222"]}
             return signed_in(path, req, calls)
         custom_hooks_handler.eps = []
 
         def c_custom_hooks(p, pr, calls):
+            p.click('#tabs button[data-v="orders"]')
+            p.wait_for_timeout(250)
+            want(pr, "Payments row renders buyer receipt_ref", p.inner_text("#orders"), "RCPT-ABCDEF12")
             p.click('#tabs button[data-v="hooks"]')
             p.wait_for_timeout(300)
-            want(pr, "delivery log labels custom endpoint", p.inner_text("#deliveries"), "[Zapier]")
+            dtxt = p.inner_text("#deliveries")
+            want(pr, "delivery log labels custom endpoint", dtxt, "[Zapier]")
+            want(pr, "paused delivery shows paused status", dtxt, "Waiting while this webhook is paused")
+            want(pr, "deleted endpoint row labels deleted webhook", dtxt, "[deleted webhook]")
+            if p.locator("#deliveries button:text-is('Resend')").count() != 1:
+                pr.append("Resend should appear only for the active delivered row, staying hidden for paused/deleted custom rows")
             p.evaluate("var f = document.getElementById('fold-custom-hooks'); if (f) f.open = true;")
             p.wait_for_timeout(150)
             box = p.locator("#wh-ev-paylink").bounding_box()
@@ -258,8 +276,28 @@ def main():
             p.wait_for_timeout(200)
             if count(calls, "POST", "/api/v1/admin/webhook-endpoints/whe_1/test") != 1:
                 pr.append("Test button should POST to custom endpoint test route")
+            # Switching tabs must NOT wipe newly issued 2FA recovery codes before "I saved them".
+            p.click('#tabs button[data-v="set"]')
+            p.wait_for_timeout(250)
+            p.evaluate("var d = document.getElementById('twofa-card') && document.getElementById('twofa-card').closest('details'); if (d) d.open = true;")
+            p.wait_for_timeout(100)
+            p.locator("#twofa-card button", has_text="Turn on").click()
+            p.wait_for_timeout(150)
+            p.fill("#tf-pw", "correct horse battery")
+            p.locator("#twofa-card button", has_text="Continue").click()
+            p.wait_for_timeout(200)
+            p.fill("#tf-code", "123456")
+            p.locator("#twofa-card button", has_text="Turn on two-step sign-in").click()
+            p.wait_for_timeout(250)
+            want(pr, "2FA recovery codes shown after confirm", p.inner_text("#tf-codes"), "AAAA-1111")
+            p.click('#tabs button[data-v="home"]')
+            p.wait_for_timeout(200)
+            p.click('#tabs button[data-v="set"]')
+            p.wait_for_timeout(250)
+            if p.locator("#tf-codes").count() != 1 or not p.locator("#tf-codes").is_visible() or "AAAA-1111" not in p.inner_text("#tf-codes"):
+                pr.append("switching tabs must preserve unsaved 2FA recovery codes (#tf-codes)")
 
-        ok &= run_case(pw, "Connect tab supports custom Pay Page webhooks and shows one-time secret", custom_hooks_handler, c_custom_hooks)
+        ok &= run_case(pw, "Connect tab supports custom Pay Page webhooks, receipt_ref, and preserves 2FA recovery codes", custom_hooks_handler, c_custom_hooks)
 
         def upkeep_handler(path, req, calls):
             if path == "/api/v1/admin/settlements":

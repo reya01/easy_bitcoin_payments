@@ -485,7 +485,7 @@ pub fn accent(conn: &Connection) -> Result<Option<String>, AppError> {
     Ok(settings::get(conn, ACCENT_KEY)?.and_then(|a| valid_accent(&a)))
 }
 
-/// Relative luminance (0.0 = black, 1.0 = white) of a valid `#rrggbb` colour.
+/// Simple perceived brightness (0.0 = black, 1.0 = white) of a `#rrggbb` colour.
 fn luminance(accent: &str) -> Option<f64> {
     let hex = accent.strip_prefix('#')?;
     if hex.len() != 6 {
@@ -497,11 +497,43 @@ fn luminance(accent: &str) -> Option<f64> {
     Some((0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0)
 }
 
-/// Readable button text colour for a `#rrggbb` accent colour.
+/// WCAG 2.1 relative luminance of a `#rrggbb` colour.
+fn wcag_luminance(accent: &str) -> Option<f64> {
+    let hex = accent.strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let lin = |byte: u8| {
+        let c = byte as f64 / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let r = lin(u8::from_str_radix(&hex[0..2], 16).ok()?);
+    let g = lin(u8::from_str_radix(&hex[2..4], 16).ok()?);
+    let b = lin(u8::from_str_radix(&hex[4..6], 16).ok()?);
+    Some(0.2126 * r + 0.7152 * g + 0.0722 * b)
+}
+
+/// Readable button text colour for a `#rrggbb` accent colour, chosen by higher
+/// WCAG 2.1 contrast ratio between `#ffffff` and `#1d1530`.
 pub fn on_accent(accent: &str) -> &'static str {
-    match luminance(accent) {
-        Some(l) if l < 0.55 => "#ffffff",
-        _ => "#1d1530",
+    const WHITE_L: f64 = 1.0;
+    // WCAG relative luminance of `#1d1530` (29, 21, 48).
+    const DARK_L: f64 = 0.011_420_484_119_580_21;
+    match wcag_luminance(accent) {
+        Some(l) => {
+            let vs_white = (WHITE_L + 0.05) / (l + 0.05);
+            let vs_dark = (l + 0.05) / (DARK_L + 0.05);
+            if vs_white >= vs_dark {
+                "#ffffff"
+            } else {
+                "#1d1530"
+            }
+        }
+        None => "#1d1530",
     }
 }
 
@@ -663,6 +695,8 @@ mod tests {
     fn contrast_and_admin_view_help_the_live_preview() {
         assert_eq!(on_accent("#1a3f8f"), "#ffffff");
         assert_eq!(on_accent("#ff8a00"), "#1d1530");
+        assert_eq!(on_accent("#808080"), "#1d1530");
+        assert_eq!(on_accent("#1a7f5a"), "#ffffff");
         assert_eq!(on_accent("invalid"), "#1d1530");
         assert!(is_very_light("#f8f9fa"));
         assert!(!is_very_light("#ff8a00"));

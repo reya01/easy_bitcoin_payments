@@ -27,8 +27,10 @@ In order of how bad it is to lose:
 5. **What runs.** The released program and the scripts that install and update it.
 6. **Privacy.** EBP needs no customer details. Invoices made by hand can hold an invoice number
    and a customer name, and Pay Pages can accept an optional short buyer note; those stay in the
-   server's database and its encrypted backups, and are kept out of logs, phone alerts, and
-   buyer receipt pages (`/r/{token}`).
+   server's database and its encrypted backups, and are kept out of logs and phone alerts. Buyer
+   receipt pages (`/r/{token}`) omit customer names and buyer-entered Pay Page notes (showing
+   only a non-capability `RCPT-…` reference, or the merchant's manual invoice number and item
+   description for manual invoices).
 
 ## 2. The pieces and what each is trusted with
 
@@ -108,8 +110,9 @@ refunds, so there is no refund path to abuse. A price is fixed in sats when the 
 The plugin trusts the server's answer, not the notice (see "Incoming payments" in
 [REVIEWING.md](REVIEWING.md)). Property tests (`src/money_properties.rs`), the whole-server
 simulator (`src/watcher/simulation.rs`), and machine-checked Kani proofs
-(`tests/proofs/kani_credit_rule.rs`, `tests/proofs/kani_payout_rule.rs`, and the database-model
-coin-attribution proofs in `tests/proofs/kani_ledger_model.rs`) verify these rules.
+(`tests/proofs/kani_credit_rule.rs`, `tests/proofs/kani_payout_rule.rs`, and the bounded
+2-invoice / 6-row database-model proofs in `tests/proofs/kani_ledger_model.rs`) verify these
+rules alongside SQLite integration tests.
 *Left:* the rules are intricate. Part payments, late payments and the 24-hour invoices from the
 Invoices tab are the newest and least-used.
 

@@ -56,7 +56,8 @@ it is to make the common small-shop case need nothing else.
   server computes every price, total, stock count, shipping charge and sats conversion from
   its own database and rates. Nothing the browser sends is trusted as a price.
 - **No buyer accounts or passwords.** An unguessable link is the credential. Links come from
-  the OS random source, and only a hash is stored. No email is required by default.
+  the OS random source, are looked up by hash (with a `SecretBox`-encrypted copy stored when
+  redisplay to the checkout page or owner is needed), and require no email by default.
 - **No outside scripts, fonts, trackers or CDNs.** Any optional embed script is served by the
   merchant's own EBP server, with a strict CSP. Optional buyer email and outside services
   stay strictly opt-in and off by default.

@@ -59,6 +59,39 @@ pub fn enqueue(
 }
 
 /// Queue an event for either the store's shop webhook (`endpoint_id = None`)
+/// or a custom webhook endpoint (`endpoint_id = Some("whe_...")`), returning
+/// the new delivery ID when inserted (`None` if already queued for the key).
+pub fn enqueue_for_endpoint_returning_id(
+    conn: &Connection,
+    store_id: &str,
+    invoice_id: &str,
+    endpoint_id: Option<&str>,
+    event: &str,
+    idempotency_key: &str,
+    payload: &serde_json::Value,
+) -> Result<Option<String>, AppError> {
+    let now = now_unix();
+    let id = new_id("whd");
+    let changed = conn.execute(
+        "INSERT OR IGNORE INTO webhook_deliveries
+            (id, store_id, invoice_id, endpoint_id, event, idempotency_key, payload_json,
+             status, attempts, next_attempt_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, ?8, ?8)",
+        params![
+            id,
+            store_id,
+            invoice_id,
+            endpoint_id,
+            event,
+            idempotency_key,
+            payload.to_string(),
+            now
+        ],
+    )?;
+    Ok((changed > 0).then_some(id))
+}
+
+/// Queue an event for either the store's shop webhook (`endpoint_id = None`)
 /// or a custom webhook endpoint (`endpoint_id = Some("whe_...")`).
 pub fn enqueue_for_endpoint(
     conn: &Connection,
@@ -69,24 +102,16 @@ pub fn enqueue_for_endpoint(
     idempotency_key: &str,
     payload: &serde_json::Value,
 ) -> Result<bool, AppError> {
-    let now = now_unix();
-    let changed = conn.execute(
-        "INSERT OR IGNORE INTO webhook_deliveries
-            (id, store_id, invoice_id, endpoint_id, event, idempotency_key, payload_json,
-             status, attempts, next_attempt_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, ?8, ?8)",
-        params![
-            new_id("whd"),
-            store_id,
-            invoice_id,
-            endpoint_id,
-            event,
-            idempotency_key,
-            payload.to_string(),
-            now
-        ],
-    )?;
-    Ok(changed > 0)
+    Ok(enqueue_for_endpoint_returning_id(
+        conn,
+        store_id,
+        invoice_id,
+        endpoint_id,
+        event,
+        idempotency_key,
+        payload,
+    )?
+    .is_some())
 }
 
 struct Due {
@@ -226,7 +251,7 @@ fn record_attempt(
     Ok(())
 }
 
-fn classify_webhook_error(err: WebhookError) -> DeliveryFailure {
+fn classify_webhook_error(err: WebhookError, is_custom: bool) -> DeliveryFailure {
     match err {
         WebhookError::RetryAfter {
             status,
@@ -237,11 +262,14 @@ fn classify_webhook_error(err: WebhookError) -> DeliveryFailure {
             retry_after_secs: Some(retry_after_secs),
         },
         WebhookError::Status(code) => {
-            // Permanent client errors (4xx except 401/403 during secret rotation
-            // or transient WAF blocks, 408 Request Timeout, and 429 Too Many
-            // Requests) will not succeed on retry — fail fast instead of retrying
-            // for ~15 hours.
-            let permanent = (400..500).contains(&code) && !matches!(code, 401 | 403 | 408 | 429);
+            // For custom webhook endpoints, permanent client errors (4xx except
+            // 401/403 during secret rotation or transient WAF blocks, 408 Request
+            // Timeout, and 429 Too Many Requests) will not succeed on retry — fail
+            // fast instead of retrying for ~15 hours. Legacy WooCommerce shop
+            // webhooks keep retrying all HTTP statuses across transient plugin
+            // updates or maintenance windows.
+            let permanent =
+                is_custom && (400..500).contains(&code) && !matches!(code, 401 | 403 | 408 | 429);
             DeliveryFailure {
                 message: format!("webhook endpoint returned HTTP {code}"),
                 permanent,
@@ -362,7 +390,7 @@ async fn deliver_one(
                             )
                             .await
                     };
-                    res.map_err(classify_webhook_error)
+                    res.map_err(|err| classify_webhook_error(err, is_custom))
                 }
             }
         }
@@ -823,19 +851,31 @@ mod tests {
 
     #[test]
     fn classify_webhook_error_fails_fast_on_4xx_and_honors_retry_after() {
-        assert!(classify_webhook_error(WebhookError::Status(400)).permanent);
-        assert!(classify_webhook_error(WebhookError::Status(404)).permanent);
-        assert!(classify_webhook_error(WebhookError::Status(410)).permanent);
-        assert!(!classify_webhook_error(WebhookError::Status(401)).permanent);
-        assert!(!classify_webhook_error(WebhookError::Status(403)).permanent);
-        assert!(!classify_webhook_error(WebhookError::Status(408)).permanent);
-        assert!(!classify_webhook_error(WebhookError::Status(429)).permanent);
-        assert!(!classify_webhook_error(WebhookError::Status(500)).permanent);
+        // Custom webhook endpoints fail fast on permanent 4xx (except 401/403/408/429).
+        assert!(classify_webhook_error(WebhookError::Status(400), true).permanent);
+        assert!(classify_webhook_error(WebhookError::Status(404), true).permanent);
+        assert!(classify_webhook_error(WebhookError::Status(410), true).permanent);
+        assert!(!classify_webhook_error(WebhookError::Status(401), true).permanent);
+        assert!(!classify_webhook_error(WebhookError::Status(403), true).permanent);
+        assert!(!classify_webhook_error(WebhookError::Status(408), true).permanent);
+        assert!(!classify_webhook_error(WebhookError::Status(429), true).permanent);
+        assert!(!classify_webhook_error(WebhookError::Status(500), true).permanent);
 
-        let ra = classify_webhook_error(WebhookError::RetryAfter {
-            status: 429,
-            retry_after_secs: 600,
-        });
+        // Legacy WooCommerce shop webhooks keep retrying 4xx across transient
+        // WordPress/plugin updates or maintenance windows.
+        assert!(!classify_webhook_error(WebhookError::Status(400), false).permanent);
+        assert!(!classify_webhook_error(WebhookError::Status(404), false).permanent);
+        assert!(!classify_webhook_error(WebhookError::Status(409), false).permanent);
+        assert!(!classify_webhook_error(WebhookError::Status(410), false).permanent);
+        assert!(!classify_webhook_error(WebhookError::Status(500), false).permanent);
+
+        let ra = classify_webhook_error(
+            WebhookError::RetryAfter {
+                status: 429,
+                retry_after_secs: 600,
+            },
+            true,
+        );
         assert!(!ra.permanent);
         assert_eq!(ra.retry_after_secs, Some(600));
     }

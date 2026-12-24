@@ -134,6 +134,13 @@ def main():
             check("embed.js loads cross-origin while checkout.js stays blocked", pr + errors)
 
             pr = []
+            plain_a = p.locator("#plain")
+            if plain_a.get_attribute("href") != f"{ebp.origin}/pay/coffee":
+                pr.append(f"#plain href changed unexpectedly: {plain_a.get_attribute('href')!r}")
+            if plain_a.get_attribute("rel") != "noopener noreferrer":
+                pr.append(f"#plain missing noopener noreferrer: {plain_a.get_attribute('rel')!r}")
+            if plain_a.inner_text() != "Buy coffee":
+                pr.append(f"#plain text changed unexpectedly: {plain_a.inner_text()!r}")
             decl_a = p.locator("#decl a")
             if decl_a.count() != 1:
                 pr.append(f"expected 1 link inside #decl, saw {decl_a.count()}")
@@ -146,7 +153,7 @@ def main():
                     pr.append(f"unexpected label: {decl_a.inner_text()!r}")
             if p.locator("#bad1 a").count() != 0 or p.locator("#bad2 a").count() != 0:
                 pr.append("invalid slugs must never render links")
-            check("declarative containers render safe links and invalid slugs are ignored", pr)
+            check("declarative containers render safe links, #plain stays direct, and invalid slugs are ignored", pr)
 
             pr = []
             p.click("#panel")
@@ -155,6 +162,9 @@ def main():
             if not dlg.is_visible():
                 pr.append("panel dialog did not open")
             else:
+                title_id = dlg.get_attribute("aria-labelledby") or ""
+                if not title_id.startswith("ebp-embed-title-") or p.locator(f"#{title_id}").count() != 1:
+                    pr.append(f"dialog must use a unique title id, saw {title_id!r}")
                 txt = dlg.inner_text()
                 if f"{ebp_host}:{ebp.port}" not in txt:
                     pr.append(f"dialog did not name verified host: {txt!r}")
@@ -163,11 +173,17 @@ def main():
                     pr.append(f"unexpected panel go href: {go.get_attribute('href')!r}")
                 if go.get_attribute("rel") != "noopener noreferrer":
                     pr.append(f"panel go missing noopener noreferrer: {go.get_attribute('rel')!r}")
+                # Tab cycling stays trapped inside the modal dialog.
+                for _ in range(4):
+                    p.keyboard.press("Tab")
+                inside = p.evaluate("!!(document.activeElement && document.activeElement.closest('[role=\"dialog\"]'))")
+                if not inside:
+                    pr.append("Tab focus escaped the modal dialog")
                 p.keyboard.press("Escape")
                 p.wait_for_timeout(150)
                 if p.locator("[role='dialog']").count() != 0:
                     pr.append("Escape did not close panel dialog")
-            check("panel mode opens accessible verified-origin dialog and closes on Escape", pr)
+            check("panel mode opens accessible verified-origin dialog with focus trap and closes on Escape", pr)
 
             # Loading embed.js a second time (e.g. merchant pasted two snippets)
             # must keep window.EbpEmbed.close() working for buttons enhanced earlier.

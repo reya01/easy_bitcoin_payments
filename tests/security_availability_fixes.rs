@@ -285,17 +285,17 @@ async fn pre_release_security_headers_unmatched_guard_and_webhook_delete_resend(
         Some("private, no-store")
     );
 
-    // 3. `invoice::record_unmatched` rejects non-positive amounts.
-    let zero_recorded = state
+    // 3. `invoice::record_unmatched` rejects negative amounts.
+    let neg_recorded = state
         .db
         .call(|c| {
             invoice::record_unmatched(
                 c,
                 &invoice::UnmatchedInput {
-                    address: "tark1zero",
+                    address: "tark1neg",
                     rail: "ark",
-                    amount_sats: 0,
-                    vtxo_id: Some("vtxo_zero_1"),
+                    amount_sats: -5,
+                    vtxo_id: Some("vtxo_neg_1"),
                     txid: None,
                     detected_at: now_unix(),
                     reason_override: None,
@@ -305,8 +305,8 @@ async fn pre_release_security_headers_unmatched_guard_and_webhook_delete_resend(
         .await
         .unwrap();
     assert!(
-        !zero_recorded,
-        "0-sat event must never be recorded as unmatched"
+        !neg_recorded,
+        "negative-sat event must never be recorded as unmatched"
     );
 
     // 4. Custom webhook pause/delete + resend + ghost-alarm checks.

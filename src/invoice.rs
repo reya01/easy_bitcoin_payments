@@ -581,11 +581,14 @@ pub fn record_unmatched(conn: &Connection, input: &UnmatchedInput) -> Result<boo
         detected_at,
         reason_override,
     } = *input;
-    if amount_sats <= 0 {
+    // Negative sat amounts are refused outright so they can never skew totals;
+    // 0-sat entries on an invoice address still flow through to Alerts with
+    // `could_not_be_recorded` so the merchant sees them.
+    if amount_sats < 0 {
         tracing::warn!(
             rail = %rail,
             amount_sats,
-            "unmatched payment event has non-positive amount; not recorded"
+            "unmatched payment event has negative amount; not recorded"
         );
         return Ok(false);
     }
@@ -661,9 +664,6 @@ pub fn record_unmatched(conn: &Connection, input: &UnmatchedInput) -> Result<boo
 
 /// Money at an address that belongs to no payment request.
 fn record_unexplained(conn: &Connection, input: &UnmatchedInput) -> Result<bool, AppError> {
-    if input.amount_sats <= 0 {
-        return Ok(false);
-    }
     let vtxo_id = clean_dedupe_id(input.vtxo_id);
     let txid = clean_dedupe_id(input.txid);
     if vtxo_id.is_none() && txid.is_none() {

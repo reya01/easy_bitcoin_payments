@@ -484,14 +484,6 @@ impl PollingWatcher {
     /// held). An error means THIS payment could not be saved right now; the
     /// caller carries on with the others and tries this one again next tick.
     async fn handle_payment(&self, payment: WalletPayment) -> Result<bool, AppError> {
-        if payment.amount_sats <= 0 {
-            tracing::warn!(
-                rail = %payment.rail.as_str(),
-                amount_sats = payment.amount_sats,
-                "wallet payment event has non-positive amount; ignoring"
-            );
-            return Ok(false);
-        }
         // EBP takes no regular (on-chain) Bitcoin payments. Money that still
         // arrives that way (for example sent to an old invoice address) is
         // never credited to an order: it is parked for the merchant to see.

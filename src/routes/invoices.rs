@@ -213,7 +213,7 @@ pub(crate) fn checked_lightning_amount(amount_sats: i64, fee_sat: i64) -> Option
         return None;
     }
     let total = amount_sats.checked_add(fee_sat)?;
-    (total <= crate::credit_rule::MAX_INVOICE_SATS).then_some(total)
+    (total <= crate::invoice::MAX_INVOICE_SATS).then_some(total)
 }
 
 ///   {"fee_sat": 12} | {"fee_sats": 12} | {"fee": 12}

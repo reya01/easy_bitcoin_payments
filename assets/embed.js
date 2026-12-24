@@ -73,11 +73,21 @@
     return s ? s.slice(0, 60) : "Pay with Bitcoin";
   }
 
+  function wcagLum(hex) {
+    var n = parseInt(hex.slice(1), 16);
+    var lin = function (b) {
+      var c = b / 255;
+      return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
+  }
+
   function buttonColors(hex) {
     var bg = hex && HEX_RE.test(hex) ? hex.toLowerCase() : DEFAULT_BG;
-    var n = parseInt(bg.slice(1), 16);
-    var lum = (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
-    return { bg: bg, fg: lum < 0.55 ? "#ffffff" : "#1d1530" };
+    var l = wcagLum(bg);
+    var vsWhite = (1.0 + 0.05) / (l + 0.05);
+    var vsDark = (l + 0.05) / (0.01142048411958021 + 0.05);
+    return { bg: bg, fg: vsWhite >= vsDark ? "#ffffff" : "#1d1530" };
   }
 
   function styleButton(node, colorHex) {
@@ -103,24 +113,29 @@
 
   var activeOverlay = null;
   var activeTrigger = null;
+  var activeFocusables = [];
+  var panelSeq = 0;
 
-  function closePanel() {
+  function closePanel(restoreFocus) {
+    var shouldRestore = restoreFocus !== false;
     if (activeOverlay && activeOverlay.parentNode) {
       activeOverlay.parentNode.removeChild(activeOverlay);
     }
     activeOverlay = null;
+    activeFocusables = [];
     var trig = activeTrigger;
     activeTrigger = null;
-    if (trig && typeof trig.focus === "function") {
+    if (shouldRestore && trig && typeof trig.focus === "function") {
       try { trig.focus(); } catch (_) {}
     }
   }
 
   function openPanel(url, label, colorHex, trigger) {
-    closePanel();
+    closePanel(false);
     activeTrigger = trigger || null;
 
     var cols = buttonColors(colorHex);
+    var titleId = "ebp-embed-title-" + (++panelSeq);
     var overlay = document.createElement("div");
     overlay.setAttribute("data-ebp-panel-overlay", "1");
     overlay.style.position = "fixed";
@@ -136,7 +151,7 @@
     var dialog = document.createElement("div");
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
-    dialog.setAttribute("aria-labelledby", "ebp-embed-title");
+    dialog.setAttribute("aria-labelledby", titleId);
     dialog.style.background = "#ffffff";
     dialog.style.color = "#1d1530";
     dialog.style.borderRadius = "16px";
@@ -157,7 +172,7 @@
     head.style.marginBottom = "12px";
 
     var title = document.createElement("h2");
-    title.id = "ebp-embed-title";
+    title.id = titleId;
     title.textContent = label;
     title.style.margin = "0";
     title.style.color = "#1d1530";
@@ -183,7 +198,7 @@
     closeBtn.style.fontSize = "22px";
     closeBtn.style.lineHeight = "1";
     closeBtn.style.cursor = "pointer";
-    closeBtn.addEventListener("click", closePanel);
+    closeBtn.addEventListener("click", function () { closePanel(true); });
 
     head.appendChild(title);
     head.appendChild(closeBtn);
@@ -230,7 +245,7 @@
     go.style.textDecoration = "none";
     go.style.flex = "1 1 auto";
     go.addEventListener("click", function () {
-      window.setTimeout(closePanel, 50);
+      window.setTimeout(function () { closePanel(false); }, 50);
     });
 
     var cancel = document.createElement("button");
@@ -247,25 +262,42 @@
     cancel.style.fontWeight = "600";
     cancel.style.fontSize = "15px";
     cancel.style.cursor = "pointer";
-    cancel.addEventListener("click", closePanel);
+    cancel.addEventListener("click", function () { closePanel(true); });
 
     actions.appendChild(go);
     actions.appendChild(cancel);
     dialog.appendChild(actions);
 
     overlay.addEventListener("click", function (ev) {
-      if (ev.target === overlay) closePanel();
+      if (ev.target === overlay) closePanel(true);
     });
 
     overlay.appendChild(dialog);
     document.body.appendChild(overlay);
     activeOverlay = overlay;
+    activeFocusables = [closeBtn, go, cancel];
     try { go.focus(); } catch (_) {}
   }
 
   document.addEventListener("keydown", function (ev) {
-    if (ev.key === "Escape" && activeOverlay) {
-      closePanel();
+    if (!activeOverlay) return;
+    if (ev.key === "Escape") {
+      closePanel(true);
+      return;
+    }
+    if (ev.key === "Tab" && activeFocusables.length > 0) {
+      var first = activeFocusables[0];
+      var last = activeFocusables[activeFocusables.length - 1];
+      var cur = document.activeElement;
+      if (ev.shiftKey) {
+        if (cur === first || activeFocusables.indexOf(cur) === -1) {
+          ev.preventDefault();
+          try { last.focus(); } catch (_) {}
+        }
+      } else if (cur === last || activeFocusables.indexOf(cur) === -1) {
+        ev.preventDefault();
+        try { first.focus(); } catch (_) {}
+      }
     }
   });
 

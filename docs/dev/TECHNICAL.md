@@ -201,8 +201,10 @@ Shop API routes authenticate with `Authorization: Bearer <api key>`; `/api/v1/he
 | `POST` | `/api/v1/invoices/{id}/cancel` | Cancel a pending invoice |
 | `GET` | `/api/v1/unmatched-payments?limit=&offset=` | Payments that could not complete an order: part payments after expiry, extra payments on a paid order, or anything more than 3 hours late (needs merchant action). Each row has `source` (`shop`, `manual`, or `none` for money at an address of no payment request: reason `unknown_address`, or `exit_fees` (written already handled) for an address shown by `/admin/exit/deposit-address`, remembered in `own_addresses`). Every Lightning invoice ever issued is kept in `ln_invoice_history` (migration 0017), so a payment to a replaced one still finds its request. Rows for an invoice from the Invoices tab carry `invoice_number` and `customer_name`; a new row for a manual invoice queues the phone notice `invoice_paid_late` once (**admin session only**) |
 | `POST` | `/api/v1/unmatched-payments/{id}/resolve` | Mark a late payment as handled (**admin session only**; the shop's API key is refused) |
-| `GET` | `/api/v1/webhook-deliveries?status=&limit=&offset=` | Webhook delivery log (this store) (**admin session only**) |
-| `POST` | `/api/v1/webhook-deliveries/{id}/resend` | Queue a delivery again (**admin session only**) |
+| `GET` | `/api/v1/webhook-deliveries?status=&limit=&offset=` | Webhook delivery log (this store; includes additive `endpoint_id`, `endpoint_label`, `endpoint_active`) (**admin session only**) |
+| `POST` | `/api/v1/webhook-deliveries/{id}/resend` | Queue a delivery again (refused if a custom endpoint is paused or deleted) (**admin session only**) |
+| `GET`, `POST` | `/api/v1/admin/webhook-endpoints` | List or create opt-in custom HTTPS webhook endpoints (up to 5 per store; signing secret returned once) (**admin session only**) |
+| `POST`, `DELETE` | `/api/v1/admin/webhook-endpoints/{id}/{toggle,rotate,test}`, `/api/v1/admin/webhook-endpoints/{id}` | Pause/resume, rotate secret, send test ping (returns additive `delivery_id`), or delete a custom webhook endpoint (**admin session only**) |
 | `GET` | `/api/v1/audit-log?limit=&offset=` | Security trail: key/webhook changes, resends, resolved late payments (**admin session only**) |
 | `PUT` | `/api/v1/stores/webhook` | (**admin session only**) Set/clear the store's webhook URL; issues the signing secret once (`rotate_secret` to replace) |
 | `GET` | `/api/v1/admin/version` | Current version, whether a newer release exists, open-order count |
@@ -216,17 +218,19 @@ Shop API routes authenticate with `Authorization: Bearer <api key>`; `/api/v1/he
 | `GET` | `/api/v1/admin/settlements` | Recent transfers to the owner's wallet (**admin session only**) |
 | `GET` | `/api/v1/payout` | The saved payout address and any pending change (**admin session only**) |
 | `GET` | `/api/v1/health` | Server, database, wallet, ASP reachability |
-| `GET` | `/i/{id}` | Hosted checkout page |
+| `GET` | `/i/{id}` | Hosted checkout page (`Cache-Control: private, no-store`, ETag/304 supported) |
 | `GET` | `/i/{id}/qr/{rail}` | QR SVG for the selected rail (cached; ETag/304 supported) |
-| `GET` | `/i/{id}/json` | Full invoice JSON (fetched once by the checkout page) |
-| `GET` | `/i/{id}/status` | Checkout status JSON (polled by the page; woken per invoice when something changes) |
-| `GET` | `/i/{id}/rails` | Which ways to pay this order offers (Lightning, Ark) |
+| `GET` | `/i/{id}/json` | Full invoice JSON (fetched once by the checkout page; `Cache-Control: private, no-store`) |
+| `GET` | `/i/{id}/status` | Checkout status JSON (polled by the page; woken per invoice when something changes; `Cache-Control: private, no-store`) |
+| `GET` | `/i/{id}/rails` | Which ways to pay this order offers (Lightning, Ark; `Cache-Control: private, no-store`) |
+| `GET` | `/r/{token}` | Permanent printable buyer receipt page (256-bit capability token, `private, no-store`, `noindex, nofollow`, uniform 404 when unknown/revoked/unpaid) |
+| `GET` | `/assets/embed.js` | Optional zero-dependency Pay Page button helper served with `Cross-Origin-Resource-Policy: cross-origin` (all other assets stay `same-origin`) |
 | `GET` | `/brand/logo` | Public shop logo (ETag/304 supported; 404 when no logo is uploaded) |
 | `GET` | `/pay`, `/pay/{slug}` | Public Pay Pages directory and one Pay Page (read-only, rate-limited) |
 | `POST` | `/pay/{slug}` | Create an invoice from a public Pay Page (cross-site POSTs refused; per-IP and global caps; per-link and open-invoice quotas) |
 | `GET` | `/setup`, `/setup/status` | First-run wizard page and state while setup is incomplete |
 | `POST` | `/setup/*` | Setup wizard actions (wallet create/restore, recovery-words check, store, payout check); protected by the one-time setup code and a brute-force brake |
-| `GET` | `/admin`, `/dashboard` | Merchant admin page (password login; session cookie + CSRF) |
+| `GET` | `/admin`, `/dashboard` | Merchant admin page (password login; session cookie + CSRF; `Cache-Control: no-store`) |
 | `POST` | `/admin/login`, `/admin/login/passkey`, `/admin/logout`, `/admin/password` | Admin session endpoints; `GET /admin/session` reports login state |
 
 ### Admin page routes
@@ -275,8 +279,17 @@ Stores must verify the HMAC with their per-store secret, reject timestamps older
 than 5 minutes, dedupe on the idempotency key, and treat
 `GET /api/v1/invoices/{id}` as the source of truth before fulfilling.
 
-Deliveries go through a durable outbox: first attempt immediately, then retries after
-30 s / 5 min / 30 min / 2 h / 12 h, up to 6 attempts total; a permanent failure stops at once.
+Deliveries go through a durable outbox (round-robin interleaved by target and
+dispatched in 4-way concurrent waves so one slow endpoint cannot stall shop
+notices): first attempt immediately, then retries after 30 s / 5 min / 30 min /
+2 h / 12 h, up to 6 attempts total, honouring numeric `Retry-After` on 429/503.
+Merchants may also configure up to 5 opt-in custom HTTPS webhook endpoints
+(`src/webhook_endpoints.rs`, off by default) for Pay Page or invoice events:
+custom endpoints require `https://` unless private targets are enabled for local
+testing, accept plain `200 text/html` acks unless the first 4 KiB look like an
+HTML document, fail fast on permanent 4xx codes (keeping 401/403/408/429
+retryable; legacy WooCommerce shop webhooks continue retrying all HTTP error
+codes), and queue pending rows while paused until resumed.
 `GET /api/v1/webhook-deliveries` exposes the delivery log and
 `POST /api/v1/webhook-deliveries/{id}/resend` queues a one-tap re-send (same idempotency key).
 
@@ -435,10 +448,10 @@ conversion, database migrations, and the watcher's payment application path.
 - **Transparent outside connections.** `Settings → Get help` produces the
   read-only doctor report, whose **Connections and privacy** section lists the
   configured Bitcoin price sources and whether they answered, the update check,
-  shop notifications, phone alerts and Branta (off, staging or production), and
-  states that no other outside services are contacted (no telemetry, analytics,
-  outside scripts, fonts or images). The same summary is additive under
-  `connections` in `GET /api/v1/admin/status`.
+  shop notifications, custom webhook addresses, phone alerts and Branta (off,
+  staging or production), and states that no other outside services are contacted
+  (no telemetry, analytics, outside scripts, fonts or images). The same summary
+  is additive under `connections` in `GET /api/v1/admin/status`.
 - **Custody (Level 0).** barkd holds the keys on the server; the server's
   bearer token can spend what the till holds but cannot touch anything already
   sent to your wallet. The whole balance goes out automatically once it reaches

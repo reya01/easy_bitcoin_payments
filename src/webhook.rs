@@ -299,7 +299,7 @@ fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<i64> {
 
 fn looks_like_html_document(body: &[u8]) -> bool {
     let prefix = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_ascii_lowercase();
-    let trimmed = prefix.trim_start();
+    let trimmed = prefix.trim_start_matches('\u{feff}').trim_start();
     trimmed.starts_with("<!doctype html")
         || trimmed.starts_with("<html")
         || prefix.contains("<html")
@@ -751,6 +751,15 @@ mod tests {
             b"<!DOCTYPE html><html><body>hi</body></html>"
         ));
         assert!(looks_like_html_document(b"  <html><body>hi</body></html>"));
+        let mut padded = vec![b' '; 700];
+        padded.extend_from_slice(b"<html><body>late tag</body></html>");
+        assert!(
+            looks_like_html_document(&padded),
+            "HTML document after >512-byte preamble must be detected within 4 KiB sample"
+        );
+        assert!(looks_like_html_document(
+            "\u{feff}<!doctype html><html><body>bom</body></html>".as_bytes()
+        ));
         for bad in [
             "http://127.0.0.1:3000/x",
             "http://localhost/x",

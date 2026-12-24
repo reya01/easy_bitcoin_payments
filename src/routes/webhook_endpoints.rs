@@ -131,7 +131,7 @@ pub async fn test(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let store_id = auth.store.id.clone();
-    state
+    let delivery_id = state
         .db
         .call(move |conn| {
             let active = webhook_endpoints::exists_for_store(conn, &store_id, &id)?
@@ -141,7 +141,7 @@ pub async fn test(
                     "Resume this webhook endpoint before sending a test.".into(),
                 ));
             }
-            crate::webhook_outbox::enqueue_for_endpoint(
+            let delivery_id = crate::webhook_outbox::enqueue_for_endpoint_returning_id(
                 conn,
                 &store_id,
                 "test",
@@ -155,11 +155,14 @@ pub async fn test(
                 }),
             )?;
             crate::audit::record(conn, &store_id, "webhook_endpoint.test", Some(&id))?;
-            Ok(())
+            Ok(delivery_id)
         })
         .await?;
     crate::wake::outbox().notify_one();
-    Ok(Json(serde_json::json!({ "queued": true })))
+    Ok(Json(serde_json::json!({
+        "queued": true,
+        "delivery_id": delivery_id,
+    })))
 }
 
 /// `DELETE /api/v1/admin/webhook-endpoints/{id}` — remove an endpoint.

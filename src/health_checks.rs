@@ -435,7 +435,7 @@ pub fn build(f: &Facts) -> Vec<Check> {
             &format!("{} shop notification(s) failed", f.webhooks_failed),
             "Your shop was not told about some payments. Check the shop address on the Connect tab and send a test.",
         );
-    } else if !f.webhook_configured && f.custom_webhooks_active == 0 {
+    } else if !f.webhook_configured && (f.custom_webhooks_active == 0 || f.plugin_seen.is_some()) {
         push(
             "webhooks",
             Level::Warn,
@@ -957,6 +957,22 @@ mod tests {
         let mut f = healthy();
         f.webhook_configured = false;
         assert_eq!(find(&build(&f), "webhooks").level, Level::Warn);
+
+        // Pay-Page-only server with an active custom webhook and no WooCommerce plugin seen
+        // shows custom notifications as healthy without a false WooCommerce warning.
+        f.custom_webhooks_active = 1;
+        f.plugin_seen = None;
+        let c = build(&f);
+        assert_eq!(find(&c, "webhooks").level, Level::Ok);
+        assert!(find(&c, "webhooks").title.contains("Custom"));
+
+        // If a WooCommerce plugin HAS been seen, missing shop webhook MUST still warn
+        // even when a custom webhook is active.
+        f.plugin_seen = Some("0.3.8-rc1".into());
+        let c = build(&f);
+        assert_eq!(find(&c, "webhooks").level, Level::Warn);
+        assert!(find(&c, "webhooks").title.contains("not connected"));
+
         f.webhook_configured = true;
         f.webhooks_failed = 3;
         let c = build(&f);

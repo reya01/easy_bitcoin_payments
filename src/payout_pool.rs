@@ -58,6 +58,8 @@ pub struct PoolStatus {
     pub pending_effective_at: Option<i64>,
     pub low_threshold: i64,
     pub decrypt_error: bool,
+    pub active_decrypt_error: bool,
+    pub pending_decrypt_error: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -508,13 +510,13 @@ pub fn status(conn: &Connection, mode: &str) -> Result<PoolStatus, AppError> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let mut decrypt_error = false;
+    let mut active_decrypt_error = false;
     let next_address = match next_stored {
         Some((stored, batch_id, position)) => {
             match decrypt_stored_address(&stored, &batch_id, position) {
                 Ok(addr) => Some(addr),
                 Err(err) => {
-                    decrypt_error = true;
+                    active_decrypt_error = true;
                     tracing::warn!(
                         error = %err,
                         "payout_pool: could not decrypt next address; returning none so settings remains usable for clear/re-upload"
@@ -532,10 +534,11 @@ pub fn status(conn: &Connection, mode: &str) -> Result<PoolStatus, AppError> {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
-    // If a due pending batch stayed pending because it could not be decrypted,
-    // surface `decrypt_error = true` so Settings shows the recovery banner
-    // instead of "takes effect <past time>".
-    if !decrypt_error && pending_count > 0 && pending_effective_at.is_some_and(|t| t <= now) {
+    // Independently check whether a due pending batch stayed pending because it
+    // could not be decrypted so Settings never falsely claims the active list is
+    // still usable when both lists failed to decrypt.
+    let mut pending_decrypt_error = false;
+    if pending_count > 0 && pending_effective_at.is_some_and(|t| t <= now) {
         let mut stmt = conn.prepare(
             "SELECT address, batch_id, position FROM payout_address_pool
              WHERE state = 'pending' AND effective_at <= ?1",
@@ -553,10 +556,11 @@ pub fn status(conn: &Connection, mode: &str) -> Result<PoolStatus, AppError> {
             .iter()
             .any(|(stored, batch_id, pos)| decrypt_stored_address(stored, batch_id, *pos).is_err())
         {
-            decrypt_error = true;
+            pending_decrypt_error = true;
         }
     }
 
+    let decrypt_error = active_decrypt_error || pending_decrypt_error;
     let exhausted = active_total > 0 && active_remaining == 0;
     let low = active_total > 0 && active_remaining > 0 && active_remaining <= LOW_THRESHOLD;
 
@@ -571,6 +575,8 @@ pub fn status(conn: &Connection, mode: &str) -> Result<PoolStatus, AppError> {
         pending_effective_at,
         low_threshold: LOW_THRESHOLD,
         decrypt_error,
+        active_decrypt_error,
+        pending_decrypt_error,
     })
 }
 
@@ -771,6 +777,8 @@ mod tests {
         assert_eq!(st.active_remaining, 1);
         assert_eq!(st.next_address, None);
         assert!(st.decrypt_error);
+        assert!(st.active_decrypt_error);
+        assert!(!st.pending_decrypt_error);
 
         // An unencrypted plaintext row written directly to SQLite must be
         // rejected at runtime (fail closed against DB tampering).
@@ -798,6 +806,23 @@ mod tests {
             st.decrypt_error,
             "due pending batch with decrypt error must surface decrypt_error in Settings"
         );
+        assert!(!st.active_decrypt_error);
+        assert!(st.pending_decrypt_error);
+
+        // When BOTH an active list and a due pending list fail to decrypt,
+        // both flags must be true so Settings never falsely claims the active
+        // list is still usable.
+        conn.execute(
+            "INSERT INTO payout_address_pool
+                (batch_id, position, address, state, effective_at, used_at, settlement_id, created_at)
+             VALUES ('act_bad', 0, 'enc:v1:deadbeef', 'active', 0, NULL, NULL, 0)",
+            [],
+        )
+        .unwrap();
+        let st = status(&conn, "test").unwrap();
+        assert!(st.decrypt_error);
+        assert!(st.active_decrypt_error);
+        assert!(st.pending_decrypt_error);
     }
 
     #[test]

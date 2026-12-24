@@ -20,8 +20,8 @@ and real money is for small amounts.
 
 **Draft check at cut:** confirm the exact migration/breaking-change list; since the 0.3.3 baseline
 for this draft, additive migrations were added for unexplained money, Pay Pages, Pay Pages return
-URLs, the Branta outbox and the payout address pool (current `main` is schema 21). They apply
-automatically with no owner step. **One step
+URLs, the Branta outbox, the payout address pool, permanent buyer receipts, and custom webhook
+endpoints (current `main` is schema 23). They apply automatically with no owner step. **One step
 for some shops:** the WooCommerce plugin now needs **WordPress 6.8, PHP 8.1 and WooCommerce 10.6**
 or newer (see "Before you update"). The Update button never goes back to an older version, on
 purpose. If you ever need to, restore the backup you took before updating (`docs/UPGRADING.md`,

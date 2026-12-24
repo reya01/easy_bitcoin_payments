@@ -11,6 +11,8 @@ restored copy.
 Usage: run_upgrade.py <old-ebp> <new-ebp>
 """
 import glob
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -18,9 +20,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -250,6 +254,29 @@ def main():
                        env=env_for(data, PORT), cwd=tmp)
     assert p.returncode == 0, p.stderr
 
+    received_hooks = []
+
+    class HookHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(n)
+            received_hooks.append({
+                "sig": self.headers.get("X-EBP-Signature", ""),
+                "event": self.headers.get("X-EBP-Event", ""),
+                "body": raw,
+            })
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"OK")
+
+        def log_message(self, *a):
+            pass
+
+    hook_srv = ThreadingHTTPServer(("127.0.0.1", 0), HookHandler)
+    hook_port = hook_srv.server_address[1]
+    threading.Thread(target=hook_srv.serve_forever, daemon=True).start()
+
     @step("a custom webhook endpoint can be created on the new build and survives backup/restore")
     def _():
         c, hdr, body = jhttp("POST", f"{base}/admin/login", {"password": ADMIN_PW})
@@ -258,11 +285,12 @@ def main():
         h = {"cookie": cookie, "x-ebp-csrf": body["csrf"]}
         c2, _, res = jhttp("POST", f"{base}/api/v1/admin/webhook-endpoints", {
             "label": "Upgrade Hook",
-            "url": "https://hooks.example.com/ebp",
+            "url": f"http://127.0.0.1:{hook_port}/hook",
             "events": ["pay_link.paid", "pay_link.overpaid"],
         }, headers=h)
         assert c2 == 201 and res["webhook_secret"].startswith("whsec_"), (c2, res)
         state["custom_wh_id"] = res["endpoint"]["id"]
+        state["custom_wh_secret"] = res["webhook_secret"]
 
     if state["manual"]:
         @step("the invoice from the Invoices tab survived, with its late payment shown on it and under Alerts")
@@ -333,8 +361,21 @@ def main():
         c3, hdr3, b3 = jhttp("POST", f"{b2}/admin/login", {"password": ADMIN_PW})
         assert c3 == 200, (c3, b3)
         cookie3 = {k.lower(): v for k, v in hdr3.items()}.get("set-cookie", "").split(";")[0]
+        h3 = {"cookie": cookie3, "x-ebp-csrf": b3["csrf"]}
         c4, _, eps = jhttp("GET", f"{b2}/api/v1/admin/webhook-endpoints", headers={"cookie": cookie3})
         assert c4 == 200 and any(e["id"] == state["custom_wh_id"] for e in eps.get("endpoints", [])), (c4, eps)
+        # Prove the restored custom webhook's encrypted secret decrypts and signs a real test delivery.
+        received_hooks.clear()
+        c5, _, tres = jhttp("POST", f"{b2}/api/v1/admin/webhook-endpoints/{state['custom_wh_id']}/test", {}, headers=h3)
+        assert c5 == 200 and tres.get("queued") and tres.get("delivery_id"), (c5, tres)
+        wait_for(lambda: len(received_hooks) > 0, "restored custom webhook test delivery", timeout=20, every=0.25)
+        got = received_hooks[-1]
+        assert got["event"] == "webhook.test", got
+        parts = dict(p.split("=", 1) for p in got["sig"].split(",") if "=" in p)
+        signed = f"{parts['t']}.".encode() + got["body"]
+        expected_v1 = hmac.new(state["custom_wh_secret"].encode(), signed, hashlib.sha256).hexdigest()
+        assert hmac.compare_digest(parts.get("v1", ""), expected_v1), (parts, expected_v1)
+        hook_srv.shutdown()
         stop(s)
 
 

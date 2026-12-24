@@ -167,21 +167,37 @@ function apiCall(method, path, body) {
 var FRESH = {};
 var TAB_FRESH_MS = 30000;
 function clearFresh() { FRESH = {}; }
-function clearOneTimeSecrets() {
-  [["newkey", "key-box"], ["hook-secret", "hook-secret-box"], ["wh-secret", "wh-secret-box"]].forEach(function (pair) {
-    if ($(pair[0])) $(pair[0]).textContent = "";
-    if ($(pair[1])) $(pair[1]).classList.add("hidden");
-  });
-  var copyWh = document.querySelector('#wh-secret-box button[data-copy="wh-secret"]');
-  if (copyWh) copyWh.textContent = "Copy";
-  if ($("tf-key") || $("tf-codes")) {
+var customHookSecretEpId = null;
+function clearOneTimeSecrets(opts) {
+  opts = opts || {};
+  if (!opts.keepHooks) {
+    [["newkey", "key-box"], ["hook-secret", "hook-secret-box"], ["wh-secret", "wh-secret-box"]].forEach(function (pair) {
+      if ($(pair[0])) $(pair[0]).textContent = "";
+      if ($(pair[1])) $(pair[1]).classList.add("hidden");
+    });
+    customHookSecretEpId = null;
+    var copyWh = document.querySelector('#wh-secret-box button[data-copy="wh-secret"]');
+    if (copyWh) copyWh.textContent = "Copy";
+  }
+  if (!opts.keepTwofa && $("tf-key")) {
+    twofaBusy = false;
+    if (csrf && typeof renderTwofaCard === "function") renderTwofaCard();
+    else if ($("twofa-card")) clear($("twofa-card"));
+  }
+  // Never wipe one-time 2FA recovery codes on tab switches or pagehide while
+  // the owner has not yet clicked "I saved them"; only explicit sign-out
+  // clears them so switching apps/tabs to a password manager cannot lose them.
+  if (!opts.keepRecoveryCodes && $("tf-codes")) {
     twofaBusy = false;
     if ($("twofa-card")) clear($("twofa-card"));
   }
 }
-window.addEventListener("pagehide", function () { clearOneTimeSecrets(); });
+window.addEventListener("pagehide", function () { clearOneTimeSecrets({ keepRecoveryCodes: true }); });
 window.addEventListener("pageshow", function (e) {
-  if (e && e.persisted) clearOneTimeSecrets();
+  if (e && e.persisted) {
+    clearOneTimeSecrets({ keepRecoveryCodes: true });
+    if (csrf && !$("tf-codes")) loadTwofa();
+  }
 });
 
 function staleLoad(key, fn, ttlMs) {
@@ -446,7 +462,7 @@ function foldSettings() {
 }
 function show(name) {
   if (name !== "set") foldSettings();
-  if (name !== "hooks") clearOneTimeSecrets();
+  clearOneTimeSecrets({ keepHooks: name === "hooks", keepTwofa: name === "set", keepRecoveryCodes: true });
   if (name !== "alerts") phoneStepsWanted = false;
   views.forEach(function (v) { $("v-" + v).classList.toggle("hidden", v !== name); });
   var tabs = document.querySelectorAll("#tabs button");
@@ -463,6 +479,7 @@ function show(name) {
     if (OD.st && OD_BUSY.indexOf(OD.st.step) >= 0) loadAddress();
     else staleLoad("address", loadAddress);
     staleLoad("brand", loadBrand); staleLoad("branta", loadBranta);
+    if ($("tf-codes")) openFold("tf-codes");
   } else odStopPoll();
   if (name === "home" || name === "set" || name === "alerts") {
     if (FRESH.phone && (Date.now() - FRESH.phone) < TAB_FRESH_MS && LAST_PHONE) {
@@ -2208,18 +2225,20 @@ $("hook-test").addEventListener("click", function () {
   }).catch(function (e) { say("test-msg", e.message, true); btn.disabled = false; });
 });
 
-function showCustomHookSecret(secret, label) {
+function showCustomHookSecret(secret, label, epId) {
   var box = $("wh-secret-box");
   if (!box) return;
   var copyBtn = box.querySelector('button[data-copy="wh-secret"]');
   if (copyBtn) copyBtn.textContent = "Copy";
   var note = $("wh-secret-note");
   if (secret) {
+    customHookSecretEpId = epId || null;
     if (note) note.textContent = "Signing secret" + (label ? " for " + label : "") + " — shown once. Save it in your password manager and paste it into your receiver:";
     $("wh-secret").textContent = secret;
     box.classList.remove("hidden");
     try { box.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (e) {}
   } else {
+    customHookSecretEpId = null;
     $("wh-secret").textContent = "";
     box.classList.add("hidden");
   }
@@ -2254,19 +2273,25 @@ function loadCustomWebhooks() {
           btn.disabled = true;
           say("wh-msg", "Sending test notification to " + ep.label + "…");
           api("POST", "/api/v1/admin/webhook-endpoints/" + encodeURIComponent(ep.id) + "/test", {})
-            .then(function () {
+            .then(function (res) {
+              var targetId = res && res.delivery_id;
               loadDeliveries();
               var tries = 0;
               (function check() {
                 api("GET", "/api/v1/webhook-deliveries?limit=10").then(function (list) {
                   var t = null;
-                  for (var i = 0; i < list.length; i++) if (list[i].event === "webhook.test" && list[i].endpoint_id === ep.id) { t = list[i]; break; }
+                  for (var i = 0; i < list.length; i++) {
+                    if (targetId ? list[i].id === targetId : (list[i].event === "webhook.test" && list[i].endpoint_id === ep.id)) {
+                      t = list[i];
+                      break;
+                    }
+                  }
                   if (t && t.status === "delivered") { say("wh-msg", ep.label + " received the test notification."); btn.disabled = false; loadDeliveries(); return; }
                   if (t && t.status === "failed") { say("wh-msg", ep.label + " rejected the test" + (t.last_error ? " (" + String(t.last_error).slice(0, 120) + ")" : "") + ".", true); btn.disabled = false; loadDeliveries(); return; }
                   if (++tries > 6) { say("wh-msg", "Test queued for " + ep.label + ". Check the Notification log below.", false); btn.disabled = false; loadDeliveries(); return; }
                   if (t && t.attempts > 0 && t.last_error) say("wh-msg", ep.label + " has not accepted it yet, retrying… (" + String(t.last_error).slice(0, 80) + ")", true);
                   setTimeout(check, 2000);
-                }).catch(function () { btn.disabled = false; loadDeliveries(); });
+                }).catch(function (e) { say("wh-msg", (e && e.message) || "Could not check test delivery status.", true); btn.disabled = false; loadDeliveries(); });
               })();
             })
             .catch(function (e) { say("wh-msg", e.message, true); btn.disabled = false; });
@@ -2293,7 +2318,7 @@ function loadCustomWebhooks() {
           if (!yes) return;
           btn.disabled = true;
           api("POST", "/api/v1/admin/webhook-endpoints/" + encodeURIComponent(ep.id) + "/rotate", {})
-            .then(function (res) { showCustomHookSecret(res && res.webhook_secret, ep.label); say("wh-msg", "New signing secret created for " + ep.label + ". Copy it below — it is shown once."); })
+            .then(function (res) { showCustomHookSecret(res && res.webhook_secret, ep.label, ep.id); say("wh-msg", "New signing secret created for " + ep.label + ". Copy it below — it is shown once."); })
             .catch(function (e) { say("wh-msg", e.message, true); })
             .then(function () { btn.disabled = false; });
         });
@@ -2308,7 +2333,7 @@ function loadCustomWebhooks() {
           if (!yes) return;
           btn.disabled = true;
           api("DELETE", "/api/v1/admin/webhook-endpoints/" + encodeURIComponent(ep.id))
-            .then(function () { showCustomHookSecret(null); say("wh-msg", "Webhook deleted."); loadCustomWebhooks(); loadDeliveries(); })
+            .then(function () { if (customHookSecretEpId === ep.id) showCustomHookSecret(null); say("wh-msg", "Webhook deleted."); loadCustomWebhooks(); loadDeliveries(); })
             .catch(function (e) { say("wh-msg", e.message, true); })
             .then(function () { btn.disabled = false; });
         });
@@ -2334,7 +2359,8 @@ if ($("wh-add")) {
         $("wh-label").value = "";
         $("wh-url").value = "";
         var savedLabel = (res && res.endpoint && res.endpoint.label) || label;
-        showCustomHookSecret(res && res.webhook_secret, savedLabel);
+        var savedId = res && res.endpoint && res.endpoint.id;
+        showCustomHookSecret(res && res.webhook_secret, savedLabel, savedId);
         say("wh-msg", "Webhook saved. Copy the signing secret below — it is shown once.");
         loadCustomWebhooks();
       })
@@ -2514,10 +2540,14 @@ function renderPoPool() {
     } else {
       banner.className = "";
       var pendingDue = pool.pending_count > 0 && pool.pending_effective_at && (pool.pending_effective_at * 1000 <= Date.now());
-      if (pool.decrypt_error) {
-        var deText = (pendingDue && pool.active_remaining > 0)
-          ? "Your pending on-chain address list could not be read (the server encryption key may have changed). Your current address list is still active; cancel the pending list below or upload a new CSV."
-          : "Your saved on-chain address list could not be read (the server encryption key may have changed). Automatic payouts are using your fallback address above until you remove this list or upload a new CSV.";
+      var activeErr = (typeof pool.active_decrypt_error === "boolean") ? pool.active_decrypt_error : (!!pool.decrypt_error && !(pendingDue && pool.active_remaining > 0));
+      var pendingErr = (typeof pool.pending_decrypt_error === "boolean") ? pool.pending_decrypt_error : (!!pool.decrypt_error && pendingDue);
+      if (pool.decrypt_error || activeErr || pendingErr) {
+        var deText = (activeErr && pendingErr)
+          ? "Your saved and pending on-chain address lists could not be read (the server encryption key may have changed). Automatic payouts are using your fallback address above until you clear these lists or upload a new CSV."
+          : (pendingErr && !activeErr && pool.active_remaining > 0)
+            ? "Your pending on-chain address list could not be read (the server encryption key may have changed). Your current address list is still active; cancel the pending list below or upload a new CSV."
+            : "Your saved on-chain address list could not be read (the server encryption key may have changed). Automatic payouts are using your fallback address above until you remove this list or upload a new CSV.";
         var de = el("p", deText, "msg bad");
         banner.appendChild(de);
       } else if (pool.exhausted) {
@@ -3712,11 +3742,20 @@ function plCleanButtonLabel(raw) {
   if (!s) return "Pay with Bitcoin";
   return s.slice(0, 60);
 }
+function plWcagLum(hex) {
+  var n = parseInt(hex.slice(1), 16);
+  var lin = function (b) {
+    var c = b / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
+}
 function plButtonColors() {
   var bg = (PL.accent && /^#[0-9a-f]{6}$/i.test(PL.accent)) ? PL.accent.toLowerCase() : "#ff8a00";
-  var n = parseInt(bg.slice(1), 16);
-  var lum = (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
-  return { bg: bg, fg: lum < 0.55 ? "#ffffff" : "#1d1530" };
+  var l = plWcagLum(bg);
+  var vsWhite = (1.0 + 0.05) / (l + 0.05);
+  var vsDark = (l + 0.05) / (0.01142048411958021 + 0.05);
+  return { bg: bg, fg: vsWhite >= vsDark ? "#ffffff" : "#1d1530" };
 }
 function plButtonHtml(url, slug, label) {
   var c = plButtonColors();
@@ -3929,7 +3968,7 @@ function renderPayLinksList() {
         embFold.appendChild(embSum);
         embFold.appendChild(el("p", "Optional, served from your own server with no third-party code. Shows a quick confirmation panel before opening your Pay Page, and still works as a plain button if scripts are blocked. If you paste multiple buttons on one page, you only need the <script> line once.", "muted"));
         if (plIsPlainHttpNonLoopback(PL.base)) {
-          embFold.appendChild(el("p", "Note: the confirmation panel activates once this server uses https:// (browsers block http:// scripts on https:// sites). Until then, the button still works as a plain link.", "muted"));
+          embFold.appendChild(el("p", "Note: the confirmation panel only activates on https:// (or localhost for local testing). On a plain http:// LAN address, the button still works as a plain link.", "muted"));
         }
         var embCode = el("pre", plButtonPanelEmbed(PL.base, url, l.slug, curLabel), "pl-code");
         embCode.setAttribute("data-pl-embed", l.slug);

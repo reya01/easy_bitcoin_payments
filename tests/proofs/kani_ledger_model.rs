@@ -1,22 +1,34 @@
-//! Machine-checked database-model proofs for coin attribution and sat conservation
-//! (v0.5 roadmap item: "prove that a coin is counted once and only to its own invoice").
+//! Machine-checked bounded database-model proofs for coin attribution, Lightning
+//! fee-margin crediting, and sat conservation (v0.5 roadmap item: "prove that a
+//! coin is counted once and only to its own invoice").
 //!
 //! Run by the Kani model checker (`.github/workflows/kani.yml`):
 //!
 //!     kani tests/proofs/kani_ledger_model.rs
 //!
-//! Also exercised in normal `cargo test` via `tests/ledger_model_proofs.rs`.
+//! Also exercised in normal `cargo test` via `tests/ledger_model_proofs.rs`
+//! (which also asserts that model constants stay equal to `src/invoice.rs`).
 //!
-//! What this models directly from `src/invoice.rs` and `src/watcher.rs`:
-//! - Invoices table with distinct addresses (`ark_address_in_use`), positive due amounts,
-//!   status transitions (`src/credit_rule.rs`), expiry, cancellation, and 15-minute top-up window.
-//! - Payments table with SQLite-equivalent partial UNIQUE guards on non-blank `vtxo_id` and `txid`
-//!   (`has_dedupe_id` / `clean_dedupe_id`: blank/0 IDs are refused and never occupy a key slot).
-//! - Unmatched payments table with the same partial UNIQUE guards PLUS the cross-table
-//!   `already_credited` guard (`invoice::record_unmatched` skips any coin already in `payments`).
-//! - Watcher routing: on-chain rail disabled, creditable invoice lookup (open wins over expired
-//!   within `LATE_FULL_PAYMENT_SECS`), late grace window, top-up window check, and parking any
-//!   uncreditable coin into `unmatched_payments` instead of dropping it.
+//! Scope & boundaries (stated explicitly):
+//! - Bounded fixed-size model (`MAX_INVOICES = 2`, `MAX_LEDGER_ROWS = 6`, up to
+//!   3-coin symbolic sequences, single address key per invoice) using
+//!   `src/credit_rule.rs` directly so Kani verifies every symbolic path without
+//!   unbounded heap loops.
+//! - Models `invoices` (`ark_address_in_use`, positive due amounts, status
+//!   transitions, expiry, cancellation, 15-minute `MIN(detected_at)` top-up
+//!   window, and `lightning_fee_estimate_sat`), `payments` (`amount_sats`
+//!   credited + `received_sats` actual), and `unmatched_payments` (with the
+//!   cross-table `already_credited` guard and explicit `TableFull` refusal on
+//!   capacity overflow instead of silent drops).
+//! - Mirrors `watcher::credited_amount` (Lightning fee-margin snapping),
+//!   on-chain rail rejection, late-payment grace (`LATE_PAYMENT_GRACE_SECS`),
+//!   and 3-hour late full-payment revival (`LATE_FULL_PAYMENT_SECS`).
+//! - Full SQLite partial-UNIQUE schema (`UNIQUE(invoice_id, txid)` on `payments`
+//!   and global guards on `vtxo_id` / `unmatched_payments`), multi-address lookup
+//!   (`ln_invoice_history.bolt11`, legacy `onchain_address`), and live watcher
+//!   integration are verified separately by Rust integration, property
+//!   (`src/money_properties.rs`), and whole-server simulator
+//!   (`src/watcher/simulation.rs`) tests.
 
 #[path = "../../src/credit_rule.rs"]
 mod credit_rule;
@@ -25,9 +37,9 @@ use credit_rule::{
     admit, apply, late_full_payment_ok, Admit, Applied, Status, LATE_FULL_PAYMENT_SECS,
 };
 
-/// Matches `invoice::TOPUP_WINDOW_SECS` (15 minutes).
+/// Matches `invoice::TOPUP_WINDOW_SECS` (15 minutes; pinned by `tests/ledger_model_proofs.rs`).
 pub const TOPUP_WINDOW_SECS: i64 = 15 * 60;
-/// Matches `invoice::LATE_PAYMENT_GRACE_SECS` (120 seconds).
+/// Matches `invoice::LATE_PAYMENT_GRACE_SECS` (120 seconds; pinned by `tests/ledger_model_proofs.rs`).
 pub const LATE_PAYMENT_GRACE_SECS: i64 = 120;
 /// Matches `invoice::MAX_INVOICE_SATS` (21M BTC in sats).
 pub const MAX_INVOICE_SATS: i64 = 2_100_000_000_000_000;
@@ -35,6 +47,29 @@ pub const MAX_INVOICE_SATS: i64 = 2_100_000_000_000_000;
 /// Fixed small table bounds for exhaustive symbolic verification in Kani.
 pub const MAX_INVOICES: usize = 2;
 pub const MAX_LEDGER_ROWS: usize = 6;
+
+/// Mirrors `watcher::credited_amount`: a Lightning payment within the quoted
+/// receive fee plus `max(invoice_amount / 100, 10)` sats pays the invoice
+/// exactly; anything further off (and all non-Lightning payments) counts the
+/// exact received amount.
+pub fn credited_amount(
+    coin_amount: i64,
+    coin_lightning: bool,
+    invoice_amount: i64,
+    quoted_fee: i64,
+) -> i64 {
+    if !coin_lightning {
+        return coin_amount;
+    }
+    let fee = if quoted_fee > 0 { quoted_fee } else { 0 };
+    let pct = invoice_amount / 100;
+    let margin = fee.saturating_add(if pct > 10 { pct } else { 10 });
+    if coin_amount.abs_diff(invoice_amount) <= (margin as u64) {
+        invoice_amount
+    } else {
+        coin_amount
+    }
+}
 
 /// Non-zero means present (`Some(...)`); `0` represents `None` / blank after `clean_dedupe_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,10 +103,21 @@ pub struct InvoiceRow {
     pub status: Status,
     pub expires_at: i64,
     pub first_paid_at: Option<i64>,
+    pub lightning_fee_estimate_sat: i64,
 }
 
 impl InvoiceRow {
     pub fn pending(id: u8, address: u8, amount_sats: i64, expires_at: i64) -> Self {
+        Self::pending_with_ln_fee(id, address, amount_sats, expires_at, 0)
+    }
+
+    pub fn pending_with_ln_fee(
+        id: u8,
+        address: u8,
+        amount_sats: i64,
+        expires_at: i64,
+        lightning_fee_estimate_sat: i64,
+    ) -> Self {
         Self {
             id,
             address,
@@ -80,6 +126,7 @@ impl InvoiceRow {
             status: Status::Pending,
             expires_at,
             first_paid_at: None,
+            lightning_fee_estimate_sat,
         }
     }
 
@@ -95,7 +142,11 @@ impl InvoiceRow {
 pub struct PaymentRow {
     pub invoice_id: u8,
     pub address: u8,
+    /// Credited amount counted toward `invoices.paid_sats` (`payments.amount_sats`).
     pub amount_sats: i64,
+    /// Actual wallet sats received (`payments.received_sats`), which may differ
+    /// from `amount_sats` by at most the Lightning fee margin.
+    pub received_sats: i64,
     pub key: CoinKey,
 }
 
@@ -112,6 +163,7 @@ pub struct IncomingCoin {
     pub address: u8,
     pub amount_sats: i64,
     pub onchain: bool,
+    pub lightning: bool,
     pub key: CoinKey,
     pub detected_at: i64,
 }
@@ -128,6 +180,8 @@ pub enum HandleOutcome {
     ParkedUnmatched,
     /// Coin was already present in `unmatched_payments` (or already in `payments`).
     DuplicateUnmatched,
+    /// Model table reached `MAX_LEDGER_ROWS`; refused without mutating state.
+    TableFull,
 }
 
 /// Bounded in-memory model of EBP's payment ledger tables (`invoices`, `payments`,
@@ -292,16 +346,17 @@ impl LedgerModel {
         if self.already_in_unmatched(coin.key) {
             return HandleOutcome::DuplicateUnmatched;
         }
-        let invoice_id = self.find_any_invoice_id_by_address(coin.address);
-        if self.unmatched_len < MAX_LEDGER_ROWS {
-            self.unmatched[self.unmatched_len] = Some(UnmatchedRow {
-                invoice_id,
-                address: coin.address,
-                amount_sats: coin.amount_sats,
-                key: coin.key,
-            });
-            self.unmatched_len += 1;
+        if self.unmatched_len >= MAX_LEDGER_ROWS {
+            return HandleOutcome::TableFull;
         }
+        let invoice_id = self.find_any_invoice_id_by_address(coin.address);
+        self.unmatched[self.unmatched_len] = Some(UnmatchedRow {
+            invoice_id,
+            address: coin.address,
+            amount_sats: coin.amount_sats,
+            key: coin.key,
+        });
+        self.unmatched_len += 1;
         HandleOutcome::ParkedUnmatched
     }
 
@@ -320,6 +375,12 @@ impl LedgerModel {
             return self.record_unmatched(coin);
         };
         let inv = self.invoices[idx].expect("index returned from find_creditable_index");
+        let credit_sats = credited_amount(
+            coin.amount_sats,
+            coin.lightning,
+            inv.amount_sats,
+            inv.lightning_fee_estimate_sat,
+        );
 
         // R6 late-payment check (`src/watcher.rs`): past deadline + grace requires
         // `late_full_payment_ok` even if `expire_due` has not run yet.
@@ -329,7 +390,7 @@ impl LedgerModel {
                 inv.paid_sats,
                 inv.amount_sats,
                 coin.onchain,
-                coin.amount_sats,
+                credit_sats,
                 coin.detected_at,
             )
         {
@@ -349,7 +410,7 @@ impl LedgerModel {
             inv.paid_sats,
             inv.expires_at,
             coin.onchain,
-            coin.amount_sats,
+            credit_sats,
             coin.detected_at,
         ) == Admit::No
         {
@@ -369,17 +430,19 @@ impl LedgerModel {
         }
 
         // Apply arithmetic & status transition (`src/credit_rule.rs`).
-        match apply(inv.status, inv.paid_sats, inv.amount_sats, coin.amount_sats) {
+        match apply(inv.status, inv.paid_sats, inv.amount_sats, credit_sats) {
             Applied::Done { paid_total, next } => {
-                if self.payments_len < MAX_LEDGER_ROWS {
-                    self.payments[self.payments_len] = Some(PaymentRow {
-                        invoice_id: inv.id,
-                        address: coin.address,
-                        amount_sats: coin.amount_sats,
-                        key: coin.key,
-                    });
-                    self.payments_len += 1;
+                if self.payments_len >= MAX_LEDGER_ROWS {
+                    return HandleOutcome::TableFull;
                 }
+                self.payments[self.payments_len] = Some(PaymentRow {
+                    invoice_id: inv.id,
+                    address: coin.address,
+                    amount_sats: credit_sats,
+                    received_sats: coin.amount_sats,
+                    key: coin.key,
+                });
+                self.payments_len += 1;
                 let updated = self.invoices[idx].as_mut().expect("invoice exists");
                 updated.paid_sats = paid_total;
                 updated.status = next;
@@ -411,6 +474,18 @@ impl LedgerModel {
         while i < self.payments_len {
             if let Some(row) = self.payments[i] {
                 sum += row.amount_sats as i128;
+            }
+            i += 1;
+        }
+        sum
+    }
+
+    pub fn total_payments_received_sats(&self) -> i128 {
+        let mut sum: i128 = 0;
+        let mut i = 0;
+        while i < self.payments_len {
+            if let Some(row) = self.payments[i] {
+                sum += row.received_sats as i128;
             }
             i += 1;
         }
@@ -459,11 +534,13 @@ mod kani_proofs {
             address: kani::any(),
             amount_sats: kani::any(),
             onchain: kani::any(),
+            lightning: kani::any(),
             key: any_coin_key(),
             detected_at: kani::any(),
         };
         kani::assume(coin.key.has_id());
         kani::assume(coin.amount_sats > 0 && coin.amount_sats <= MAX_INVOICE_SATS);
+        kani::assume(!(coin.onchain && coin.lightning));
         coin
     }
 
@@ -475,11 +552,19 @@ mod kani_proofs {
         let exp_b: i64 = kani::any();
         let addr_a: u8 = kani::any();
         let addr_b: u8 = kani::any();
+        let fee_a: i64 = kani::any();
+        let fee_b: i64 = kani::any();
         kani::assume(due_a > 0 && due_a <= MAX_INVOICE_SATS);
         kani::assume(due_b > 0 && due_b <= MAX_INVOICE_SATS);
         kani::assume(addr_a != addr_b);
-        assert!(db.insert_invoice(InvoiceRow::pending(1, addr_a, due_a, exp_a)));
-        assert!(db.insert_invoice(InvoiceRow::pending(2, addr_b, due_b, exp_b)));
+        kani::assume((0..=1_000_000).contains(&fee_a));
+        kani::assume((0..=1_000_000).contains(&fee_b));
+        assert!(db.insert_invoice(InvoiceRow::pending_with_ln_fee(
+            1, addr_a, due_a, exp_a, fee_a
+        )));
+        assert!(db.insert_invoice(InvoiceRow::pending_with_ln_fee(
+            2, addr_b, due_b, exp_b, fee_b
+        )));
         db
     }
 
@@ -559,9 +644,9 @@ mod kani_proofs {
     }
 
     /// Proof 3: Exact sat conservation over arbitrary 3-coin sequences with interleaved
-    /// expiry/cancellation: every valid unique coin lands either on its invoice or in
-    /// `unmatched_payments` — zero sats are dropped or invented, and invoice totals
-    /// always equal the sum of `payments` rows.
+    /// expiry/cancellation: every valid unique coin lands either in `payments` (with its
+    /// exact `received_sats` preserved) or in `unmatched_payments` — zero sats are dropped
+    /// or invented, and `invoices.paid_sats` always equals the sum of credited `payments.amount_sats`.
     #[kani::proof]
     fn every_valid_coin_is_conserved_on_an_invoice_or_in_unmatched() {
         let mut db = two_distinct_invoices();
@@ -595,7 +680,7 @@ mod kani_proofs {
         let expected: i128 =
             c1.amount_sats as i128 + c2.amount_sats as i128 + c3.amount_sats as i128;
         assert!(db.total_payments_table_sats() == db.total_invoice_paid_sats());
-        assert!(db.total_invoice_paid_sats() + db.total_unmatched_sats() == expected);
+        assert!(db.total_payments_received_sats() + db.total_unmatched_sats() == expected);
         // No coin ever appears in both tables.
         let mut p = 0;
         while p < db.payments_len {
@@ -619,6 +704,7 @@ mod kani_proofs {
             address: kani::any(),
             amount_sats: kani::any(),
             onchain: kani::any(),
+            lightning: kani::any(),
             key: any_coin_key(),
             detected_at: kani::any(),
         };
@@ -643,6 +729,7 @@ mod kani_proofs {
         // Case A: on-chain coin to invoice A's address.
         let mut onchain_coin = any_valid_coin();
         onchain_coin.onchain = true;
+        onchain_coin.lightning = false;
         onchain_coin.address = inv_a.address;
         assert!(db.handle_payment(onchain_coin) == HandleOutcome::ParkedUnmatched);
         assert!(db.paid_sats_for(1) == 0);
@@ -656,12 +743,19 @@ mod kani_proofs {
         assert!(db.handle_payment(after_cancel) == HandleOutcome::ParkedUnmatched);
         assert!(db.paid_sats_for(1) == 0);
 
-        // Case C: expire invoice B, then send an instant partial coin (< due).
+        // Case C: expire invoice B, then send an instant partial coin whose credited
+        // amount is strictly less than due.
         db.expire_due(inv_b.expires_at);
         let mut late_partial = any_valid_coin();
         late_partial.onchain = false;
         late_partial.address = inv_b.address;
-        kani::assume(late_partial.amount_sats < inv_b.amount_sats);
+        let credit_b = credited_amount(
+            late_partial.amount_sats,
+            late_partial.lightning,
+            inv_b.amount_sats,
+            inv_b.lightning_fee_estimate_sat,
+        );
+        kani::assume(credit_b < inv_b.amount_sats);
         kani::assume(!late_partial.key.collides_with(onchain_coin.key));
         kani::assume(!late_partial.key.collides_with(after_cancel.key));
         assert!(db.handle_payment(late_partial) == HandleOutcome::ParkedUnmatched);
@@ -669,37 +763,84 @@ mod kani_proofs {
         assert!(db.unmatched_len == 3);
     }
 
-    /// Proof 6: A full instant payment within 3 hours after expiry completes an
-    /// expired invoice once, and a second distinct coin to the same address parks
-    /// in `unmatched_payments` (never double-counting).
+    /// Proof 6: A full instant payment (including a Lightning payment within its
+    /// fee margin) within 3 hours after expiry completes an expired invoice once,
+    /// preserves exact `received_sats`, and parks any second distinct coin in
+    /// `unmatched_payments` (never double-counting).
     #[kani::proof]
     fn late_full_instant_payment_completes_once_and_second_coin_parks() {
         let mut db = LedgerModel::new();
         let due: i64 = kani::any();
         let exp: i64 = kani::any();
+        let ln_fee: i64 = kani::any();
         kani::assume(due > 0 && due <= MAX_INVOICE_SATS);
         kani::assume(exp <= i64::MAX - LATE_FULL_PAYMENT_SECS);
-        assert!(db.insert_invoice(InvoiceRow::pending(1, 7, due, exp)));
+        kani::assume((0..=1_000_000).contains(&ln_fee));
+        assert!(db.insert_invoice(InvoiceRow::pending_with_ln_fee(1, 7, due, exp, ln_fee)));
         db.expire_due(exp);
 
         let mut c1 = any_valid_coin();
         c1.address = 7;
         c1.onchain = false;
-        kani::assume(c1.amount_sats >= due);
+        let expected_credit = credited_amount(c1.amount_sats, c1.lightning, due, ln_fee);
+        kani::assume(expected_credit >= due);
         kani::assume(c1.detected_at >= exp && c1.detected_at <= exp + LATE_FULL_PAYMENT_SECS);
 
         assert!(db.handle_payment(c1) == HandleOutcome::Credited { invoice_id: 1 });
         let settled = db.invoices[0].unwrap();
         assert!(matches!(settled.status, Status::Paid | Status::Overpaid));
-        assert!(settled.paid_sats == c1.amount_sats);
+        assert!(settled.paid_sats == expected_credit);
+        assert!(db.total_payments_received_sats() == c1.amount_sats as i128);
 
         let mut c2 = any_valid_coin();
         c2.address = 7;
         c2.onchain = false;
         kani::assume(!c2.key.collides_with(c1.key));
         assert!(db.handle_payment(c2) == HandleOutcome::ParkedUnmatched);
-        assert!(db.paid_sats_for(1) == c1.amount_sats);
+        assert!(db.paid_sats_for(1) == expected_credit);
         assert!(db.total_unmatched_sats() == c2.amount_sats as i128);
+    }
+
+    /// Proof 7: Lightning fee-margin crediting snaps payments within
+    /// `quoted_fee + max(due / 100, 10)` to exact `due` (`Status::Paid`) while
+    /// preserving actual `received_sats`, and counts payments outside that margin
+    /// at their exact received amount.
+    #[kani::proof]
+    fn lightning_fee_margin_snaps_within_margin_and_counts_actual_outside() {
+        let mut db = LedgerModel::new();
+        let due: i64 = kani::any();
+        let ln_fee: i64 = kani::any();
+        let exp: i64 = 10_000;
+        kani::assume(due > 0 && due <= MAX_INVOICE_SATS);
+        kani::assume((0..=1_000_000).contains(&ln_fee));
+        assert!(db.insert_invoice(InvoiceRow::pending_with_ln_fee(1, 7, due, exp, ln_fee)));
+
+        let mut coin = any_valid_coin();
+        coin.address = 7;
+        coin.onchain = false;
+        coin.lightning = true;
+        coin.detected_at = 5_000;
+
+        let pct = due / 100;
+        let margin = ln_fee.saturating_add(if pct > 10 { pct } else { 10 }) as u64;
+        let within = coin.amount_sats.abs_diff(due) <= margin;
+
+        assert!(db.handle_payment(coin) == HandleOutcome::Credited { invoice_id: 1 });
+        let inv = db.invoices[0].unwrap();
+        let row = db.payments[0].unwrap();
+        assert!(row.received_sats == coin.amount_sats);
+        assert!(row.amount_sats == inv.paid_sats);
+        if within {
+            assert!(inv.paid_sats == due);
+            assert!(inv.status == Status::Paid);
+        } else {
+            assert!(inv.paid_sats == coin.amount_sats);
+            if coin.amount_sats < due {
+                assert!(inv.status == Status::Underpaid);
+            } else {
+                assert!(inv.status == Status::Overpaid);
+            }
+        }
     }
 }
 
@@ -717,6 +858,7 @@ mod tests {
             address: 10,
             amount_sats: 2_000,
             onchain: false,
+            lightning: false,
             key: CoinKey {
                 vtxo_id: 1,
                 txid: 0,
@@ -734,6 +876,7 @@ mod tests {
         // find_creditable_index returns None -> record_unmatched sees already_in_payments -> no-op.
         assert_eq!(db.handle_payment(coin), HandleOutcome::DuplicateUnmatched);
         assert_eq!(db.total_invoice_paid_sats(), 2_000);
+        assert_eq!(db.total_payments_received_sats(), 2_000);
         assert_eq!(db.total_unmatched_sats(), 0);
         assert_eq!(db.payments_len, 1);
         assert_eq!(db.unmatched_len, 0);
@@ -752,6 +895,7 @@ mod tests {
             address: 10,
             amount_sats: 1_000,
             onchain: false,
+            lightning: false,
             key: CoinKey {
                 vtxo_id: 1,
                 txid: 0,
@@ -769,6 +913,7 @@ mod tests {
             address: 10,
             amount_sats: 1_000,
             onchain: false,
+            lightning: false,
             key: CoinKey {
                 vtxo_id: 2,
                 txid: 0,
@@ -784,6 +929,7 @@ mod tests {
             address: 20,
             amount_sats: 3_000,
             onchain: false,
+            lightning: false,
             key: CoinKey {
                 vtxo_id: 3,
                 txid: 0,
@@ -801,6 +947,7 @@ mod tests {
             address: 99,
             amount_sats: 555,
             onchain: false,
+            lightning: false,
             key: CoinKey {
                 vtxo_id: 0,
                 txid: 4,
@@ -812,11 +959,89 @@ mod tests {
         // Exact conservation: 1000 + 1000 + 3000 + 555 == 5555.
         assert_eq!(db.total_invoice_paid_sats(), 4_000);
         assert_eq!(db.total_payments_table_sats(), 4_000);
+        assert_eq!(db.total_payments_received_sats(), 4_000);
         assert_eq!(db.total_unmatched_sats(), 1_555);
         assert_eq!(
-            db.total_invoice_paid_sats() + db.total_unmatched_sats(),
+            db.total_payments_received_sats() + db.total_unmatched_sats(),
             5_555
         );
+    }
+
+    #[test]
+    fn lightning_fee_margin_and_table_capacity_guards() {
+        let mut db = LedgerModel::new();
+        assert!(db.insert_invoice(InvoiceRow::pending_with_ln_fee(1, 10, 100_000, 10_000, 500)));
+        assert!(db.insert_invoice(InvoiceRow::pending_with_ln_fee(2, 20, 100_000, 10_000, 500)));
+
+        // Within quoted fee (500) + 1% (1000) = 1500 margin: credits 100,000 Paid,
+        // records received_sats = 100,500.
+        let ln_ok = IncomingCoin {
+            address: 10,
+            amount_sats: 100_500,
+            onchain: false,
+            lightning: true,
+            key: CoinKey {
+                vtxo_id: 0,
+                txid: 1,
+            },
+            detected_at: 5_000,
+        };
+        assert_eq!(
+            db.handle_payment(ln_ok),
+            HandleOutcome::Credited { invoice_id: 1 }
+        );
+        assert_eq!(db.invoices[0].unwrap().status, Status::Paid);
+        assert_eq!(db.paid_sats_for(1), 100_000);
+        assert_eq!(db.payments[0].unwrap().received_sats, 100_500);
+
+        // Outside margin (+5,000 > 1,500): counts actual received amount as Overpaid.
+        let ln_far = IncomingCoin {
+            address: 20,
+            amount_sats: 105_000,
+            onchain: false,
+            lightning: true,
+            key: CoinKey {
+                vtxo_id: 0,
+                txid: 2,
+            },
+            detected_at: 5_000,
+        };
+        assert_eq!(
+            db.handle_payment(ln_far),
+            HandleOutcome::Credited { invoice_id: 2 }
+        );
+        assert_eq!(db.invoices[1].unwrap().status, Status::Overpaid);
+        assert_eq!(db.paid_sats_for(2), 105_000);
+        assert_eq!(db.total_payments_received_sats(), 205_500);
+
+        // Filling unmatched_payments past MAX_LEDGER_ROWS returns TableFull without mutating state.
+        for i in 1..=(MAX_LEDGER_ROWS as u8) {
+            let c = IncomingCoin {
+                address: 99,
+                amount_sats: 100,
+                onchain: false,
+                lightning: false,
+                key: CoinKey {
+                    vtxo_id: 100 + i,
+                    txid: 0,
+                },
+                detected_at: 6_000,
+            };
+            assert_eq!(db.handle_payment(c), HandleOutcome::ParkedUnmatched);
+        }
+        let overflow = IncomingCoin {
+            address: 99,
+            amount_sats: 100,
+            onchain: false,
+            lightning: false,
+            key: CoinKey {
+                vtxo_id: 200,
+                txid: 0,
+            },
+            detected_at: 6_000,
+        };
+        assert_eq!(db.handle_payment(overflow), HandleOutcome::TableFull);
+        assert_eq!(db.unmatched_len, MAX_LEDGER_ROWS);
     }
 
     #[test]
@@ -828,6 +1053,7 @@ mod tests {
             address: 10,
             amount_sats: 2_000,
             onchain: false,
+            lightning: false,
             key: CoinKey {
                 vtxo_id: 0,
                 txid: 0,
@@ -840,6 +1066,7 @@ mod tests {
             address: 10,
             amount_sats: 2_000,
             onchain: true,
+            lightning: false,
             key: CoinKey {
                 vtxo_id: 0,
                 txid: 7,
@@ -857,6 +1084,7 @@ mod tests {
             address: 10,
             amount_sats: 2_000,
             onchain: false,
+            lightning: false,
             key: CoinKey {
                 vtxo_id: 9,
                 txid: 0,

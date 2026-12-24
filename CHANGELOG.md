@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Formal verification: Kani database-model proofs for coin attribution and sat conservation (`tests/proofs/kani_ledger_model.rs`, `tests/ledger_model_proofs.rs`, `.github/workflows/kani.yml`):** added a bounded formal model of EBP's `invoices`, `payments`, and `unmatched_payments` tables using `src/credit_rule.rs` directly, proving in Kani that every valid coin is counted at most once across both tables, only credits the invoice owning its address, and is conserved with zero dropped or invented sats (advancing v0.5 #4). Verification only; no runtime or schema change.
+
 - **Roadmap: record Umbrel app + outbound-only WooCommerce pull mode as an unscheduled brainstorm (`docs/ROADMAP.md`, `docs/dev/UMBREL.md`):** adds a brainstorm note under *Ideas for later (not yet scheduled)* for an Umbrel-only app with zero third-party relays and outbound-only WooCommerce pull mode, explicitly noting that it is not promised and departs somewhat from EBP's beginner-first focus (DigitalOcean remains the primary beginner path). Docs only; no runtime change, no breaking changes and no database schema change.
 
 - **Release workflow: gate GitHub release publication on image hygiene (`release.yml`):** split packaging/artifact verification into a read-only `package-check` job that gates `docker`, and made `release` depend on both `package-check` and `docker`, so neither the Docker image nor the public GitHub release can be published if artifact or image hygiene fails (preventing releases published without `IMAGE_DIGEST`). Release CI only; no runtime or schema change.

@@ -484,6 +484,14 @@ impl PollingWatcher {
     /// held). An error means THIS payment could not be saved right now; the
     /// caller carries on with the others and tries this one again next tick.
     async fn handle_payment(&self, payment: WalletPayment) -> Result<bool, AppError> {
+        if payment.amount_sats <= 0 {
+            tracing::warn!(
+                rail = %payment.rail.as_str(),
+                amount_sats = payment.amount_sats,
+                "wallet payment event has non-positive amount; ignoring"
+            );
+            return Ok(false);
+        }
         // EBP takes no regular (on-chain) Bitcoin payments. Money that still
         // arrives that way (for example sent to an old invoice address) is
         // never credited to an order: it is parked for the merchant to see.
@@ -886,16 +894,27 @@ impl PollingWatcher {
         let inv_id = invoice.id.clone();
         let paid_sats = invoice.paid_sats;
         let event_name = event.to_string();
-        let event_ts = match status {
+        let base_event_ts = match status {
             InvoiceStatus::Paid | InvoiceStatus::Overpaid => {
                 invoice.paid_at.unwrap_or(invoice.created_at)
             }
             InvoiceStatus::Expired => invoice.expires_at,
             _ => invoice.created_at,
         };
+        let is_underpaid = status == InvoiceStatus::Underpaid;
         if let Err(err) = self
             .db
             .call(move |conn| {
+                let event_ts = if is_underpaid {
+                    conn.query_row(
+                        "SELECT MAX(detected_at) FROM payments WHERE invoice_id = ?1",
+                        params![inv_id],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )?
+                    .unwrap_or(base_event_ts)
+                } else {
+                    base_event_ts
+                };
                 let endpoints = crate::webhook_endpoints::matching_for_event(
                     conn,
                     &sid,

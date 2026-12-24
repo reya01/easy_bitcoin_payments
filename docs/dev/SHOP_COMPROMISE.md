@@ -18,7 +18,7 @@ in `src/shopkey.rs` and `src/auth.rs` point back here.
 
 | An attacker who controls the shop can... | Today |
 |---|---|
-| Move money out of the EBP server | **No.** Payout address, sweeps and the wallet need the admin password and phone code/passkey when two-step sign-in is on (or a one-tap passkey approval in opt-in Passkey-first mode, with password + app code as fallback). A payout change waits a day. |
+| Move money out of the EBP server | **No.** Payout address, sweeps and the wallet need the admin password and phone code/passkey when two-step sign-in is on (or a one-tap passkey approval in opt-in Passkey-only mode, with password + app code as fallback). A payout change waits a day. |
 | Reach the EBP server, wallet or recovery words | **No**, if EBP runs on its own server (the recommended setup). Never put WordPress or any PHP on the EBP server. |
 | Steal the shop's API key and signing secret | Yes (they are in the shop). |
 | Use the API key to change where shop notifications go, replace the key, or mark late payments handled | **No longer.** These now need the owner's admin session. |

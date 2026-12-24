@@ -258,12 +258,19 @@ pub fn rotate_secret(
 }
 
 /// Delete a custom webhook endpoint. Returns `true` if found.
+/// Also removes any still-`pending` deliveries queued for this endpoint so the
+/// outbox dispatcher does not flip them into permanent `failed` rows.
 pub fn delete(conn: &Connection, store_id: &str, id: &str) -> Result<bool, AppError> {
     let changed = conn.execute(
         "DELETE FROM webhook_endpoints WHERE id = ?1 AND store_id = ?2",
         params![id, store_id],
     )?;
     if changed > 0 {
+        conn.execute(
+            "DELETE FROM webhook_deliveries
+             WHERE store_id = ?1 AND endpoint_id = ?2 AND status = 'pending'",
+            params![store_id, id],
+        )?;
         crate::audit::record(conn, store_id, "webhook_endpoint.deleted", Some(id))?;
     }
     Ok(changed > 0)

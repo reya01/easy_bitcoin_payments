@@ -240,9 +240,12 @@ pub fn status(conn: &Connection) -> Result<BrantaStatus, AppError> {
         [],
         |r| r.get(0),
     )?;
+    // Only count rows that have been stuck in `sending` for at least 60 seconds
+    // (ignoring normal in-flight HTTP calls) and within the last 24 hours
+    // (matching `failed_count` so a single interrupted send does not warn for 40 days).
     let sending_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM branta_outbox WHERE status = 'sending'",
-        [],
+        "SELECT COUNT(*) FROM branta_outbox WHERE status = 'sending' AND updated_at <= ?1 AND updated_at >= ?2",
+        params![now - 60, now - 86_400],
         |r| r.get(0),
     )?;
     let failed_count: i64 = conn.query_row(

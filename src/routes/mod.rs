@@ -695,7 +695,10 @@ async fn security_headers(
     // that sets its own Cache-Control keeps it.
     let private = {
         let p = request.uri().path();
-        p.starts_with("/admin") || p.starts_with("/api/") || p.starts_with("/setup")
+        p == "/dashboard"
+            || p.starts_with("/admin")
+            || p.starts_with("/api/")
+            || p.starts_with("/setup")
     };
     let mut response = next.run(request).await;
     let headers = response.headers_mut();

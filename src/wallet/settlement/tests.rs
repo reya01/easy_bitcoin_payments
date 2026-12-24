@@ -1171,9 +1171,46 @@ fn did_not_arrive_is_refused_for_a_pending_or_odd_amount_send() {
     ));
     assert!(any_history_trace(
         &u,
-        &[prior_entry, second_entry],
+        &[prior_entry.clone(), second_entry.clone()],
         &already_sent
     ));
+    // Newest-first ordering (as returned by barkd /api/v1/history) must produce
+    // the exact same fail-closed result.
+    assert!(history_may_show_send_unclaimed(
+        &u,
+        &[second_entry.clone(), prior_entry.clone()],
+        &already_sent
+    ));
+    assert!(any_history_trace(
+        &u,
+        &[second_entry.clone(), prior_entry],
+        &already_sent
+    ));
+
+    // A much earlier broadcast send (e.g. 1 hour before the unclear send) must
+    // NEVER greedily claim the newer real send, even in newest-first order or
+    // when the older history entry is absent.
+    let hour_ago_entry = entry("successful", 50_000, "tark1dest", now - 3_600);
+    let hour_ago_sent = vec![(50_000, now - 3_600)];
+    assert!(history_may_show_send_unclaimed(
+        &u,
+        &[second_entry.clone(), hour_ago_entry.clone()],
+        &hour_ago_sent
+    ));
+    assert!(any_history_trace(
+        &u,
+        &[second_entry.clone(), hour_ago_entry.clone()],
+        &hour_ago_sent
+    ));
+    assert!(history_may_show_send_unclaimed(
+        &u,
+        std::slice::from_ref(&second_entry),
+        &hour_ago_sent
+    ));
+    assert_eq!(
+        count_unclaimed_history_matches(&u, &[second_entry, hour_ago_entry], now, &hour_ago_sent),
+        1
+    );
 }
 
 #[test]

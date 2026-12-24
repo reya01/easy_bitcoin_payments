@@ -231,7 +231,7 @@ pub(crate) fn transport_reason(e: &reqwest::Error) -> String {
         return "the address took too long to answer".to_string();
     }
     if causes.is_empty() {
-        return e.to_string();
+        return e.without_url().to_string();
     }
     format!("could not connect: {}", causes.join(": "))
 }
@@ -298,7 +298,7 @@ fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<i64> {
 }
 
 fn looks_like_html_document(body: &[u8]) -> bool {
-    let prefix = String::from_utf8_lossy(&body[..body.len().min(512)]).to_ascii_lowercase();
+    let prefix = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_ascii_lowercase();
     let trimmed = prefix.trim_start();
     trimmed.starts_with("<!doctype html")
         || trimmed.starts_with("<html")
@@ -415,7 +415,8 @@ impl WebhookEmitter {
                             let take = (4096 - sample.len()).min(chunk.len());
                             sample.extend_from_slice(&chunk[..take]);
                         }
-                        _ => break,
+                        Ok(None) => break,
+                        Err(e) => return Err(WebhookError::Transport(transport_reason(&e))),
                     }
                 }
                 if looks_like_html_document(&sample) {

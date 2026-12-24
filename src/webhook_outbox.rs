@@ -100,6 +100,11 @@ struct Due {
 }
 
 fn claim_due(conn: &Connection, now: i64) -> Result<Vec<Due>, AppError> {
+    // Fetch a wider candidate window and interleave round-robin by target
+    // (`None` = shop webhook, `Some(ep_id)` = custom endpoint) so a burst of
+    // queued rows for one slow custom endpoint cannot fill `BATCH` and starve
+    // WooCommerce shop notifications or other healthy endpoints.
+    let candidate_limit = BATCH * 4;
     let mut stmt = conn.prepare(
         "SELECT id, store_id, endpoint_id, event, idempotency_key, payload_json, attempts
          FROM webhook_deliveries
@@ -110,8 +115,8 @@ fn claim_due(conn: &Connection, now: i64) -> Result<Vec<Due>, AppError> {
            )
          ORDER BY next_attempt_at ASC LIMIT ?2",
     )?;
-    let rows = stmt
-        .query_map(params![now, BATCH], |row| {
+    let candidates = stmt
+        .query_map(params![now, candidate_limit], |row| {
             Ok(Due {
                 id: row.get(0)?,
                 store_id: row.get(1)?,
@@ -123,7 +128,37 @@ fn claim_due(conn: &Connection, now: i64) -> Result<Vec<Due>, AppError> {
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+
+    let mut groups: Vec<(Option<String>, std::collections::VecDeque<Due>)> = Vec::new();
+    for item in candidates {
+        if let Some((_, q)) = groups.iter_mut().find(|(k, _)| *k == item.endpoint_id) {
+            q.push_back(item);
+        } else {
+            let key = item.endpoint_id.clone();
+            let mut q = std::collections::VecDeque::new();
+            q.push_back(item);
+            groups.push((key, q));
+        }
+    }
+
+    let mut out =
+        Vec::with_capacity((BATCH as usize).min(groups.iter().map(|(_, q)| q.len()).sum()));
+    while out.len() < BATCH as usize {
+        let mut progressed = false;
+        for (_, q) in &mut groups {
+            if out.len() >= BATCH as usize {
+                break;
+            }
+            if let Some(item) = q.pop_front() {
+                out.push(item);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// Release any backed-off pending deliveries for a resumed custom endpoint so
@@ -221,7 +256,133 @@ fn classify_webhook_error(err: WebhookError) -> DeliveryFailure {
     }
 }
 
-/// Deliver every due row once. Returns how many were delivered successfully.
+async fn deliver_one(
+    db: &Db,
+    emitter: &WebhookEmitter,
+    allow_private_targets: bool,
+    item: Due,
+) -> Result<bool, AppError> {
+    let is_custom = item.endpoint_id.is_some();
+    // Resolve delivery target: either a custom webhook endpoint (`endpoint_id = Some`)
+    // or the store's legacy shop webhook (`endpoint_id = None`).
+    let target: Result<(String, zeroize::Zeroizing<String>), DeliveryFailure> = if let Some(ep_id) =
+        item.endpoint_id.clone()
+    {
+        match db
+            .call(move |conn| crate::webhook_endpoints::get_target(conn, &ep_id))
+            .await
+        {
+            Ok(Some((url, secret, true))) => Ok((url, secret)),
+            Ok(Some((_, _, false))) => {
+                // Paused between `claim_due` and delivery: leave the row pending
+                // so resuming the endpoint sends it cleanly without losing it.
+                return Ok(false);
+            }
+            Ok(None) => Err(DeliveryFailure {
+                message: "webhook endpoint was deleted".to_string(),
+                permanent: true,
+                retry_after_secs: None,
+            }),
+            Err(err) => {
+                tracing::error!(error = %err, "custom webhook secret could not be decrypted; delivery will retry");
+                Err(DeliveryFailure {
+                    message: format!("webhook secret could not be read: {err}"),
+                    permanent: false,
+                    retry_after_secs: None,
+                })
+            }
+        }
+    } else {
+        let store_id = item.store_id.clone();
+        let store = db
+            .call(move |conn| crate::store::get(conn, &store_id))
+            .await?;
+        match store {
+            Some(s) => match crate::store::webhook_secret_plain(&s) {
+                Ok(secret) => match (s.webhook_url.clone(), secret) {
+                    (Some(url), Some(secret)) => Ok((url, secret)),
+                    _ => Err(DeliveryFailure {
+                        message: "store has no webhook configured".to_string(),
+                        permanent: true,
+                        retry_after_secs: None,
+                    }),
+                },
+                Err(err) => {
+                    tracing::error!(error = %err, "webhook secret could not be decrypted; delivery will retry");
+                    Err(DeliveryFailure {
+                        message: format!("webhook secret could not be read: {err}"),
+                        permanent: false,
+                        retry_after_secs: None,
+                    })
+                }
+            },
+            None => Err(DeliveryFailure {
+                message: "store has no webhook configured".to_string(),
+                permanent: true,
+                retry_after_secs: None,
+            }),
+        }
+    };
+
+    let outcome: Result<(), DeliveryFailure> = match target {
+        Err(err) => Err(err),
+        Ok((url, secret)) => {
+            let url_check = if is_custom {
+                validate_custom_webhook_url(&url, allow_private_targets)
+            } else {
+                validate_webhook_url(&url, allow_private_targets)
+            };
+            match url_check {
+                Err(reason) => Err(DeliveryFailure {
+                    message: format!("webhook url rejected: {reason}"),
+                    permanent: true,
+                    retry_after_secs: None,
+                }),
+                Ok(()) => {
+                    let payload: serde_json::Value =
+                        serde_json::from_str(&item.payload_json).unwrap_or(serde_json::Value::Null);
+                    let res = if is_custom {
+                        emitter
+                            .emit_custom(
+                                &url,
+                                secret.as_str(),
+                                &item.event,
+                                &item.idempotency_key,
+                                &payload,
+                            )
+                            .await
+                    } else {
+                        emitter
+                            .emit(
+                                &url,
+                                secret.as_str(),
+                                &item.event,
+                                &item.idempotency_key,
+                                &payload,
+                            )
+                            .await
+                    };
+                    res.map_err(classify_webhook_error)
+                }
+            }
+        }
+    };
+
+    let ok = outcome.is_ok();
+    if let Err(fail) = &outcome {
+        tracing::warn!(event = %item.event, attempt = item.attempts + 1, error = %fail.message, "webhook delivery failed");
+    }
+
+    let id = item.id.clone();
+    let attempts = item.attempts;
+    db.call(move |conn| record_attempt(conn, &id, attempts, &outcome))
+        .await?;
+    Ok(ok)
+}
+
+/// Deliver every due row once (up to 4 in parallel per wave so one slow custom
+/// endpoint cannot stall WooCommerce shop notifications). Returns how many were
+/// delivered successfully.
 pub async fn dispatch_due(
     db: &Db,
     emitter: &WebhookEmitter,
@@ -230,126 +391,28 @@ pub async fn dispatch_due(
     let now = now_unix();
     let due = db.call(move |conn| claim_due(conn, now)).await?;
     let mut delivered = 0usize;
+    let mut iter = due.into_iter();
 
-    for item in due {
-        let is_custom = item.endpoint_id.is_some();
-        // Resolve delivery target: either a custom webhook endpoint (`endpoint_id = Some`)
-        // or the store's legacy shop webhook (`endpoint_id = None`).
-        let target: Result<(String, zeroize::Zeroizing<String>), DeliveryFailure> = if let Some(
-            ep_id,
-        ) =
-            item.endpoint_id.clone()
-        {
-            match db
-                .call(move |conn| crate::webhook_endpoints::get_target(conn, &ep_id))
-                .await
-            {
-                Ok(Some((url, secret, true))) => Ok((url, secret)),
-                Ok(Some((_, _, false))) => {
-                    // Paused between `claim_due` and delivery: leave the row pending
-                    // so resuming the endpoint sends it cleanly without losing it.
-                    continue;
-                }
-                Ok(None) => Err(DeliveryFailure {
-                    message: "webhook endpoint was deleted".to_string(),
-                    permanent: true,
-                    retry_after_secs: None,
-                }),
-                Err(err) => {
-                    tracing::error!(error = %err, "custom webhook secret could not be decrypted; delivery will retry");
-                    Err(DeliveryFailure {
-                        message: format!("webhook secret could not be read: {err}"),
-                        permanent: false,
-                        retry_after_secs: None,
-                    })
-                }
-            }
-        } else {
-            let store_id = item.store_id.clone();
-            let store = db
-                .call(move |conn| crate::store::get(conn, &store_id))
-                .await?;
-            match store {
-                Some(s) => match crate::store::webhook_secret_plain(&s) {
-                    Ok(secret) => match (s.webhook_url.clone(), secret) {
-                        (Some(url), Some(secret)) => Ok((url, secret)),
-                        _ => Err(DeliveryFailure {
-                            message: "store has no webhook configured".to_string(),
-                            permanent: true,
-                            retry_after_secs: None,
-                        }),
-                    },
-                    Err(err) => {
-                        tracing::error!(error = %err, "webhook secret could not be decrypted; delivery will retry");
-                        Err(DeliveryFailure {
-                            message: format!("webhook secret could not be read: {err}"),
-                            permanent: false,
-                            retry_after_secs: None,
-                        })
-                    }
-                },
-                None => Err(DeliveryFailure {
-                    message: "store has no webhook configured".to_string(),
-                    permanent: true,
-                    retry_after_secs: None,
-                }),
-            }
-        };
-
-        let outcome: Result<(), DeliveryFailure> = match target {
-            Err(err) => Err(err),
-            Ok((url, secret)) => {
-                let url_check = if is_custom {
-                    validate_custom_webhook_url(&url, allow_private_targets)
-                } else {
-                    validate_webhook_url(&url, allow_private_targets)
-                };
-                match url_check {
-                    Err(reason) => Err(DeliveryFailure {
-                        message: format!("webhook url rejected: {reason}"),
-                        permanent: true,
-                        retry_after_secs: None,
-                    }),
-                    Ok(()) => {
-                        let payload: serde_json::Value = serde_json::from_str(&item.payload_json)
-                            .unwrap_or(serde_json::Value::Null);
-                        let res = if is_custom {
-                            emitter
-                                .emit_custom(
-                                    &url,
-                                    secret.as_str(),
-                                    &item.event,
-                                    &item.idempotency_key,
-                                    &payload,
-                                )
-                                .await
-                        } else {
-                            emitter
-                                .emit(
-                                    &url,
-                                    secret.as_str(),
-                                    &item.event,
-                                    &item.idempotency_key,
-                                    &payload,
-                                )
-                                .await
-                        };
-                        res.map_err(classify_webhook_error)
-                    }
-                }
-            }
-        };
-
-        if outcome.is_ok() {
-            delivered += 1;
-        } else if let Err(fail) = &outcome {
-            tracing::warn!(event = %item.event, attempt = item.attempts + 1, error = %fail.message, "webhook delivery failed");
+    loop {
+        let a = iter.next();
+        let b = iter.next();
+        let c = iter.next();
+        let d = iter.next();
+        if a.is_none() {
+            break;
         }
-
-        let id = item.id.clone();
-        let attempts = item.attempts;
-        db.call(move |conn| record_attempt(conn, &id, attempts, &outcome))
-            .await?;
+        let run = |opt: Option<Due>| async move {
+            match opt {
+                Some(item) => deliver_one(db, emitter, allow_private_targets, item).await,
+                None => Ok(false),
+            }
+        };
+        let (ra, rb, rc, rd) = tokio::join!(run(a), run(b), run(c), run(d));
+        for res in [ra, rb, rc, rd] {
+            if res? {
+                delivered += 1;
+            }
+        }
     }
     Ok(delivered)
 }

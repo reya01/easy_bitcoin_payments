@@ -310,18 +310,42 @@ fn read_status_snapshot(
     let milestone_sats = crate::milestones::reached(received_sats_total);
     let milestone_label =
         (milestone_sats > 0).then(|| crate::display::milestone_label(milestone_sats));
+    let primary_store_id = crate::store::first(conn)?.map(|s| s.id);
+    let (webhooks_pending, shop_webhooks_failed, custom_webhooks_failed) = match primary_store_id {
+        Some(ref sid) => {
+            let pending: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM webhook_deliveries WHERE store_id = ?1 AND status = 'pending'",
+                params![sid],
+                |r| r.get(0),
+            )?;
+            let shop_failed: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM webhook_deliveries \
+                 WHERE store_id = ?1 AND status = 'failed' AND endpoint_id IS NULL",
+                params![sid],
+                |r| r.get(0),
+            )?;
+            // Only count failed deliveries for custom endpoints that still exist
+            // so deleting a broken/typo'd endpoint clears the Home alarm immediately.
+            let custom_failed: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM webhook_deliveries d \
+                 JOIN webhook_endpoints e ON e.id = d.endpoint_id \
+                 WHERE d.store_id = ?1 AND d.status = 'failed'",
+                params![sid],
+                |r| r.get(0),
+            )?;
+            (pending, shop_failed, custom_failed)
+        }
+        None => (0, 0, 0),
+    };
+    let webhooks_failed = shop_webhooks_failed + custom_webhooks_failed;
     let counters = json!({
         "invoices_pending": count("SELECT COUNT(*) FROM invoices WHERE status = 'pending'")?,
         "unmatched_payments_open":
             count("SELECT COUNT(*) FROM unmatched_payments WHERE resolved_at IS NULL")?,
-        "webhooks_pending":
-            count("SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'pending'")?,
-        "webhooks_failed":
-            count("SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'failed'")?,
-        "shop_webhooks_failed":
-            count("SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'failed' AND endpoint_id IS NULL")?,
-        "custom_webhooks_failed":
-            count("SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'failed' AND endpoint_id IS NOT NULL")?,
+        "webhooks_pending": webhooks_pending,
+        "webhooks_failed": webhooks_failed,
+        "shop_webhooks_failed": shop_webhooks_failed,
+        "custom_webhooks_failed": custom_webhooks_failed,
         // Renewals still waiting for an Ark round: Home then says when it starts.
         "renewals_waiting":
             count("SELECT COUNT(*) FROM settlements WHERE kind = 'renew' AND status IN ('requested', 'waiting')")?,

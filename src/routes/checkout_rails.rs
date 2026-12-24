@@ -39,7 +39,13 @@ pub struct RailsResponse {
 pub async fn rails(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<RailsResponse>, AppError> {
+) -> Result<
+    (
+        [(axum::http::header::HeaderName, axum::http::HeaderValue); 1],
+        Json<RailsResponse>,
+    ),
+    AppError,
+> {
     let id_for_lookup = id.clone();
     let (invoice, bolt11) = state
         .db
@@ -76,10 +82,16 @@ pub async fn rails(
             .and_then(|value| value.as_i64()),
     });
 
-    Ok(Json(RailsResponse {
-        test_mode,
-        lightning,
-    }))
+    Ok((
+        [(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("private, no-store"),
+        )],
+        Json(RailsResponse {
+            test_mode,
+            lightning,
+        }),
+    ))
 }
 
 #[cfg(test)]
@@ -147,19 +159,18 @@ mod tests {
             pow: crate::pow::PowTracker::new(),
         };
 
-        let open_res = rails(State(state.clone()), Path(inv_open)).await.unwrap().0;
+        let (open_hdrs, Json(open_res)) =
+            rails(State(state.clone()), Path(inv_open)).await.unwrap();
+        assert_eq!(open_hdrs[0].1, "private, no-store");
         assert!(open_res.lightning.is_some());
 
-        let cancel_res = rails(State(state.clone()), Path(inv_cancel))
-            .await
-            .unwrap()
-            .0;
+        let (_, Json(cancel_res)) = rails(State(state.clone()), Path(inv_cancel)).await.unwrap();
         assert!(
             cancel_res.lightning.is_none(),
             "cancelled invoice must not return a payable BOLT11"
         );
 
-        let exp_res = rails(State(state), Path(inv_expired)).await.unwrap().0;
+        let (_, Json(exp_res)) = rails(State(state), Path(inv_expired)).await.unwrap();
         assert!(
             exp_res.lightning.is_none(),
             "expired invoice must not return a payable BOLT11"

@@ -69,10 +69,7 @@ pub async fn save(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let was_enabled = state.db.call(|c| br::is_enabled(c)).await?;
-    if new_key.is_some() || req.enabled != was_enabled {
-        check_second_step(&state, &headers, req.code.clone()).await?;
-    }
+    check_second_step(&state, &headers, req.code.clone()).await?;
 
     // Verify a newly supplied key against Branta before saving it so typos are
     // caught right away instead of failing silently in the background.
@@ -120,7 +117,7 @@ pub async fn disable(
 ) -> Result<Json<Value>, AppError> {
     require_session(&state, &headers).await?;
     let was_enabled = state.db.call(|c| br::is_enabled(c)).await?;
-    if was_enabled {
+    if was_enabled || req.clear_key {
         check_second_step(&state, &headers, req.code).await?;
     }
     let clear_key = req.clear_key;

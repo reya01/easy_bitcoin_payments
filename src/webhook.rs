@@ -216,7 +216,7 @@ const PRIVATE_NAME_REFUSED: &str =
 /// A plain reason for a failed connection. `reqwest` keeps the real cause (a refused name, a
 /// closed port, a timeout) in the error's chain of causes and prints only "error sending
 /// request" on top; this walks the chain so the delivery log says what actually happened.
-pub(crate) fn transport_reason(e: &reqwest::Error) -> String {
+pub(crate) fn transport_reason(e: reqwest::Error) -> String {
     use std::error::Error as _;
     let mut causes = Vec::new();
     let mut cur = e.source();
@@ -394,7 +394,7 @@ impl WebhookEmitter {
             .body(body)
             .send()
             .await
-            .map_err(|e| WebhookError::Transport(transport_reason(&e)))?;
+            .map_err(|e| WebhookError::Transport(transport_reason(e)))?;
 
         let status = response.status();
         if status.is_success() {
@@ -416,7 +416,7 @@ impl WebhookEmitter {
                             sample.extend_from_slice(&chunk[..take]);
                         }
                         Ok(None) => break,
-                        Err(e) => return Err(WebhookError::Transport(transport_reason(&e))),
+                        Err(e) => return Err(WebhookError::Transport(transport_reason(e))),
                     }
                 }
                 if looks_like_html_document(&sample) {

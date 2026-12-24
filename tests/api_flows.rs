@@ -8724,3 +8724,270 @@ async fn embed_js_route_serves_cross_origin_script_without_relaxing_other_routes
         .unwrap_or("")
         .contains("frame-ancestors 'none'"));
 }
+
+#[tokio::test]
+async fn shop_api_key_cannot_read_export_or_cancel_manual_or_pay_link_invoices() {
+    let (base, state, _store_id, key) = serve().await;
+    let client = reqwest::Client::new();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+
+    // Enable manual invoices and create one with a customer name.
+    let enable = client
+        .post(format!("{base}/api/v1/admin/invoices/enabled"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enable.status(), 200);
+
+    let manual: serde_json::Value = client
+        .post(format!("{base}/api/v1/admin/invoices"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "sats": 4000,
+            "customer_name": "Secret Client Name",
+            "note": "Private consulting"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let manual_id = manual["id"].as_str().unwrap().to_string();
+
+    // Non-object metadata is rejected cleanly.
+    let bad_meta = client
+        .post(format!("{base}/api/v1/invoices"))
+        .header("host", "localhost")
+        .bearer_auth(&key)
+        .json(&serde_json::json!({
+            "amount_sats": 2000,
+            "metadata": ["not", "an", "object"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_meta.status(),
+        400,
+        "non-object metadata must be refused"
+    );
+
+    // Reserved keys attempted in shop metadata are stripped.
+    let shop_inv: serde_json::Value = client
+        .post(format!("{base}/api/v1/invoices"))
+        .header("host", "localhost")
+        .bearer_auth(&key)
+        .json(&serde_json::json!({
+            "order_id": "wc-999",
+            "amount_sats": 2000,
+            "metadata": {
+                "est_price": {"currency": "USD", "rate": "999999999.99", "at": 1700000000},
+                "pay_link_slug": "forged",
+                "custom_ok": "kept"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let shop_id = shop_inv["id"].as_str().unwrap().to_string();
+
+    let sid_check = shop_id.clone();
+    let stored_meta: String = state
+        .db
+        .call(move |c| {
+            Ok(c.query_row(
+                "SELECT metadata_json FROM invoices WHERE id = ?1",
+                rusqlite::params![sid_check],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let meta_val: serde_json::Value = serde_json::from_str(&stored_meta).unwrap();
+    assert!(
+        meta_val.get("est_price").is_none(),
+        "shop est_price must be stripped"
+    );
+    assert!(
+        meta_val.get("pay_link_slug").is_none(),
+        "shop pay_link_slug must be stripped"
+    );
+    assert_eq!(
+        meta_val.get("custom_ok").and_then(|v| v.as_str()),
+        Some("kept")
+    );
+
+    // Shop API key CANNOT read, list, CSV-export, or cancel the owner-only manual invoice.
+    let shop_get_manual = client
+        .get(format!("{base}/api/v1/invoices/{manual_id}"))
+        .header("host", "localhost")
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shop_get_manual.status(), 404);
+
+    let shop_cancel_manual = client
+        .post(format!("{base}/api/v1/invoices/{manual_id}/cancel"))
+        .header("host", "localhost")
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shop_cancel_manual.status(), 404);
+
+    let shop_list: Vec<serde_json::Value> = client
+        .get(format!("{base}/api/v1/invoices"))
+        .header("host", "localhost")
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(shop_list.iter().any(|i| i["id"] == shop_id));
+    assert!(!shop_list.iter().any(|i| i["id"] == manual_id));
+
+    let shop_csv = client
+        .get(format!("{base}/api/v1/invoices.csv"))
+        .header("host", "localhost")
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(shop_csv.contains(&shop_id));
+    assert!(!shop_csv.contains(&manual_id));
+    assert!(!shop_csv.contains("Secret Client Name"));
+
+    // Owner session STILL sees both shop and manual invoices + customer name in CSV.
+    let owner_csv = client
+        .get(format!("{base}/api/v1/invoices.csv"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(owner_csv.contains(&shop_id));
+    assert!(owner_csv.contains(&manual_id));
+    assert!(owner_csv.contains("Secret Client Name"));
+}
+
+#[tokio::test]
+async fn public_checkout_read_after_expiry_does_not_mutate_db_before_watcher_credits_on_time_partial(
+) {
+    let (base, state, _store_id, key) = serve().await;
+    let client = reqwest::Client::new();
+
+    let created: serde_json::Value = client
+        .post(format!("{base}/api/v1/invoices"))
+        .header("host", "localhost")
+        .bearer_auth(&key)
+        .json(&serde_json::json!({
+            "order_id": "wc-partial-race",
+            "amount_sats": 10_000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let inv_id = created["id"].as_str().unwrap().to_string();
+
+    // Move expires_at 10 seconds into the past (still inside 120s grace).
+    let expired_ts = now_unix() - 10;
+    let id_db = inv_id.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE invoices SET expires_at = ?1 WHERE id = ?2",
+                rusqlite::params![expired_ts, id_db],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Public checkout status and shop GET both report `expired` immediately...
+    let status_res: serde_json::Value = client
+        .get(format!("{base}/i/{inv_id}/status"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_res["status"], "expired");
+
+    let shop_res: serde_json::Value = client
+        .get(format!("{base}/api/v1/invoices/{inv_id}"))
+        .header("host", "localhost")
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(shop_res["status"], "expired");
+
+    // ...yet SQLite still has `pending` so the watcher can credit an on-time partial payment!
+    let id_check = inv_id.clone();
+    let db_status: String = state
+        .db
+        .call(move |c| {
+            Ok(c.query_row(
+                "SELECT status FROM invoices WHERE id = ?1",
+                rusqlite::params![id_check],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(db_status, "pending");
+
+    let id_credit = inv_id.clone();
+    let credited = state
+        .db
+        .call(move |c| {
+            easy_bitcoin_payments::invoice::record_payment(
+                c,
+                &easy_bitcoin_payments::invoice::ObservedPayment {
+                    invoice_id: id_credit,
+                    rail: "ark".into(),
+                    amount_sats: 4_000,
+                    received_sats: Some(4_000),
+                    vtxo_id: Some("v_ontime_partial".into()),
+                    txid: None,
+                    detected_at: expired_ts - 5,
+                    confirmed_at: Some(expired_ts - 5),
+                },
+            )
+        })
+        .await
+        .unwrap();
+    assert!(
+        credited.is_some(),
+        "on-time partial payment must credit cleanly"
+    );
+    assert_eq!(credited.unwrap().status.as_str(), "underpaid");
+}

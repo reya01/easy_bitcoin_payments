@@ -202,16 +202,38 @@ pub(crate) async fn fetch_lightning_fee_estimate(
 
 /// Pull a sats fee estimate for `amount_sats` out of the fee-table JSON.
 /// Recognised shapes (`fee_sat` is the documented one; the rest are tolerated until the signet drill):
+/// Upper bound for a quoted Lightning receive fee (0.1 BTC). Anything larger
+/// indicates a broken or hostile daemon response and falls back to Ark-only.
+pub(crate) const MAX_LIGHTNING_FEE_ESTIMATE_SAT: i64 = 10_000_000;
+
+/// Compute the Lightning invoice amount (`amount_sats + fee_sat`) with checked
+/// arithmetic and an upper bound so a bogus fee can never overflow or wrap negative.
+pub(crate) fn checked_lightning_amount(amount_sats: i64, fee_sat: i64) -> Option<i64> {
+    if amount_sats <= 0 || !(0..=MAX_LIGHTNING_FEE_ESTIMATE_SAT).contains(&fee_sat) {
+        return None;
+    }
+    let total = amount_sats.checked_add(fee_sat)?;
+    (total <= crate::credit_rule::MAX_INVOICE_SATS).then_some(total)
+}
+
 ///   {"fee_sat": 12} | {"fee_sats": 12} | {"fee": 12}
 ///   {"fees": {"receive": 12}} | {"fees": {"fee_sat": 12}}
 ///   {"fee_percent": 0.5}  → ceil(amount × percent / 100)
 /// Anything else → `None`.
 fn parse_lightning_fee_estimate(body: &serde_json::Value, amount_sats: i64) -> Option<i64> {
     fn as_sats(value: &serde_json::Value) -> Option<i64> {
-        value
+        let sats = value
             .as_i64()
-            .or_else(|| value.as_f64().map(|fee| fee as i64))
-            .map(|sats| sats.max(0))
+            .or_else(|| {
+                value
+                    .as_f64()
+                    .filter(|f| {
+                        f.is_finite() && *f >= 0.0 && *f <= MAX_LIGHTNING_FEE_ESTIMATE_SAT as f64
+                    })
+                    .map(|fee| fee as i64)
+            })?
+            .max(0);
+        (sats <= MAX_LIGHTNING_FEE_ESTIMATE_SAT).then_some(sats)
     }
 
     for key in ["fee_sat", "fee_sats", "fee"] {
@@ -231,7 +253,10 @@ fn parse_lightning_fee_estimate(body: &serde_json::Value, amount_sats: i64) -> O
     if let Some(percent) = body.get("fee_percent").and_then(|value| value.as_f64()) {
         if percent.is_finite() && percent >= 0.0 {
             let estimate = (amount_sats as f64 * percent / 100.0).ceil();
-            if estimate.is_finite() && estimate >= 0.0 && estimate <= i64::MAX as f64 {
+            if estimate.is_finite()
+                && estimate >= 0.0
+                && estimate <= MAX_LIGHTNING_FEE_ESTIMATE_SAT as f64
+            {
                 return Some(estimate as i64);
             }
         }
@@ -681,26 +706,35 @@ pub async fn create(
         addresses = fresh_addresses().await?;
     }
 
-    // Metadata carries the store's own key/value data plus two internal
-    // markers: `test` (set in test mode; test invoices are excluded from
-    // the accounting export — see invoice::is_test_invoice) and
-    // `lightning_fee_estimate_sat` (the LN fee shown at checkout). Both
-    // ride in metadata_json so every reader of the invoice — API,
-    // checkout, export — sees the same flags. A store that sends
-    // non-object metadata keeps it verbatim and the markers are skipped.
-    let mut metadata = req
-        .metadata
-        .clone()
-        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+    // Metadata carries the store's own key/value data plus internal server
+    // markers (`test`, `lightning_fee_estimate_sat`, `return_url`). Reject
+    // non-object metadata so callers cannot bypass marker insertion or reserved
+    // key stripping.
+    let mut metadata = match req.metadata.clone() {
+        None | Some(serde_json::Value::Null) => serde_json::Value::Object(serde_json::Map::new()),
+        Some(obj @ serde_json::Value::Object(_)) => obj,
+        Some(_) => {
+            return Err(AppError::BadRequest(
+                "metadata must be a JSON object".into(),
+            ));
+        }
+    };
     if let Some(fields) = metadata.as_object_mut() {
-        // Reserved keys are server-set: a merchant could otherwise fake
-        // `test: true` (their invoice silently vanishes from the accounting
-        // export) or inject a bogus `lightning_fee_estimate_sat` that
-        // checkout would display as authoritative.
-        fields.remove("test");
-        fields.remove("lightning_fee_estimate_sat");
-        // Also reserved: only the validated top-level `return_url` counts.
-        fields.remove("return_url");
+        // Reserved keys are server-set: a shop must never forge `test`,
+        // `lightning_fee_estimate_sat`, `return_url`, `est_price` (accounting
+        // estimate), or Pay Page metadata.
+        for key in [
+            "test",
+            "lightning_fee_estimate_sat",
+            "return_url",
+            "est_price",
+            "pay_link_id",
+            "pay_link_slug",
+            "pay_link_title",
+            "customer_note",
+        ] {
+            fields.remove(key);
+        }
         if let Some(u) = req.return_url.as_deref() {
             fields.insert("return_url".to_string(), serde_json::Value::from(u));
         }
@@ -753,16 +787,25 @@ pub async fn create(
     if state.config.lightning_receive_enabled && lightning_fee_estimate_sat.is_none() {
         tracing::warn!("lightning receive fee unknown; this checkout offers Ark only");
     }
-    let lightning_invoice = if state.config.lightning_receive_enabled
-        && lightning_fee_estimate_sat.is_some()
-    {
+    let checked_ln_amount = if state.config.lightning_receive_enabled {
+        lightning_fee_estimate_sat.and_then(|fee| {
+            let total = checked_lightning_amount(amount_sats, fee.max(0));
+            if total.is_none() {
+                tracing::warn!(
+                    amount_sats,
+                    fee,
+                    "lightning receive fee out of bounds; this checkout offers Ark only"
+                );
+            }
+            total
+        })
+    } else {
+        None
+    };
+    let lightning_invoice = if let Some(ln_amount) = checked_ln_amount {
         let ln_result = {
             let wallet = state.wallet.clone();
             let description = format!("invoice {}", invoice.id);
-            // The customer pays the Lightning fee: the Ark server takes its
-            // receive fee out of what arrives, so the invoice asks for the
-            // order amount plus that fee (the checkout page says so).
-            let ln_amount = amount_sats + lightning_fee_estimate_sat.unwrap_or(0).max(0);
             // Payable only for as long as the payment request is open.
             let expiry_secs = expiry_minutes * 60;
             tokio::task::spawn_blocking(move || {
@@ -838,14 +881,16 @@ pub async fn get_one(
     Path(id): Path<String>,
 ) -> Result<Json<InvoiceResponse>, AppError> {
     let store_id = auth.store.id.clone();
+    let shop_only = !auth.is_owner;
+    let now = now_unix();
     let invoice = state
         .db
         .call(move |conn| {
-            // This endpoint is the store's source of truth: an invoice past
-            // its rate-lock deadline must read as `expired`, not `pending`,
-            // even if the customer never opened the checkout page.
-            invoice::expire_if_due(conn, &id)?;
-            invoice::get(conn, &store_id, &id)
+            // Read-only display expiry: report `expired` past `expires_at`
+            // without mutating SQLite before the watcher credits an in-grace
+            // partial payment. Shop API keys only see `source = 'shop'`.
+            Ok(invoice::get_scoped(conn, &store_id, &id, shop_only)?
+                .map(|inv| invoice::with_display_expiry(inv, now)))
         })
         .await?
         .ok_or(AppError::NotFound)?;
@@ -888,6 +933,7 @@ pub async fn list(
     };
 
     let store_id = auth.store.id.clone();
+    let shop_only = !auth.is_owner;
     let since = query.since;
     let limit = query.limit.unwrap_or(50);
     let offset = query.offset.unwrap_or(0);
@@ -895,7 +941,8 @@ pub async fn list(
     let (invoices, receipt_refs) = state
         .db
         .call(move |conn| {
-            let list = invoice::list(conn, &store_id, status, since, limit, offset)?;
+            let list =
+                invoice::list_scoped(conn, &store_id, status, since, limit, offset, shop_only)?;
             let ids: Vec<String> = list.iter().map(|i| i.id.clone()).collect();
             let refs = crate::receipts::references_for_invoices(conn, &ids)?;
             Ok((list, refs))
@@ -930,7 +977,8 @@ pub(crate) fn csv_cell(raw: &str) -> String {
 }
 
 /// `GET /api/v1/invoices.csv` — every payment, oldest first, as a CSV file
-/// the owner can open in a spreadsheet.
+/// the owner can open in a spreadsheet. Shop API keys receive only shop-source
+/// rows and never owner-only invoice numbers or customer names.
 pub async fn export_csv(
     State(state): State<AppState>,
     auth: StoreAuth,
@@ -939,13 +987,19 @@ pub async fn export_csv(
     use axum::response::IntoResponse;
 
     let store_id = auth.store.id.clone();
+    let shop_only = !auth.is_owner;
     let (invoices, received, labels) = state
         .db
         .call(move |conn| {
+            let labels = if shop_only {
+                std::collections::HashMap::new()
+            } else {
+                crate::invoice_ident::identifiers_by_invoice(conn, &store_id)?
+            };
             Ok((
-                invoice::export_all(conn, &store_id)?,
-                invoice::received_by_invoice(conn, &store_id)?,
-                crate::invoice_ident::identifiers_by_invoice(conn, &store_id)?,
+                invoice::export_all_scoped(conn, &store_id, shop_only)?,
+                invoice::received_by_invoice_scoped(conn, &store_id, shop_only)?,
+                labels,
             ))
         })
         .await?;
@@ -1007,9 +1061,10 @@ pub async fn cancel(
     Path(id): Path<String>,
 ) -> Result<Json<InvoiceResponse>, AppError> {
     let store_id = auth.store.id.clone();
+    let shop_only = !auth.is_owner;
     let invoice = state
         .db
-        .call(move |conn| invoice::cancel(conn, &store_id, &id))
+        .call(move |conn| invoice::cancel_scoped(conn, &store_id, &id, shop_only))
         .await?;
 
     Ok(Json(to_response(&invoice, &state.config, None)))
@@ -1033,6 +1088,28 @@ mod csv_tests {
             assert!(csv_cell(f).trim_matches('"').starts_with('\''), "{f:?}");
         }
         assert_eq!(csv_cell(""), "");
+    }
+
+    #[test]
+    fn lightning_fee_bounds_prevent_overflow() {
+        use super::{
+            checked_lightning_amount, parse_lightning_fee_estimate, MAX_LIGHTNING_FEE_ESTIMATE_SAT,
+        };
+        assert_eq!(checked_lightning_amount(10_000, 50), Some(10_050));
+        assert_eq!(checked_lightning_amount(10_000, -1), None);
+        assert_eq!(
+            checked_lightning_amount(10_000, MAX_LIGHTNING_FEE_ESTIMATE_SAT + 1),
+            None
+        );
+        assert_eq!(checked_lightning_amount(i64::MAX, 10), None);
+        assert_eq!(
+            parse_lightning_fee_estimate(&serde_json::json!({"fee_sat": i64::MAX}), 10_000),
+            None
+        );
+        assert_eq!(
+            parse_lightning_fee_estimate(&serde_json::json!({"fee_sat": 250}), 10_000),
+            Some(250)
+        );
     }
 
     #[test]

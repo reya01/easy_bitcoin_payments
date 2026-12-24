@@ -199,15 +199,54 @@ pub fn insert(conn: &Connection, new: &NewInvoice) -> Result<Invoice, AppError> 
         .ok_or_else(|| AppError::Internal("invoice vanished immediately after insert".into()))
 }
 
-/// Store-scoped lookup — the only lookup the invoice API uses.
+/// Store-scoped lookup — includes all sources (used by owner sessions and internal callers).
 pub fn get(conn: &Connection, store_id: &str, id: &str) -> Result<Option<Invoice>, AppError> {
+    get_scoped(conn, store_id, id, false)
+}
+
+/// Store-scoped lookup that can restrict results to shop-originated invoices
+/// (`source = 'shop'`) when called with a shop API key instead of an owner session.
+pub fn get_scoped(
+    conn: &Connection,
+    store_id: &str,
+    id: &str,
+    shop_only: bool,
+) -> Result<Option<Invoice>, AppError> {
+    let sql = if shop_only {
+        "SELECT * FROM invoices WHERE id = ?1 AND store_id = ?2 AND source = 'shop'"
+    } else {
+        "SELECT * FROM invoices WHERE id = ?1 AND store_id = ?2"
+    };
+    conn.query_row(sql, params![id, store_id], row_to_invoice)
+        .optional()
+        .map_err(Into::into)
+}
+
+/// Read-only lookup by invoice id (used by public checkout status endpoints).
+pub fn get_by_id(conn: &Connection, id: &str) -> Result<Option<Invoice>, AppError> {
     conn.query_row(
-        "SELECT * FROM invoices WHERE id = ?1 AND store_id = ?2",
-        params![id, store_id],
+        "SELECT * FROM invoices WHERE id = ?1",
+        params![id],
         row_to_invoice,
     )
     .optional()
     .map_err(Into::into)
+}
+
+/// Compute the caller-facing status of an invoice without mutating SQLite.
+/// Public checkout and read endpoints use this so a read right after
+/// `expires_at` immediately reports `expired` and hides payment instructions,
+/// while leaving the database row open for the watcher to credit any on-time /
+/// in-grace partial payment on its next tick before `expire_due` closes it.
+pub fn with_display_expiry(mut invoice: Invoice, now: i64) -> Invoice {
+    if matches!(
+        invoice.status,
+        InvoiceStatus::Pending | InvoiceStatus::Underpaid
+    ) && now >= invoice.expires_at
+    {
+        invoice.status = InvoiceStatus::Expired;
+    }
+    invoice
 }
 
 /// Unscoped lookup for the public checkout page.
@@ -235,12 +274,27 @@ pub fn list(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Invoice>, AppError> {
+    list_scoped(conn, store_id, status, since, limit, offset, false)
+}
+
+pub fn list_scoped(
+    conn: &Connection,
+    store_id: &str,
+    status: Option<InvoiceStatus>,
+    since: Option<i64>,
+    limit: i64,
+    offset: i64,
+    shop_only: bool,
+) -> Result<Vec<Invoice>, AppError> {
     let limit = limit.clamp(1, 500);
     let offset = offset.max(0);
 
     let mut sql = String::from("SELECT * FROM invoices WHERE store_id = ?1");
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(store_id.to_string())];
 
+    if shop_only {
+        sql.push_str(" AND source = 'shop'");
+    }
     if let Some(status) = status {
         args.push(Box::new(status.as_str().to_string()));
         sql.push_str(&format!(" AND status = ?{}", args.len()));
@@ -274,9 +328,20 @@ pub fn list(
 pub const EXPORT_MAX_ROWS: i64 = 100_000;
 
 pub fn export_all(conn: &Connection, store_id: &str) -> Result<Vec<Invoice>, AppError> {
-    let mut stmt = conn.prepare(
-        "SELECT * FROM invoices WHERE store_id = ?1 ORDER BY created_at ASC, id LIMIT ?2",
-    )?;
+    export_all_scoped(conn, store_id, false)
+}
+
+pub fn export_all_scoped(
+    conn: &Connection,
+    store_id: &str,
+    shop_only: bool,
+) -> Result<Vec<Invoice>, AppError> {
+    let sql = if shop_only {
+        "SELECT * FROM invoices WHERE store_id = ?1 AND source = 'shop' ORDER BY created_at ASC, id LIMIT ?2"
+    } else {
+        "SELECT * FROM invoices WHERE store_id = ?1 ORDER BY created_at ASC, id LIMIT ?2"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map(rusqlite::params![store_id, EXPORT_MAX_ROWS], row_to_invoice)?;
     let mut invoices = Vec::new();
     for row in rows {
@@ -292,12 +357,26 @@ pub fn received_by_invoice(
     conn: &Connection,
     store_id: &str,
 ) -> Result<std::collections::HashMap<String, i64>, AppError> {
-    let mut stmt = conn.prepare(
+    received_by_invoice_scoped(conn, store_id, false)
+}
+
+pub fn received_by_invoice_scoped(
+    conn: &Connection,
+    store_id: &str,
+    shop_only: bool,
+) -> Result<std::collections::HashMap<String, i64>, AppError> {
+    let sql = if shop_only {
+        "SELECT p.invoice_id, SUM(COALESCE(p.received_sats, p.amount_sats))
+         FROM payments p JOIN invoices i ON i.id = p.invoice_id
+         WHERE i.store_id = ?1 AND i.source = 'shop'
+         GROUP BY p.invoice_id"
+    } else {
         "SELECT p.invoice_id, SUM(COALESCE(p.received_sats, p.amount_sats))
          FROM payments p JOIN invoices i ON i.id = p.invoice_id
          WHERE i.store_id = ?1
-         GROUP BY p.invoice_id",
-    )?;
+         GROUP BY p.invoice_id"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map(params![store_id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
     })?;
@@ -311,7 +390,16 @@ pub fn received_by_invoice(
 
 /// Cancel a pending invoice. Returns `Conflict` if it is no longer cancellable.
 pub fn cancel(conn: &Connection, store_id: &str, id: &str) -> Result<Invoice, AppError> {
-    let invoice = get(conn, store_id, id)?.ok_or(AppError::NotFound)?;
+    cancel_scoped(conn, store_id, id, false)
+}
+
+pub fn cancel_scoped(
+    conn: &Connection,
+    store_id: &str,
+    id: &str,
+    shop_only: bool,
+) -> Result<Invoice, AppError> {
+    let invoice = get_scoped(conn, store_id, id, shop_only)?.ok_or(AppError::NotFound)?;
 
     if !invoice.status.can_transition_to(InvoiceStatus::Cancelled) {
         return Err(AppError::Conflict(format!(
@@ -324,8 +412,13 @@ pub fn cancel(conn: &Connection, store_id: &str, id: &str) -> Result<Invoice, Ap
     // but if Db ever swaps to a pool, the guard keeps a concurrent `paid`
     // transition from being overwritten with `cancelled` (money in the till
     // with a cancelled invoice).
+    let sql = if shop_only {
+        "UPDATE invoices SET status = ?1 WHERE id = ?2 AND store_id = ?3 AND source = 'shop' AND status = ?4"
+    } else {
+        "UPDATE invoices SET status = ?1 WHERE id = ?2 AND store_id = ?3 AND status = ?4"
+    };
     let changed = conn.execute(
-        "UPDATE invoices SET status = ?1 WHERE id = ?2 AND store_id = ?3 AND status = ?4",
+        sql,
         params![
             InvoiceStatus::Cancelled.as_str(),
             id,
@@ -339,7 +432,7 @@ pub fn cancel(conn: &Connection, store_id: &str, id: &str) -> Result<Invoice, Ap
         ));
     }
 
-    get(conn, store_id, id)?.ok_or(AppError::NotFound)
+    get_scoped(conn, store_id, id, shop_only)?.ok_or(AppError::NotFound)
 }
 
 /// Lazily expire a pending or underpaid invoice whose rate lock has lapsed.
@@ -784,10 +877,10 @@ pub fn get_lightning_invoice(
 }
 
 /// Whether this invoice was created in test mode — the `test: true`
-/// metadata marker set at creation when `mode = "test"`. Test invoices are
-/// excluded from the accounting CSV export so no test data can reach a
-/// mainnet-shaped export. Non-object metadata is never flagged (the
-/// creation path only adds markers to objects).
+/// metadata marker set at creation when `mode = "test"`. Live-mode
+/// accounting exports exclude test-marked invoices so stray test data can
+/// never pollute real books (signet test servers keep exporting their own
+/// test payments so signet drills exercise the same export code).
 pub fn is_test_invoice(metadata_json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(metadata_json)
         .ok()

@@ -285,10 +285,10 @@ pub async fn page(
     let found = app
         .db
         .call(move |c| {
-            let _ = invoice::expire_if_due(c, &lookup_id)?;
             let Some((inv, store_name)) = invoice::get_public(c, &lookup_id)? else {
                 return Ok(None);
             };
+            let inv = invoice::with_display_expiry(inv, now);
             let bolt11 = ln_bolt11(c, &inv.id)?;
             let topup_open = if inv.status == crate::models::InvoiceStatus::Underpaid {
                 invoice::topup_closes_at(c, &inv)?.is_some_and(|t| now <= t)
@@ -496,10 +496,10 @@ pub async fn qr_svg(
     let found = app
         .db
         .call(move |c| {
-            let _ = invoice::expire_if_due(c, &lookup_id)?;
             let Some((inv, _store_name)) = invoice::get_public(c, &lookup_id)? else {
                 return Ok(None);
             };
+            let inv = invoice::with_display_expiry(inv, now);
             let topup_open = if inv.status == crate::models::InvoiceStatus::Underpaid {
                 invoice::topup_closes_at(c, &inv)?.is_some_and(|t| now <= t)
             } else {
@@ -556,10 +556,10 @@ pub async fn invoice_json(
     let (inv, store_name, bolt11, topup_open, brand, receipt_url) = app
         .db
         .call(move |c| {
-            let _ = invoice::expire_if_due(c, &id)?;
             let Some((inv, store_name)) = invoice::get_public(c, &id)? else {
                 return Ok(None);
             };
+            let inv = invoice::with_display_expiry(inv, now);
             let bolt11 = ln_bolt11(c, &inv.id)?;
             let topup_open = if inv.status == crate::models::InvoiceStatus::Underpaid {
                 invoice::topup_closes_at(c, &inv)?.is_some_and(|t| now <= t)
@@ -732,12 +732,14 @@ pub async fn status(
 }
 
 async fn status_body(app: &AppState, id: String) -> Result<serde_json::Value, AppError> {
+    let now = crate::util::now_unix();
     let (inv, receipt_url) = app
         .db
         .call(move |c| {
-            let Some(inv) = invoice::expire_if_due(c, &id)? else {
+            let Some(inv) = invoice::get_by_id(c, &id)? else {
                 return Ok(None);
             };
+            let inv = invoice::with_display_expiry(inv, now);
             let receipt_url = best_effort_receipt_url(c, &inv);
             Ok(Some((inv, receipt_url)))
         })

@@ -76,9 +76,12 @@ fn looks_like_api_key(token: &str) -> bool {
     })
 }
 
-/// Extractor that authenticates a store from `Authorization: Bearer <api key>`.
+/// Extractor that authenticates a store from `Authorization: Bearer <api key>`
+/// or a signed-in owner browser session. `is_owner` is `true` only for an
+/// authenticated admin session (never for a shop API key).
 pub struct StoreAuth {
     pub store: Store,
+    pub is_owner: bool,
 }
 
 impl FromRequestParts<AppState> for StoreAuth {
@@ -158,7 +161,10 @@ impl FromRequestParts<AppState> for StoreAuth {
             .await?;
 
         store
-            .map(|store| StoreAuth { store })
+            .map(|store| StoreAuth {
+                store,
+                is_owner: false,
+            })
             .ok_or(AppError::Unauthorized)
     }
 }
@@ -179,7 +185,7 @@ impl FromRequestParts<AppState> for OwnerAuth {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let StoreAuth { store } = session_store(parts, state).await?;
+        let StoreAuth { store, .. } = session_store(parts, state).await?;
         Ok(OwnerAuth { store })
     }
 }
@@ -216,7 +222,10 @@ async fn session_store(parts: &Parts, state: &AppState) -> Result<StoreAuth, App
         .call(|c| store::first(c))
         .await?
         .ok_or(AppError::Unauthorized)?;
-    Ok(StoreAuth { store })
+    Ok(StoreAuth {
+        store,
+        is_owner: true,
+    })
 }
 
 #[cfg(test)]

@@ -36,18 +36,22 @@ struct Loaded {
 }
 
 async fn load(state: &AppState) -> Result<Loaded, AppError> {
+    let live_mode = state.config.mode == "live";
     state
         .db
-        .call(|conn| {
+        .call(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT * FROM invoices WHERE paid_sats > 0 ORDER BY created_at ASC, id LIMIT ?1",
             )?;
-            let invoices = stmt
+            let mut invoices = stmt
                 .query_map(
                     params![crate::invoice::EXPORT_MAX_ROWS],
                     crate::invoice::row_to_invoice,
                 )?
                 .collect::<Result<Vec<_>, _>>()?;
+            if live_mode {
+                invoices.retain(|inv| !crate::invoice::is_test_invoice(&inv.metadata_json));
+            }
             let mut stmt = conn.prepare(
                 "SELECT id, invoice_number, customer_name FROM invoices
                  WHERE invoice_number IS NOT NULL OR customer_name IS NOT NULL",

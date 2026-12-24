@@ -63,6 +63,13 @@ check( 'non-http server url is rejected', '' === EBP_Core::normalize_server_url(
 check( 'https is secure', EBP_Core::is_secure_enough( 'https://pay.example.com' ) );
 check( 'plain http to a remote host is not', ! EBP_Core::is_secure_enough( 'http://pay.example.com' ) );
 check( 'plain http to localhost is allowed', EBP_Core::is_secure_enough( 'http://127.0.0.1:8080' ) );
+check( 'checkout url on configured origin is accepted', EBP_Core::is_safe_checkout_url( 'https://pay.example.com/i/inv_1', 'https://pay.example.com' ) );
+check( 'checkout url on foreign origin is rejected', ! EBP_Core::is_safe_checkout_url( 'https://evil.example.com/i/inv_1', 'https://pay.example.com' ) );
+check( 'checkout url with wrong scheme or port or javascript is rejected',
+	! EBP_Core::is_safe_checkout_url( 'http://pay.example.com/i/inv_1', 'https://pay.example.com' )
+	&& ! EBP_Core::is_safe_checkout_url( 'https://pay.example.com:8443/i/inv_1', 'https://pay.example.com' )
+	&& ! EBP_Core::is_safe_checkout_url( 'javascript:alert(1)', 'https://pay.example.com' )
+);
 
 $req = EBP_Core::invoice_request( 7, 'usd', 19.9, 2 );
 check( 'invoice request carries ref, currency and amount', 'wc-7' === $req['order_id'] && 'USD' === $req['fiat']['currency'] && '19.90' === $req['fiat']['amount'] && ! isset( $req['expiry_minutes'] ) );

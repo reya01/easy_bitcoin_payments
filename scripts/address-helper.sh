@@ -102,17 +102,30 @@ main() {
   fi
 }
 
-# When running as root, verify the install folder and scripts are root-owned
-# and not group/world-writable before executing from them (M9).
+# When running as root, verify the install folder and scripts are not owned by
+# the container uid (10001), symlinked, mixed-owner, or world-writable (and not
+# group-writable when root-owned) before executing from them (M9).
 verify_root_dir() {
   [ "$(id -u)" = 0 ] || return 0
-  local base="$1" p mode
-  for p in "$base" "$base/scripts"; do
+  local base="$1" real_base ebp_uid="${EBP_CONTAINER_UID:-10001}" p uid base_uid="" mode
+  real_base="$(cd -P "$base" && pwd -P)"
+  for p in "$real_base" "$real_base/scripts"; do
     [ -e "$p" ] || continue
     [ ! -L "$p" ] || { echo "address helper: refusing symlink $p" >&2; return 1; }
-    [ "$(stat -c %u "$p" 2>/dev/null || echo 1)" = 0 ] || { echo "address helper: $p must be owned by root (run: sudo chown -R root:root $base)" >&2; return 1; }
+    uid="$(stat -c %u "$p" 2>/dev/null || echo "$ebp_uid")"
+    [ "$uid" != "$ebp_uid" ] || { echo "address helper: refusing container-owned $p" >&2; return 1; }
+    if [ -z "$base_uid" ]; then
+      base_uid="$uid"
+    elif [ "$uid" != "$base_uid" ] && [ "$uid" != 0 ]; then
+      echo "address helper: refusing mixed-owner $p" >&2
+      return 1
+    fi
     mode="$(stat -c %a "$p" 2>/dev/null || echo 777)"
-    (( (8#$mode & 8#022) == 0 )) || { echo "address helper: $p must not be group/world-writable (run: sudo chmod go-w $p)" >&2; return 1; }
+    if [ "$uid" = 0 ]; then
+      (( (8#$mode & 8#022) == 0 )) || { echo "address helper: $p must not be group/world-writable" >&2; return 1; }
+    else
+      (( (8#$mode & 8#002) == 0 )) || { echo "address helper: $p must not be world-writable" >&2; return 1; }
+    fi
   done
   return 0
 }

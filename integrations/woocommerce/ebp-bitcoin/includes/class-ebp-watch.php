@@ -98,7 +98,17 @@ class EBP_Watch {
 		);
 		foreach ( $ids as $id ) {
 			$order = wc_get_order( $id );
-			if ( $order && ! $gateways['ebp_bitcoin']->check_with_server( $order ) ) {
+			if ( ! $order ) {
+				continue;
+			}
+			// Never re-apply a paid invoice to an order the merchant already received payment for and then cancelled.
+			if ( $order->has_status( 'cancelled' )
+				&& ( ( method_exists( $order, 'get_date_paid' ) && ! empty( $order->get_date_paid() ) )
+					|| '' !== (string) $order->get_meta( '_ebp_paid_applied' ) )
+			) {
+				continue;
+			}
+			if ( ! $gateways['ebp_bitcoin']->check_with_server( $order ) ) {
 				return; // The server did not answer; try again next hour.
 			}
 		}

@@ -102,6 +102,62 @@ class EBP_Core {
 	}
 
 	/**
+	 * Verify a server-returned checkout_url is a clean http(s) invoice link
+	 * (`/i/<invoice_id>`), with no embedded credentials, no query/fragment
+	 * injection, and no https->http downgrade. Allows legitimate split-horizon
+	 * setups (e.g. Docker internal server_url with public or loopback
+	 * checkout_url, or Own Domain migrations from an alias) while blocking
+	 * javascript:/data: schemes, path mismatches, and off-host plain HTTP.
+	 */
+	public static function is_safe_checkout_url( $checkout_url, $server_url, $invoice_id = '' ) {
+		$checkout = trim( (string) $checkout_url );
+		$server   = self::normalize_server_url( $server_url );
+		if ( '' === $checkout || '' === $server ) {
+			return false;
+		}
+		if ( preg_match( '/[\x00-\x20\x7f]/', $checkout ) ) {
+			return false;
+		}
+		$cp = parse_url( $checkout );
+		$sp = parse_url( $server );
+		if ( ! is_array( $cp ) || ! is_array( $sp ) ) {
+			return false;
+		}
+		$cs = strtolower( (string) ( isset( $cp['scheme'] ) ? $cp['scheme'] : '' ) );
+		$ss = strtolower( (string) ( isset( $sp['scheme'] ) ? $sp['scheme'] : '' ) );
+		if ( ! in_array( $cs, array( 'http', 'https' ), true ) ) {
+			return false;
+		}
+		if ( 'https' === $ss && 'http' === $cs ) {
+			return false;
+		}
+		$ch = strtolower( (string) ( isset( $cp['host'] ) ? $cp['host'] : '' ) );
+		$sh = strtolower( (string) ( isset( $sp['host'] ) ? $sp['host'] : '' ) );
+		if ( '' === $ch || ! empty( $cp['user'] ) || ! empty( $cp['pass'] ) ) {
+			return false;
+		}
+		if ( ! empty( $cp['query'] ) || ! empty( $cp['fragment'] ) ) {
+			return false;
+		}
+		$path = isset( $cp['path'] ) ? (string) $cp['path'] : '';
+		$id   = trim( (string) $invoice_id );
+		if ( '' !== $id ) {
+			if ( $path !== '/i/' . $id ) {
+				return false;
+			}
+		} elseif ( ! preg_match( '#^/i/[A-Za-z0-9_-]+$#', $path ) ) {
+			return false;
+		}
+		// Plain http checkout URLs are only accepted on the same host as server_url
+		// or on loopback (e.g. Docker container talking to host.docker.internal
+		// while browser reaches 127.0.0.1 / localhost).
+		if ( 'http' === $cs && $ch !== $sh && ! in_array( $ch, array( 'localhost', '127.0.0.1', '::1', '[::1]' ), true ) ) {
+			return false;
+		}
+		return true;
+	}
+
+	/**
 	 * Could the payment server call this shop address? It refuses to call
 	 * addresses that only work on one computer or network. Returns '' when the
 	 * address looks public, 'refused' when the server will refuse it (localhost,

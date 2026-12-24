@@ -110,7 +110,7 @@ class EBP_Gateway extends WC_Payment_Gateway {
 			return $saved;
 		}
 		if ( ! EBP_Core::is_secure_enough( $url ) ) {
-			WC_Admin_Settings::add_error( __( 'Bitcoin: the server address should start with https:// so your API key is not sent in the clear.', 'ebp-bitcoin' ) );
+			WC_Admin_Settings::add_message( __( 'Bitcoin (warning): your server address uses http:// instead of https://. The gateway stays active, but your API key will be sent unencrypted over the network; switch to https:// as soon as possible.', 'ebp-bitcoin' ) );
 		}
 		$reach = EBP_Core::reachability_problem( $this->webhook_url() );
 		if ( 'refused' === $reach ) {
@@ -158,8 +158,13 @@ class EBP_Gateway extends WC_Payment_Gateway {
 		);
 		// The server returns the same open invoice for a repeated order reference.
 		$invoice = $this->client()->create_invoice( $body );
-		if ( is_wp_error( $invoice ) || empty( $invoice['checkout_url'] ) || empty( $invoice['id'] ) ) {
-			$detail = is_wp_error( $invoice ) ? $invoice->get_error_message() : 'unexpected answer';
+		if (
+			is_wp_error( $invoice )
+			|| empty( $invoice['checkout_url'] )
+			|| empty( $invoice['id'] )
+			|| ! EBP_Core::is_safe_checkout_url( $invoice['checkout_url'], $this->get_option( 'server_url' ), $invoice['id'] )
+		) {
+			$detail = is_wp_error( $invoice ) ? $invoice->get_error_message() : 'unexpected answer or unsafe checkout URL';
 			wc_get_logger()->error( 'Could not create a Bitcoin invoice for order ' . $order->get_id() . ': ' . $detail, array( 'source' => 'ebp-bitcoin' ) );
 			wc_add_notice( __( 'Bitcoin payment is not available right now. Please choose another method or try again shortly.', 'ebp-bitcoin' ), 'error' );
 			return array( 'result' => 'failure' );
@@ -187,7 +192,8 @@ class EBP_Gateway extends WC_Payment_Gateway {
 			return;
 		}
 		$url = $order->get_meta( '_ebp_checkout_url' );
-		if ( $url && $order->has_status( 'on-hold' ) ) {
+		$inv = $order->get_meta( '_ebp_invoice_id' );
+		if ( $url && $order->has_status( 'on-hold' ) && EBP_Core::is_safe_checkout_url( $url, $this->get_option( 'server_url' ), $inv ) ) {
 			echo '<p><a class="button" href="' . esc_url( $url ) . '">' . esc_html__( 'Pay with Bitcoin', 'ebp-bitcoin' ) . '</a></p>';
 		}
 	}
@@ -269,6 +275,13 @@ class EBP_Gateway extends WC_Payment_Gateway {
 
 		switch ( EBP_Core::action_for_status( $status ) ) {
 			case 'paid':
+				// Never resurrect an order that was already marked paid once and then
+				// manually cancelled or refunded by the shop owner.
+				$already_paid_once = ( method_exists( $order, 'get_date_paid' ) && ! empty( $order->get_date_paid() ) )
+					|| '' !== (string) $order->get_meta( '_ebp_paid_applied' );
+				if ( $already_paid_once ) {
+					break;
+				}
 				if ( ! $order->is_paid() && ! EBP_Core::amounts_match(
 					isset( $invoice['fiat_currency'] ) ? $invoice['fiat_currency'] : '',
 					isset( $invoice['fiat_amount'] ) ? $invoice['fiat_amount'] : '',
@@ -285,6 +298,7 @@ class EBP_Gateway extends WC_Payment_Gateway {
 					if ( $order->has_status( array( 'cancelled', 'failed', 'refunded' ) ) ) {
 						$order->add_order_note( __( 'Bitcoin payment arrived after this order was cancelled. Check stock before shipping.', 'ebp-bitcoin' ) );
 					}
+					$order->update_meta_data( '_ebp_paid_applied', $invoice_id );
 					$order->add_order_note( sprintf(
 						/* translators: 1: sats received, 2: sats expected */
 						__( 'Bitcoin payment received (%1$d of %2$d sats).', 'ebp-bitcoin' ),
@@ -308,6 +322,7 @@ class EBP_Gateway extends WC_Payment_Gateway {
 				break;
 			case 'expired':
 				if ( $order->has_status( 'on-hold' ) ) {
+					$order->update_meta_data( '_ebp_cancelled_for_expiry', 'yes' );
 					$order->update_status( 'cancelled', __( 'The Bitcoin payment window ended without a full payment.', 'ebp-bitcoin' ) );
 				}
 				break;

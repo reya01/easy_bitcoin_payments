@@ -1162,13 +1162,51 @@ impl SettlementEngine {
             self.forget_refusal();
             let send_id = self.begin_send(kind, total, &destination, &ids).await?;
             if let Some(row_id) = pool_row_id {
-                let sid = send_id.clone();
-                if let Err(err) = self
-                    .db
-                    .call(move |conn| crate::payout_pool::mark_used(conn, row_id, &sid, now_unix()))
-                    .await
-                {
-                    tracing::warn!(error = %err, "settlement: could not mark pooled payout address used");
+                let mut marked = false;
+                let mut last_err = None;
+                for _ in 0..2 {
+                    let sid = send_id.clone();
+                    match self
+                        .db
+                        .call(move |conn| {
+                            crate::payout_pool::mark_used(conn, row_id, &sid, now_unix())
+                        })
+                        .await
+                    {
+                        Ok(()) => {
+                            marked = true;
+                            break;
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                        }
+                    }
+                }
+                if !marked {
+                    let msg = last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "unknown error".to_string());
+                    tracing::error!(
+                        error = %msg,
+                        "settlement: could not mark pooled payout address used; aborting send before broadcast"
+                    );
+                    let sid = send_id.clone();
+                    let detail = format!(
+                        "aborted before broadcast: could not mark pooled address used ({msg})"
+                    );
+                    let _ = self
+                        .db
+                        .call(move |conn| {
+                            conn.execute(
+                                "UPDATE settlements SET status = 'failed', detail = ?1 WHERE id = ?2",
+                                params![detail, sid],
+                            )?;
+                            Ok(())
+                        })
+                        .await;
+                    return Err(AppError::Internal(
+                        "could not mark pooled payout address used before sending".into(),
+                    ));
                 }
             }
             (

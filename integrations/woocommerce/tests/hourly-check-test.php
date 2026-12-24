@@ -39,17 +39,65 @@ function wc_get_logger() {
 	return new Logger();
 }
 class EBP_Client {
-	public static $status = 0;
+	public static $status  = 0;
+	public static $invoice = null;
 	public function get_invoice( $id ) {
+		if ( null !== self::$invoice ) {
+			return self::$invoice;
+		}
 		return new WP_Error( 'http', 'refused', array( 'status' => self::$status ) );
 	}
 }
+function wc_get_price_decimals() {
+	return 2;
+}
 class Order {
+	public $status       = 'on-hold';
+	public $date_paid    = null;
+	public $meta         = array( '_ebp_invoice_id' => 'inv_1' );
+	public $notes        = array();
+	public $completed    = 0;
 	public function get_meta( $k ) {
-		return 'inv_1';
+		return isset( $this->meta[ $k ] ) ? $this->meta[ $k ] : '';
 	}
+	public function update_meta_data( $k, $v ) {
+		$this->meta[ $k ] = $v;
+	}
+	public function save() {}
 	public function get_id() {
 		return 7;
+	}
+	public function get_status() {
+		return $this->status;
+	}
+	public function get_currency() {
+		return 'USD';
+	}
+	public function get_total() {
+		return '10.00';
+	}
+	public function is_paid() {
+		return in_array( $this->status, array( 'processing', 'completed' ), true );
+	}
+	public function get_date_paid() {
+		return $this->date_paid;
+	}
+	public function has_status( $s ) {
+		return is_array( $s ) ? in_array( $this->status, $s, true ) : $this->status === $s;
+	}
+	public function add_order_note( $n ) {
+		$this->notes[] = $n;
+	}
+	public function payment_complete( $tx = '' ) {
+		$this->completed++;
+		$this->status    = 'processing';
+		$this->date_paid = '2026-12-24T00:00:00Z';
+	}
+	public function update_status( $s, $note = '' ) {
+		$this->status = $s;
+		if ( '' !== $note ) {
+			$this->notes[] = $note;
+		}
 	}
 }
 require __DIR__ . '/../ebp-bitcoin/includes/class-ebp-core.php';
@@ -67,8 +115,9 @@ function check( $name, $ok ) {
 $gateway = ( new ReflectionClass( 'EBP_Gateway' ) )->newInstanceWithoutConstructor();
 $answer  = function ( $status ) use ( $gateway ) {
 	global $logged;
-	$logged             = array();
-	EBP_Client::$status = $status;
+	$logged              = array();
+	EBP_Client::$invoice = null;
+	EBP_Client::$status  = $status;
 	return $gateway->check_with_server( new Order() );
 };
 
@@ -81,5 +130,33 @@ check( 'HTTP 404 says the server does not know the invoice', false !== strpos( $
 check( 'HTTP 400 skips only this order', true === $answer( 400 ) );
 check( 'no answer stops the hourly check', false === $answer( 0 ) );
 check( 'a server error stops the hourly check', false === $answer( 502 ) );
+
+// M3 regression: manually cancelled or refunded previously paid order must NEVER be resurrected.
+EBP_Client::$invoice = array(
+	'order_id'      => 'wc-7',
+	'status'        => 'paid',
+	'paid_sats'     => 10000,
+	'amount_sats'   => 10000,
+	'fiat_currency' => 'USD',
+	'fiat_amount'   => '10.00',
+);
+$paid_then_cancelled = new Order();
+$gateway->check_with_server( $paid_then_cancelled );
+check( 'first paid check completes order and records _ebp_paid_applied', 1 === $paid_then_cancelled->completed && 'inv_1' === $paid_then_cancelled->get_meta( '_ebp_paid_applied' ) );
+
+$paid_then_cancelled->status = 'cancelled';
+$gateway->check_with_server( $paid_then_cancelled );
+check( 'manually cancelled previously paid order stays cancelled on recheck', 'cancelled' === $paid_then_cancelled->status && 1 === $paid_then_cancelled->completed );
+
+$paid_then_refunded            = new Order();
+$paid_then_refunded->status    = 'refunded';
+$paid_then_refunded->date_paid = '2026-12-23T12:00:00Z';
+$gateway->check_with_server( $paid_then_refunded );
+check( 'refunded order with date_paid stays refunded on recheck', 'refunded' === $paid_then_refunded->status && 0 === $paid_then_refunded->completed );
+
+$unpaid_expired         = new Order();
+$unpaid_expired->status = 'cancelled';
+$gateway->check_with_server( $unpaid_expired );
+check( 'unpaid expired order still revives when late payment arrives', 'processing' === $unpaid_expired->status && 1 === $unpaid_expired->completed );
 
 exit( $fail ? 1 : 0 );

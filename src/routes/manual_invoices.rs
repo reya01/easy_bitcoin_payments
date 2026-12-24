@@ -290,9 +290,18 @@ pub(crate) async fn issue_lightning(
         tracing::warn!("lightning receive fee unknown; this invoice offers Ark only for now");
         return Ok(());
     };
+    let Some(ln_amount) =
+        crate::routes::invoices::checked_lightning_amount(amount_sats, fee.max(0))
+    else {
+        tracing::warn!(
+            amount_sats,
+            fee,
+            "lightning receive fee out of bounds; this invoice offers Ark only for now"
+        );
+        return Ok(());
+    };
     let wallet = state.wallet.clone();
     let description = label.to_string();
-    let ln_amount = amount_sats + fee.max(0);
     // EBP asks for as long as the invoice is open; the Ark server shortens it
     // to its own limit, and the real time is read back from the invoice.
     let expiry_secs = seconds_left.max(60);
@@ -686,7 +695,7 @@ pub async fn print_view(
     Path(id): Path<String>,
 ) -> Result<axum::response::Html<String>, AppError> {
     let store_id = auth.store.id.clone();
-    let (m, brand) = state
+    let (mut m, brand) = state
         .db
         .call(move |conn| {
             let m = manual_invoice::get(conn, &store_id, &id)?.ok_or(AppError::NotFound)?;
@@ -694,6 +703,10 @@ pub async fn print_view(
             Ok((m, b))
         })
         .await?;
+    let now = now_unix();
+    if !lightning_expiry(&m).is_some_and(|t| t > now) {
+        m.bolt11 = None;
+    }
     let fmt_human = |ts: i64| {
         chrono::DateTime::from_timestamp(ts, 0)
             .map(|dt| dt.format("%b %-d, %Y · %H:%M UTC").to_string())

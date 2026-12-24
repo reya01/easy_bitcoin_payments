@@ -1,11 +1,8 @@
-//! Public payment-rail details for the checkout page.
+//! Public payment-rail details for an invoice (`GET /i/{id}/rails`).
 //!
-//! The checkout status endpoint (src/routes/checkout.rs) predates
-//! Lightning receive and the test-mode banner; rather than grow that
-//! payload's shape (and its consumers) in this pass, the new fields ride
-//! on a sibling endpoint the checkout page fetches once. Everything here
-//! is public, like the checkout itself: no secrets, no PII — just what a
-//! customer needs to choose a rail.
+//! Kept as a backwards-compatible public JSON endpoint (the built-in checkout
+//! page now reads its rail details from `/i/{id}` and `/i/{id}/json`).
+//! Everything here is public, like the checkout itself: no secrets, no PII.
 
 use axum::extract::{Path, State};
 use axum::Json;
@@ -27,9 +24,8 @@ pub struct LightningRail {
 
 #[derive(Debug, Serialize)]
 pub struct RailsResponse {
-    /// True when this checkout runs in test mode (signet): the checkout
-    /// shows the TEST MODE banner. True when the server is in test mode or
-    /// the invoice itself carries the test marker.
+    /// True when this server runs in test mode (signet), matching `/i/{id}`
+    /// and `/i/{id}/json`.
     pub test_mode: bool,
     /// Lightning rail details, or `null` when no LN invoice exists for
     /// this invoice (LN receive off, or the gateway was unavailable).
@@ -47,13 +43,14 @@ pub async fn rails(
     AppError,
 > {
     let id_for_lookup = id.clone();
+    let now = crate::util::now_unix();
     let (invoice, bolt11) = state
         .db
         .call(move |conn| {
-            let _ = invoice::expire_if_due(conn, &id_for_lookup)?;
             let Some((inv, _store_name)) = invoice::get_public(conn, &id_for_lookup)? else {
                 return Ok(None);
             };
+            let inv = invoice::with_display_expiry(inv, now);
             // Only expose a Lightning invoice while the invoice is still
             // actively pending (matching `checkout::invoice_json` and `qr_svg`).
             let bolt11 = if inv.status == crate::models::InvoiceStatus::Pending {
@@ -69,11 +66,7 @@ pub async fn rails(
     let metadata: serde_json::Value = serde_json::from_str(&invoice.metadata_json)
         .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
 
-    let test_mode = state.config.mode == "test"
-        || metadata
-            .get("test")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false);
+    let test_mode = state.config.mode == "test";
 
     let lightning = bolt11.map(|bolt11| LightningRail {
         bolt11,

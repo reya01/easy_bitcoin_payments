@@ -764,7 +764,7 @@ pub const TOPICS: &[Topic] = &[
         ],
         existing_action: Some("On your payment server: Connect → Paid notifications for your own tools and Resend on the Notification log."),
         details: "Custom notifications require an https:// address, are signed with HMAC-SHA256 using that entry's own secret, and never send your passwords or keys. Permanent 4xx rejections (other than 401, 403, 408 and 429) stop right away instead of retrying for hours. Deleting a broken entry clears its pending queue and clears the Home warning.",
-        related: &["shop-not-connected", "privacy-connections", "api-key-leaked"],
+        related: &["shop-not-connected", "connections-privacy", "api-key-leaked"],
         source: "EBP guides: docs/dev/TECHNICAL.md and docs/dev/THREAT_MODEL.md",
     },
     Topic {

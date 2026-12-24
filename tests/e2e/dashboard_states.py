@@ -256,8 +256,8 @@ def main():
             want(pr, "delivery log labels custom endpoint", dtxt, "[Zapier]")
             want(pr, "paused delivery shows paused status", dtxt, "Waiting while this webhook is paused")
             want(pr, "deleted endpoint row labels deleted webhook", dtxt, "[deleted webhook]")
-            if p.locator("#deliveries button:text-is('Resend')").count() != 0:
-                pr.append("Resend must stay hidden for delivered/paused/deleted custom rows")
+            if p.locator("#deliveries button:text-is('Resend')").count() != 1:
+                pr.append("Resend should appear only for the active delivered row, staying hidden for paused/deleted custom rows")
             p.evaluate("var f = document.getElementById('fold-custom-hooks'); if (f) f.open = true;")
             p.wait_for_timeout(150)
             box = p.locator("#wh-ev-paylink").bounding_box()

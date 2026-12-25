@@ -1530,7 +1530,7 @@ mod tests {
         .unwrap();
 
         let entry = database_entry(&conn).unwrap();
-        let raw = entry.data;
+        let raw = &entry.data;
         for (label, needle) in [
             ("admin_totp.secret_enc", totp_marker.as_bytes()),
             ("admin_sessions.token_hash", session_marker.as_bytes()),

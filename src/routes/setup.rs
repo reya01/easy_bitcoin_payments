@@ -613,7 +613,7 @@ pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
                 set_runtime_barkd_token(&t);
             }
             if m.restart(true).await.is_err() {
-                close_mnemonic_window(&Some(m)).await;
+                close_mnemonic_window(&Some(m.clone())).await;
                 return Err(
                     "Could not open the one-time recovery-words window. Try again in a moment.",
                 );
@@ -622,7 +622,7 @@ pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
             let res = barkd_get_with_body(&base_for_task, PATH_WALLET_MNEMONIC, token.as_deref())
                 .await
                 .map(|(st, raw)| (st, zeroize::Zeroizing::new(raw)));
-            close_mnemonic_window(&Some(m)).await;
+            close_mnemonic_window(&Some(m.clone())).await;
             res.ok_or("barkd did not answer — is the wallet running?")
         })
         .await;
@@ -1035,7 +1035,7 @@ pub async fn create_wallet(
     if mode != state.config.mode {
         request_restart_after_setup();
     }
-    state
+    let setup_complete = state
         .db
         .call(move |conn| {
             crate::config::save_mode(conn, mode)?;

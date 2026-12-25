@@ -6,10 +6,11 @@ Easy Bitcoin Payments (EBP) is a single Rust binary plus SQLite that sits betwee
 your store and Bitcoin. No custodian, no middleman, no software fees. Your keys,
 your coins, your server.
 
-This repository is at **v0.3.7-rc2** (a release candidate, 20 December 2026) and remains
-**EXPERIMENTAL**: signet (play money) by default; mainnet is opt-in (`EBP_MODE=live`) for
-small test amounts only. It has been tried end to end with small real-money amounts (see
-[MAINNET_RELEASE_STATUS.md](MAINNET_RELEASE_STATUS.md)) but is not for production. CI is the
+This repository is at **v0.3.9-rc1** (a release candidate, 25 December 2026) and remains
+**EXPERIMENTAL**: the setup page starts on signet (play money), and mainnet (real bitcoin)
+is selectable directly during setup (or pre-selected with `EBP_MODE=live`) for small amounts.
+It has been tried end to end across 140+ live mainnet payments (see
+[MAINNET_RELEASE_STATUS.md](MAINNET_RELEASE_STATUS.md)) but is unaudited and not for production. CI is the
 source of truth for tests (it builds, runs `cargo test --all --all-features`, and runs the
 browser tests in `tests/e2e/`, see [E2E_TESTING.md](E2E_TESTING.md)); test counts are not
 written down here because they go stale at once.
@@ -171,9 +172,9 @@ Shop API routes authenticate with `Authorization: Bearer <api key>`; `/api/v1/he
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/api/v1/invoices` | Create an invoice (fiat-priced or sats-priced); optional `return_url` (http/https) adds a "Back to the shop" link on the checkout page |
-| `GET` | `/api/v1/invoices/{id}` | Fetch one invoice (store-scoped) |
-| `GET` | `/api/v1/invoices?status=&since=&limit=` | List invoices |
-| `GET` | `/api/v1/invoices.csv` | Payments export (CSV; includes what the wallet actually received next to what was credited, and the invoice number and customer name as the last two columns, empty for shop orders) |
+| `GET` | `/api/v1/invoices/{id}` | Fetch one invoice (store-scoped; shop Bearer keys are further scoped to `source = 'shop'` invoices only) |
+| `GET` | `/api/v1/invoices?status=&since=&limit=&offset=` | List invoices (shop Bearer keys list `source = 'shop'` invoices only) |
+| `GET` | `/api/v1/invoices.csv` | Payments export (CSV; includes what the wallet actually received next to what was credited, and the invoice number and customer name as the last two columns, empty for shop orders; shop Bearer keys export `source = 'shop'` invoices only) |
 | `GET` | `/api/v1/admin/invoices` | Invoices tab (owner session): list, newest first; `q` searches number and customer name. Each invoice carries `payments` (oldest first: `rail`, `amount_sats`, `detected_at`, `counted`, `reason`, `handled`, and `unmatched_id`: the Alerts row of a payment that was not counted, so the invoice can mark it handled through `POST /api/v1/unmatched-payments/{id}/resolve`), joining `payments` and the `unmatched_payments` rows that name it, plus `late_sats` and `late_at` for money that was not counted. The CSV adds `late_sats` and `late_at` |
 | `POST` | `/api/v1/admin/invoices` | Invoices tab: make an invoice (`sats` or `fiat`, `note`, `invoice_number`, `customer_name`; payable for 24 hours, `manual_invoice::OPEN_SECS`; the Lightning invoice asks for the time left and the Ark server may shorten it); refused while the tab is off |
 | `GET` | `/api/v1/admin/invoices/settings` | Invoices tab: on or off, next number, customer names used before, store name, open hours, default currency, the currencies with a current price, the Ark server name (real-money mode only) and test mode; `prices` (price of one bitcoin in each of those currencies), `usd_per_btc` and `largest_sats` (largest invoice so far) let the page ask "is this right?" before an unusually large invoice (about $500 or more, or over 10 times the largest so far) |
@@ -197,8 +198,8 @@ Shop API routes authenticate with `Authorization: Bearer <api key>`; `/api/v1/he
 | `POST` | `/api/v1/admin/invoices/{id}/lightning` | A fresh Lightning invoice, about 10 minutes after the old one ran out |
 | `POST` | `/api/v1/admin/invoices/{id}/cancel` | Cancel an invoice made on the Invoices tab |
 | `GET` | `/api/v1/admin/invoices.csv` | Invoices export: number and customer name first |
-| `GET` | `/api/v1/admin/settlements.csv` | Transfers and upkeep export (CSV, oldest first; **admin session or admin token**): transfers to your own wallet and routine upkeep, with status, destination and note, and `sent_later` ("Sent later" for a held-back transfer that went out with a later one) |
-| `POST` | `/api/v1/invoices/{id}/cancel` | Cancel a pending invoice |
+| `GET` | `/api/v1/admin/settlements.csv` | Transfers and upkeep export (CSV, oldest first; **admin session or `EBP_ADMIN_TOKEN`**): transfers to your own wallet and routine upkeep, with status, destination and note, and `sent_later` ("Sent later" for a held-back transfer that went out with a later one) |
+| `POST` | `/api/v1/invoices/{id}/cancel` | Cancel a pending invoice (shop Bearer keys may cancel `source = 'shop'` invoices only) |
 | `GET` | `/api/v1/unmatched-payments?limit=&offset=` | Payments that could not complete an order: part payments after expiry, extra payments on a paid order, or anything more than 3 hours late (needs merchant action). Each row has `source` (`shop`, `manual`, or `none` for money at an address of no payment request: reason `unknown_address`, or `exit_fees` (written already handled) for an address shown by `/admin/exit/deposit-address`, remembered in `own_addresses`). Every Lightning invoice ever issued is kept in `ln_invoice_history` (migration 0017), so a payment to a replaced one still finds its request. Rows for an invoice from the Invoices tab carry `invoice_number` and `customer_name`; a new row for a manual invoice queues the phone notice `invoice_paid_late` once (**admin session only**) |
 | `POST` | `/api/v1/unmatched-payments/{id}/resolve` | Mark a late payment as handled (**admin session only**; the shop's API key is refused) |
 | `GET` | `/api/v1/webhook-deliveries?status=&limit=&offset=` | Webhook delivery log (this store; includes additive `endpoint_id`, `endpoint_label`, `endpoint_active`) (**admin session only**) |
@@ -206,16 +207,16 @@ Shop API routes authenticate with `Authorization: Bearer <api key>`; `/api/v1/he
 | `GET`, `POST` | `/api/v1/admin/webhook-endpoints` | List or create opt-in custom HTTPS webhook endpoints (up to 5 per store; signing secret returned once; **admin session only**, `POST` requires admin password + 2FA / passkey step-up and sits behind the password brake) |
 | `POST`, `DELETE` | `/api/v1/admin/webhook-endpoints/{id}/{toggle,rotate,test}`, `/api/v1/admin/webhook-endpoints/{id}` | Pause/resume, rotate secret (requires admin password + 2FA / passkey step-up behind the password brake), send test ping (returns additive `delivery_id`), or delete a custom webhook endpoint (**admin session only**) |
 | `GET` | `/api/v1/audit-log?limit=&offset=` | Security trail: key/webhook changes, resends, resolved late payments (**admin session only**) |
-| `PUT` | `/api/v1/stores/webhook` | (**admin session only**) Set/clear the store's webhook URL; issues the signing secret once (`rotate_secret` to replace) |
-| `GET` | `/api/v1/admin/version` | Current version, whether a newer release exists, open-order count |
+| `PUT` | `/api/v1/stores/webhook` | (**admin session + password + 2FA / passkey step-up**, behind the password brake) Set/clear the store's webhook URL; issues the signing secret once (`rotate_secret` to replace) |
+| `GET` | `/api/v1/admin/version` | Current version, whether a newer release exists, open-order count (**admin session only**) |
 | `POST` | `/api/v1/stores/webhook/test` | (**admin session only**) Send a harmless `webhook.test` notification to the store's webhook |
-| `POST` | `/api/v1/stores/rotate-key` | (**admin session only**) Revoke all API keys for the store and issue a new one (shown once) |
-| `GET` | `/api/v1/admin/status` | Operator view: counters, settlements, till (owner session or `EBP_ADMIN_TOKEN` bearer; 404 if no admin token and no session). Each `checks` row adds `help_topic` (the `src/help.rs` answer-book topic id) so Home can link a warning to its explanation; additive |
-| `GET` | `/api/v1/admin/doctor` | Shareable doctor report: diagnosis with secrets and addresses removed (**admin session only**) |
-| `GET` | `/api/v1/admin/exports/summary` | Accounting export summary: available kinds and row counts (**admin session only**) |
-| `GET` | `/api/v1/admin/exports/{kind}` | Accounting export file (QuickBooks, Xero, monthly statement, transfers; **admin session only**) |
-| `GET` | `/api/v1/admin/help` | **Built-in Help answer book** (owner session or admin token, read-only): static Rust data from `src/help.rs`, no database/network/log access and no telemetry. `?q=` searches titles/questions/keywords/cause/steps deterministically in Rust (empty/stop-word query returns all in curated order; `?topic=<id>` or `?warning=<id>` opens one article). Returns `version`, `query`, `count`, `total`, `topics`, `warnings` (every `home_check` / `phone_alert` / `phone_notice` id → topic and any existing UI action location), and `index` (`id`, `title` for related labels). Existing actions are named by their current screen/button, never duplicated |
-| `GET` | `/api/v1/admin/settlements` | Recent transfers to the owner's wallet (**admin session only**) |
+| `POST` | `/api/v1/stores/rotate-key` | (**admin session + password + 2FA / passkey step-up**, behind the password brake) Revoke all API keys for the store and issue a new one (shown once) |
+| `GET` | `/api/v1/admin/status` | Operator view: counters, settlements, till (**admin session or `EBP_ADMIN_TOKEN`**; 404 if no admin token and no session). Each `checks` row adds `help_topic` (the `src/help.rs` answer-book topic id) so Home can link a warning to its explanation; additive |
+| `GET` | `/api/v1/admin/doctor` | Shareable doctor report: diagnosis with secrets and addresses removed (**admin session or `EBP_ADMIN_TOKEN`**) |
+| `GET` | `/api/v1/admin/exports/summary` | Accounting export summary: available kinds and row counts (**admin session or `EBP_ADMIN_TOKEN`**) |
+| `GET` | `/api/v1/admin/exports/{kind}` | Accounting export file (QuickBooks, Xero, monthly statement, transfers; **admin session or `EBP_ADMIN_TOKEN`**) |
+| `GET` | `/api/v1/admin/help` | **Built-in Help answer book** (**admin session or `EBP_ADMIN_TOKEN`**, read-only): static Rust data from `src/help.rs`, no database/network/log access and no telemetry. `?q=` searches titles/questions/keywords/cause/steps deterministically in Rust (empty/stop-word query returns all in curated order; `?topic=<id>` or `?warning=<id>` opens one article). Returns `version`, `query`, `count`, `total`, `topics`, `warnings` (every `home_check` / `phone_alert` / `phone_notice` id → topic and any existing UI action location), and `index` (`id`, `title` for related labels). Existing actions are named by their current screen/button, never duplicated |
+| `GET` | `/api/v1/admin/settlements` | Recent transfers to the owner's wallet (**admin session or `EBP_ADMIN_TOKEN`**) |
 | `GET` | `/api/v1/payout` | The saved payout address and any pending change (**admin session only**) |
 | `GET` | `/api/v1/health` | Server, database, wallet, ASP reachability |
 | `GET` | `/i/{id}` | Hosted checkout page (`Cache-Control: private, no-store`, ETag/304 supported) |
@@ -235,7 +236,7 @@ Shop API routes authenticate with `Authorization: Bearer <api key>`; `/api/v1/he
 
 ### Admin page routes
 
-Unless noted, all are `POST` and need a signed-in session and the CSRF header. Anything that changes who can sign in, changes where money goes, starts/claims an emergency withdrawal, adds/rotates custom webhook endpoints, or changes/disables Branta also needs the admin password and a second step (an app code, a recovery code, or `pk:<ticket>` from a passkey approval; in opt-in Passkey-only mode a one-tap passkey approval with WebAuthn User Verification satisfies it, with password + app code still available as the fallback). By design, `/admin/sweep` ("Move my money now") requires only a signed-in session and CSRF (no password/second step) because funds can only go to the owner's already-saved payout address, never to a new address. Every route that checks the password sits behind the password brake (`tests/password_brake_guard.rs` fails the build if one does not). `GET /admin/session` reports login state.
+Unless noted, all are `POST` and need a signed-in session and the CSRF header. Anything that changes who can sign in, changes where money goes, starts/claims an emergency withdrawal, changes the shop webhook or rotates the shop API key (`PUT /api/v1/stores/webhook`, `POST /api/v1/stores/rotate-key`), adds/rotates custom webhook endpoints, or changes/disables Branta also needs the admin password and a second step (an app code, a recovery code, or `pk:<ticket>` from a passkey approval; in opt-in Passkey-only mode a one-tap passkey approval with WebAuthn User Verification satisfies it, with password + app code still available as the fallback). By design, `/admin/sweep` ("Move my money now") requires only a signed-in session and CSRF (no password/second step) because funds can only go to the owner's already-saved payout address, never to a new address. Every route that checks the password sits behind the password brake (`tests/password_brake_guard.rs` fails the build if one does not). `GET /admin/session` reports login state.
 
 | Group | Routes |
 | --- | --- |
@@ -311,7 +312,7 @@ variables. See [`docs/ebp.example.toml`](../ebp.example.toml) for the TOML keys;
 | `EBP_ONCHAIN_SWEEP_MAX_FEE_SAT_VB` | `50` | An automatic on-chain withdrawal waits until network fees are at or below this (sat/vB). The manual "move my money now" button ignores it |
 | `EBP_WATCHER_INTERVAL_SECS` | `10` | Wallet poll interval: the safety net. The watcher also reads the history the moment barkd answers its `GET /notifications/wait` long-poll (`src/wallet/notifications.rs`, `src/wake.rs`), so payments are normally seen within a second |
 | `EBP_LOG_LEVEL` | `info,tower_http=info` | `tracing` filter |
-| `EBP_KEY_ENCRYPTION_KEY` | unset | 64 hex chars (32 bytes). Key that encrypts stored secrets at rest (webhook secrets, TOTP secrets, the Branta API key; ChaCha20-Poly1305). Unset = a 0600 `ebp.key` file is created next to the database. Generate with `openssl rand -hex 32`; keep it OUTSIDE the data volume in production |
+| `EBP_KEY_ENCRYPTION_KEY` | unset | 64 hex chars (32 bytes). Key that encrypts stored secrets at rest (shop and custom webhook secrets, TOTP secrets, the Branta API key, buyer receipt tokens, and CSV payout-pool addresses; ChaCha20-Poly1305). Unset = a 0600 `ebp.key` file is created next to the database. Generate with `openssl rand -hex 32`; keep it OUTSIDE the data volume in production |
 | `EBP_CHECKOUT_POLICY_URL` | unset | Refund policy link on checkout |
 | `EBP_CHECKOUT_ACCENT_COLOR` | `#f7931a` | Checkout branding |
 | `EBP_BARKD_URL` | `http://127.0.0.1:3000/api/v1` | barkd sidecar REST API |
@@ -329,13 +330,13 @@ variables. See [`docs/ebp.example.toml`](../ebp.example.toml) for the TOML keys;
 | `EBP_WEBHOOK_ALLOW_PRIVATE` | unset | `1` lets webhook URLs target loopback/private addresses, and turns off the connection-time check that a website name points at a public address (local dev, or a shop on your own private network; env-only, not in the TOML) |
 | `EBP_MAX_INVOICE_SATS` | `100000000` | Largest single payment request the server accepts (1 up to 21 million BTC in sats; the shop's key cannot raise it) |
 | `EBP_INVOICE_RATE_LIMIT_PER_MIN` | `60` | New payment requests one shop key may make per minute; over it the server answers 429 `rate_limited` (`0` disables) |
-| `EBP_PUBLIC_RATE_LIMIT_PER_MIN` | `120` | Per-client request limit on public `/i/*` checkout routes (`0` disables) |
+| `EBP_PUBLIC_RATE_LIMIT_PER_MIN` | `120` | Per-client request limit on public routes (`/i/*`, `/r/{token}`, `/brand/logo`, `GET /pay`, `GET /pay/{slug}`; `0` disables) |
 | `EBP_TRUST_PROXY_HEADERS` | `false` | Use `X-Forwarded-For` as the rate-limit client key (only behind a proxy that overwrites it) |
 | `EBP_UPDATE_CHECK` | `true` | Let the admin page check the public releases page for a newer version (one anonymous cached request). EBP never updates itself |
 | `EBP_MANAGED_BARKD` | `false` (`true` in the default Docker image) | EBP runs the barkd wallet daemon itself, so setup needs no token copying or terminal commands. The default root `docker-compose.yml` and Dockerfile managed stage enable it |
 | `EBP_ALLOW_INSECURE_SETUP` | `false` | The setup wizard refuses to run over plain `http://` on a non-local address (your recovery words and keys would cross the network unprotected). Set `true` only on a trusted LAN or for throwaway testing |
 | `EBP_SETUP_TOKEN` | unset | Optional fixed setup code for automation. Normally leave it unset: until setup is finished the server makes a one-time **SETUP CODE** on every start, prints it where the server runs (`docker compose logs ebp`), and the setup page asks for it |
-| `EBP_ADMIN_TOKEN` | unset | Optional static bearer token for the operator-only `GET /api/v1/admin/status` (404 when unset). It does not sign anyone in to the admin page; that is the password, two-step sign-in and passkeys |
+| `EBP_ADMIN_TOKEN` | unset | Optional static bearer token for read-only operator routes (`GET /api/v1/admin/status`, `/doctor`, `/settlements`, `/settlements.csv`, `/exports/summary`, `/exports/{kind}`, `/help`; 404 when unset and no admin session). It does not sign anyone in to the admin page; that is the password, two-step sign-in and passkeys |
 | `EBP_PAYOUT_CHANGE_DELAY_SECS` | `86400` | How long a payout-address change waits before it applies. On a real-money (live) server it is never shorter than 24 hours: a smaller value is ignored (logged at start-up, shown on Home and in the doctor report) and a longer one is kept. On a test (signet) server `0` = at once, for the drills and tests |
 | `EBP_ALERTS_SERVER` | `https://ntfy.sh` | The ntfy server phone alerts use unless the owner saved another one in Settings |
 | `EBP_BRANTA_HMAC_SECRET` | unset | Optional HMAC signing secret for platforms using Branta's Require HMAC mode (passed through `docker-compose.yml`); only used when the Branta wallet checkmark is turned on |
@@ -432,8 +433,9 @@ conversion, database migrations, and the watcher's payment application path.
 - **API keys are hashed at rest** (SHA-256) and shown exactly once at creation.
 - **Secrets are never logged.** Webhook secrets and API keys do not appear in
   log lines or error responses.
-- **Secrets are encrypted at rest** (webhook secrets, TOTP secrets and the Branta
-  API key; ChaCha20-Poly1305, random nonce, associated data bound to the record)
+- **Secrets are encrypted at rest** (shop and custom webhook secrets, TOTP secrets,
+  the Branta API key, buyer receipt tokens, and CSV payout-pool addresses;
+  ChaCha20-Poly1305, random nonce, associated data bound to the record)
   with `EBP_KEY_ENCRYPTION_KEY`, or a `0600` key file `ebp.key` beside the
   database when unset. Set the env key from outside the data volume in
   production: the key file only protects against leaks of the SQLite file alone.

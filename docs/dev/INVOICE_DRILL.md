@@ -5,9 +5,9 @@ money for Lightning, Ark, fiat-priced invoices, PDF receipts, phone alerts, and 
 The 0.4 gate in the [roadmap](../ROADMAP.md) needs the remaining real-money invoice edge cases seen
 on mainnet. The design is in [INVOICES.md](INVOICES.md).
 
-> **v0.4 gate status (22 December 2026):**
-> - **30-day real-money soak (no lost funds):** Done (37 days since 15 November 2026).
-> - **1,000,000 sats received:** Done (1,098,922 sats across 135 payments).
+> **v0.4 gate status (25 December 2026):**
+> - **30-day real-money soak (no lost funds):** Done (40 days since 15 November 2026).
+> - **1,000,000 sats received:** Done (1,107,677 sats across 143 payments).
 > - **WooCommerce stability & CI:** Done.
 > - **Real-money invoice drill:** **5 short checks left** (everything else below is already confirmed
 >   on mainnet or proved by CI; see [INVOICE_DRILL_COVERAGE.md](INVOICE_DRILL_COVERAGE.md)):

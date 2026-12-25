@@ -26,14 +26,14 @@ send-back button), `checkout_states.py` (waiting, paid, expired, the Ark box),
 `setup_wizard_states.py`, `mainnet_screens.py` (the real-money wording),
 `update_card.py` (the Home update card), `invoices_tab.py`, `own_address.py`,
 `payment_cheer.py`, `fun_animations.py`, `passkey_first.py`, `cross_origin_headers.py`,
-`payout_form.py`, `branta_settings.py` and `payout_pool.py`. They run at phone size and
+`payout_form.py`, `branta_settings.py`, `payout_pool.py` and `embed_script.py`. They run at phone size and
 fail on anything the page's Content-Security-Policy blocks. `page_assets.py` is a shared
 helper, not a suite. The pretend answers are written by hand, so when a route's answer
 changes, change the matching test page too.
 
 The browser job also runs the real compiled binary for CLI/config startup errors
-(`startup_errors.py`), and a second job repeats the main browser flow with an emulated
-iPhone viewport (`EBP_E2E_DEVICE=iPhone 13`).
+(`startup_errors.py`) and the 300-payment load test (`load_payments.py`), and a second job
+repeats the main browser flow with an emulated iPhone viewport (`EBP_E2E_DEVICE=iPhone 13`).
 
 The fake barkd (`tests/e2e/fake_barkd.py`) checks every request EBP sends and
 every response it returns against the pinned OpenAPI spec

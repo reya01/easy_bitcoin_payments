@@ -14,8 +14,9 @@ to the owner's own wallet.
 
 The people it is for are **beginners who do not accept Bitcoin today because it is too hard**. They
 run it from a phone, cannot use a command line, and cannot fix a broken server. Every decision gets
-checked against that person. EBP is **experimental**: signet (play money) is the default; mainnet is
-opt-in and has been tried only with small real money. EBP is not trying to pull people from BTCPay
+checked against that person. EBP is **experimental** (unaudited, keep amounts small): the setup page
+starts on signet (play money), and mainnet (real bitcoin) can be chosen directly during setup for
+small real amounts. EBP is not trying to pull people from BTCPay
 Server (a project we respect). It is for the merchants BTCPay does not reach.
 
 ## The order of priorities
@@ -55,7 +56,8 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
 - The rule for "does an invoice take this payment, and what does it become" lives in
   `src/credit_rule.rs`, and the rules for what is sent to the owner (the whole-balance send, the
   owner's minimum, what the send journal may hold) in `src/payout_rule.rs`. Both have no dependencies
-  and are machine-checked by Kani in `tests/proofs/`. Change a rule there, not in `invoice.rs` or
+  and are machine-checked by Kani in `tests/proofs/` (alongside the bounded ledger-model proof in
+  `tests/proofs/kani_ledger_model.rs`). Change a rule there, not in `invoice.rs` or
   `settlement.rs`, and add or adjust a proof statement with it.
 
 **No hand-rolled cryptography**
@@ -108,9 +110,10 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
 **No tracking, few connections**
 - No telemetry, no pings to outside sources, no loading fonts or scripts from other sites (build them
   into the pages). The price lookups and the GitHub update check are the only always-on outside calls;
-  phone alerts (`ntfy`) and Branta Guardrail wallet verification (`staging.guardrail.branta.pro` on
-  play-money servers, `guardrail.branta.pro` on real-money servers) are strictly opt-in (off by default,
-  zero outbound calls when off).
+  phone alerts (`ntfy`), opt-in custom webhook endpoints (`pay_link.paid` / `invoice.*`), and Branta
+  Guardrail wallet verification (`staging.guardrail.branta.pro` on play-money servers,
+  `guardrail.branta.pro` on real-money servers) are strictly opt-in (off by default, zero outbound
+  calls when off).
 - Nothing outside the server may be able to slow a page or stop a payment: look it up in the
   background, store the last good answer, read the stored one when someone is waiting.
 - **Paid or non-idempotent external APIs:** never retry ambiguous failures (timeouts or `5xx`) when

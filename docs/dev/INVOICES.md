@@ -142,10 +142,10 @@ matching and payment rules would be unchanged; only a front door would be added.
 | --- | --- |
 | 0.3.3 to 0.3.4 | Invoices built (off until turned on) and the own-address move. Done. |
 | **0.4** | **Steady shops and invoices.** Remaining invoice drill rows on real money; WooCommerce tested on current WordPress and WooCommerce. |
-| 0.5 | A signed "paid" event for people who connect their own tools, and the independent review. (Duplicate invoice and Print / Save PDF shipped in 0.3.6.) |
+| 0.5 | A signed "paid" event for people who connect their own tools (built in `v0.3.9-rc1`, awaiting the v0.5 mainnet gate), and the independent review. (Duplicate invoice and Print / Save PDF shipped in `0.3.6`.) |
 | 0.6 to 0.9 | Release candidates for 1.0. See [../ROADMAP.md](../ROADMAP.md). |
 | **1.0** | Declared after the above has run on real money for a while. WooCommerce and invoices. |
-| After 1.0 | Shopify, Lightning and silent-payment payouts, refunds, automatic updates. |
+| After 1.0 | Commerce track ([COMMERCE.md](COMMERCE.md)), Shopify, Lightning and silent-payment payouts, refunds, automatic updates. |
 
 ## Phases for 0.4
 
@@ -166,14 +166,11 @@ matching and payment rules would be unchanged; only a front door would be added.
    after a typed `500`, and the CSV opened in a spreadsheet with both columns correct.
 5. Release candidate; the owner cuts the tag.
 
-## Open questions for the owner
+## Decisions resolved (shipped)
 
-1. Fiat invoices: fix the sats at creation (simpler, the owner carries the price risk, the
-   message says so) or re-quote on a fresh invoice only (recommended)?
-2. Business name in the canned message: the store name, or a new setting?
-3. Should EBP ever send the message itself by email? Recommended no.
-4. Is "mark as paid outside EBP" wanted (cash, bank)? Leaning no for 0.4.
-5. Invoice number format: free text with a counting default (as drafted), or numbers only?
-   Recommended: free text, so owners can keep an existing numbering scheme.
-6. Re-measure the Lightning window on the live Ark server before release; it is the server
-   operator's setting and may change.
+1. **Fiat invoices:** fixed sats at creation, with the message stating so; re-quote by making a fresh invoice (or using **Duplicate**).
+2. **Business name in the canned message:** uses the editable **Shop name** from Settings.
+3. **Sending by email:** no — EBP does not send email itself (stays zero-mail, owner shares via encrypted chat or email).
+4. **"Mark as paid outside EBP":** no for 0.4 (keeps the ledger reconciled strictly to observed Bitcoin payments).
+5. **Invoice number format:** free text with a counting default (unique case-insensitive index).
+6. **Live Lightning window:** measured on `ark.second.tech` (24-hour Lightning window confirmed on mainnet).

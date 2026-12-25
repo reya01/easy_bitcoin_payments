@@ -130,13 +130,16 @@ function to `return 0`, ...) and lists every change the tests did not catch:
 - The goal is not a perfect score: it is that every mistake that could cost money would be caught.
 
 **Proofs and the simulator.** The rule that decides whether an invoice takes a payment lives in
-`src/credit_rule.rs`, a file with no dependencies. The Kani prover (`tests/proofs/kani_credit_rule.rs`,
-the **kani** workflow) checks it for every possible input; the same statements also run as plain
-unit tests in that file. Change the rule there, not in `invoice.rs`, and add a statement to the
-proofs when you add a rule. `src/watcher/simulation.rs` runs a pretend shop through crashes,
-outages and database failures and checks that every sat is counted once or written down; add a
-fault to it when you add a way for the server to fail. (The first run of Kani in CI may need a
-fix or two to its setup; it reports and does not block a merge until it has run clean.) The same goes for what is sent to the owner: `src/payout_rule.rs` holds the whole-balance send, the minimum and the send-journal states, `tests/proofs/kani_payout_rule.rs` proves them, and `settlement.rs` calls those functions. Change a payout rule in that file and add a statement to the proofs.
+`src/credit_rule.rs`, a file with no dependencies. The Kani prover (`tests/proofs/kani_credit_rule.rs`
+and the bounded ledger-model proof `tests/proofs/kani_ledger_model.rs`, run by the **kani** workflow)
+checks it for every possible input; the same statements also run as plain unit tests in those files.
+Change the rule there, not in `invoice.rs`, and add a statement to the proofs when you add a rule.
+`src/watcher/simulation.rs` runs a pretend shop through crashes, outages and database failures and
+checks that every sat is counted once or written down; add a fault to it when you add a way for the
+server to fail. The same goes for what is sent to the owner: `src/payout_rule.rs` holds the
+whole-balance send, the minimum and the send-journal states, `tests/proofs/kani_payout_rule.rs`
+proves them, and `settlement.rs` calls those functions. Change a payout rule in that file and add a
+statement to the proofs.
 
 **Fuzz tests** (`tests/fuzz/`, see `tests/fuzz/README.md`) feed millions of random inputs to the code that
 reads outside data: Lightning invoices, payout addresses, payment-notice signatures, the wallet's
@@ -161,9 +164,10 @@ it against the Rust server in CI.
   was built, TECHNICAL and the roadmap win); do not treat a stale spec claim as a
   requirement.
 - **Phase 0 is done; Phase 1 is code-complete.** The wallet layer is a real
-  barkd client, live-verified on signet (docs/dev/HANDOFF.md is the status/ops
-  entry point and records the drills). The EXPERIMENTAL / signet-only banner
-  still applies: never wire real funds without the maintainer's go-ahead.
+  barkd client, live-verified on signet and mainnet (`docs/dev/HANDOFF.md` is the status/ops
+  entry point and records the drills). The EXPERIMENTAL banner still applies (small mainnet
+  amounts are okay for owners, unaudited): never touch real funds in tests or PRs without
+  the maintainer's go-ahead.
 - **Out of scope by design:** refund tooling, watch-only/external-signing
   custody, Lightning send, Shopify, standalone storefront mode (see the
   spec's "Explicitly not v1.0" list). Don't build these in PRs.

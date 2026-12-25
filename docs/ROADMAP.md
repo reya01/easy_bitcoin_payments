@@ -22,7 +22,7 @@ Rules that shape every stage:
 | **Live: WooCommerce** | Lightning and Ark checkout, automatic payout to your own wallet, backups, one-tap updates, emergency withdrawal, releases you can rebuild and check. Still experimental: start small. |
 | **Available (opt-in): Invoices, Pay Pages and your own address** | Get paid without a web shop: make an invoice to send as text or a picture (paid by Lightning or Ark within 24 hours), or share a Pay Page with your name and logo for tips, donations or fixed prices. **Use your own address** moves from the free `sslip.io` name to your own domain, keeping the old one as a backup. All three graduated out of testing on 20 December 2026 and stay off until you turn them on. Plan: [docs/dev/INVOICES.md](dev/INVOICES.md). |
 | **Release candidates: 0.3.4 – 0.3.9** | Release candidates (latest **0.3.9-rc1**, 25 December 2026: added permanent unguessable buyer receipt links `/r/{token}` with `RCPT-…` references, opt-in custom webhook endpoints for `pay_link.paid`/`invoice.*`, Pay Page copy-paste Website buttons + optional self-hosted `/assets/embed.js`, Kani formal verification proofs of the ledger crediting rules, and full-codebase money-core, offline-ASP Emergency Exit, backup scrubbing, step-up auth, UX, host-helper, release-hygiene, and WooCommerce plugin hardening; 0.3.8-rc1 graduated Invoices, Pay Pages and Use your own address out of testing and added Passkey-only sign-in & approvals, mobile native Share buttons, opt-in Branta Guardrail v2, encrypted CSV sweep pools, Connections & privacy panel, Argon2id/zeroize/PoW hardening, and faster dashboard loading; 0.3.7 added Bark `0.9.1`, Pay Pages, Help tab, and framed logos; 0.3.6 added price-source picker, PDF receipts, and Bull Bitcoin; 0.3.5 added running-release check, display currency, and branding; 0.3.4 added Use your own address, bookkeeping CSVs, and phone alerts). |
-| **Next: v0.4** | Steady shops and invoices (below): 30 days of real use on the owner's shop with no lost funds, 1,000,000 sats received in total across payments and invoices, and the short real-money invoice list in [INVOICE_DRILL_COVERAGE.md](dev/INVOICE_DRILL_COVERAGE.md). |
+| **Next: v0.4** | Steady shops and invoices (below): the 30-day zero-loss soak (40 days) and 1,000,000-sat volume milestone (1,107,677 sats across 143 payments) are already met — only the 5 short real-money invoice drill checks in [INVOICE_DRILL_COVERAGE.md](dev/INVOICE_DRILL_COVERAGE.md) remain. |
 
 ## The way to 1.0
 
@@ -154,7 +154,7 @@ One at a time, only when WooCommerce and invoices are solid. Each stage still en
 - A phone or tablet cash register at `/pos`: keypad and item tiles, optional tip, a loud paid screen, and a scoped staff device that can ring up sales but cannot see settings, balances or payouts.
 - Later, Android Chrome tap-to-pay for NFC cards (Bolt Cards / Ark tap) and one-tap mobile wallet checkout.
 
-Already shipped in 0.3.x/0.4.0 and no longer future work: Pay Pages (a public "pay me" page with fresh invoices), the shareable doctor report, accounting exports (QuickBooks, Xero, monthly statement) and Branta wallet address checks (opt-in).
+Already shipped in 0.3.x and no longer future work: Pay Pages (a public "pay me" page with fresh invoices), the shareable doctor report, accounting exports (QuickBooks, Xero, monthly statement) and Branta wallet address checks (opt-in).
 
 ## Ideas for later (not yet scheduled)
 

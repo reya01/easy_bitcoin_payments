@@ -4796,7 +4796,7 @@ fn the_settings_page_folds_the_emergency_withdrawal_away_behind_a_warning() {
         "titled in its folded row"
     );
     assert!(rest.contains("For emergencies only."));
-    assert!(rest.contains("Move my money now"));
+    assert!(rest.contains("Send my money now"));
     assert!(
         rest.contains("id=\"ex-start\" type=\"button\" disabled"),
         "starts disabled"

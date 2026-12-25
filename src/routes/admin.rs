@@ -637,7 +637,11 @@ pub async fn status(
     let mut facts = crate::health_checks::Facts {
         fiat: display_fiat,
         price_age_secs: state.rates.newest_age_secs(),
-        https: state.config.public_base_url.starts_with("https://"),
+        https: state
+            .config
+            .public_base_url
+            .to_ascii_lowercase()
+            .starts_with("https://"),
         local_only: {
             let u = state.config.public_base_url.to_lowercase();
             let authority = u

@@ -113,7 +113,7 @@ pub fn verify(slug: &str, token: &str, nonce: &str, now: i64) -> bool {
     }
     let expiry = u64::from_be_bytes(payload[..8].try_into().unwrap());
     let now_u64 = now.max(0) as u64;
-    if expiry < now_u64 || expiry > now_u64.saturating_add(CHALLENGE_FUTURE_SLACK_SECS as u64) {
+    if expiry <= now_u64 || expiry > now_u64.saturating_add(CHALLENGE_FUTURE_SLACK_SECS as u64) {
         return false;
     }
     let difficulty = u32::from(u16::from_be_bytes(payload[8..10].try_into().unwrap()));

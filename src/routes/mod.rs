@@ -96,11 +96,20 @@ async fn overall_brake(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    if request.method() == axum::http::Method::GET {
+    if matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
         return next.run(request).await;
     }
-    let headers = request.headers().clone();
-    if has_session(&state, &headers).await {
+    let signed_in = match request.extensions().get::<crate::ratelimit::BrakeSession>() {
+        Some(s) => s.0,
+        None => {
+            let headers = request.headers().clone();
+            has_session(&state, &headers).await
+        }
+    };
+    if signed_in {
         return next.run(request).await;
     }
     let is_login_route = matches!(
@@ -125,9 +134,30 @@ async fn overall_brake(
     }
 }
 
-/// Session and CSRF check BEFORE the request body is read. For routes that
-/// accept a large upload: without this, anyone could make the server hold
-/// hundreds of megabytes in memory just by sending them, signed in or not.
+/// Tag braked-group requests once with whether they carry a valid admin session,
+/// so per-IP password brakes isolate signed-in owners (`session:<ip>`) from
+/// unauthenticated floods (`anon:<ip>`) on a shared NAT or reverse-proxy IP.
+async fn tag_brake_session(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
+        let headers = request.headers().clone();
+        let signed_in = has_session(&state, &headers).await;
+        request
+            .extensions_mut()
+            .insert(crate::ratelimit::BrakeSession(signed_in));
+    }
+    next.run(request).await
+}
+
+/// Session and CSRF check BEFORE the request body is read. Prevents
+/// unauthenticated slow-body POSTs from holding global admission slots or
+/// buffering upload payloads in memory.
 async fn signed_in_only(
     axum::extract::State(state): axum::extract::State<AppState>,
     request: axum::extract::Request,
@@ -167,6 +197,8 @@ fn request_timeout(path: &str) -> Duration {
     if matches!(
         path,
         "/setup/wallet"
+            | "/setup/wallet/mnemonic"
+            | "/setup/wallet/verify-backup"
             | "/setup/restore-backup"
             | "/admin/backup"
             | "/admin/backup/check"
@@ -236,13 +268,6 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             setup::setup_token_guard,
         ))
-        // Whole-wizard cap across all clients, before the per-client cap.
-        .layer(middleware::from_fn_with_state(
-            Arc::new(crate::ratelimit::RateLimiter::new_global(
-                crate::ratelimit::SETUP_GLOBAL_PER_MINUTE,
-            )),
-            crate::ratelimit::limit,
-        ))
         // Brute-force brake on the setup code: per-client request cap on the
         // whole wizard (60/min is far above real use and far below guessing a
         // 59-bit code).
@@ -252,6 +277,13 @@ pub fn router(state: AppState) -> Router {
                 state.config.trust_proxy_headers,
             )),
             crate::ratelimit::limit_smooth,
+        ))
+        // Whole-wizard cap outermost so distributed floods stop before touching the per-IP table.
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::RateLimiter::new_global(
+                crate::ratelimit::SETUP_GLOBAL_PER_MINUTE,
+            )),
+            crate::ratelimit::limit,
         ))
         .with_state(state.clone());
 
@@ -284,14 +316,14 @@ pub fn router(state: AppState) -> Router {
             pay_links::stamp_client_ip,
         ))
         .layer(middleware::from_fn_with_state(
+            limiter,
+            crate::ratelimit::limit_smooth,
+        ))
+        .layer(middleware::from_fn_with_state(
             Arc::new(crate::ratelimit::RateLimiter::new_global(
                 crate::ratelimit::PUBLIC_CHECKOUT_GLOBAL_PER_MINUTE,
             )),
             crate::ratelimit::limit,
-        ))
-        .layer(middleware::from_fn_with_state(
-            limiter,
-            crate::ratelimit::limit_smooth,
         ));
 
     // Public probes: health and own-domain verification. Cache-friendly health
@@ -303,15 +335,15 @@ pub fn router(state: AppState) -> Router {
             get(own_domain::check_page),
         )
         .layer(middleware::from_fn_with_state(
-            Arc::new(crate::ratelimit::RateLimiter::new_global(
-                crate::ratelimit::PROBE_GLOBAL_PER_MINUTE,
+            Arc::new(crate::ratelimit::RateLimiter::new(
+                crate::ratelimit::PROBE_PER_IP_PER_MINUTE,
+                state.config.trust_proxy_headers,
             )),
             crate::ratelimit::limit,
         ))
         .layer(middleware::from_fn_with_state(
-            Arc::new(crate::ratelimit::RateLimiter::new(
-                crate::ratelimit::PROBE_PER_IP_PER_MINUTE,
-                state.config.trust_proxy_headers,
+            Arc::new(crate::ratelimit::RateLimiter::new_global(
+                crate::ratelimit::PROBE_GLOBAL_PER_MINUTE,
             )),
             crate::ratelimit::limit,
         ));
@@ -319,23 +351,17 @@ pub fn router(state: AppState) -> Router {
     // Public Payment Link invoice creation (POST /pay/{slug}): reject
     // cross-site POSTs FIRST (outermost layer, before rate limiters so a
     // third-party site cannot burn our global or per-IP quota), then enforce
-    // strict per-IP (minute + hour) and global caps.
+    // global + per-IP caps with friendly HTML 429 responses.
     let public_pay_submit = Router::new()
         .route("/pay/{slug}", post(pay_links::public_submit))
         .layer(DefaultBodyLimit::max(4 * 1024))
-        .layer(middleware::from_fn_with_state(
-            Arc::new(crate::ratelimit::SmoothLimiter::new_global(
-                crate::pay_links::CREATE_GLOBAL_PER_MINUTE,
-            )),
-            crate::ratelimit::limit_smooth,
-        ))
         .layer(middleware::from_fn_with_state(
             Arc::new(crate::ratelimit::SmoothLimiter::with_window(
                 crate::pay_links::CREATE_PER_IP_PER_HOUR,
                 3_600,
                 state.config.trust_proxy_headers,
             )),
-            crate::ratelimit::limit_smooth,
+            crate::ratelimit::limit_smooth_html,
         ))
         .layer(middleware::from_fn_with_state(
             Arc::new(crate::ratelimit::SmoothLimiter::with_window(
@@ -343,14 +369,20 @@ pub fn router(state: AppState) -> Router {
                 crate::pay_links::OPEN_SECS as u64,
                 state.config.trust_proxy_headers,
             )),
-            crate::ratelimit::limit_smooth,
+            crate::ratelimit::limit_smooth_html,
         ))
         .layer(middleware::from_fn_with_state(
             Arc::new(crate::ratelimit::SmoothLimiter::new(
                 crate::pay_links::CREATE_PER_IP_PER_MINUTE,
                 state.config.trust_proxy_headers,
             )),
-            crate::ratelimit::limit_smooth,
+            crate::ratelimit::limit_smooth_html,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::SmoothLimiter::new_global(
+                crate::pay_links::CREATE_GLOBAL_PER_MINUTE,
+            )),
+            crate::ratelimit::limit_smooth_html,
         ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -442,14 +474,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/admin/help", get(help::get))
         .route("/api/v1/admin/exports/summary", get(exports::summary))
         .route("/api/v1/admin/exports/{kind}", get(exports::file))
-        .route(
-            "/api/v1/stores/webhook",
-            axum::routing::put(stores::set_webhook),
-        )
         .route("/api/v1/admin/version", get(stores::version))
         .route("/api/v1/payout", get(payout::get))
         .route("/api/v1/stores/webhook/test", post(stores::test_webhook))
-        .route("/api/v1/stores/rotate-key", post(stores::rotate_key))
         .route("/api/v1/webhook-deliveries", get(deliveries::list))
         .route(
             "/api/v1/webhook-deliveries/{id}/resend",
@@ -479,11 +506,10 @@ pub fn router(state: AppState) -> Router {
         ))
         .with_state(state.clone());
 
-    Router::new()
-        .route("/", get(dashboard::root))
-        .route("/dashboard", get(dashboard::dashboard))
-        .route("/admin", get(dashboard::dashboard))
-        .route("/admin/session", get(admin_session::session))
+    // Session-authenticated `/admin/*` POST routes: verify session + CSRF
+    // BEFORE reading any request body so unauthenticated slow-body POSTs cannot
+    // hold the global concurrency slots.
+    let signed_in_admin = Router::new()
         .route("/admin/logout", post(admin_session::logout))
         .route("/admin/payout/cancel", post(payout::cancel))
         .route("/admin/payout/pool/cancel", post(payout::cancel_pool))
@@ -508,12 +534,7 @@ pub fn router(state: AppState) -> Router {
         // The logo picture: a larger upload than the 64 KB default, read only once signed in.
         .route(
             "/admin/brand/logo",
-            post(brand::set_logo)
-                .layer(DefaultBodyLimit::max(crate::brand::MAX_LOGO_BYTES + 1024))
-                .layer(middleware::from_fn_with_state(
-                    state.clone(),
-                    signed_in_only,
-                )),
+            post(brand::set_logo).layer(DefaultBodyLimit::max(crate::brand::MAX_LOGO_BYTES + 1024)),
         )
         .route("/admin/reconcile/status", post(reconcile::status))
         .route("/admin/reconcile/done", post(reconcile::done))
@@ -530,6 +551,18 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/pause", post(shopkey::pause))
         .route("/admin/keylock/status", post(shopkey::status))
         .route("/admin/keylock/save", post(shopkey::save))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            signed_in_only,
+        ))
+        .with_state(state.clone());
+
+    Router::new()
+        .route("/", get(dashboard::root))
+        .route("/dashboard", get(dashboard::dashboard))
+        .route("/admin", get(dashboard::dashboard))
+        .route("/admin/session", get(admin_session::session))
+        .merge(signed_in_admin)
         .merge(
             Router::new()
                 // BRAKED-GROUP-START (tests/password_brake_guard.rs reads this marker:
@@ -619,6 +652,13 @@ pub fn router(state: AppState) -> Router {
                     "/api/v1/admin/webhook-endpoints/{id}/rotate",
                     post(webhook_endpoints::rotate),
                 )
+                // Changing the shop webhook URL or rotating the shop API key requires
+                // admin password + 2FA (or passkey-only approval if enabled).
+                .route(
+                    "/api/v1/stores/webhook",
+                    axum::routing::put(stores::set_webhook),
+                )
+                .route("/api/v1/stores/rotate-key", post(stores::rotate_key))
                 // BRAKED-GROUP-END
                 // An overall cap that does not depend on trusting any client
                 // address (covers a misconfigured proxy setup). Added first so
@@ -652,6 +692,12 @@ pub fn router(state: AppState) -> Router {
                         state.config.trust_proxy_headers,
                     )),
                     crate::ratelimit::limit_failed_tries,
+                ))
+                // Outermost on the braked group: stamp whether the caller has a valid
+                // owner session so per-IP brakes isolate signed-in owners from anon floods.
+                .layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    tag_brake_session,
                 ))
                 .with_state(state.clone()),
         )

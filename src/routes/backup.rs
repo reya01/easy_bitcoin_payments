@@ -146,7 +146,16 @@ pub async fn download(
     crate::routes::admin_session::check_second_step(&state, &headers, code).await?;
 
     // Consistent database snapshot, plus the wallet folder in managed mode.
-    let db_entry = state.db.call(|c| crate::backup::database_entry(c)).await?;
+    // Release the SQLite mutex right after the first VACUUM INTO so scrubbing,
+    // re-vacuuming, and disk reads never stall checkout or watcher DB calls.
+    let raw_db = state
+        .db
+        .call(|c| crate::backup::snapshot_raw_database(c))
+        .await?;
+    let db_entry =
+        tokio::task::spawn_blocking(move || crate::backup::scrub_database_snapshot(raw_db))
+            .await
+            .map_err(|_| AppError::Internal("backup task failed".into()))??;
     let mut entries = vec![db_entry, crate::backup::key_entry()];
     let wallet_included = match crate::managed_barkd::get() {
         Some(m) => {

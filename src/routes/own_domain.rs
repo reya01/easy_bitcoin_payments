@@ -214,6 +214,8 @@ pub async fn check(
             }
             if ready && latest.step == Step::Idle {
                 latest.step = Step::Checked;
+            } else if !ready && latest.step == Step::Checked {
+                latest.step = Step::Idle;
             }
             od::save(c, &latest)?;
             crate::audit::record(c, &store_id, "address.checked", Some(&detail))

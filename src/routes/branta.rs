@@ -94,12 +94,18 @@ pub async fn save(
         }
     }
 
-    let cap = req.monthly_cap.unwrap_or(br::DEFAULT_MONTHLY_CAP);
+    let cap_opt = req.monthly_cap;
     let enabled = req.enabled;
     let pay_pages = req.pay_pages;
     state
         .db
-        .call(move |conn| br::save_settings(conn, enabled, new_key.as_deref(), pay_pages, cap))
+        .call(move |conn| {
+            let cap = match cap_opt {
+                Some(c) => c,
+                None => br::monthly_cap(conn)?,
+            };
+            br::save_settings(conn, enabled, new_key.as_deref(), pay_pages, cap)
+        })
         .await?;
 
     view(&state).await

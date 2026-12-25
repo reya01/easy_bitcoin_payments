@@ -669,6 +669,13 @@ impl Challenges {
             .position(|x| x.challenge == want && x.purpose == purpose && x.binding == binding)?;
         Some(p.remove(pos).challenge)
     }
+
+    /// Drop every pending challenge for `purpose` (e.g. clear in-flight sign-in
+    /// challenges when the admin password changes).
+    pub fn clear_purpose(&self, purpose: Purpose) {
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        p.retain(|x| x.purpose != purpose);
+    }
 }
 
 /// The one challenge store for this server (they only live two minutes, in memory).

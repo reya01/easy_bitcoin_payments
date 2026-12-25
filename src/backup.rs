@@ -49,6 +49,43 @@ pub struct Entry {
     pub data: Vec<u8>,
 }
 
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.data.zeroize();
+    }
+}
+
+/// RAII private (`0700`) scratch directory for temporary unencrypted SQLite
+/// snapshots; deleted automatically on drop (including early error or panic).
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new_in(parent: &Path) -> Result<Self, AppError> {
+        let dir = parent.join(format!(".ebp-backup-{}", crate::util::random_hex(8)));
+        crate::db::create_private_dir(&dir)
+            .map_err(|e| AppError::Internal(format!("backup scratch dir failed: {e}")))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Temporary raw snapshot of the EBP database created inside the live SQLite
+/// mutex so the mutex can be released immediately before scrubbing, re-vacuuming,
+/// and reading bytes on a blocking thread.
+pub struct RawDbSnapshot {
+    scratch: ScratchDir,
+    raw_path: PathBuf,
+}
+
 pub fn validate_password(p: &str) -> Result<(), AppError> {
     let n = p.chars().count();
     if n < MIN_PASSWORD_LEN {
@@ -251,27 +288,24 @@ fn is_sqlite_sidecar(n: &str) -> bool {
     n.ends_with("-wal") || n.ends_with("-shm") || n.ends_with("-journal")
 }
 
-/// Consistent copy of a SQLite file (`VACUUM INTO` reads a snapshot, so a
-/// running writer cannot hand us a half-written file).
+/// Consistent copy of a SQLite file (`VACUUM INTO` reads a snapshot inside a
+/// private `0700` scratch directory so unencrypted wallet bytes are never
+/// created with world-readable permissions and are always removed on drop).
 fn sqlite_snapshot(src: &Path, tmp_dir: &Path) -> Result<Vec<u8>, AppError> {
-    let tmp = tmp_dir.join(format!(".ebp-backup-{}.tmp", crate::util::random_hex(8)));
-    let result = (|| -> Result<Vec<u8>, AppError> {
-        let conn = rusqlite::Connection::open_with_flags(
-            src,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])?;
-        std::fs::read(&tmp).map_err(|e| AppError::Internal(format!("backup read failed: {e}")))
-    })();
-    let _ = std::fs::remove_file(&tmp);
-    result
+    let scratch = ScratchDir::new_in(tmp_dir)?;
+    let tmp = scratch.path().join("snapshot.sqlite3");
+    let conn = rusqlite::Connection::open_with_flags(
+        src,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])?;
+    std::fs::read(&tmp).map_err(|e| AppError::Internal(format!("backup read failed: {e}")))
 }
 
-/// Snapshot of the EBP database as a bundle entry, with admin sessions
-/// removed. `conn` is the live connection (call inside `Db::call`).
-pub fn database_entry(conn: &rusqlite::Connection) -> Result<Entry, AppError> {
-    // Temporary copy beside the live database (a private folder); for an
-    // in-memory database, the system temp folder.
+/// Take only the initial consistent `VACUUM INTO` snapshot while holding the
+/// live SQLite mutex. Call [`scrub_database_snapshot`] afterward outside the
+/// mutex (on a blocking thread) to strip secrets and re-vacuum free pages.
+pub fn snapshot_raw_database(conn: &rusqlite::Connection) -> Result<RawDbSnapshot, AppError> {
     let dir: PathBuf = conn
         .path()
         .map(Path::new)
@@ -286,58 +320,66 @@ pub fn database_entry(conn: &rusqlite::Connection) -> Result<Entry, AppError> {
         })
         .filter(|p| p.is_dir())
         .unwrap_or_else(std::env::temp_dir);
-    let scratch = dir.join(format!(".ebp-backup-{}", crate::util::random_hex(8)));
-    crate::db::create_private_dir(&scratch)
-        .map_err(|e| AppError::Internal(format!("backup scratch dir failed: {e}")))?;
-    let tmp = scratch.join("raw.sqlite3");
-    let clean = scratch.join("clean.sqlite3");
-    let result = (|| -> Result<Vec<u8>, AppError> {
-        conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])?;
-        {
-            let copy = rusqlite::Connection::open(&tmp)?;
-            // Overwrite deleted cells immediately AND re-vacuum into a brand-new
-            // snapshot so deleted 2FA/passkey/session bytes cannot linger in
-            // SQLite free pages alongside `ebp.key` in the backup bundle.
-            copy.execute_batch("PRAGMA secure_delete = ON;")?;
-            // A restored copy must not carry live logins.
-            copy.execute("DELETE FROM admin_sessions", [])?;
-            // Two-step sign-in stays out of backups: the file also holds the
-            // key that unlocks its secret, and the password alone opens the
-            // file, so keeping it would let the password undo the second step.
-            // A restored server starts with two-step sign-in off and offers
-            // to turn it on again.
-            copy.execute("DELETE FROM admin_totp", [])?;
-            copy.execute("DELETE FROM admin_recovery_codes", [])?;
-            // Passkeys are the same kind of second step, and are tied to this
-            // server's web address, which a restored server may not share.
-            copy.execute("DELETE FROM admin_passkeys", [])?;
-            let has_table = |name: &str| -> Result<bool, rusqlite::Error> {
-                let n: i64 = copy.query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                    [name],
-                    |r| r.get(0),
-                )?;
-                Ok(n > 0)
-            };
-            if has_table("settings")? {
-                copy.execute("DELETE FROM settings WHERE key = 'passkey_first'", [])?;
-            }
-            // Never replay transient in-flight test pings if this backup is restored later.
-            if has_table("webhook_deliveries")? {
-                copy.execute(
-                    "DELETE FROM webhook_deliveries WHERE status = 'pending' AND event = 'webhook.test'",
-                    [],
-                )?;
-            }
-            copy.execute("VACUUM INTO ?1", [clean.to_string_lossy().as_ref()])?;
+    let scratch = ScratchDir::new_in(&dir)?;
+    let raw_path = scratch.path().join("raw.sqlite3");
+    conn.execute("VACUUM INTO ?1", [raw_path.to_string_lossy().as_ref()])?;
+    Ok(RawDbSnapshot { scratch, raw_path })
+}
+
+/// Scrub sessions, 2FA/passkeys, and transient test webhooks from a raw
+/// snapshot, re-vacuum into a clean file (clearing free pages), and read bytes.
+pub fn scrub_database_snapshot(snap: RawDbSnapshot) -> Result<Entry, AppError> {
+    let clean = snap.scratch.path().join("clean.sqlite3");
+    {
+        let copy = rusqlite::Connection::open(&snap.raw_path)?;
+        // Overwrite deleted cells immediately AND re-vacuum into a brand-new
+        // snapshot so deleted 2FA/passkey/session bytes cannot linger in
+        // SQLite free pages alongside `ebp.key` in the backup bundle.
+        copy.execute_batch("PRAGMA secure_delete = ON;")?;
+        // A restored copy must not carry live logins.
+        copy.execute("DELETE FROM admin_sessions", [])?;
+        // Two-step sign-in stays out of backups: the file also holds the
+        // key that unlocks its secret, and the password alone opens the
+        // file, so keeping it would let the password undo the second step.
+        // A restored server starts with two-step sign-in off and offers
+        // to turn it on again.
+        copy.execute("DELETE FROM admin_totp", [])?;
+        copy.execute("DELETE FROM admin_recovery_codes", [])?;
+        // Passkeys are the same kind of second step, and are tied to this
+        // server's web address, which a restored server may not share.
+        copy.execute("DELETE FROM admin_passkeys", [])?;
+        let has_table = |name: &str| -> Result<bool, rusqlite::Error> {
+            let n: i64 = copy.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [name],
+                |r| r.get(0),
+            )?;
+            Ok(n > 0)
+        };
+        if has_table("settings")? {
+            copy.execute("DELETE FROM settings WHERE key = 'passkey_first'", [])?;
         }
-        std::fs::read(&clean).map_err(|e| AppError::Internal(format!("backup read failed: {e}")))
-    })();
-    let _ = std::fs::remove_dir_all(&scratch);
+        // Never replay transient in-flight test pings if this backup is restored later.
+        if has_table("webhook_deliveries")? {
+            copy.execute(
+                "DELETE FROM webhook_deliveries WHERE status = 'pending' AND event = 'webhook.test'",
+                [],
+            )?;
+        }
+        copy.execute("VACUUM INTO ?1", [clean.to_string_lossy().as_ref()])?;
+    }
+    let data = std::fs::read(&clean)
+        .map_err(|e| AppError::Internal(format!("backup read failed: {e}")))?;
     Ok(Entry {
         name: "ebp.sqlite3".into(),
-        data: result?,
+        data,
     })
+}
+
+/// Snapshot of the EBP database as a bundle entry, with admin sessions
+/// removed. `conn` is the live connection (call inside `Db::call`).
+pub fn database_entry(conn: &rusqlite::Connection) -> Result<Entry, AppError> {
+    scrub_database_snapshot(snapshot_raw_database(conn)?)
 }
 
 /// The at-rest encryption key as a bundle entry (hex, same format as the

@@ -167,6 +167,27 @@ impl RateLimiter {
     }
 }
 
+/// Canonicalize an IP string without `/64` prefix truncation: strips IPv6
+/// brackets and unwraps IPv4-mapped IPv6 (`::ffff:203.0.113.9` -> `203.0.113.9`)
+/// while preserving full IPv6 host addresses for exact allowlist matching.
+fn normalize_exact_ip(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.to_string(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.to_string();
+            }
+            v6.to_string()
+        }
+        Err(_) => trimmed.to_string(),
+    }
+}
+
 /// Collapse IPv6 client addresses to their `/64` prefix (and unwrap IPv4-mapped
 /// IPv6 addresses like `::ffff:203.0.113.9` to plain IPv4) so one visitor with
 /// an IPv6 `/64` allocation cannot rotate addresses to bypass per-IP rate
@@ -190,16 +211,11 @@ fn normalize_ip(raw: &str) -> String {
     }
 }
 
-/// The address a request came from. With `trust_proxy_headers` the RIGHTMOST
-/// `X-Forwarded-For` entry is used: it is the one our own proxy appended (the
-/// address it actually saw). The leftmost is whatever the client claimed, so
-/// trusting it would let an attacker pick a fresh identity per request and
-/// dodge the limit.
-pub fn client_ip(
+fn raw_client_ip(
     headers: &axum::http::HeaderMap,
     extensions: &axum::http::Extensions,
     trust_proxy_headers: bool,
-) -> String {
+) -> Option<String> {
     if trust_proxy_headers {
         // Last header LINE, then last entry in it: some proxies add their own
         // line instead of merging into the client's.
@@ -212,22 +228,56 @@ pub fn client_ip(
             .map(str::trim)
             .filter(|v| !v.is_empty())
         {
-            return normalize_ip(last);
+            return Some(last.to_string());
         }
     }
     extensions
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| normalize_ip(&ci.0.ip().to_string()))
+        .map(|ci| ci.0.ip().to_string())
+}
+
+/// The address a request came from, collapsed to `/64` for IPv6 rate-limiting.
+/// With `trust_proxy_headers` the RIGHTMOST `X-Forwarded-For` entry is used:
+/// it is the one our own proxy appended (the address it actually saw).
+pub fn client_ip(
+    headers: &axum::http::HeaderMap,
+    extensions: &axum::http::Extensions,
+    trust_proxy_headers: bool,
+) -> String {
+    raw_client_ip(headers, extensions, trust_proxy_headers)
+        .map(|ip| normalize_ip(&ip))
         .unwrap_or_else(|| "unknown".to_string())
 }
+
+/// The exact client IP (unwrapping IPv4-mapped IPv6, without `/64` truncation),
+/// used for exact IP/CIDR allowlist checks (`shopkey::ip_allowed`) so IPv6
+/// shops match their configured address.
+pub fn exact_client_ip(
+    headers: &axum::http::HeaderMap,
+    extensions: &axum::http::Extensions,
+    trust_proxy_headers: bool,
+) -> String {
+    raw_client_ip(headers, extensions, trust_proxy_headers)
+        .map(|ip| normalize_exact_ip(&ip))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Request extension stamped by the braked-group middleware so per-IP password
+/// brakes isolate signed-in owners (`session:<ip>`) from unauthenticated floods
+/// (`anon:<ip>`) sharing a NAT or reverse-proxy IP.
+#[derive(Debug, Clone, Copy)]
+pub struct BrakeSession(pub bool);
 
 /// Smooth token-bucket/quota limiter (GCRA via `governor`) for non-refundable
 /// public limits. It still allows a full burst up to the configured quota, but
 /// replenishes steadily instead of letting a fixed window admit another full
-/// burst at the boundary. Keys are cleaned up with `retain_recent` so the map
-/// stays bounded.
+/// burst at the boundary. Keys are cleaned up with throttled `retain_recent`
+/// and routed to keyed overflow shards above `PRUNE_ABOVE` so memory and CPU
+/// stay strictly bounded under distributed-IP floods.
 pub struct SmoothLimiter {
     limiter: DefaultKeyedRateLimiter<String>,
+    hash_state: RandomState,
+    last_prune: std::sync::atomic::AtomicI64,
     trust_proxy_headers: bool,
     global: bool,
     disabled: bool,
@@ -250,6 +300,8 @@ impl SmoothLimiter {
             .allow_burst(NonZeroU32::new(allowed).expect("non-zero burst"));
         Self {
             limiter: DefaultKeyedRateLimiter::keyed(quota),
+            hash_state: RandomState::new(),
+            last_prune: std::sync::atomic::AtomicI64::new(0),
             trust_proxy_headers,
             global: false,
             disabled,
@@ -264,15 +316,31 @@ impl SmoothLimiter {
     }
 
     pub fn allow(&self, key: &str) -> bool {
+        use std::sync::atomic::Ordering;
         if self.disabled {
             return true;
         }
-        let bucket = if self.global { "global" } else { key };
-        let ok = self.limiter.check_key(&bucket.to_string()).is_ok();
-        if self.limiter.len() > PRUNE_ABOVE {
-            self.limiter.retain_recent();
+        if self.global {
+            return self.limiter.check_key(&"global".to_string()).is_ok();
         }
-        ok
+        if self.limiter.len() > PRUNE_ABOVE {
+            let now = now_unix();
+            let prev = self.last_prune.load(Ordering::Relaxed);
+            if now.saturating_sub(prev) >= 10
+                && self
+                    .last_prune
+                    .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.limiter.retain_recent();
+            }
+        }
+        let bucket = if self.limiter.len() > PRUNE_ABOVE {
+            overflow_shard_key(&self.hash_state, key)
+        } else {
+            key.to_string()
+        };
+        self.limiter.check_key(&bucket).is_ok()
     }
 
     fn client_key(&self, req: &Request) -> String {
@@ -298,6 +366,40 @@ pub async fn limit_smooth(
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, limiter.retry_after_secs.to_string())],
             "rate limit exceeded",
+        )
+            .into_response()
+    }
+}
+
+/// Like [`limit_smooth`], returning a friendly HTML 429 page for browser form
+/// submissions (e.g. `POST /pay/{slug}`) instead of raw plain text.
+pub async fn limit_smooth_html(
+    State(limiter): State<Arc<SmoothLimiter>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let key = limiter.client_key(&req);
+    if limiter.allow(&key) {
+        next.run(req).await
+    } else {
+        let wait = limiter.retry_after_secs;
+        let safe_html = format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+             <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+             <title>Please wait a moment</title>\
+             <link rel=\"stylesheet\" href=\"/assets/pay.css\"></head>\
+             <body><main class=\"card\"><h1>Too many payment attempts</h1>\
+             <p class=\"lead\">Please wait about {wait} seconds, then go back and try again.</p>\
+             </main></body></html>"
+        );
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            [
+                (header::RETRY_AFTER, wait.to_string()),
+                (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+            ],
+            safe_html,
         )
             .into_response()
     }
@@ -367,7 +469,7 @@ pub async fn limit_admin_and_api(
     if !is_probe && (path.starts_with("/admin") || path.starts_with("/api/")) {
         let key = per_ip.client_key(&req);
         let now = now_unix();
-        if !per_ip.allow(&key, now) || !global.allow("global", now) {
+        if !global.allow("global", now) || !per_ip.allow(&key, now) {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 [(header::RETRY_AFTER, per_ip.window_secs.to_string())],
@@ -389,13 +491,21 @@ pub async fn limit_failed_tries(
     req: Request,
     next: Next,
 ) -> Response {
-    // Only mutating requests (POST) check passwords; read-only GET handlers
-    // that share a path entry with a braked POST (e.g. GET /api/v1/admin/webhook-endpoints)
+    // Only mutating requests (POST/PUT) check passwords; read-only GET/HEAD handlers
+    // that share a path entry with a braked route (e.g. GET /api/v1/admin/webhook-endpoints)
     // must not consume password-brake tries.
-    if req.method() == axum::http::Method::GET {
+    if matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
         return next.run(req).await;
     }
-    let key = limiter.client_key(&req);
+    let ip_key = limiter.client_key(&req);
+    let key = match req.extensions().get::<BrakeSession>() {
+        Some(BrakeSession(true)) => format!("session:{ip_key}"),
+        Some(BrakeSession(false)) => format!("anon:{ip_key}"),
+        None => ip_key,
+    };
     let refundable = good_try_is_given_back(req.uri().path());
     let (allowed, bucket, window_start) = limiter.take(&key, now_unix());
     if !allowed {
@@ -422,6 +532,8 @@ const GOOD_TRY_GIVEN_BACK: &[&str] = &[
     "/admin/backup",
     "/admin/payout",
     "/admin/payout/min",
+    "/admin/payout/pool/upload",
+    "/admin/payout/pool/clear",
     "/admin/exit/optin",
     "/admin/exit/start",
     "/admin/exit/cancel",
@@ -431,12 +543,15 @@ const GOOD_TRY_GIVEN_BACK: &[&str] = &[
     "/admin/passkeys/begin",
     "/admin/passkeys/remove",
     "/admin/passkeys/disable",
+    "/admin/passkeys/mode",
     "/admin/password",
     "/admin/update/apply",
     "/admin/alerts/new-topic",
     "/admin/branta/save",
     "/admin/branta/disable",
     "/api/v1/admin/webhook-endpoints",
+    "/api/v1/stores/webhook",
+    "/api/v1/stores/rotate-key",
 ];
 
 fn good_try_is_given_back(path: &str) -> bool {
@@ -455,11 +570,16 @@ mod tests {
     #[test]
     fn only_screens_that_prove_the_password_give_a_try_back() {
         assert!(good_try_is_given_back("/admin/payout/min"));
+        assert!(good_try_is_given_back("/admin/payout/pool/upload"));
+        assert!(good_try_is_given_back("/admin/payout/pool/clear"));
+        assert!(good_try_is_given_back("/admin/passkeys/mode"));
         assert!(good_try_is_given_back("/admin/update/apply"));
         assert!(good_try_is_given_back("/admin/alerts/new-topic"));
         assert!(good_try_is_given_back("/admin/branta/save"));
         assert!(good_try_is_given_back("/admin/branta/disable"));
         assert!(good_try_is_given_back("/api/v1/admin/webhook-endpoints"));
+        assert!(good_try_is_given_back("/api/v1/stores/webhook"));
+        assert!(good_try_is_given_back("/api/v1/stores/rotate-key"));
         assert!(good_try_is_given_back(
             "/api/v1/admin/webhook-endpoints/whe_1/rotate"
         ));

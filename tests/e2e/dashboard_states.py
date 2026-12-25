@@ -112,6 +112,7 @@ def main():
         def c_confirms(p, pr, calls):
             p.click('#tabs button[data-v="hooks"]')
             p.fill("#hook-url", "https://shop.example/wc-api/ebp")
+            p.fill("#hook-pw", "a good long password")
             # signing secret
             p.click("#hook-rotate")
             want(pr, "title", p.inner_text("#dlg-title"), "Make a new signing secret?")
@@ -127,6 +128,7 @@ def main():
             sent = [c for c in calls if c[1] == "/api/v1/stores/webhook" and c[0] == "PUT"]
             if len(sent) != 1 or "rotate_secret" not in (sent[0][2] or ""): pr.append(f"confirmed rotate should send once, saw {sent}")
             # turn off
+            p.fill("#hook-pw", "a good long password")
             p.click("#hook-off")
             want(pr, "off title", p.inner_text("#dlg-title"), "Turn off payment notifications?")
             want(pr, "off says orders stay unpaid", p.inner_text("#dlg-body"), "paid orders there will stay unpaid")
@@ -135,6 +137,7 @@ def main():
             p.click("#hook-off"); p.click("#dlg-back .btns button:last-child"); p.wait_for_timeout(200)
             if count(calls, "PUT", "/api/v1/stores/webhook") != 2: pr.append("confirmed turn-off should send")
             # API key
+            p.fill("#rot-pw", "a good long password")
             p.click("#rotate")
             want(pr, "key title", p.inner_text("#dlg-title"), "Make a new API key?")
             p.click("#dlg-back button:text-is(\"Keep current\")"); p.wait_for_timeout(100)
@@ -1294,7 +1297,7 @@ def main():
 
         def c_docs(p, pr, calls):
             p.click('#tabs button[data-v="hooks"]')
-            p.fill("#hook-url", "https://shop.example/x"); p.click("#hook-save"); p.wait_for_timeout(300)
+            p.fill("#hook-url", "https://shop.example/x"); p.fill("#hook-pw", "a good long password"); p.click("#hook-save"); p.wait_for_timeout(300)
             a = p.locator("#hook-msg a")
             if a.count() != 1: pr.append("the server-problem message should contain a link to Known issues")
             else:

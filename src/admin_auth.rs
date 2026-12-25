@@ -327,10 +327,12 @@ pub fn delete_session(conn: &Connection, token: &str) -> Result<(), AppError> {
 /// The session token from the request's Cookie header, if any.
 pub fn token_from_headers(headers: &HeaderMap, secure: bool) -> Option<String> {
     let name = cookie_name(secure);
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    raw.split(';').find_map(|part| {
-        let (k, v) = part.trim().split_once('=')?;
-        (k == name && !v.is_empty()).then(|| v.to_string())
+    headers.get_all(header::COOKIE).iter().find_map(|val| {
+        let raw = val.to_str().ok()?;
+        raw.split(';').find_map(|part| {
+            let (k, v) = part.trim().split_once('=')?;
+            (k == name && !v.is_empty()).then(|| v.to_string())
+        })
     })
 }
 

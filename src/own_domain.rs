@@ -174,9 +174,11 @@ pub fn is_free_ip_name(host: &str) -> bool {
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
-/// The IPv4 address an sslip.io name stands for (`203-0-113-7.sslip.io`).
+/// The IPv4 address an sslip.io or nip.io name stands for (`203-0-113-7.sslip.io`).
 pub fn sslip_ip(host: &str) -> Option<IpAddr> {
-    let first = host.strip_suffix(".sslip.io")?;
+    let first = host
+        .strip_suffix(".sslip.io")
+        .or_else(|| host.strip_suffix(".nip.io"))?;
     let first = first.rsplit('.').next()?;
     first
         .replace('-', ".")
@@ -335,7 +337,7 @@ pub async fn resolve(name: &str) -> Vec<IpAddr> {
     }
 }
 
-fn client_for_name(name: &str) -> reqwest::Client {
+fn client_for_name(name: &str) -> Result<reqwest::Client, reqwest::Error> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none());
@@ -349,21 +351,39 @@ fn client_for_name(name: &str) -> reqwest::Client {
             .no_proxy()
             .dns_resolver(std::sync::Arc::new(crate::webhook::PublicOnlyResolver));
     }
-    builder.build().unwrap_or_default()
+    builder.build()
 }
+
+const MAX_TOKEN_BODY_BYTES: usize = 256;
 
 /// Does `scheme://name/.well-known/ebp-check/<token>` answer with the token?
 /// Over https this also proves the certificate is valid for the name.
 pub async fn token_answers(scheme: &str, name: &str, token: &str) -> bool {
+    let Ok(client) = client_for_name(name) else {
+        return false;
+    };
     let url = format!("{scheme}://{name}/.well-known/ebp-check/{token}");
-    match client_for_name(name).get(&url).send().await {
-        Ok(r) if r.status().is_success() => r
-            .text()
-            .await
-            .map(|t| crate::auth::ct_eq(t.trim(), token))
-            .unwrap_or(false),
-        _ => false,
+    let Ok(mut r) = client.get(&url).send().await else {
+        return false;
+    };
+    if !r.status().is_success() {
+        return false;
     }
+    if r.content_length()
+        .is_some_and(|len| len > MAX_TOKEN_BODY_BYTES as u64)
+    {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(64);
+    while let Ok(Some(chunk)) = r.chunk().await {
+        if buf.len().saturating_add(chunk.len()) > MAX_TOKEN_BODY_BYTES {
+            return false;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    std::str::from_utf8(&buf)
+        .map(|t| crate::auth::ct_eq(t.trim(), token))
+        .unwrap_or(false)
 }
 
 /// The whole pre-check: does `name` reach this server over plain http?
@@ -439,8 +459,14 @@ pub fn request_serve(serve: &Serve) -> Result<String, AppError> {
 }
 
 fn request_serve_in(dir: &Path, serve: &Serve) -> Result<String, AppError> {
+    if serve.others.len() > 2 {
+        return Err(AppError::BadRequest(
+            "Too many backup addresses configured (at most 2). Remove extra aliases before moving."
+                .into(),
+        ));
+    }
     for n in std::iter::once(&serve.main).chain(serve.others.iter()) {
-        // The backup sslip.io name is allowed here; anything else must be clean.
+        // The backup sslip.io / nip.io name is allowed here; anything else must be clean.
         if !is_free_ip_name(n) {
             clean_name(n)?;
         } else if sslip_ip(n).is_none() {
@@ -471,7 +497,16 @@ pub fn helper_result(id: &str) -> Option<bool> {
 fn helper_result_in(dir: &Path, id: &str) -> Option<bool> {
     let raw = std::fs::read_to_string(dir.join("status").join("address-status.json")).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
-    if v.get("id").and_then(Value::as_str) != Some(id) {
+    let got_id = v.get("id").and_then(Value::as_str);
+    if got_id != Some(id) {
+        // Older host helpers wrote `{"state":"failed","code":"bad_request","id":""}`
+        // with an empty id; treat that as failure so a pending request cannot deadlock.
+        if got_id == Some("")
+            && v.get("state").and_then(Value::as_str) == Some("failed")
+            && v.get("code").and_then(Value::as_str) == Some("bad_request")
+        {
+            return Some(false);
+        }
         return None;
     }
     match v.get("state").and_then(Value::as_str) {
@@ -618,21 +653,23 @@ pub fn next_watch_action(st: &MoveState, shop_host: Option<&str>, now: i64) -> W
         return WatchAction::Nothing;
     };
     let due_check = st.last_check_at.is_none_or(|t| now - t >= WATCH_EVERY_SECS);
-    let retire_at = switched + RETIRE_DAYS * DAY;
-    let kept = st.keep_backup_until.is_some_and(|t| now < t);
+    let base_retire_at = switched + RETIRE_DAYS * DAY;
+    let effective_retire_at = st
+        .keep_backup_until
+        .map(|k| k.max(base_retire_at))
+        .unwrap_or(base_retire_at);
     let all_good = st.failures == 0 && st.last_ok_at.is_some();
     let shop_moved = match (shop_host, st.name.as_deref()) {
         (Some(h), Some(n)) => h == n,
         (None, _) => true, // no shop connected: nothing calls the old name
         _ => false,
     };
-    if all_good && shop_moved && !kept && now >= retire_at && !due_check {
+    if all_good && shop_moved && now >= effective_retire_at && !due_check {
         return WatchAction::Retire;
     }
     if all_good
         && shop_moved
-        && !kept
-        && now >= retire_at - RETIRE_WARN_DAYS * DAY
+        && now >= effective_retire_at - RETIRE_WARN_DAYS * DAY
         && !st.told.iter().any(|t| t == "own_address_backup_soon")
         && !due_check
     {
@@ -697,6 +734,7 @@ pub async fn watch_once(db: &crate::db::Db, cur: &Current) -> Result<(), AppErro
             Ok((loaded, st, settings::get(c, SHOP_HOST_KEY)?))
         })
         .await?;
+    let mut expected_step = loaded_step;
     match next_watch_action(&st, shop.as_deref(), now) {
         WatchAction::Nothing => {}
         WatchAction::Check => {
@@ -704,6 +742,7 @@ pub async fn watch_once(db: &crate::db::Db, cur: &Current) -> Result<(), AppErro
             let token = new_token(&mut st, now);
             let saved = st.clone();
             db.call(move |c| save(c, &saved)).await?;
+            expected_step = st.step;
             let ok = token_answers("https", &name, &token).await;
             let problem = (!ok).then(|| {
                 format!("https://{name} did not answer as this server with a valid certificate")
@@ -738,7 +777,7 @@ pub async fn watch_once(db: &crate::db::Db, cur: &Current) -> Result<(), AppErro
     db.call(move |c| {
         // Only save when nobody changed the move meanwhile (the owner may have
         // pressed Go back while this round was checking).
-        if load(c)?.step == loaded_step {
+        if load(c)?.step == expected_step {
             save(c, &st)?;
         }
         Ok(())

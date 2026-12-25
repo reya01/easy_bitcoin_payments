@@ -692,8 +692,13 @@ pub async fn status(
     let mut stopping = crate::wake::shutdown();
     let mut body = status_body(&app, id.clone()).await?;
     // Terminal invoices can never change again: answer immediately without
-    // occupying a long-poll waiter slot.
-    let terminal = !matches!(body["status"].as_str(), Some("pending" | "underpaid"));
+    // occupying a long-poll waiter slot. An underpaid invoice whose top-up
+    // window has already closed is terminal too.
+    let terminal = match body["status"].as_str() {
+        Some("pending") => false,
+        Some("underpaid") => body["topup_window_open"].as_bool() == Some(false),
+        _ => true,
+    };
     let mut wait = q.wait.unwrap_or(0).min(MAX_WAIT_SECS);
     // Answer just after the invoice (or its top-up window) runs out, so the page
     // shows "expired" on time rather than at the end of the wait.
@@ -871,11 +876,13 @@ fn receipt_unavailable_response() -> Response {
 /// too — a future option for LN-native attribution. No change now: EBP
 /// attributes by till-issued addresses/VTXOs.)
 fn ln_bolt11(conn: &rusqlite::Connection, invoice_id: &str) -> Result<Option<String>, AppError> {
-    conn.query_row(
-        "SELECT bolt11 FROM ln_invoices WHERE invoice_id = ?1",
-        [invoice_id],
-        |r| r.get(0),
-    )
-    .optional()
-    .map_err(Into::into)
+    let now = crate::util::now_unix();
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT bolt11 FROM ln_invoices WHERE invoice_id = ?1",
+            [invoice_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.filter(|b| crate::manual_invoice::bolt11_expires_at(b).is_none_or(|exp| exp > now)))
 }

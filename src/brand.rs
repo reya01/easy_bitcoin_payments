@@ -437,13 +437,18 @@ fn strip_webp_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+const LOGO_VERSION_KEY: &str = "brand_logo_version";
+
 pub fn set_logo(conn: &Connection, bytes: &[u8]) -> Result<(), AppError> {
     let cleaned = sanitize_logo(bytes)?;
-    settings::set(conn, LOGO_KEY, &hex::encode(&cleaned))
+    let ver = logo_version(&cleaned);
+    settings::set(conn, LOGO_KEY, &hex::encode(&cleaned))?;
+    settings::set(conn, LOGO_VERSION_KEY, &ver)
 }
 
 pub fn clear_logo(conn: &Connection) -> Result<(), AppError> {
-    settings::set(conn, LOGO_KEY, "")
+    settings::set(conn, LOGO_KEY, "")?;
+    settings::set(conn, LOGO_VERSION_KEY, "")
 }
 
 /// The stored logo and its type, if there is one (checked again on the way out).
@@ -455,6 +460,29 @@ pub fn logo(conn: &Connection) -> Result<Option<(&'static str, Vec<u8>)>, AppErr
         return Ok(None);
     };
     Ok(logo_type(&bytes).map(|t| (t, bytes)))
+}
+
+/// Fast URL helper for the logo: reads the cached 12-char fingerprint without
+/// fetching, hex-decoding, and hashing up to 1 MB inside the SQLite mutex on
+/// every public checkout/Pay Page load. Lazily backfills upgraded databases.
+fn logo_url(conn: &Connection) -> Result<Option<String>, AppError> {
+    if let Some(cached) = settings::get(conn, LOGO_VERSION_KEY)? {
+        if cached.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(format!("/brand/logo?v={cached}")));
+    }
+    match logo(conn)? {
+        Some((_, b)) => {
+            let ver = logo_version(&b);
+            let _ = settings::set(conn, LOGO_VERSION_KEY, &ver);
+            Ok(Some(format!("/brand/logo?v={ver}")))
+        }
+        None => {
+            let _ = settings::set(conn, LOGO_VERSION_KEY, "");
+            Ok(None)
+        }
+    }
 }
 
 /// A short fingerprint of the picture, so a new logo gets a new address and no old copy is shown.
@@ -544,7 +572,7 @@ pub fn is_very_light(accent: &str) -> bool {
 /// What the checkout page is told.
 pub fn view(conn: &Connection) -> Result<Value, AppError> {
     let acc = accent(conn)?;
-    let logo = logo(conn)?.map(|(_, b)| format!("/brand/logo?v={}", logo_version(&b)));
+    let logo = logo_url(conn)?;
     let on = acc.as_deref().map(on_accent);
     Ok(json!({ "accent": acc, "logo": logo, "on_accent": on }))
 }
@@ -587,7 +615,7 @@ pub fn set_store_name(conn: &Connection, raw: &str) -> Result<String, AppError> 
 /// What the Settings tab is told (adds contrast info and the shop's name for the live preview).
 pub fn admin_view(conn: &Connection) -> Result<Value, AppError> {
     let acc = accent(conn)?;
-    let logo = logo(conn)?.map(|(_, b)| format!("/brand/logo?v={}", logo_version(&b)));
+    let logo = logo_url(conn)?;
     let eff = acc.as_deref().unwrap_or("#ff8a00");
     let store_name: Option<String> = conn
         .query_row(

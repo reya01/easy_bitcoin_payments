@@ -112,7 +112,7 @@ impl FromRequestParts<AppState> for StoreAuth {
         // Optional lock: shop keys only work from the addresses the owner
         // listed. A stolen key is then useless anywhere else (a hardening step
         // taken because of PHP2Shell; see shopkey.rs).
-        let ip = crate::ratelimit::client_ip(
+        let ip = crate::ratelimit::exact_client_ip(
             &parts.headers,
             &parts.extensions,
             state.config.trust_proxy_headers,

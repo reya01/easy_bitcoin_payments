@@ -125,23 +125,31 @@ struct Due {
 }
 
 fn claim_due(conn: &Connection, now: i64) -> Result<Vec<Due>, AppError> {
-    // Fetch a wider candidate window and interleave round-robin by target
-    // (`None` = shop webhook, `Some(ep_id)` = custom endpoint) so a burst of
-    // queued rows for one slow custom endpoint cannot fill `BATCH` and starve
-    // WooCommerce shop notifications or other healthy endpoints.
-    let candidate_limit = BATCH * 4;
+    // Select up to `BATCH` due candidates per target (`''` = shop webhook,
+    // `ep_id` = custom endpoint) BEFORE interleaving round-robin, so a large
+    // backlog on one custom endpoint can never crowd out WooCommerce shop
+    // webhooks or other healthy endpoints.
     let mut stmt = conn.prepare(
         "SELECT id, store_id, endpoint_id, event, idempotency_key, payload_json, attempts
-         FROM webhook_deliveries
-         WHERE status = 'pending' AND next_attempt_at <= ?1
-           AND NOT EXISTS (
-               SELECT 1 FROM webhook_endpoints e
-               WHERE e.id = webhook_deliveries.endpoint_id AND e.active = 0
-           )
-         ORDER BY next_attempt_at ASC LIMIT ?2",
+         FROM (
+             SELECT id, store_id, endpoint_id, event, idempotency_key, payload_json, attempts,
+                    next_attempt_at,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY COALESCE(endpoint_id, '')
+                        ORDER BY next_attempt_at ASC, id ASC
+                    ) AS rn
+             FROM webhook_deliveries
+             WHERE status = 'pending' AND next_attempt_at <= ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM webhook_endpoints e
+                   WHERE e.id = webhook_deliveries.endpoint_id AND e.active = 0
+               )
+         )
+         WHERE rn <= ?2
+         ORDER BY (endpoint_id IS NOT NULL) ASC, next_attempt_at ASC, id ASC",
     )?;
     let candidates = stmt
-        .query_map(params![now, candidate_limit], |row| {
+        .query_map(params![now, BATCH], |row| {
             Ok(Due {
                 id: row.get(0)?,
                 store_id: row.get(1)?,

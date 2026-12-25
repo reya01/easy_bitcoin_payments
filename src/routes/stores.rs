@@ -7,11 +7,13 @@
 //! secrets are returned once.
 
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::Json;
 use serde::Deserialize;
 
-use crate::auth::{OwnerAuth, StoreAuth};
+use crate::auth::OwnerAuth;
 use crate::error::AppError;
+use crate::routes::admin_session::require_password_and_second_step;
 use crate::routes::AppState;
 use crate::store;
 use crate::webhook::{allow_private_from_env, validate_webhook_url};
@@ -24,16 +26,32 @@ pub struct SetWebhookRequest {
     /// Issue a new signing secret even if one exists.
     #[serde(default)]
     pub rotate_secret: bool,
+    #[serde(default)]
+    pub admin_password: String,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RotateKeyRequest {
+    #[serde(default)]
+    pub admin_password: String,
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 /// `PUT /api/v1/stores/webhook` — set/clear the webhook URL and (re)issue
-/// the signing secret. The secret appears in the response only when newly
+/// the signing secret. Requires admin password + second step (or passkey-only
+/// approval if enabled). The secret appears in the response only when newly
 /// generated; store it, it cannot be read back.
 pub async fn set_webhook(
     State(state): State<AppState>,
     auth: OwnerAuth,
+    headers: HeaderMap,
     Json(req): Json<SetWebhookRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
     let url = req
         .url
         .map(|u| u.trim().to_string())
@@ -69,10 +87,10 @@ pub async fn set_webhook(
 
 /// `GET /api/v1/admin/version` — current version, whether a newer release
 /// exists, and how many orders are open (the best time to update is when
-/// there are none). Read-only; EBP never updates itself.
+/// there are none). Owner-only, read-only; EBP never updates itself.
 pub async fn version(
     State(state): State<AppState>,
-    _auth: StoreAuth,
+    _auth: OwnerAuth,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let open_orders: i64 = state
         .db
@@ -143,16 +161,21 @@ pub async fn test_webhook(
             Ok(())
         })
         .await?;
+    crate::wake::outbox().notify_one();
     Ok(Json(serde_json::json!({ "queued": true })))
 }
 
 /// `POST /api/v1/stores/rotate-key` — revoke every active API key of this
-/// store and issue a new one. The calling key stops working immediately;
-/// the response carries the replacement (shown once).
+/// store and issue a new one. Requires admin password + second step (or
+/// passkey-only approval if enabled). The response carries the replacement
+/// (shown once).
 pub async fn rotate_key(
     State(state): State<AppState>,
     auth: OwnerAuth,
+    headers: HeaderMap,
+    Json(req): Json<RotateKeyRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
     let store_id = auth.store.id.clone();
     let key = state
         .db

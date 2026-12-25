@@ -2227,8 +2227,26 @@ function loadDeliveries() {
   }).catch(function (e) { $("deliveries").textContent = e.message; });
 }
 
+function hookStepUpReady() {
+  var pwEl = $("hook-pw"), codeEl = $("hook-code");
+  var pwVal = pwEl ? pwEl.value : "";
+  var codeVal = codeEl ? codeEl.value.trim() : "";
+  if (!pwVal && codeVal.indexOf("pkf:") !== 0) {
+    say("hook-msg", "Enter your admin password (or approve with your passkey) first.", true);
+    if (pwEl) try { pwEl.focus(); } catch (e) {}
+    return null;
+  }
+  return { admin_password: pwVal, code: codeVal };
+}
 function hook(body, doneMsg) {
+  var creds = hookStepUpReady();
+  if (!creds) return;
+  body.admin_password = creds.admin_password;
+  body.code = creds.code;
   api("PUT", "/api/v1/stores/webhook", body).then(function (r) {
+    if ($("hook-pw")) $("hook-pw").value = "";
+    if ($("hook-code")) $("hook-code").value = "";
+    resetPkInputs();
     say("hook-msg", doneMsg);
     var box = $("hook-secret-box");
     if (r && r.webhook_secret) { $("hook-secret").textContent = r.webhook_secret; box.classList.remove("hidden"); } else box.classList.add("hidden");
@@ -2237,10 +2255,12 @@ function hook(body, doneMsg) {
 $("hook-save").addEventListener("click", function () { var u = $("hook-url").value.trim(); if (!u) return say("hook-msg", "Enter your shop's webhook address first.", true); hook({ url: u }, "Saved."); });
 $("hook-rotate").addEventListener("click", function () {
   var u = $("hook-url").value.trim(); if (!u) return say("hook-msg", "Enter the webhook address first.", true);
+  if (!hookStepUpReady()) return;
   askConfirm({ title: "Make a new signing secret?", body: "The current secret stops working immediately. Your WooCommerce site (a different website from this admin page) will not hear about payments until the new secret is pasted into its Bitcoin settings.", cancel: "Keep current", ok: "Make new secret" })
     .then(function (yes) { if (yes) hook({ url: u, rotate_secret: true }, "New secret made. Update your shop with it."); });
 });
 $("hook-off").addEventListener("click", function () {
+  if (!hookStepUpReady()) return;
   askConfirm({ title: "Turn off payment notifications?", body: "This payment server will stop telling your WooCommerce site (a different website from this admin page) when a payment arrives, so paid orders there will stay unpaid until you save the address again.", cancel: "Keep on", ok: "Turn off" })
     .then(function (yes) { if (yes) hook({ url: null }, "Notifications turned off."); });
 });
@@ -2434,9 +2454,20 @@ if ($("wh-add")) {
 }
 
 $("rotate").addEventListener("click", function () {
+  var pwEl = $("rot-pw"), codeEl = $("rot-code");
+  var pwVal = pwEl ? pwEl.value : "";
+  var codeVal = codeEl ? codeEl.value.trim() : "";
+  if (!pwVal && codeVal.indexOf("pkf:") !== 0) {
+    say("rotate-msg", "Enter your admin password (or approve with your passkey) first.", true);
+    if (pwEl) try { pwEl.focus(); } catch (e) {}
+    return;
+  }
   askConfirm({ title: "Make a new API key?", body: "The current key stops working immediately, so your WooCommerce site (a different website from this admin page) cannot take payments until the new key is pasted into its Bitcoin settings. The new key is shown only once.", cancel: "Keep current", ok: "Make new key" }).then(function (yes) {
     if (!yes) return;
-    api("POST", "/api/v1/stores/rotate-key", {}).then(function (r) {
+    api("POST", "/api/v1/stores/rotate-key", { admin_password: pwVal, code: codeVal }).then(function (r) {
+      if (pwEl) pwEl.value = "";
+      if (codeEl) codeEl.value = "";
+      resetPkInputs();
       $("newkey").textContent = r.api_key || ""; $("key-box").classList.remove("hidden"); say("rotate-msg", "Done. Copy the key now — it can't be shown again.");
     }).catch(function (e) { say("rotate-msg", e.message, true); });
   });

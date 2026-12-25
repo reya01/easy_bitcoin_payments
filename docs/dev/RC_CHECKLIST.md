@@ -17,14 +17,17 @@ repository cannot be taken back cleanly, so check first.
 
 | Check | What it covers |
 | --- | --- |
-| build, tests, clippy, fmt | The Rust code, including unit tests |
-| Browser end-to-end | Setup wizard, recovery-words quiz, admin login, Ark payment, no on-chain way to pay, outage and a hung wallet, restart, underpay, test payment, encrypted backup, payout change, every request matches barkd's pinned API spec |
-| WooCommerce end-to-end | A real WordPress + WooCommerce: checkout redirect, forged notice refused, partial and full payment, repeat notice ignored, return link, shop-side tripwire, changed order total not auto-paid |
-| Upgrade and restore | Previous build upgraded in place keeps data; encrypted backup, verify (wrong password refused) and restore |
+| build, tests, clippy, fmt | The Rust code, including unit, integration, property, and simulation tests |
+| Browser end-to-end (`e2e`, `e2e-phone`) | Setup wizard, recovery-words quiz, admin login, Ark payment, no on-chain way to pay, outage and a hung wallet, restart, underpay, test payment, encrypted backup, payout change, 300-payment load test (`load_payments.py`), CLI startup errors, emulated iPhone viewport (`e2e-phone`), and OpenAPI verification of every barkd request |
+| Mocked browser suites (`e2e-mocked`) | Parallel phone-width UI & CSP checks across dashboard, checkout, setup wizard, Passkey-only, Invoices, Own Address, Branta, payout pool, and `embed.js` |
+| WooCommerce end-to-end | A real WordPress + WooCommerce (both block and classic checkouts): checkout redirect, forged notice refused, partial and full payment, repeat notice ignored, return link, shop-side tripwire, changed order total not auto-paid |
+| Upgrade and restore | Previous release upgraded in place keeps data; encrypted backup, verify (wrong password refused) and restore |
 | DigitalOcean rehearsal | The paste-in setup run on a clean Ubuntu 24.04 machine, minus the real internet certificate |
 | Scripts and blueprints | shellcheck, cloud-init validity, Render blueprint safety rules |
 | barkd API drift | Our client matches barkd 0.9.1's published API |
-| Dependency audit | Known-vulnerability scan |
+| Dependency audit | Known-vulnerability scan (`cargo audit` / RustSec) |
+| Formal proofs (`kani`) & PR mutation testing (`mutants-pr`) | Kani bounded proofs for `credit_rule`, `payout_rule`, and the ledger model; per-PR mutation checks on changed money-code lines |
+| Reproducible build (`reproducible-build`) | Builds the binary and musl tarball on `ubuntu-22.04` and `ubuntu-24.04` and requires byte-for-byte identity |
 | Docker image | Builds for amd64 (x86-64 only for now; arm64 is planned for 0.8, see the [roadmap](../ROADMAP.md)) |
 | Release dry run (manual) | Builds the binary, packages the plugin, checksums, smoke-tests the binary; publishes and signs nothing |
 
@@ -98,7 +101,7 @@ that release's cut checklist on the test server. Still open:
    command, and the verify command works on your machine.
 6. Install that release on a fresh server exactly as `START_HERE.md` says, using
    the digest-pinned image.
-7. Only then tell testers. The final release (`v0.3.7`, the number the latest candidate is
+7. Only then tell testers. The final release (`v0.3.9` / `v0.4`, the release the latest candidate is
    a candidate for) comes after the checklist in
    section 2 is fully ticked; the dashboard will tell rc users when it exists.
 

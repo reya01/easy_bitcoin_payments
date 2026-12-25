@@ -21,8 +21,8 @@ in `src/shopkey.rs` and `src/auth.rs` point back here.
 | Move money out of the EBP server | **No.** Payout address, sweeps and the wallet need the admin password and phone code/passkey when two-step sign-in is on (or a one-tap passkey approval in opt-in Passkey-only mode, with password + app code as fallback). A payout change waits a day. |
 | Reach the EBP server, wallet or recovery words | **No**, if EBP runs on its own server (the recommended setup). Never put WordPress or any PHP on the EBP server. |
 | Steal the shop's API key and signing secret | Yes (they are in the shop). |
-| Use the API key to change where shop notifications go, replace the key, or mark late payments handled | **No longer.** These now need the owner's admin session. |
-| Use the API key to create, read or cancel payment requests | Yes (that is the shop's job), but only up to the server's size limit per request (default 1 BTC) and 60 new requests a minute. |
+| Use the API key to change where shop notifications go, replace the key, or mark late payments handled | **No longer.** These need the owner's admin session, and changing the webhook address or rotating the API key also requires the admin password + 2FA / passkey step-up. |
+| Use the API key to create, read or cancel payment requests | Yes (that is the shop's job), scoped strictly to shop invoices (`source = 'shop'`, never standalone invoices or Pay Pages) and bounded by the server's size limit per request (default 1 BTC) and 60 new requests a minute. |
 | Use the API key to read the payout address, security activity, notification log or late-payment list | **No longer.** These need the owner's admin session. |
 | Show customers a fake payment page or address (money goes to the attacker, never touching EBP) | **Yes.** The most dangerous case. Detected by the owner's wallet check and, if turned on, the daily payment summary. The opt-in Branta wallet checkmark can also warn customers in Branta-aware wallets, but it is not a guarantee. |
 | Mark orders paid without payment (free goods) | Yes. EBP funds are not lost; the loss is stock. |
@@ -31,10 +31,13 @@ in `src/shopkey.rs` and `src/auth.rs` point back here.
 
 - **Pause new payments** (Settings): one switch. New payment requests are refused;
   ones already started still finish. The shop's key cannot undo it.
-- **Owner-only actions:** changing the shop notification address, new signing secret,
-  replacing the API key, resending notifications and marking payments handled need
-  the admin session, not the shop's key. So does reading the payout address, the
-  security activity, the notification log and the late-payment list.
+- **Owner-only actions:** changing the shop notification address, making a new signing
+  secret, replacing the API key, resending notifications and marking payments handled need
+  the admin session, not the shop's key — and changing the webhook address, rotating the
+  signing secret, or replacing the API key also require the admin password and second step
+  (or one-tap passkey approval in opt-in Passkey-only mode). Reading the payout address,
+  the security activity, the notification log and the late-payment list also require the
+  admin session.
 - **Limits on the key:** one payment request can be at most `EBP_MAX_INVOICE_SATS`
   (default 100,000,000 sats = 1 BTC) and one key can make at most
   `EBP_INVOICE_RATE_LIMIT_PER_MIN` (default 60) new requests a minute; over that the

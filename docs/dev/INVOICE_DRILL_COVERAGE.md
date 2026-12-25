@@ -14,7 +14,7 @@ Kinds of test: **Rust** (`cargo test`, unit and watcher tests), **API** (`tests/
 real server over HTTP), **Browser** (`tests/e2e/invoices_tab.py`, the real page with mocked answers),
 **Full stack** (`tests/e2e/run_e2e.py`, the real server with a fake wallet).
 
-| Row | Covered by | Mainnet / phone status (as of 22 Dec 2026) |
+| Row | Covered by | Mainnet / phone status (as of 25 Dec 2026) |
 |---|---|---|
 | 1.1 make an invoice | API `the_invoices_tab_is_owner_only_off_by_default_and_numbers_invoices`; Rust `an_invoice_is_open_for_a_day` | Done on mainnet |
 | 1.2 the message text | Browser "makes an invoice: text without the customer name, picture, warning, copy" | Done on mainnet |
@@ -24,7 +24,7 @@ real server over HTTP), **Browser** (`tests/e2e/invoices_tab.py`, the real page 
 | 1.6 "Send this privately." | Browser | Covered by CI |
 | 2.1 paid by Lightning, receipt, alert | Rust `a_lightning_payment_of_our_own_invoice_pays_the_order_in_full`, `a_paid_invoice_from_the_invoices_tab_notifies_the_phone_once`; Browser receipt case | Done on mainnet (paid, PDF receipt, phone alert verified) |
 | 2.2 paid by Ark, amount typed | Rust `tick_applies_matching_payment`; Full stack "ark payment" | Done on mainnet |
-| 2.3 balance on Home | | Done on mainnet (1,098,922 sats across 135 payments, all swept) |
+| 2.3 balance on Home | | Done on mainnet (1,107,677 sats across 143 payments, all swept) |
 | 3.1 part paid | Rust `an_underpaid_invoice_is_still_the_open_one_for_its_order`; Browser part-paid row | **LEFT TO DO:** pay 1,000 of 2,000 sats by Ark |
 | 3.2 rest within 15 minutes | Rust `topup_completes_an_underpaid_invoice`, `a_top_up_five_minutes_after_the_first_payment_is_counted` | **LEFT TO DO:** pay remaining 1,000 sats within 15 min |
 | 3.3 rest after 16 minutes | Rust `topup_window_closes_after_the_first_partial_payment`, `a_top_up_written_down_as_too_late_is_never_also_counted_after_expiry` | Covered by CI |
@@ -40,7 +40,7 @@ real server over HTTP), **Browser** (`tests/e2e/invoices_tab.py`, the real page 
 | 7.2 asks before a large amount | Browser "asks before an unusually large amount"; Rust `the_whole_money_supply_is_the_largest_invoice` | Covered by CI |
 | 7.3 paused | API `the_invoices_tab_makes_no_invoice_while_payments_are_paused` | Covered by CI |
 | 7.4 tab turned off, payment still counts | Rust `an_invoice_still_counts_its_payment_after_the_invoices_tab_is_turned_off`; API (turned off: no new invoices, list still reads) | Covered by CI |
-| 8.1 to 8.3 the spreadsheets | API (column order of both files); Rust `cells_are_quoted_and_formulas_are_defused` | Done on mainnet (`v0.3.7-rc2` & `v0.3.8-rc1` CSV exports verified) |
+| 8.1 to 8.3 the spreadsheets | API (column order of both files); Rust `cells_are_quoted_and_formulas_are_defused` | Done on mainnet (`v0.3.7-rc2`, `v0.3.8-rc1` & `v0.3.9-rc1` CSV exports verified) |
 | 8.4 money matches to the sat | Rust fuzz and simulator (every sat on an invoice or the owner's list) | Done on mainnet (re-check once after remaining 5 checks settle) |
 | 9.1 restart | Full stack "restart" (same rows for shop and Invoices-tab invoices) | Done on mainnet |
 | 10a full payment within 3 hours late | Rust `a_full_payment_within_the_late_window_completes_an_invoice_from_the_invoices_tab` | **LEFT TO DO (Day 2):** one real Ark payment within 3 h after 24 h deadline |
@@ -49,14 +49,14 @@ real server over HTTP), **Browser** (`tests/e2e/invoices_tab.py`, the real page 
 | 10d Lightning wallet and an expired invoice | | **LEFT TO DO (Day 2):** try an expired Lightning invoice in a real wallet |
 | 11 fresh Lightning invoice (play money) | Rust `a_fresh_lightning_invoice_is_offered_only_ten_minutes_after_the_old_one_ran_out`; Browser "a run-out Lightning invoice leaves Ark only and offers a fresh one" | Covered by CI (optional on signet; real-money server gives 24 h) |
 
-## The short real-money list (as of 22 December 2026)
+## The short real-money list (as of 25 December 2026)
 
 ### Already done on mainnet
 - [x] Make an invoice, check text/picture/24 h expiry, copy and mobile Share (1.1–1.4).
 - [x] Pay one by Lightning and one by Ark; verify Home balance, phone alert, and PDF receipt (2.1–2.3).
 - [x] Fiat-priced invoice/payment (7.1).
 - [x] Download CSVs and reconcile to the sat (8.1–8.4) and survive server restarts (9.1).
-- [x] 30-day real-money soak (37 days, 0 lost funds) and 1,000,000-sat milestone (`1,098,922` sats across 135 payments).
+- [x] 30-day real-money soak (40 days, 0 lost funds) and 1,000,000-sat milestone (`1,107,677` sats across 143 payments).
 
 ### Left to do for v0.4.0 (5 short checks, ~10,000 sats total)
 - [ ] **1.5 — Two wallets scan the QR codes:** scan one invoice's Lightning QR with one real wallet and its Ark QR with a second real wallet (write down which two wallets).

@@ -13,8 +13,8 @@ would look first, read [THREAT_MODEL.md](THREAT_MODEL.md).
 | Whoever runs the server | Root on the machine: the `.env` file, Docker, the database | Everything. Server configuration (`EBP_*` settings) is trusted input, not attacker input. |
 | The owner, signed in | Admin session cookie plus the CSRF header on every change (`require_session`, `src/routes/admin_session.rs`) | Use the admin page, including "Move my money now" (`/admin/sweep`, which can only send to the already-saved payout address). |
 | The owner, for risky actions | The above, plus the admin password and the authenticator code or passkey when two-step sign-in is on (`check_second_step`); in opt-in Passkey-only mode, a one-tap passkey approval with WebAuthn UV (password + app code remain the fallback) | Change the payout address, start an emergency withdrawal, turn risky settings on. |
-| The shop (WooCommerce plugin) | The store API key | Create and read invoices for its orders. It cannot sign in, change the payout address or move money: those routes take only the admin session. |
-| Anyone | Nothing | Checkout pages, public Pay Pages (`/pay`, `/pay/{slug}`), `/brand/logo`, `/.well-known/ebp-check/{token}`, static assets, `/api/v1/health`, and the setup wizard before setup is complete (all rate-limited where applicable). |
+| The shop (WooCommerce plugin) | The store API key | Create, read and cancel shop invoices (`source = 'shop'`) for its orders. It cannot read standalone invoices or Pay Pages, sign in, change the payout address or move money: those routes take only the admin session. |
+| Anyone | Nothing | Checkout pages (`/i/{id}`), buyer receipt links (`/r/{token}`), public Pay Pages (`/pay`, `/pay/{slug}`), `/brand/logo`, `/.well-known/ebp-check/{token}`, static assets (including `/assets/embed.js`), `/api/v1/health`, and the setup wizard before setup is complete (all rate-limited where applicable). |
 
 ## Where money can leave the server
 

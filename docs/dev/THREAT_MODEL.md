@@ -125,10 +125,12 @@ that is the one case EBP cannot prevent; the owner's own-wallet check is what ca
 
 **D, a thief of the owner's sign-in.**
 A session cookie is not enough for the risky actions: changing the payout address (including
-uploading or replacing an on-chain CSV sweep address pool), an emergency withdrawal, adding or
-rotating custom webhook endpoints (`src/routes/webhook_endpoints.rs`), and changing or disabling
-Branta (`src/routes/branta.rs`) also need the admin password and the authenticator code or passkey
-approval (`require_password_and_second_step`, all behind the password brake). In the opt-in
+uploading or replacing an on-chain CSV sweep address pool), an emergency withdrawal, changing the
+shop webhook or rotating the shop API key (`PUT /api/v1/stores/webhook`,
+`POST /api/v1/stores/rotate-key`), adding or rotating custom webhook endpoints
+(`src/routes/webhook_endpoints.rs`), and changing or disabling Branta (`src/routes/branta.rs`) also
+need the admin password and the authenticator code or passkey approval
+(`require_password_and_second_step`, all behind the password brake). In the opt-in
 Passkey-only mode a one-tap passkey approval with WebAuthn User Verification (`pkf:` ticket)
 satisfies both steps, with password + app code kept as the fallback; changing the admin password
 and creating/restoring backups still require the admin password. Every change needs the CSRF
@@ -157,7 +159,7 @@ API keys, buyer receipt tokens, and payout-pool addresses) are encrypted with `S
 (ChaCha20-Poly1305, `src/secrets.rs`) using a key kept apart from the database when
 `EBP_KEY_ENCRYPTION_KEY` is set, and sensitive in-memory buffers (including restore mnemonics and
 admin passwords) use `zeroize`. All cryptographic primitives come from audited crates (`ring`,
-`chacha20poly1305`, `argon2`, `sha2`, `p256`); the small base32 (`src/totp.rs`) and CBOR
+`argon2`, `sha2`, `hmac`); the small base32 (`src/totp.rs`) and CBOR
 (`src/passkey.rs`) decoders are reviewed non-cryptographic wire-format parsers (strict bounds,
 fuzz-tested). Backups are locked with the admin password (ChaCha20-Poly1305 with a
 PBKDF2-HMAC-SHA256 key, 600,000 rounds, `src/backup.rs`); before encrypting, deleted two-step,

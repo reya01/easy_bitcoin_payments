@@ -87,7 +87,7 @@ On a desktop, with your phone next to you. Use small amounts. You are updating f
      - **A. Add the payment button to your Carrd site:**
        1. On your EBP server, open **Get Paid**, press **Website button** on an active Pay Page, edit **Button text** if desired, and press **Copy HTML button** (zero JavaScript) — or expand **Optional: checkout panel script (`embed.js`)** and press **Copy panel embed** to test the confirmation panel.
        2. In **Carrd (Pro):** click **+** → **Embed**, set **Type** to `Code` and **Style** to `Inline`, paste the snippet into **Code**, click **Done**, and **Publish** the site *(Carrd does not run embedded scripts inside the editor preview, so test on the live published URL)*.
-       3. In **Carrd (Free, without Embed):** click **+** → **Button**, set the button label, paste your Pay Page URL from **Copy link** (`https://YOUR-DOMAIN/pay/<slug>`) into **URL**, and **Publish**.
+       3. In **Carrd (Free, without Embed):** click **+** → **Button**, set the button label, paste your Pay Page URL from **Copy link** (`https://YOUR-DOMAIN/pay/<slug>`) into **URL**, and **Publish**. *(This still triggers `pay_link.paid` custom webhooks below — there is no separate "webhook button"; webhooks always fire from your EBP server whenever the Pay Page is paid, regardless of which button sent the buyer there.)*
        4. *(Optional)* Set your Carrd thank-you page URL as the Pay Page's **Return URL** so buyers land back on your Carrd site after paying.
      - **B. Connect the custom webhook (`pay_link.paid`):**
        1. Grab the `https://` webhook URL from your receiver/automation tool (e.g., Zapier/Make/n8n/Pipedream or `https://webhook.site` for a quick live check).

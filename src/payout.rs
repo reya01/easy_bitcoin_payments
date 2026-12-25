@@ -18,7 +18,7 @@ use crate::util::now_unix;
 pub(crate) const KEY_ACTIVE: &str = "payout_destination";
 pub(crate) const KEY_PENDING: &str = "payout_destination_pending";
 const KEY_EFFECTIVE_AT: &str = "payout_destination_effective_at";
-const KEY_CHANGED_AT: &str = "payout_destination_changed_at";
+pub(crate) const KEY_CHANGED_AT: &str = "payout_destination_changed_at";
 pub use crate::payout_rule::DEFAULT_DELAY_SECS;
 
 /// The waiting period the server really applies to a CHANGED payout address.
@@ -572,6 +572,9 @@ fn promote_if_due(conn: &Connection, mode: &str) -> Result<(), AppError> {
         crate::settings::set(conn, KEY_CHANGED_AT, &now_unix().to_string())?;
     }
     clear_pending(conn)?;
+    // A new payout address supersedes any previously uploaded on-chain address
+    // pool so sweeps never keep sending to a retired or compromised wallet.
+    let _ = crate::payout_pool::clear_all(conn)?;
     audit(
         conn,
         "payout.changed",
@@ -777,6 +780,8 @@ pub fn request_change(
     if delay_secs <= 0 {
         crate::settings::set(conn, KEY_ACTIVE, &a)?;
         clear_pending(conn)?;
+        // A new payout address supersedes any previously uploaded on-chain address pool.
+        let _ = crate::payout_pool::clear_all(conn)?;
         if current.is_some() {
             crate::settings::set(conn, KEY_CHANGED_AT, &now_unix().to_string())?;
             let _ = crate::alerts::queue_notice(conn, "payout_changed");
@@ -891,7 +896,52 @@ pub(crate) mod tests {
             "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0);",
         )
         .unwrap();
+        c.execute_batch(include_str!("../migrations/0021_payout_address_pool.sql"))
+            .unwrap();
         c
+    }
+
+    #[test]
+    fn activating_a_new_payout_address_clears_any_existing_payout_pool() {
+        let c = conn();
+        let pool_addr = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+        crate::payout_pool::stage_upload(&c, &[pool_addr.to_string()], 0, false, "test").unwrap();
+        assert_eq!(
+            crate::payout_pool::status(&c, "test")
+                .unwrap()
+                .active_remaining,
+            1
+        );
+
+        // Zero-delay change clears the pool immediately.
+        request_change(&c, TARK_A, 0, None, "test").unwrap();
+        assert_eq!(
+            crate::payout_pool::status(&c, "test")
+                .unwrap()
+                .active_remaining,
+            0
+        );
+
+        // Re-upload a pool, schedule a delayed change, and verify promotion clears the pool.
+        crate::payout_pool::stage_upload(&c, &[pool_addr.to_string()], 0, false, "test").unwrap();
+        let ch = request_change(&c, pool_addr, 3600, None, "test").unwrap();
+        assert!(matches!(ch, Change::Pending(_)), "expected delayed change");
+        assert_eq!(
+            crate::payout_pool::status(&c, "test")
+                .unwrap()
+                .active_remaining,
+            1,
+            "pool stays active while the new payout address is still pending"
+        );
+        crate::settings::set(&c, KEY_EFFECTIVE_AT, "1").unwrap();
+        promote_if_due(&c, "test").unwrap();
+        assert_eq!(
+            crate::payout_pool::status(&c, "test")
+                .unwrap()
+                .active_remaining,
+            0,
+            "pool must be cleared once the new payout address activates"
+        );
     }
 
     // Real Ark-style addresses (bech32m, prefixes `ark` / `tark`), made for

@@ -121,8 +121,7 @@ pub fn value_cents(inv: &Invoice) -> Option<i128> {
         }
     }
     let rate = inv.rate.as_deref().and_then(cents)?; // cents per bitcoin
-    let num = i128::from(inv.paid_sats) * rate;
-    Some((num + 50_000_000) / 100_000_000)
+    sats_at(inv.paid_sats, rate)
 }
 
 /// One payment as the bookkeeping files see it.

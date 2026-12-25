@@ -677,38 +677,6 @@ pub async fn create(
     //
     // The wallet adapter is synchronous (barkd = blocking HTTP bridge), so it
     // runs on the blocking pool, never on an async worker (beta hardening).
-    let fresh_addresses = || {
-        let wallet = state.wallet.clone();
-        let id = invoice_id.clone();
-        async move {
-            tokio::task::spawn_blocking(move || wallet.receive_addresses(&id))
-                .await
-                .map_err(|e| AppError::Internal(format!("wallet task failed: {e}")))?
-                .map_err(|e| AppError::Internal(format!("wallet unavailable: {e}")))
-        }
-    };
-    let mut addresses = fresh_addresses().await?;
-    // Two open payment requests must never share an address (a payment could
-    // be credited to the wrong order). The wallet hands out a new one each
-    // time; if it ever repeats one, ask once more, then refuse.
-    for attempt in 0..2 {
-        let ark = addresses.ark_address.clone();
-        let taken = state
-            .db
-            .call(move |conn| invoice::ark_address_in_use(conn, &ark))
-            .await?;
-        if !taken {
-            break;
-        }
-        if attempt == 1 {
-            return Err(AppError::Unavailable(
-                "The wallet could not give a new payment address just now. Please try again in a moment.".into(),
-            ));
-        }
-        tracing::warn!("the wallet repeated a payment address that is still in use; asking again");
-        addresses = fresh_addresses().await?;
-    }
-
     // Metadata carries the store's own key/value data plus internal server
     // markers (`test`, `lightning_fee_estimate_sat`, `return_url`). Reject
     // non-object metadata so callers cannot bypass marker insertion or reserved
@@ -753,33 +721,72 @@ pub async fn create(
     }
     let metadata_json = metadata.to_string();
 
-    let new_invoice = NewInvoice {
-        id: invoice_id.clone(),
-        store_id: auth.store.id.clone(),
-        order_id: req.order_id.clone(),
-        amount_sats,
-        fiat_currency,
-        fiat_amount,
-        rate,
-        rate_source,
-        rate_locked_at,
-        ark_address: addresses.ark_address,
-        expires_at: now + expiry_minutes * 60,
-        confs_required: 1,
-        metadata_json,
+    let fresh_addresses = || {
+        let wallet = state.wallet.clone();
+        let id = invoice_id.clone();
+        async move {
+            tokio::task::spawn_blocking(move || wallet.receive_addresses(&id))
+                .await
+                .map_err(|e| AppError::Internal(format!("wallet task failed: {e}")))?
+                .map_err(|e| AppError::Internal(format!("wallet unavailable: {e}")))
+        }
     };
-
-    let invoice = state
-        .db
-        .call(move |conn| {
-            invoice::insert_with_cap(
-                conn,
-                &new_invoice,
-                invoice::MAX_OPEN_INVOICES,
-                invoice::MAX_OPEN_INVOICES_PER_STORE,
-            )
-        })
-        .await?;
+    // Two open payment requests must never share an address (a payment could
+    // be credited to the wrong order). Check and insert in one transaction so
+    // two concurrent creations cannot claim the same address; if the wallet
+    // repeats an in-use address, ask once more, then refuse.
+    let mut inserted: Option<crate::invoice::Invoice> = None;
+    for attempt in 0..2 {
+        let addresses = fresh_addresses().await?;
+        let new_invoice = NewInvoice {
+            id: invoice_id.clone(),
+            store_id: auth.store.id.clone(),
+            order_id: req.order_id.clone(),
+            amount_sats,
+            fiat_currency: fiat_currency.clone(),
+            fiat_amount: fiat_amount.clone(),
+            rate: rate.clone(),
+            rate_source: rate_source.clone(),
+            rate_locked_at,
+            ark_address: addresses.ark_address,
+            expires_at: now + expiry_minutes * 60,
+            confs_required: 1,
+            metadata_json: metadata_json.clone(),
+        };
+        let maybe = state
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                if invoice::ark_address_in_use(&tx, &new_invoice.ark_address)? {
+                    return Ok(None);
+                }
+                let inv = invoice::insert_with_cap(
+                    &tx,
+                    &new_invoice,
+                    invoice::MAX_OPEN_INVOICES,
+                    invoice::MAX_OPEN_INVOICES_PER_STORE,
+                )?;
+                tx.commit()?;
+                Ok(Some(inv))
+            })
+            .await?;
+        if let Some(inv) = maybe {
+            inserted = Some(inv);
+            break;
+        }
+        if attempt == 1 {
+            return Err(AppError::Unavailable(
+                "The wallet could not give a new payment address just now. Please try again in a moment.".into(),
+            ));
+        }
+        tracing::warn!("the wallet repeated a payment address that is still in use; asking again");
+    }
+    let invoice = inserted.ok_or_else(|| {
+        AppError::Unavailable(
+            "The wallet could not give a new payment address just now. Please try again in a moment."
+                .into(),
+        )
+    })?;
 
     // Lightning receive (Phase 1): ask the wallet for an LN invoice through
     // the ASP's gateway. Best effort — when the gateway is unavailable the

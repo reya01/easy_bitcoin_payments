@@ -634,8 +634,8 @@ impl BarkdClient {
         Ok(Balances {
             onchain_sats: 0,
             offchain_sats: spendable,
-            claimable_lightning_sats: sat("claimable_lightning_receive_sat"),
-            needs_refresh_sats: sat("needs_refresh_sat"),
+            claimable_lightning_sats: sat("claimable_lightning_receive_sat").max(0),
+            needs_refresh_sats: sat("needs_refresh_sat").max(0),
             pending_in_round_sats: sat("pending_in_round_sat").max(0),
             pending_board_sats: sat("pending_board_sat").max(0),
         })
@@ -1273,7 +1273,9 @@ impl HistoryEntry {
     /// outbound one (pinned live: `intended_balance_sat` is negative on
     /// outbound). `None` for receives and for entries without that field.
     pub fn outbound_sats(&self) -> Option<i64> {
-        self.intended_balance_sat.filter(|n| *n < 0).map(|n| -n)
+        self.intended_balance_sat
+            .filter(|n| *n < 0)
+            .and_then(i64::checked_neg)
     }
 
     /// The addresses in this movement's `sent_to` list, lower-cased. `None`
@@ -1483,7 +1485,7 @@ pub struct Balances {
 impl Balances {
     /// Total till balance: off-chain spendable + on-chain reserve.
     pub fn total_sats(&self) -> i64 {
-        self.onchain_sats + self.offchain_sats
+        self.onchain_sats.saturating_add(self.offchain_sats)
     }
 
     /// Money that is the shop's but cannot be moved yet: being renewed,
@@ -1491,7 +1493,10 @@ impl Balances {
     /// shown with the held balance so the number never reads 0 while money
     /// is on its way; transfers still use only the spendable part.
     pub fn in_transit_sats(&self) -> i64 {
-        self.pending_in_round_sats + self.pending_board_sats + self.claimable_lightning_sats
+        self.pending_in_round_sats
+            .max(0)
+            .saturating_add(self.pending_board_sats.max(0))
+            .saturating_add(self.claimable_lightning_sats.max(0))
     }
 }
 
@@ -1540,9 +1545,14 @@ pub fn vtxo_expiry_unix(v: &Vtxo, tip: Option<&Tip>) -> Option<i64> {
     }
     match (tip, v.expiry_height) {
         (Some(tip), Some(height)) => {
-            let height = height as i64;
+            let Ok(height) = i64::try_from(height) else {
+                return Some(i64::MAX);
+            };
             if height > tip.height {
-                Some(tip.timestamp + (height - tip.height) * 600)
+                Some(
+                    tip.timestamp
+                        .saturating_add(height.saturating_sub(tip.height).saturating_mul(600)),
+                )
             } else {
                 Some(0)
             }

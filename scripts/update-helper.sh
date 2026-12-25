@@ -43,6 +43,8 @@ main() {
   local req="$inbox/request.json" status_file="$outdir/status.json" verify_file="$outdir/verify.json"
   local check_file="$outdir/last-check.json"
   [ -d "$inbox" ] && [ -d "$outdir" ] || { echo "update helper: $inbox or $outdir is missing (run scripts/install-update-helper.sh)" >&2; exit 1; }
+  verify_updates_dirs "$dir" "$outdir" || exit 1
+  [ ! -L "$outdir/.lock" ] || { echo "update helper: refusing symlink lock $outdir/.lock" >&2; exit 1; }
 
   # One run at a time (shared with address-helper.sh so .env and git checkout never race; M10).
   exec 9>"$outdir/.lock"
@@ -78,13 +80,16 @@ main() {
     id="$(printf '%s\n' "$parsed" | sed -n 4p)"
   fi
 
-  local log="$outdir/last-run.log"
+  local log="$outdir/last-run.log" log_tmp=""
   case "$action" in
     check)
       rm -f -- "$check_file"
       write_status "$status_file" checking ok "$id" "$version"
+      log_tmp="$(mktemp "$outdir/.log.XXXXXX")"
       EBP_UPDATE_STATUS="$status_file" EBP_UPDATE_REQUEST_ID="$id" \
-        ./scripts/update.sh --check "$version" > "$log" 2>&1 || true
+        ./scripts/update.sh --check "$version" > "$log_tmp" 2>&1 || true
+      chmod 0644 "$log_tmp" 2>/dev/null || true
+      mv -f -T "$log_tmp" "$log" 2>/dev/null || rm -f "$log_tmp"
       record_ready_check "$status_file" "$check_file" || true
       ;;
     apply)
@@ -93,18 +98,23 @@ main() {
         exit 0
       fi
       write_status "$status_file" checking ok "$id" "$version"
+      log_tmp="$(mktemp "$outdir/.log.XXXXXX")"
       EBP_UPDATE_STATUS="$status_file" EBP_UPDATE_REQUEST_ID="$id" \
-        ./scripts/update.sh --yes --expect-digest "$digest" "$version" > "$log" 2>&1 < /dev/null || true
+        ./scripts/update.sh --yes --expect-digest "$digest" "$version" > "$log_tmp" 2>&1 < /dev/null || true
+      chmod 0644 "$log_tmp" 2>/dev/null || true
+      mv -f -T "$log_tmp" "$log" 2>/dev/null || rm -f "$log_tmp"
       ;;
     verify)
       # Its own answer file, so a check never hides the update card's last answer.
       write_status "$verify_file" checking ok "$id" "$version"
+      log_tmp="$(mktemp "$outdir/.log.XXXXXX")"
       EBP_UPDATE_STATUS="$verify_file" EBP_UPDATE_REQUEST_ID="$id" \
-        ./scripts/update.sh --verify-running > "$log" 2>&1 < /dev/null || true
+        ./scripts/update.sh --verify-running > "$log_tmp" 2>&1 < /dev/null || true
+      chmod 0644 "$log_tmp" 2>/dev/null || true
+      mv -f -T "$log_tmp" "$log" 2>/dev/null || rm -f "$log_tmp"
       if grep -q '"state":"checking"' "$verify_file" 2>/dev/null; then
         write_status "$verify_file" failed unexpected "$id" "$version"
       fi
-      chmod 0644 "$log" 2>/dev/null || true
       exit 0
       ;;
     *)
@@ -112,13 +122,29 @@ main() {
       exit 0
       ;;
   esac
-  chmod 0644 "$log" 2>/dev/null || true
 
   # update.sh writes the final status. If it stopped without one (it crashed),
   # do not leave EBP showing "checking" or "updating" for ever.
   if grep -Eq '"state":"(checking|updating)"' "$status_file" 2>/dev/null; then
     write_status "$status_file" failed unexpected "$id" "$version"
   fi
+}
+
+# Verify updates/ and updates/status/ are real directories (not symlinks), and
+# when running as root are root-owned and not group/world-writable.
+verify_updates_dirs() {
+  local p uid mode
+  for p in "$@"; do
+    [ ! -L "$p" ] || { echo "update helper: refusing symlink $p" >&2; return 1; }
+    [ -d "$p" ] || { echo "update helper: $p is not a directory" >&2; return 1; }
+    if [ "$(id -u)" = 0 ]; then
+      uid="$(stat -c %u "$p" 2>/dev/null || echo 1)"
+      [ "$uid" = 0 ] || { echo "update helper: $p must be root-owned" >&2; return 1; }
+      mode="$(stat -c %a "$p" 2>/dev/null || echo 777)"
+      (( (8#$mode & 8#022) == 0 )) || { echo "update helper: $p must not be group/world-writable" >&2; return 1; }
+    fi
+  done
+  return 0
 }
 
 # When running as root, verify the install folder, scripts, and .git are not

@@ -159,4 +159,30 @@ $unpaid_expired->status = 'cancelled';
 $gateway->check_with_server( $unpaid_expired );
 check( 'unpaid expired order still revives when late payment arrives', 'processing' === $unpaid_expired->status && 1 === $unpaid_expired->completed );
 
+// H24 regression: expiry of a superseded earlier invoice must NEVER cancel an active on-hold order.
+$apply = new ReflectionMethod( 'EBP_Gateway', 'apply_invoice' );
+$apply->setAccessible( true );
+$active_order       = new Order();
+$active_order->meta = array( '_ebp_invoice_id' => 'inv_2' );
+$apply->invoke(
+	$gateway,
+	$active_order,
+	'inv_1',
+	array(
+		'order_id' => 'wc-7',
+		'status'   => 'expired',
+	)
+);
+check( 'expired superseded invoice does not cancel active on-hold order', 'on-hold' === $active_order->status );
+$apply->invoke(
+	$gateway,
+	$active_order,
+	'inv_2',
+	array(
+		'order_id' => 'wc-7',
+		'status'   => 'expired',
+	)
+);
+check( 'expired current active invoice cancels on-hold order', 'cancelled' === $active_order->status );
+
 exit( $fail ? 1 : 0 );

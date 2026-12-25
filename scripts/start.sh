@@ -61,6 +61,10 @@ done
 
 # Write or replace KEY=VALUE in .env (docker compose reads it automatically).
 set_env() {
+  if [ -L .env ]; then
+    echo "error: .env is a symlink; refusing to modify it" >&2
+    exit 1
+  fi
   local tmp rc=0
   tmp="$(umask 077 && mktemp .env.XXXXXX)"
   if [ -f .env ]; then
@@ -161,15 +165,23 @@ if [ "$(id -u)" = 0 ] && command -v systemctl >/dev/null 2>&1 \
 fi
 
 echo "==> waiting for the server to start (up to 2 minutes)"
+healthy=""
 code=""
 for _ in $(seq 1 60); do
-  code="$(docker compose logs --no-color ebp 2>/dev/null \
-    | grep -o 'SETUP CODE: *[A-Z0-9-]*' | tail -n 1 | sed 's/SETUP CODE: *//' || true)"
-  if [ -n "$code" ]; then
+  if docker compose exec -T ebp curl -fsS -m 3 http://127.0.0.1:8080/api/v1/health >/dev/null 2>&1; then
+    healthy=1
     break
   fi
   sleep 2
 done
+if [ -z "$healthy" ]; then
+  echo >&2
+  echo "The payment server did not become healthy within 2 minutes." >&2
+  echo "Check what went wrong with:  docker compose logs ebp" >&2
+  exit 1
+fi
+code="$(docker compose logs --no-color ebp 2>/dev/null \
+  | grep -o 'SETUP CODE: *[A-Z0-9-]*' | tail -n 1 | sed 's/SETUP CODE: *//' || true)"
 
 base="${EBP_PUBLIC_BASE_URL:-http://localhost:8080}"
 if [ "${COMPOSE_PROFILES:-}" = "https" ] || grep -q '^COMPOSE_PROFILES=https' .env 2>/dev/null; then

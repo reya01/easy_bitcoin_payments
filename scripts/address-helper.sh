@@ -27,6 +27,8 @@ main() {
   local inbox="$dir/inbox" outdir="$dir/status"
   local req="$inbox/address-request.json" status_file="$outdir/address-status.json"
   [ -d "$inbox" ] && [ -d "$outdir" ] || { echo "address helper: $inbox or $outdir is missing (run scripts/install-update-helper.sh)" >&2; exit 1; }
+  verify_updates_dirs "$dir" "$outdir" || exit 1
+  [ ! -L "$outdir/.lock" ] || { echo "address helper: refusing symlink lock $outdir/.lock" >&2; exit 1; }
 
   # Shared lock with update-helper.sh so .env writes and git checkouts never race (M10).
   exec 9>"$outdir/.lock"
@@ -41,7 +43,7 @@ main() {
   write_json "$outdir/address-helper.json" "{\"helper_version\":$HELPER_VERSION,\"at\":$(date +%s)}"
 
   [ -e "$req" ] || [ -L "$req" ] || exit 0
-  local parsed=""
+  local parsed="" bad_id=""
   parsed="$(parse_request "$req" || true)"
   if [ -d "$req" ] && [ ! -L "$req" ]; then
     rm -rf -- "$req"
@@ -52,6 +54,13 @@ main() {
     write_json "$status_file" "{\"state\":\"failed\",\"code\":\"bad_request\",\"id\":\"\",\"at\":$(date +%s)}"
     exit 0
   fi
+  case "$parsed" in
+    BAD_ID:*)
+      bad_id="${parsed#BAD_ID:}"
+      write_json "$status_file" "{\"state\":\"failed\",\"code\":\"bad_request\",\"id\":\"$bad_id\",\"at\":$(date +%s)}"
+      exit 0
+      ;;
+  esac
 
   local id main names aliases
   id="$(printf '%s\n' "$parsed" | sed -n 1p)"
@@ -60,6 +69,11 @@ main() {
   aliases="$(printf '%s\n' "$parsed" | sed -n 4p)"
 
   write_json "$status_file" "{\"state\":\"working\",\"code\":\"ok\",\"id\":\"$id\",\"at\":$(date +%s)}"
+
+  if [ -L .env ]; then
+    write_json "$status_file" "{\"state\":\"failed\",\"code\":\"restart_failed\",\"id\":\"$id\",\"at\":$(date +%s)}"
+    exit 0
+  fi
 
   # Snapshot .env before editing so a failed restart restores the previous config.
   local env_bak="" had_env=0
@@ -96,10 +110,30 @@ main() {
     else
       rm -f .env
     fi
+    # Re-converge containers back to the restored .env so a partial restart
+    # cannot leave Caddy and EBP on mismatched configs.
+    docker compose up -d --no-deps caddy ebp >> "$log_tmp" 2>&1 || true
     chmod 0644 "$log_tmp"
     mv -f -T "$log_tmp" "$outdir/address-last-run.log"
     write_json "$status_file" "{\"state\":\"failed\",\"code\":\"restart_failed\",\"id\":\"$id\",\"at\":$(date +%s)}"
   fi
+}
+
+# Verify updates/ and updates/status/ are real directories (not symlinks), and
+# when running as root are root-owned and not group/world-writable.
+verify_updates_dirs() {
+  local p uid mode
+  for p in "$@"; do
+    [ ! -L "$p" ] || { echo "address helper: refusing symlink $p" >&2; return 1; }
+    [ -d "$p" ] || { echo "address helper: $p is not a directory" >&2; return 1; }
+    if [ "$(id -u)" = 0 ]; then
+      uid="$(stat -c %u "$p" 2>/dev/null || echo 1)"
+      [ "$uid" = 0 ] || { echo "address helper: $p must be root-owned" >&2; return 1; }
+      mode="$(stat -c %a "$p" 2>/dev/null || echo 777)"
+      (( (8#$mode & 8#022) == 0 )) || { echo "address helper: $p must not be group/world-writable" >&2; return 1; }
+    fi
+  done
+  return 0
 }
 
 # When running as root, verify the install folder and scripts are not owned by
@@ -132,6 +166,7 @@ verify_root_dir() {
 
 # Write or replace KEY=VALUE in .env (0600 temp file, then atomic rename).
 set_env() {
+  [ ! -L .env ] || return 1
   local tmp rc=0
   tmp="$(umask 077 && mktemp .env.XXXXXX)"
   if [ -f .env ]; then
@@ -149,13 +184,18 @@ set_env() {
 }
 
 # Prints four lines (id, main, site names, aliases) when the request is valid;
-# nothing otherwise.
+# "BAD_ID:<id>" when validation fails on a request with a valid hex id; nothing otherwise.
 parse_request() {
   python3 -I - "$1" <<'PY'
 import json, os, re, stat, sys
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 HOST = re.compile(r"\A(?:%s\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\Z" % LABEL)
 ID = re.compile(r"\A[0-9a-f]{16,64}\Z")
+valid_id = ""
+def bad():
+    if valid_id:
+        print("BAD_ID:" + valid_id)
+    sys.exit(1)
 try:
     fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
@@ -168,20 +208,23 @@ try:
     if len(data) > 2048:
         sys.exit(1)
     d = json.loads(data.decode("utf-8"))
-    if not isinstance(d, dict) or d.get("action") != "address":
+    if not isinstance(d, dict):
         sys.exit(1)
-    rid, main, others = d.get("id"), d.get("main"), d.get("others")
-    if not isinstance(rid, str) or not ID.fullmatch(rid):
-        sys.exit(1)
+    rid = d.get("id")
+    if isinstance(rid, str) and ID.fullmatch(rid):
+        valid_id = rid
+    if d.get("action") != "address" or not valid_id:
+        bad()
+    main, others = d.get("main"), d.get("others")
     if not isinstance(others, list) or len(others) > 2:
-        sys.exit(1)
+        bad()
     names = [main] + others
     for n in names:
         if not isinstance(n, str) or len(n) > 253 or not HOST.fullmatch(n):
-            sys.exit(1)
+            bad()
     if len(set(names)) != len(names):
-        sys.exit(1)
-    print(rid)
+        bad()
+    print(valid_id)
     print(main)
     print(", ".join(names))
     print(",".join("https://" + n for n in others))

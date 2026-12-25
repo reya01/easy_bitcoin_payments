@@ -8,9 +8,10 @@ a server in a rack at home, and so on). **If you are new to this, use
 > **Status.** The steps below are the same scripts the DigitalOcean path uses,
 > and CI rehearses them on a clean Ubuntu 24.04 machine. **We have not run them
 > on other hosting companies.** Where something is untested it says so. EBP is
-> still experimental, though running on real bitcoin (mainnet) in small amounts
-> is okay (the setup page starts on play money / signet if you want zero-cost
-> practice first; see [START_HERE.md](START_HERE.md#real-money-experimental)).
+> still experimental, and fresh setup defaults to real bitcoin (mainnet) in
+> small amounts with a warning and confirmation box (switch to play money /
+> signet on the setup page or set `EBP_MODE=test` for zero-cost practice first;
+> see [START_HERE.md](START_HERE.md#real-money-experimental)).
 
 What you are trusting on any host is in [OTHER_HOSTS.md](OTHER_HOSTS.md): the
 host company can see the server's disk, the code you run, and yourself.

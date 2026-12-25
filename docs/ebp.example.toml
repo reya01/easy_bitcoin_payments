@@ -24,10 +24,11 @@ database_path = "./data/ebp.sqlite3"
 # For the supported VPS deploy, set this to your public HTTPS URL.
 public_base_url = "http://localhost:8080"
 
-# "test" (default; signet, play money, test invoices flagged and excluded
-# from the accounting export) or "live" (mainnet). One flag flips the
-# deployment — read docs/START_HERE.md before going live.
-mode = "test"
+# Optional override for the setup page's initial network: omit to use the
+# setup default ("live" / mainnet, experimental, with confirmation), or set
+# "test" (signet, play money) / "live" (mainnet). Once the wallet exists, the
+# network chosen during setup is saved in SQLite and always wins.
+# mode = "test"
 
 # Invoice lifetime (minutes): the default per invoice, and the ceiling a
 # store may ask for.

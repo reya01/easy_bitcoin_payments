@@ -14,9 +14,10 @@ to the owner's own wallet.
 
 The people it is for are **beginners who do not accept Bitcoin today because it is too hard**. They
 run it from a phone, cannot use a command line, and cannot fix a broken server. Every decision gets
-checked against that person. EBP is **experimental** (unaudited, keep amounts small): the setup page
-starts on signet (play money), and mainnet (real bitcoin) can be chosen directly during setup for
-small real amounts. EBP is not trying to pull people from BTCPay
+checked against that person. EBP is **experimental** (unaudited, keep amounts small): fresh setup
+defaults to mainnet (real bitcoin) with a warning and required confirmation checkbox, while signet
+(play money) stays selectable on the setup page or via `EBP_MODE=test` (and existing signet servers
+never change). EBP is not trying to pull people from BTCPay
 Server (a project we respect). It is for the merchants BTCPay does not reach.
 
 ## The order of priorities

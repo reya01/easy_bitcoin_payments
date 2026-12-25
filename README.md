@@ -4,17 +4,16 @@
 
 > **⚠ EXPERIMENTAL: NOT FOR PRODUCTION USE.** This is pre-release software. Its
 > wallet integration has not been audited and no independent security audit has
-> been completed. Running on **real bitcoin (mainnet)** with small amounts is
-> okay — just pick **Mainnet: real bitcoin (experimental)** during setup (see
-> [START_HERE.md](docs/START_HERE.md#real-money-experimental); the setup page
-> starts on play money / signet if you want zero-cost practice first, or you can
-> pre-select mainnet with `EBP_MODE=live`). Mainnet has been tested end to end
-> across 140+ live payments (Lightning and Ark, WooCommerce, Pay Pages, website
-> buttons, buyer receipts, payouts to the owner's own wallet, and a full
-> emergency withdrawal; results in
+> been completed. Fresh setup now defaults to **Mainnet: real bitcoin
+> (experimental)** with a permanent-choice warning and required confirmation
+> box — keep amounts small (a few thousand sats — an amount you can afford to
+> lose), or switch the setup screen to **Signet: play money** (or set
+> `EBP_MODE=test`) if you want zero-cost practice first (see
+> [START_HERE.md](docs/START_HERE.md#real-money-experimental)). Mainnet has
+> been tested end to end across 140+ live payments (Lightning and Ark,
+> WooCommerce, Pay Pages, website buttons, buyer receipts, payouts to the
+> owner's own wallet, and a full emergency withdrawal; results in
 > [docs/dev/MAINNET_RELEASE_STATUS.md](docs/dev/MAINNET_RELEASE_STATUS.md)).
-> Still, treat it as experimental: keep only small amounts (a few thousand sats)
-> on the server — an amount you can afford to lose.
 
 [Tip/Donate to the project using Easy Bitcoin Payments Pay Pages feature](https://pay.easybitcoinpayments.xyz/pay/beer)
 

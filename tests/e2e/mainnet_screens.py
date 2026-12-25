@@ -122,6 +122,36 @@ def main():
 
         ok &= run_case(pw, "mainnet wallet step: tick-box, banner, Second's server", "/setup", SETUP, h_wallet, c_wallet)
 
+        # 1b. Fresh install defaults to mainnet with warning and required tick-box shown immediately.
+        def h_wallet_live_default(path, req, calls):
+            if path == "/setup/status":
+                return 200, status(mode="live")
+            if path == "/setup/wallet":
+                return 500, {"error": {"message": "stop here"}}
+            return None
+
+        def c_wallet_live_default(p, pr, calls):
+            if p.input_value("#network") != "mainnet":
+                pr.append(f"fresh setup must default to mainnet, saw {p.input_value('#network')}")
+            want(pr, "top banner", p.inner_text("#test-banner"), "REAL MONEY")
+            if not p.is_visible("#mainnet-warn"):
+                pr.append("the REAL MONEY warning must be visible immediately")
+            want(pr, "warning says permanent", p.inner_text("#mainnet-warn"), "cannot be changed later")
+            if p.input_value("#asp") != "https://ark.second.tech":
+                pr.append(f"Ark server must default to Second's mainnet server, saw {p.input_value('#asp')}")
+            if not p.is_visible("#mainnet-ok-box") or p.is_checked("#mainnet-ok"):
+                pr.append("the tick-box must be visible and unticked by default")
+            p.click("#btn-wallet")
+            want(pr, "blocked until ticked", p.inner_text("#wallet-error"), "Tick the box")
+            if posts_to(calls, "/setup/wallet"):
+                pr.append("nothing may be sent before the tick-box")
+            p.check("#mainnet-ok"); p.click("#btn-wallet"); p.wait_for_timeout(300)
+            sent = posts_to(calls, "/setup/wallet")
+            if len(sent) != 1 or '"mainnet"' not in (sent[0][2] or ""):
+                pr.append(f"should send once, as mainnet, saw {sent}")
+
+        ok &= run_case(pw, "fresh setup defaults to mainnet with warning and required tick-box", "/setup", SETUP, h_wallet_live_default, c_wallet_live_default)
+
         # 2. Payout step on a real-money server.
         def make_h(verdict):
             def h(path, req, calls):

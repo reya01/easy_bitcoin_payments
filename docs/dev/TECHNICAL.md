@@ -7,8 +7,9 @@ your store and Bitcoin. No custodian, no middleman, no software fees. Your keys,
 your coins, your server.
 
 This repository is at **v0.3.9-rc1** (a release candidate, 25 December 2026) and remains
-**EXPERIMENTAL**: the setup page starts on signet (play money), and mainnet (real bitcoin)
-is selectable directly during setup (or pre-selected with `EBP_MODE=live`) for small amounts.
+**EXPERIMENTAL**: fresh setup defaults to mainnet (real bitcoin, with a permanent-choice
+warning and confirmation checkbox) for small amounts, and signet (play money) stays selectable
+on the setup page or pre-selected with `EBP_MODE=test`.
 It has been tried end to end across 140+ live mainnet payments (see
 [MAINNET_RELEASE_STATUS.md](MAINNET_RELEASE_STATUS.md)) but is unaudited and not for production. CI is the
 source of truth for tests (it builds, runs `cargo test --all --all-features`, and runs the
@@ -322,7 +323,7 @@ variables. See [`docs/ebp.example.toml`](../ebp.example.toml) for the TOML keys;
 | `EBP_CONFIG` | unset | Path to an extra TOML config file (see `docs/ebp.example.toml`) |
 | `EBP_RENEWAL_LEAD_TIME_SECS` | `604800` | Lead time before a VTXO's expiry for EBP's expiry-warning queue (`vtxo_expiry.renew_by`). Coin renewals themselves are handled by `barkd 0.9.1`; EBP no longer runs a renewal scheduler |
 | `EBP_LIGHTNING_RECEIVE_ENABLED` | `true` | LN invoice per checkout invoice |
-| `EBP_MODE` | `test` | The setup page's default network: `test` (signet, play money) or `live` (mainnet, real money, experimental). The owner chooses on the setup page; once the wallet exists that choice is saved (`server_mode` setting) and always wins over `EBP_MODE`, because a wallet belongs to one network for good. |
+| `EBP_MODE` | unset (`live` on fresh `/setup`; `test` fallback for legacy/CLI installs without `server_mode`) | Optional override for the setup page's initial network: `live` (mainnet, real bitcoin, experimental — the setup page's default with a warning and confirmation box) or `test` (signet, play money). Once the wallet exists, the choice made on the setup page is saved (`server_mode` setting) and always wins over `EBP_MODE`, because a wallet belongs to one network for good. |
 | `EBP_RATES_TIMEOUT_SECS` | `4` | How long each Bitcoin-price source gets to answer. The price is fetched in the background (see "The Bitcoin price" below), so this never slows a page down |
 | `EBP_RATES_SOURCES` | unset (the default five) | Which Bitcoin-price sources to ask, as a comma separated list: `mempool`, `blockchain`, `kraken`, `coinbase`, `bullbitcoin` (not case sensitive; `rates_sources = ["mempool", "bullbitcoin"]` in the config file). Unset means mempool.space, blockchain.info, Kraken, Coinbase and Bull Bitcoin. At least two sources are required for resiliency; fewer than two, an empty list, an unknown name or a name twice stops the server at startup and says why. See "The Bitcoin price" below |
 | `EBP_MAX_EXPIRY_MINUTES` | `1440` | Upper bound on invoice lifetime |

@@ -25,8 +25,8 @@ payment server (search "words" or "glossary").
   working. It is in Settings and is not needed day to day.
 - **Invoice:** a bill you make for one person without a web shop. They pay it by Lightning or Ark.
 - **Lightning:** fast Bitcoin payments. The default way customers pay at checkout.
-- **Mainnet:** real Bitcoin. Chosen on the setup page under **Create your wallet** (or made the
-  initial default with `EBP_MODE=live`).
+- **Mainnet:** real Bitcoin (the setup page's default on fresh installs, with a warning and
+  confirmation box).
 - **Passkey / Passkey-only:** a sign-in lock built into your phone or computer (fingerprint, face or
   PIN). With optional **Passkey-only** mode turned on in Settings, you can sign in and approve
   sensitive changes with one tap (password and authenticator code stay available as a fallback).
@@ -40,7 +40,8 @@ payment server (search "words" or "glossary").
   offline. Never share them, not even with an AI.
 - **Sats:** the small unit EBP shows amounts in. 100,000,000 sats is 1 bitcoin.
 - **Shop name / logo:** what customers see on checkout and Pay Pages. You set them in Settings.
-- **Signet:** a practice Bitcoin network with worthless coins (the setup page's initial default).
+- **Signet:** a practice Bitcoin network with worthless coins (selectable on the setup page under
+  **Network**, or pre-selected with `EBP_MODE=test`).
 - **Sweep:** EBP's automatic move of your money from the small till to your own payout address.
 - **Till:** the small wallet on your server that receives payments before they are swept to you.
 - **Two-step sign-in:** a second lock on the admin page: your password plus a code from an app

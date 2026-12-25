@@ -268,9 +268,9 @@ pwHelper("admin-pw", "admin-pw-show", "admin-pw-count");
     if (status.https_required) { markStep(0); show("https"); return; }
     if (status.setup_code_required && !codeOk && !setupToken) { markStep(0); show("code"); return; }
     applyMode(status.mode);
-    // Before the wallet exists the owner chooses the network; signet is the
-    // default unless the server was started in live mode. After that the
-    // choice is fixed.
+    // Before the wallet exists the owner chooses the network; mainnet is the
+    // default (with warning and required confirmation box) unless the server
+    // was started with EBP_MODE=test. After that the choice is fixed.
     if (!status.wallet_created && !networkTouched) {
       els.network.value = status.mode === "live" ? "mainnet" : "signet";
       networkChanged();

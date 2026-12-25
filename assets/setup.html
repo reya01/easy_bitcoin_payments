@@ -48,17 +48,17 @@
     <div class="card">
       <label for="network">Network</label>
       <select id="network">
-        <option value="signet" selected>Signet: play money (recommended to start)</option>
-        <option value="mainnet">Mainnet: real bitcoin (experimental)</option>
+        <option value="mainnet" selected>Mainnet: real bitcoin (experimental)</option>
+        <option value="signet">Signet: play money (for testing)</option>
       </select>
       <p class="note" id="wallet-net-note"><strong>This choice is permanent for this server.</strong> The wallet is made for one network and cannot be moved. To switch later, you need a new server.</p>
-      <div class="banner hidden" id="mainnet-warn" role="note">REAL MONEY. This server will take real bitcoin. It is experimental: keep amounts small. This cannot be changed later.</div>
-      <div class="check hidden" id="mainnet-ok-box">
+      <div class="banner" id="mainnet-warn" role="note">REAL MONEY. This server will take real bitcoin. It is experimental: keep amounts small. This cannot be changed later.</div>
+      <div class="check" id="mainnet-ok-box">
         <input type="checkbox" id="mainnet-ok">
         <label for="mainnet-ok">I understand: real bitcoin, and this server stays on mainnet for good (switching needs a new server).</label>
       </div>
       <label for="asp">Ark server (the service that coordinates payments)</label>
-      <input type="text" id="asp" value="https://ark.signet.2nd.dev" autocomplete="off">
+      <input type="text" id="asp" value="https://ark.second.tech" autocomplete="off">
       <p class="note">Leave this as the page fills it in: Second's Ark server for the network you chose.</p>
       <button class="primary" id="btn-wallet" type="button">Create the wallet</button>
       <p class="note">Moving to a new server? <button class="link" id="btn-go-restore" type="button">Restore the wallet I already have, from my 12 words</button></p>

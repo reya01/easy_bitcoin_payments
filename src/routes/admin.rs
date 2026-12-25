@@ -133,14 +133,16 @@ pub async fn settlements(
             } else {
                 latest_completed_sweep_at(conn)?
             };
-            let rows = if upkeep {
+            let rows;
+            if upkeep {
                 let mut stmt = conn.prepare(
                     "SELECT kind, amount_sats, destination, status, detail, created_at, 0
                      FROM settlements WHERE kind IN ('renew', 'consolidate')
                      ORDER BY created_at DESC, id LIMIT ?1 OFFSET ?2",
                 )?;
-                stmt.query_map(params![limit, offset], map_settlement_row)?
-                    .collect::<Result<Vec<_>, _>>()?
+                rows = stmt
+                    .query_map(params![limit, offset], map_settlement_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
             } else {
                 let mut stmt = conn.prepare(
                     "SELECT kind, amount_sats, destination, status, detail, created_at,
@@ -148,9 +150,10 @@ pub async fn settlements(
                      FROM settlements WHERE kind NOT IN ('renew', 'consolidate')
                      ORDER BY created_at DESC, id LIMIT ?1 OFFSET ?2",
                 )?;
-                stmt.query_map(params![limit, offset, latest_sent], map_settlement_row)?
-                    .collect::<Result<Vec<_>, _>>()?
-            };
+                rows = stmt
+                    .query_map(params![limit, offset, latest_sent], map_settlement_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
             Ok(rows)
         })
         .await?;

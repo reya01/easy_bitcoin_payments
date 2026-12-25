@@ -15,6 +15,24 @@ the existing button to use when there is one). The Help tab also has a search
 box with answers built into your server, so it works without internet and
 nothing is sent anywhere.
 
+<details>
+<summary>Optional: copy-paste prompt to have an AI read your EBP Doctor report safely</summary>
+
+Download your report on your payment server (**Settings → Get help → Make the report** — it already leaves out passwords, keys, recovery words, addresses, and host names), then paste into ChatGPT, Claude, or Gemini:
+
+```text
+Here is my Easy Bitcoin Payments Doctor report (EBP already removed passwords, keys, recovery words, addresses, and host names):
+
+[paste Doctor report here]
+
+Please:
+1. Explain in plain English if anything is not `[OK]` and whether my money is safe.
+2. Tell me the safest next step using EBP's built-in dashboard buttons first (do not suggest terminal commands unless strictly required).
+3. Never ask me to share passwords, 12 recovery words, API keys, or webhook signing secrets.
+```
+
+</details>
+
 ## 1. You think payments are being stolen or redirected
 
 Signs: your own wallet received less than your shop says was paid, the

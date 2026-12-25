@@ -43,6 +43,8 @@ pub struct ManagedBarkd {
     datadir: PathBuf,
     port: u16,
     child: Mutex<Option<Child>>,
+    ceremony_lock: tokio::sync::Mutex<()>,
+    mnemonic_opened_at: std::sync::atomic::AtomicI64,
 }
 
 impl ManagedBarkd {
@@ -60,7 +62,15 @@ impl ManagedBarkd {
             datadir,
             port: 3000,
             child: Mutex::new(None),
+            ceremony_lock: tokio::sync::Mutex::new(()),
+            mnemonic_opened_at: std::sync::atomic::AtomicI64::new(0),
         }
+    }
+
+    /// Serialize mnemonic-exposure ceremonies so two concurrent requests cannot
+    /// interleave `restart(true)` and `restart(false)`.
+    pub async fn lock_ceremony(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.ceremony_lock.lock().await
     }
 
     /// Where barkd keeps its wallet files (for the encrypted backup).
@@ -109,6 +119,7 @@ impl ManagedBarkd {
     }
 
     fn restart_blocking(&self, expose_mnemonic: bool) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
         let mut guard = self
             .child
             .lock()
@@ -121,6 +132,12 @@ impl ManagedBarkd {
             .spawn(expose_mnemonic)
             .map_err(|e| format!("could not start barkd: {e}"))?;
         *guard = Some(child);
+        let stamp = if expose_mnemonic {
+            crate::util::now_unix().max(1)
+        } else {
+            0
+        };
+        self.mnemonic_opened_at.store(stamp, Ordering::SeqCst);
         Ok(())
     }
 
@@ -136,6 +153,7 @@ impl ManagedBarkd {
 
     async fn wait_ready(&self) -> Result<(), String> {
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(2))
             .build()
             .map_err(|e| e.to_string())?;
@@ -175,10 +193,24 @@ impl ManagedBarkd {
     }
 
     /// Keep barkd alive: if it exits, start it again (never with the
-    /// mnemonic flag).
+    /// mnemonic flag). Also auto-close any `--expose-mnemonic` window that
+    /// stayed open past its deadline (defense in depth if a ceremony crashed).
     pub async fn supervise(self: Arc<Self>) {
+        use std::sync::atomic::Ordering;
         loop {
             tokio::time::sleep(Duration::from_secs(15)).await;
+            let opened_at = self.mnemonic_opened_at.load(Ordering::SeqCst);
+            let mnemonic_overdue =
+                opened_at > 0 && crate::util::now_unix().saturating_sub(opened_at) >= 120;
+            if mnemonic_overdue {
+                tracing::warn!(
+                    "barkd --expose-mnemonic stayed open past deadline; restarting without it"
+                );
+                if let Err(err) = self.restart(false).await {
+                    tracing::error!(error = %err, "could not close overdue mnemonic window");
+                }
+                continue;
+            }
             let dead = match self.child.lock() {
                 Ok(mut g) => match g.as_mut() {
                     Some(c) => matches!(c.try_wait(), Ok(Some(_))),

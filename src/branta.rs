@@ -228,16 +228,22 @@ pub fn used_this_month(conn: &Connection, now: i64) -> Result<i64, AppError> {
 pub fn status(conn: &Connection) -> Result<BrantaStatus, AppError> {
     let now = now_unix();
     let enabled = is_enabled(conn)?;
-    let key = load_api_key(conn).ok().flatten();
+    let (key, decrypt_error) = match load_api_key(conn) {
+        Ok(k) => (k, None),
+        Err(_) => (
+            None,
+            Some("Could not decrypt the saved Branta API key with this server's encryption key. Save a new key in Settings to resume.".to_string()),
+        ),
+    };
     let has_key = key.is_some();
     let key_masked = key.as_ref().map(|k| mask_key(k.as_str()));
     let pay_pages = pay_pages_enabled(conn)?;
     let monthly_cap = monthly_cap(conn)?;
     let used_this_month = used_this_month(conn, now)?;
-    let key_error = key_error(conn)?;
+    let key_error = key_error(conn)?.or(decrypt_error);
     let pending_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM branta_outbox WHERE status = 'pending'",
-        [],
+        "SELECT COUNT(*) FROM branta_outbox WHERE status = 'pending' AND expires_at > ?1",
+        params![now],
         |r| r.get(0),
     )?;
     // Only count rows that have been stuck in `sending` for at least 60 seconds
@@ -529,7 +535,7 @@ pub async fn process_once(
         })
         .await?;
 
-    let Some((api_key, cap, mut used, rows)) = batch else {
+    let Some((api_key, _initial_cap, mut used, rows)) = batch else {
         return Ok(0);
     };
     if rows.is_empty() {
@@ -549,14 +555,23 @@ pub async fn process_once(
         );
         let destination_count = payment.as_ref().map(|p| p.destinations.len() as i64);
 
-        // Re-check before every send so turning Branta off, clearing the key,
-        // or closing the invoice stops the rest of a batch loaded moments ago.
+        // Re-check before every send so turning Branta off, clearing/rotating
+        // the key, lowering the monthly cap, or closing the invoice stops the
+        // rest of a batch loaded moments ago.
         let id = row.id;
+        let expected_key = api_key.clone();
         let gate = db
             .call(move |conn| -> Result<RowGate, AppError> {
-                if !is_enabled(conn)? || key_error(conn)?.is_some() || !has_api_key(conn)? {
+                if !is_enabled(conn)? || key_error(conn)?.is_some() {
                     return Ok(RowGate::StopBatch);
                 }
+                let Some(current_key) = load_api_key(conn)? else {
+                    return Ok(RowGate::StopBatch);
+                };
+                if !crate::auth::ct_eq(current_key.as_str(), expected_key.as_str()) {
+                    return Ok(RowGate::StopBatch);
+                }
+                let cap = monthly_cap(conn)?;
                 let found: Option<(String, i64, Option<String>)> = conn
                     .query_row(
                         "SELECT o.status, o.expires_at,
@@ -677,10 +692,18 @@ pub async fn process_once(
                         let mut last_err = None;
                         for _ in 0..3 {
                             let msg_try = msg.clone();
+                            let failed_key = api_key.clone();
                             let res = db
                                 .call(move |conn| {
                                     let tx = conn.unchecked_transaction()?;
-                                    settings::set(&tx, KEY_ERROR, &msg_try)?;
+                                    // Only halt Branta with KEY_ERROR if the owner
+                                    // has not already rotated to a newer API key.
+                                    let same_key = load_api_key(&tx)?.is_some_and(|cur| {
+                                        crate::auth::ct_eq(cur.as_str(), failed_key.as_str())
+                                    });
+                                    if same_key {
+                                        settings::set(&tx, KEY_ERROR, &msg_try)?;
+                                    }
                                     tx.execute(
                                         "UPDATE branta_outbox
                                          SET status = 'failed_auth', attempts = attempts + 1, last_error = ?2, updated_at = ?3

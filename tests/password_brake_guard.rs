@@ -116,7 +116,7 @@ fn routes(mod_rs: &str) -> Vec<Route> {
         };
         let path = window[q1 + 1..q1 + 1 + q2].to_string();
         let after = &window[q1 + q2 + 2..];
-        let Some(verb) = [after.find("post("), after.find("get(")]
+        let Some(verb) = [after.find("post("), after.find("put("), after.find("get(")]
             .into_iter()
             .flatten()
             .min()

@@ -413,13 +413,20 @@ impl RateService {
             if let Ok(Some(saved)) = db.call(|c| load_saved_sources(c)).await {
                 self.set_sources(saved);
             }
-            let client = reqwest::Client::builder()
+            let client = match reqwest::Client::builder()
+                .no_proxy()
                 .timeout(Duration::from_secs(timeout_secs.max(1)))
                 .redirect(https_public_redirect_policy())
                 .dns_resolver(Arc::new(crate::webhook::PublicOnlyResolver))
                 .user_agent(concat!("ebp/", env!("CARGO_PKG_VERSION")))
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new());
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::error!(error = %err, "could not build hardened rates HTTP client; price polling disabled");
+                    return;
+                }
+            };
             let mut tick = tokio::time::interval(Duration::from_secs(REFRESH_SECS));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut first = true;
@@ -844,7 +851,7 @@ fn https_public_redirect_policy() -> reqwest::redirect::Policy {
         let Some(host) = url.host_str() else {
             return attempt.error("refusing redirect without host");
         };
-        let lower = host.to_ascii_lowercase();
+        let lower = host.trim_end_matches('.').to_ascii_lowercase();
         if lower == "localhost"
             || lower.ends_with(".localhost")
             || lower.ends_with(".internal")

@@ -51,10 +51,12 @@ pub async fn rails(
                 return Ok(None);
             };
             let inv = invoice::with_display_expiry(inv, now);
-            // Only expose a Lightning invoice while the invoice is still
+            // Only expose an unexpired Lightning invoice while the invoice is still
             // actively pending (matching `checkout::invoice_json` and `qr_svg`).
             let bolt11 = if inv.status == crate::models::InvoiceStatus::Pending {
-                invoice::get_lightning_invoice(conn, &inv.id)?
+                invoice::get_lightning_invoice(conn, &inv.id)?.filter(|b| {
+                    crate::manual_invoice::bolt11_expires_at(b).is_none_or(|exp| exp > now)
+                })
             } else {
                 None
             };

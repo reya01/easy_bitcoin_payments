@@ -32,8 +32,10 @@ pub const CREATE_PER_IP_PER_MINUTE: u32 = 5;
 /// Per-IP hourly rate limit for `POST /pay/{slug}`.
 pub const CREATE_PER_IP_PER_HOUR: u32 = 20;
 /// Per-IP cap for invoice creations in one open-invoice window (15 minutes):
-/// one client cannot fill the shared pool of open payment requests.
-pub const CREATE_PER_IP_PER_WINDOW: u32 = 3;
+/// stays above `pow::IP_ATTEMPTS_BEFORE_POW` (3) so progressive PoW can gate
+/// repeat attempts before hard-blocking, while capping one client well below
+/// the per-link and global open-invoice pools.
+pub const CREATE_PER_IP_PER_WINDOW: u32 = 10;
 /// Global rate limit across ALL visitors combined for `POST /pay/{slug}`.
 pub const CREATE_GLOBAL_PER_MINUTE: u32 = 30;
 /// One payment link may hold at most this many open invoices at once; it keeps

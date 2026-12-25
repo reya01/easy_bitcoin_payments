@@ -549,6 +549,7 @@ pub async fn change_password(
             Ok(())
         })
         .await?;
+    crate::passkey::challenges().clear_purpose(crate::passkey::Purpose::SignIn);
     Ok(with_cookie(
         (StatusCode::OK, Json(json!({ "changed": true }))).into_response(),
         &aa::clear_cookie_value(secure(&state)),

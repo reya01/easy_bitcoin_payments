@@ -75,7 +75,11 @@ pub fn valid_version(s: &str) -> bool {
     }
     match pre {
         None => true,
-        Some(p) => !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'),
+        Some(p) => {
+            !p.is_empty()
+                && p.split('.')
+                    .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric()))
+        }
     }
 }
 
@@ -375,8 +379,11 @@ pub fn write_request(action: &str, version: &str, digest: Option<&str>) -> std::
     }
     let inbox = updates_dir().join("inbox");
     let tmp = inbox.join(format!(".request-{id}.tmp"));
+    let dst = inbox.join("request.json");
     std::fs::write(&tmp, body.to_string())?;
-    std::fs::rename(&tmp, inbox.join("request.json"))?;
+    let link_res = std::fs::hard_link(&tmp, &dst);
+    let _ = std::fs::remove_file(&tmp);
+    link_res?;
     Ok(id)
 }
 

@@ -146,13 +146,21 @@ pub async fn resend(
                     Some(_) => {}
                 }
             }
+            let now = now_unix();
             if cur_status != "pending" {
                 conn.execute(
                     "UPDATE webhook_deliveries
                      SET status = 'pending', attempts = 0, next_attempt_at = ?1,
                          last_error = NULL, delivered_at = NULL
                      WHERE id = ?2 AND store_id = ?3 AND status != 'pending'",
-                    params![now_unix(), id, store_id],
+                    params![now, id, store_id],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE webhook_deliveries
+                     SET attempts = 0, next_attempt_at = ?1, last_error = NULL
+                     WHERE id = ?2 AND store_id = ?3 AND status = 'pending' AND next_attempt_at > ?1",
+                    params![now, id, store_id],
                 )?;
             }
             crate::audit::record(conn, &store_id, "webhook.resend", Some(&id))?;

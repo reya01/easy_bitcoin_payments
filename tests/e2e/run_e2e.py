@@ -594,6 +594,7 @@ def main():
         def _():
             page.click("nav button[data-v=hooks]")
             page.fill("#hook-url", f"http://127.0.0.1:{HOOK_PORT}/hook")
+            page.fill("#hook-pw", ADMIN_PW)
             page.click("#hook-save")
             page.wait_for_selector("#hook-secret-box:not(.hidden)")
             secret = page.inner_text("#hook-secret").strip()

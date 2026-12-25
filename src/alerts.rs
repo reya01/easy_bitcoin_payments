@@ -604,9 +604,10 @@ pub fn validate_server(s: &str) -> Result<String, AppError> {
 pub fn validate_server_with(s: &str, allow_private: bool) -> Result<String, AppError> {
     let s = s.trim().trim_end_matches('/');
     let scheme_ok = s.starts_with("https://") || (allow_private && s.starts_with("http://"));
-    if !scheme_ok || s.len() < 9 || s.chars().any(|c| c.is_whitespace()) {
+    if !scheme_ok || s.len() < 9 || s.chars().any(|c| c.is_whitespace() || c == '?' || c == '#') {
         return Err(AppError::BadRequest(
-            "the alerts server address must start with https://".into(),
+            "the alerts server address must start with https:// and have no query or fragment"
+                .into(),
         ));
     }
     crate::webhook::validate_webhook_url(s, allow_private).map_err(|e| {

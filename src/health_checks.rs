@@ -512,7 +512,9 @@ pub fn build(f: &Facts) -> Vec<Check> {
         // Do not flash a scary warning when automatic sweep is set up, healthy,
         // and about to move this balance out soon (for example right after a
         // large payment lands or while coins finish an Ark renewal round).
-        if f.hot_wallet_cap_sats > 0 && offchain > LARGE_BALANCE_FLOOR_SATS {
+        if (f.hot_wallet_cap_sats > 0 || f.payout == Payout::NotSet)
+            && offchain > LARGE_BALANCE_FLOOR_SATS
+        {
             let unusual = offchain > f.hot_wallet_cap_sats.saturating_mul(2);
             let waiting_for_sweep = unusual
                 && f.sweep_upcoming

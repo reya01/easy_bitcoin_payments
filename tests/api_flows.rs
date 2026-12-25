@@ -1441,9 +1441,20 @@ async fn webhook_config_and_key_rotation() {
         .unwrap();
     assert_eq!(by_key.status(), 401);
 
+    // Missing admin password is refused even with a valid owner session.
+    let no_pw = put(
+        serde_json::json!({ "url": "https://shop.example.com/hook" }),
+        key.clone(),
+    )
+    .await;
+    assert_eq!(no_pw.status(), 400);
+
     // Unsafe targets are refused.
     let bad = put(
-        serde_json::json!({ "url": "http://169.254.169.254/x" }),
+        serde_json::json!({
+            "url": "http://169.254.169.254/x",
+            "admin_password": "a good long password"
+        }),
         key.clone(),
     )
     .await;
@@ -1451,7 +1462,10 @@ async fn webhook_config_and_key_rotation() {
 
     // First valid URL issues a secret, shown once.
     let ok = put(
-        serde_json::json!({ "url": "https://shop.example.com/hook" }),
+        serde_json::json!({
+            "url": "https://shop.example.com/hook",
+            "admin_password": "a good long password"
+        }),
         key.clone(),
     )
     .await;
@@ -1462,7 +1476,10 @@ async fn webhook_config_and_key_rotation() {
 
     // Changing the URL alone keeps the secret (no new secret returned).
     let same = put(
-        serde_json::json!({ "url": "https://shop.example.com/other" }),
+        serde_json::json!({
+            "url": "https://shop.example.com/other",
+            "admin_password": "a good long password"
+        }),
         key.clone(),
     )
     .await;
@@ -1471,19 +1488,34 @@ async fn webhook_config_and_key_rotation() {
 
     // Explicit rotation issues a different one.
     let rot = put(
-        serde_json::json!({ "url": "https://shop.example.com/other", "rotate_secret": true }),
+        serde_json::json!({
+            "url": "https://shop.example.com/other",
+            "rotate_secret": true,
+            "admin_password": "a good long password"
+        }),
         key.clone(),
     )
     .await;
     let v: serde_json::Value = rot.json().await.unwrap();
     assert_ne!(v["webhook_secret"].as_str().unwrap(), first);
 
-    // Key rotation (by the owner): new key works, old key is dead.
+    // Key rotation (by the owner): requires admin password; new key works, old key is dead.
+    let no_pw_rot = client
+        .post(format!("{base}/api/v1/stores/rotate-key"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_pw_rot.status(), 400);
     let r = client
         .post(format!("{base}/api/v1/stores/rotate-key"))
         .header("host", "localhost")
         .header("cookie", &cookie)
         .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "admin_password": "a good long password" }))
         .send()
         .await
         .unwrap();
@@ -2071,11 +2103,12 @@ async fn admin_login_session_csrf_and_logout() {
         200
     );
 
-    // Writes need the CSRF header.
+    // Writes need the CSRF header (and step-up password for key rotation).
     let no_csrf = client
         .post(format!("{base}/api/v1/stores/rotate-key"))
         .header("host", "localhost")
         .header("cookie", &cookie)
+        .json(&serde_json::json!({ "admin_password": "a good long password" }))
         .send()
         .await
         .unwrap();
@@ -2085,6 +2118,7 @@ async fn admin_login_session_csrf_and_logout() {
         .header("host", "localhost")
         .header("cookie", &cookie)
         .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "admin_password": "a good long password" }))
         .send()
         .await
         .unwrap();
@@ -2211,7 +2245,10 @@ async fn webhook_test_needs_a_url_and_queues_a_test_event() {
         .header("host", "localhost")
         .header("cookie", &cookie)
         .header("x-ebp-csrf", &csrf)
-        .json(&serde_json::json!({ "url": "https://shop.example.com/hook" }))
+        .json(&serde_json::json!({
+            "url": "https://shop.example.com/hook",
+            "admin_password": "a good long password"
+        }))
         .send()
         .await
         .unwrap();
@@ -2252,15 +2289,26 @@ async fn version_endpoint_needs_auth_and_respects_the_off_switch() {
         .unwrap();
     assert_eq!(anon.status(), 401);
 
+    // Shop API keys cannot read admin version/host metadata (OwnerAuth only).
+    let by_key = client
+        .get(format!("{base}/api/v1/admin/version"))
+        .header("host", "localhost")
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(by_key.status(), 401);
+
     // One open order counts toward "best time to update".
     let (st, _) = create(&client, &base, &key, "ver-1", 1000).await;
     assert_eq!(st, 201);
-    let _ = (&state, &shop_id);
+    let _ = &shop_id;
+    let (cookie, _csrf) = owner_session(&base, &state).await;
 
     let v: serde_json::Value = client
         .get(format!("{base}/api/v1/admin/version"))
         .header("host", "localhost")
-        .bearer_auth(&key)
+        .header("cookie", &cookie)
         .send()
         .await
         .unwrap()
@@ -3859,9 +3907,10 @@ async fn right_tries_are_free_at_the_password_brake_and_wrong_ones_are_capped() 
             "right try {i} must not be held up"
         );
     }
-    // Wrong tries still count: with the sign-in that is five in the minute, so the fifth is
-    // answered normally (400) and the sixth is refused (429)...
-    for i in 0..4 {
+    // Wrong tries still count: signed-in sessions have their own per-IP bucket
+    // (isolated from unauthenticated login attempts), so all five wrong tries in
+    // the minute are answered normally (400) and the sixth is refused (429)...
+    for i in 0..5 {
         let r = post("/admin/alerts/new-topic", wrong()).await.unwrap();
         assert_eq!(r.status().as_u16(), 400, "wrong try {i}");
     }

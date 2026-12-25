@@ -586,31 +586,9 @@ pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
             .into_response();
     }
 
-    // Managed barkd: EBP opens the one-time window itself (restart WITH
-    // --expose-mnemonic), and closes it again right after the single read.
-    if let Some(m) = &managed {
-        if let Ok(t) = m.token().await {
-            set_runtime_barkd_token(&t);
-        }
-        if m.restart(true).await.is_err() {
-            // Never leave a half-opened window behind.
-            close_mnemonic_window(&managed).await;
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(MnemonicResponse::not_exposed(
-                    "Could not open the one-time recovery-words window. Try again in a moment.",
-                    true,
-                )),
-            )
-                .into_response();
-        }
-    }
-
-    let token = effective_barkd_token(&state.config);
     let base_url = match barkd_base_url(&state.config) {
         Some(base_url) => base_url,
         None => {
-            close_mnemonic_window(&managed).await;
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(MnemonicResponse::not_exposed(
@@ -622,30 +600,70 @@ pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
         }
     };
 
-    // VERIFIED shape: GET /wallet/mnemonic → {"mnemonic": "<words>"},
-    // served only while --expose-mnemonic is on. Any non-2xx (flag off,
-    // or auth — VERIFY: whether the endpoint enforces the bearer token;
-    // the live probe carried one) is reported honestly with the one
-    // command rather than guessed at.
-    let (status, raw_body) =
-        match barkd_get_with_body(&base_url, PATH_WALLET_MNEMONIC, token.as_deref()).await {
-            Some(pair) => pair,
-            None => {
-                close_mnemonic_window(&managed).await;
+    // Managed barkd: run open -> read -> close inside a detached Tokio task
+    // serialized under `ceremony_lock`, so client disconnects, request timeouts,
+    // or concurrent requests can never cancel `close_mnemonic_window` and leave
+    // `barkd --expose-mnemonic` running.
+    let (status, body) = if let Some(m) = managed.clone() {
+        let cfg = state.config.clone();
+        let base_for_task = base_url.clone();
+        let fetched = tokio::spawn(async move {
+            let _ceremony = m.lock_ceremony().await;
+            if let Ok(t) = m.token().await {
+                set_runtime_barkd_token(&t);
+            }
+            if m.restart(true).await.is_err() {
+                close_mnemonic_window(&Some(m.clone())).await;
+                return Err(
+                    "Could not open the one-time recovery-words window. Try again in a moment.",
+                );
+            }
+            let token = effective_barkd_token(&cfg);
+            let res = barkd_get_with_body(&base_for_task, PATH_WALLET_MNEMONIC, token.as_deref())
+                .await
+                .map(|(st, raw)| (st, zeroize::Zeroizing::new(raw)));
+            close_mnemonic_window(&Some(m.clone())).await;
+            res.ok_or("barkd did not answer — is the wallet running?")
+        })
+        .await;
+        match fetched {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(msg)) => {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
+                    Json(MnemonicResponse::not_exposed(msg, true)),
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
                     Json(MnemonicResponse::not_exposed(
-                        "barkd did not answer — is the wallet running?",
-                        is_managed,
+                        "The recovery-words step was interrupted. Try again in a moment.",
+                        true,
                     )),
                 )
                     .into_response();
             }
-        };
-    let body = zeroize::Zeroizing::new(raw_body);
+        }
+    } else {
+        let token = effective_barkd_token(&state.config);
+        match barkd_get_with_body(&base_url, PATH_WALLET_MNEMONIC, token.as_deref()).await {
+            Some((st, raw)) => (st, zeroize::Zeroizing::new(raw)),
+            None => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(MnemonicResponse::not_exposed(
+                        "barkd did not answer — is the wallet running?",
+                        false,
+                    )),
+                )
+                    .into_response();
+            }
+        }
+    };
 
     if !status.is_success() {
-        close_mnemonic_window(&managed).await;
         let reason = if is_managed {
             format!(
                 "The built-in wallet answered HTTP {status}, so the words could not be read right now."
@@ -664,9 +682,6 @@ pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
         )
             .into_response();
     }
-
-    // Close the window immediately, whatever the parse outcome below.
-    close_mnemonic_window(&managed).await;
 
     let parsed: BarkdMnemonic = match serde_json::from_str(&body) {
         Ok(parsed) => parsed,
@@ -1020,7 +1035,7 @@ pub async fn create_wallet(
     if mode != state.config.mode {
         request_restart_after_setup();
     }
-    state
+    let setup_complete = state
         .db
         .call(move |conn| {
             crate::config::save_mode(conn, mode)?;
@@ -1035,6 +1050,7 @@ pub async fn create_wallet(
             recompute_setup_complete(conn)
         })
         .await?;
+    maybe_schedule_restart(setup_complete);
 
     let mnemonic_source = if restored {
         "restored"
@@ -1319,6 +1335,7 @@ pub async fn confirm_backup(
             recompute_setup_complete(conn)
         })
         .await?;
+    maybe_schedule_restart(setup_complete);
 
     Ok(Json(BackupConfirmedResponse {
         backup_confirmed: true,
@@ -1377,19 +1394,30 @@ pub async fn verify_backup(
     }
     let resp = wallet_mnemonic(State(state.clone())).await;
     let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+    let raw_bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
         .await
         .map_err(|_| AppError::Internal("could not read the wallet answer".into()))?;
-    let body: serde_json::Value = serde_json::from_slice(&bytes)
+    let bytes = zeroize::Zeroizing::new(raw_bytes.to_vec());
+    drop(raw_bytes);
+    let mut body: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|_| AppError::Internal("unexpected wallet answer".into()))?;
-    let Some(words) = body.get("mnemonic").and_then(|m| m.as_str()) else {
-        let msg = body
-            .get("instructions")
-            .and_then(|m| m.as_str())
-            .unwrap_or("The recovery words could not be read right now. Try again.");
-        return Err(AppError::Conflict(format!("({status}) {msg}")));
+    let ok = {
+        let mnemonic = body
+            .as_object_mut()
+            .and_then(|o| o.remove("mnemonic"))
+            .and_then(|v| match v {
+                serde_json::Value::String(s) => Some(zeroize::Zeroizing::new(s)),
+                _ => None,
+            });
+        let Some(words) = mnemonic else {
+            let msg = body
+                .get("instructions")
+                .and_then(|m| m.as_str())
+                .unwrap_or("The recovery words could not be read right now. Try again.");
+            return Err(AppError::Conflict(format!("({status}) {msg}")));
+        };
+        answers_match(&words, &req.answers)
     };
-    let ok = answers_match(words, &req.answers);
     if ok {
         state
             .db
@@ -1472,6 +1500,7 @@ pub async fn set_token(
             recompute_setup_complete(conn)
         })
         .await?;
+    maybe_schedule_restart(setup_complete);
 
     Ok(Json(TokenVerifiedResponse {
         verified: true,
@@ -1705,9 +1734,7 @@ pub async fn create_store(
         setup_complete,
     };
 
-    if setup_complete && RESTART_AFTER_SETUP.load(std::sync::atomic::Ordering::SeqCst) {
-        schedule_restart();
-    }
+    maybe_schedule_restart(setup_complete);
 
     // no-store: the API key and webhook secret are shown exactly once.
     let mut headers = axum::http::HeaderMap::new();
@@ -1718,9 +1745,28 @@ pub async fn create_store(
     Ok((StatusCode::OK, headers, Json(response)).into_response())
 }
 
+fn maybe_schedule_restart(setup_complete: bool) {
+    if setup_complete && RESTART_AFTER_SETUP.load(std::sync::atomic::Ordering::SeqCst) {
+        schedule_restart();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // POST /setup/restore-backup — bring a backup file's orders and settings back
 // ---------------------------------------------------------------------------
+
+/// RAII guard for `RESTORE_IN_PROGRESS`: ensures disconnect, timeout, or panic
+/// mid-upload clears the flag instead of permanently locking restore with 409.
+/// Disarmed only after `restore_backup_inner` succeeds and schedules restart.
+struct RestoreGuard(bool);
+
+impl Drop for RestoreGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            RESTORE_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
 
 /// `POST /setup/restore-backup` — the owner's backup file (and its password)
 /// on a NEW server whose wallet was just restored from the 12 words.
@@ -1744,15 +1790,16 @@ pub async fn restore_backup(
     ensure_wizard_open(&state).await?;
     // One restore at a time: two uploads at once could otherwise mix one
     // file's database with the other's key. Once one has been staged the
-    // server is about to restart, so the guard simply stays set.
+    // server is about to restart, so the guard is disarmed on success.
     if RESTORE_IN_PROGRESS.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Err(AppError::Conflict(
             "A restore is already under way. Wait about a minute for the server to restart, then reload this page.".into(),
         ));
     }
+    let mut guard = RestoreGuard(true);
     let result = restore_backup_inner(&state, request).await;
-    if result.is_err() {
-        RESTORE_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+    if result.is_ok() {
+        guard.0 = false;
     }
     result
 }

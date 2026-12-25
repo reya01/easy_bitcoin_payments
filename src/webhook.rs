@@ -98,6 +98,16 @@ pub(crate) fn ip_is_private(ip: std::net::IpAddr) -> bool {
                 );
                 return ip_is_private(std::net::IpAddr::V4(v4));
             }
+            if seg[..6] == [0, 0, 0, 0, 0xffff, 0] {
+                // IPv4-translated (SIIT, RFC 2765) ::ffff:0:a.b.c.d
+                let v4 = std::net::Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    seg[6] as u8,
+                    (seg[7] >> 8) as u8,
+                    seg[7] as u8,
+                );
+                return ip_is_private(std::net::IpAddr::V4(v4));
+            }
             if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
                 // NAT64 64:ff9b::/96 carries an IPv4 address.
                 let v4 = std::net::Ipv4Addr::new(
@@ -120,6 +130,8 @@ pub(crate) fn ip_is_private(ip: std::net::IpAddr) -> bool {
             }
             v6.is_loopback()
                 || v6.is_unspecified()
+                || (seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1) // local NAT64 64:ff9b:1::/48 (RFC 8215)
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // discard-only 100::/64 (RFC 6666)
                 || (seg[0] == 0x2001 && seg[1] == 0) // Teredo 2001::/32 (tunnel; hides an IPv4 address)
                 || (seg[0] & 0xffc0) == 0xfec0 // site-local fec0::/10 (old private range)
                 || (seg[0] & 0xfe00) == 0xfc00 // unique local fc00::/7

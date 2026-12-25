@@ -84,6 +84,16 @@ pub struct CheckRequest {
     pub version: String,
 }
 
+fn map_write_err(err: std::io::Error) -> AppError {
+    if err.kind() == std::io::ErrorKind::AlreadyExists {
+        AppError::Conflict(
+            "Another update check is already running. Wait a few seconds and try again.".into(),
+        )
+    } else {
+        not_installed()
+    }
+}
+
 /// `POST /admin/update/check` — the owner pressed "Start update".
 pub async fn check(
     State(state): State<AppState>,
@@ -92,10 +102,15 @@ pub async fn check(
 ) -> Result<Json<Value>, AppError> {
     require_session(&state, &headers).await?;
     let version = check_version(&req.version)?;
-    if updates::helper_installed().is_none() {
-        return Err(not_installed());
-    }
-    let id = updates::write_request("check", &version, None).map_err(|_| not_installed())?;
+    let v_clone = version.clone();
+    let id = tokio::task::spawn_blocking(move || {
+        if updates::helper_installed().is_none() {
+            return Err(not_installed());
+        }
+        updates::write_request("check", &v_clone, None).map_err(map_write_err)
+    })
+    .await
+    .map_err(|_| AppError::Internal("update helper task failed".into()))??;
     let detail = format!("asked the update helper to check version {version}");
     state
         .db
@@ -131,11 +146,14 @@ pub async fn apply(
 ) -> Result<Json<Value>, AppError> {
     require_session(&state, &headers).await?;
     let version = check_version(&req.version)?;
-    if updates::helper_installed().is_none() {
+    let (installed, shown) =
+        tokio::task::spawn_blocking(|| (updates::helper_installed(), updates::helper_status()))
+            .await
+            .map_err(|_| AppError::Internal("update helper task failed".into()))?;
+    if installed.is_none() {
         return Err(not_installed());
     }
     // Only what the helper's last check showed the owner can be installed.
-    let shown = updates::helper_status();
     let matches = check_is_current(
         shown.as_ref(),
         &version,
@@ -161,8 +179,13 @@ pub async fn apply(
     }
     require_password_and_second_step(&state, &headers, req.password, req.code).await?;
     let digest = req.digest.clone();
-    let id =
-        updates::write_request("apply", &version, Some(&digest)).map_err(|_| not_installed())?;
+    let v_clone = version.clone();
+    let d_clone = digest.clone();
+    let id = tokio::task::spawn_blocking(move || {
+        updates::write_request("apply", &v_clone, Some(&d_clone)).map_err(map_write_err)
+    })
+    .await
+    .map_err(|_| AppError::Internal("update helper task failed".into()))??;
     let detail = format!(
         "approved the update to {version} ({digest}); confirmed a fresh backup and the 12 recovery words"
     );
@@ -185,18 +208,21 @@ pub async fn verify(
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     require_session(&state, &headers).await?;
-    match updates::helper_installed() {
-        None => return Err(not_installed()),
-        Some(v) if v < updates::HELPER_VERIFY_VERSION => {
-            return Err(AppError::Conflict(
-                "The update helper on this server is too old for this check. Update once from Home, then try again."
-                    .into(),
-            ))
+    let id = tokio::task::spawn_blocking(|| {
+        match updates::helper_installed() {
+            None => return Err(not_installed()),
+            Some(v) if v < updates::HELPER_VERIFY_VERSION => {
+                return Err(AppError::Conflict(
+                    "The update helper on this server is too old for this check. Update once from Home, then try again."
+                        .into(),
+                ))
+            }
+            Some(_) => {}
         }
-        Some(_) => {}
-    }
-    let id =
-        updates::write_request("verify", updates::CURRENT, None).map_err(|_| not_installed())?;
+        updates::write_request("verify", updates::CURRENT, None).map_err(map_write_err)
+    })
+    .await
+    .map_err(|_| AppError::Internal("update helper task failed".into()))??;
     Ok(Json(json!({ "request_id": id })))
 }
 

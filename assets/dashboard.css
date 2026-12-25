@@ -273,6 +273,10 @@ button.linkish{background:none;border:none;box-shadow:none;padding:4px 0;color:v
 .help-source{margin:12px 0 0;font-size:13px}
 .help-related{margin-top:14px;padding-top:6px;border-top:1.5px solid var(--soft)}
 .help-related .btns button{white-space:normal;height:auto;min-height:44px;text-align:left}
+.help-ai-warn{margin:8px 0 10px;font-size:14px}
+.help-prompt{border:1.5px solid var(--line);border-radius:12px;padding:10px 12px;margin:10px 0;background:var(--card)}
+.help-prompt strong{display:block;margin-bottom:6px;font-size:15px}
+.help-prompt-code{margin:0 0 8px;padding:10px;border-radius:8px;background:var(--soft);color:var(--fg);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.45;white-space:pre-wrap;word-break:break-word;overflow-x:auto}
 
 /* Fun task celebrations (pure delight, non-blocking, respects prefers-reduced-motion) */
 .fun-stage{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:60;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;padding:16px 14px calc(82px + env(safe-area-inset-bottom))}

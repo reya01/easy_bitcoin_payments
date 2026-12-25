@@ -9,12 +9,26 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
-use crate::help::{self, IndexEntry, Topic, WarningHelp};
+use crate::help::{self, AiPrompt, IndexEntry, Topic, WarningHelp};
 use crate::routes::AppState;
 
 /// Longest search query accepted; anything past this is ignored rather than
 /// kept in memory.
 const MAX_QUERY_CHARS: usize = 200;
+
+fn slice_is_empty<T>(s: &&[T]) -> bool {
+    s.is_empty()
+}
+
+/// Additive JSON wrapper around [`Topic`] attaching optional copy-paste AI
+/// helper prompts without altering any existing topic fields.
+#[derive(Debug, Serialize)]
+pub struct TopicView {
+    #[serde(flatten)]
+    pub topic: &'static Topic,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    pub ai_prompts: &'static [AiPrompt],
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct HelpQuery {
@@ -39,7 +53,7 @@ pub struct HelpResponse {
     pub total: usize,
     /// Matching articles, best match first. With no query, all articles in
     /// curated order. With `topic`/`warning`, the one matching article (or none).
-    pub topics: Vec<&'static Topic>,
+    pub topics: Vec<TopicView>,
     /// Warning class -> topic map, so callers can resolve every emitted warning.
     pub warnings: &'static [WarningHelp],
     /// Id and title for every article, for labelling related answers.
@@ -73,7 +87,7 @@ pub async fn get(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let topics: Vec<&'static Topic> = if let Some(id) = warning_id {
+    let raw_topics: Vec<&'static Topic> = if let Some(id) = warning_id {
         help::topic_for_warning(id)
             .and_then(help::topic_by_id)
             .into_iter()
@@ -83,6 +97,13 @@ pub async fn get(
     } else {
         help::search(&query)
     };
+    let topics: Vec<TopicView> = raw_topics
+        .into_iter()
+        .map(|topic| TopicView {
+            ai_prompts: help::ai_prompts_for(topic.id),
+            topic,
+        })
+        .collect();
 
     Ok(Json(HelpResponse {
         version: crate::VERSION,

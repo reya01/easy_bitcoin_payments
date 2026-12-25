@@ -405,6 +405,12 @@ def main():
                 ],
                 "existing_action": "On your payment server: Settings → Use your own address → Check.",
                 "details": "Cloudflare's orange proxy must be off for the padlock certificate to work.",
+                "ai_prompts": [
+                    {
+                        "label": "Walk me click-by-click through adding my DNS A record",
+                        "prompt": "My domain registrar is [Cloudflare / Namecheap]. Help me add an A record for [pay.mydomain.com] with proxy OFF.",
+                    }
+                ],
                 "related": ["backup"],
                 "source": "EBP guide: docs/OWN_DOMAIN.md",
             },
@@ -474,6 +480,8 @@ def main():
                 pr.append("the Help answer must not add another Download button; it points at the existing one")
             if p.evaluate("document.getElementById('help-more').open") or p.is_visible("#help-more p"):
                 pr.append("More details starts folded")
+            if p.locator("#help-ai").count():
+                pr.append("topics without ai_prompts should not render #help-ai")
             p.click("#help-more summary"); p.wait_for_timeout(100)
             if not p.is_visible("#help-more p"): pr.append("More details opens to show the technical wording")
             want(pr, "details wording", p.inner_text("#help-more"), "two-step sign-in is not in it")
@@ -491,6 +499,15 @@ def main():
             art2 = p.inner_text("#help-article")
             want(pr, "matched article", art2, "Using your own domain only works")
             want(pr, "domain step place", art2, "At your domain company's website:")
+            # Ask an AI helper fold starts closed, opens with secret-safety note and Copy prompt button.
+            if p.evaluate("document.getElementById('help-ai').open") or p.is_visible("#help-ai pre"):
+                pr.append("Ask an AI helper starts folded")
+            p.click("#help-ai summary"); p.wait_for_timeout(100)
+            if not p.is_visible("#help-ai pre"):
+                pr.append("Ask an AI helper opens to show copy-paste prompt")
+            want(pr, "AI prompt safety warning", p.inner_text("#help-ai"), "Never paste your admin password")
+            want(pr, "AI prompt text", p.inner_text("#help-ai pre"), "pay.mydomain.com")
+            p.locator("#help-ai button:has-text('Copy prompt')").first.click(); p.wait_for_timeout(150)
             # A related answer button opens another article through the cached index label.
             p.locator("#help-article .help-related button").first.click(); p.wait_for_timeout(250)
             want(pr, "related answer", p.inner_text("#help-article"), "Is my backup current?")

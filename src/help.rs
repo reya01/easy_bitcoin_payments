@@ -95,6 +95,19 @@ pub struct IndexEntry {
     pub title: &'static str,
 }
 
+/// One optional copy-paste prompt a beginner can hand to an external AI
+/// assistant (ChatGPT, Claude, Gemini, etc.). Prompts never ask for secrets,
+/// passwords, recovery words, or unsafe terminal commands.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct AiPrompt {
+    pub label: &'static str,
+    pub prompt: &'static str,
+}
+
+const fn ai_prompt(label: &'static str, prompt: &'static str) -> AiPrompt {
+    AiPrompt { label, prompt }
+}
+
 pub const TOPICS: &[Topic] = &[
     Topic {
         id: "update",
@@ -1188,6 +1201,119 @@ pub const TOPICS: &[Topic] = &[
         related: &["branta-checkmark", "phone-alerts", "bitcoin-price", "shop-not-connected", "custom-webhooks"],
         source: "EBP guides: docs/dev/THREAT_MODEL.md and docs/dev/TECHNICAL.md",
     },
+    Topic {
+        id: "bookkeeping",
+        title: "How do I export payments for QuickBooks, Xero, or my accountant?",
+        questions: &[
+            "How do I export my payments for QuickBooks or Xero?",
+            "Where are my bookkeeping CSVs?",
+            "How do I download a monthly statement?",
+            "Why are there five different CSV files?",
+        ],
+        keywords: &[
+            "bookkeeping", "accounting", "quickbooks", "xero", "monthly statement",
+            "csv", "spreadsheet", "tax", "taxes", "accountant", "export", "exports",
+        ],
+        cause: "EBP generates five ready-to-download CSV files on the Payments tab (Payments, Transfers, Monthly Statement, QuickBooks, and Xero) so you or your accountant can record Bitcoin sales without manual copy-paste.",
+        steps: &[
+            step(SERVER, "Open the Payments tab and expand Bookkeeping & exports."),
+            step(SERVER, "Pick your date range and currency, then download the file you need: QuickBooks CSV or Xero CSV to import into accounting software, Monthly Statement for a one-line-per-month summary, Payments CSV for every invoice, and Transfers CSV for every automatic move to your own wallet."),
+            step(COMPUTER, "Treat Bitcoin payments as sales income and transfers to your own wallet as internal wallet moves (not a second sale or an expense), so your books do not double-count."),
+            step(COMPUTER, "Check any row marked estimated value (for example a sats-only invoice or a payment made in another currency) before filing taxes."),
+        ],
+        existing_action: Some("On your payment server: Payments → Bookkeeping & exports."),
+        details: "Bookkeeping exports exclude test invoices in live mode, defuse spreadsheet formula characters, and include an X-Ebp-Truncated header if a very large date range hits the single-download row cap (narrow the date range to export cleanly). Fiat values on older or sats-only payments are clearly labelled as estimates so you or your bookkeeper can verify them.",
+        related: &["invoices", "backup", "glossary"],
+        source: "EBP guide: docs/KNOWN_ISSUES.md",
+    },
+];
+
+/// Ready-to-copy prompts a beginner can hand to an external AI assistant
+/// (ChatGPT, Claude, Gemini, etc.) for step-by-step help with their specific
+/// website builder, registrar, automation tool, or accounting app.
+pub const AI_PROMPTS: &[(&str, &[AiPrompt])] = &[
+    (
+        "website-button",
+        &[
+            ai_prompt(
+                "Add my Pay Page button to Carrd, WordPress, Squarespace, Ghost, Wix, or Substack",
+                "I use Easy Bitcoin Payments (self-hosted) and want to add a Bitcoin payment button to my [Carrd / WordPress / Squarespace / Ghost / Wix / Substack] website (my plan is [Free / Pro / Basic / Core]).\n\nHere is what I copied from my EBP Get Paid tab (no secrets):\n[paste your Pay Page link OR HTML button snippet OR panel embed snippet here]\n\nPlease walk me through:\n1. Exactly where to click in my website editor to add it.\n2. Whether my plan supports the HTML button or optional embed.js panel, or if I should use my website's built-in Button with the plain Pay Page link instead.\n3. How to center/align the button and verify it works on my live published site.",
+            ),
+            ai_prompt(
+                "Customize the HTML button or embed.js panel on my own HTML page",
+                "I have an HTML website and want to add an Easy Bitcoin Payments button (served from my own EBP server, zero third-party scripts). Here is the snippet from EBP (no secrets):\n[paste Copy HTML button or Copy panel embed snippet here]\n\nPlease help me:\n1. Place it cleanly inside my page layout and match my site's spacing/alignment without breaking mobile tap size (keep at least 44px height).\n2. Keep target=\"_blank\" rel=\"noopener noreferrer\" and the data-ebp-pay attribute intact.\n3. Remind me how to test it locally by saving a test-button.html file before publishing.",
+            ),
+        ],
+    ),
+    (
+        "custom-webhooks",
+        &[
+            ai_prompt(
+                "Connect pay_link.paid to Zapier, Make, or n8n (no code)",
+                "I want to connect Easy Bitcoin Payments' custom webhook to [Zapier / Make / n8n / Pipedream] so that whenever someone pays my Pay Page, it automatically [emails a download link / adds a row to Google Sheets / sends a message to Discord or Slack].\n\nEBP sends an HTTPS POST with:\n- Header X-EBP-Signature: t=<unix_seconds>, v1=<hex HMAC-SHA256(secret, \"<t>.<raw_body>\")>\n- JSON body: { \"event\": \"pay_link.paid\", \"invoice_id\", \"store_id\", \"status\", \"amount_sats\", \"paid_sats\", \"fiat_currency\", \"fiat_amount\", \"paid_at\", \"pay_link\": { \"id\", \"slug\", \"title\" }, \"note\" }\n\nWalk me click-by-click through:\n1. Creating the HTTPS webhook trigger URL to paste into EBP (Connect → Paid notifications for your own tools).\n2. Testing it with EBP's Test button (event \"webhook.test\") and then a real payment.\n3. Storing my EBP webhook signing secret safely in my tool's environment/credentials (do not ask me to paste my real secret here) and deduplicating by invoice_id.",
+            ),
+            ai_prompt(
+                "Write a verified X-EBP-Signature webhook receiver (Node.js, Python, or worker)",
+                "Write a minimal, production-safe webhook receiver in [Node.js / Python / Cloudflare Worker / Go] for Easy Bitcoin Payments' custom webhook.\n\nRequirements:\n1. Read the raw request body bytes before JSON parsing.\n2. Verify header X-EBP-Signature formatted as `t=<unix_seconds>, v1=<hex>` using constant-time HMAC-SHA256 over `\"<t>.<raw_body>\"` with `process.env.EBP_WEBHOOK_SECRET` (or `os.environ[\"EBP_WEBHOOK_SECRET\"]`), rejecting timestamps older than 300 seconds.\n3. Deduplicate on `invoice_id` so retries are idempotent, accept `webhook.test` with HTTP 200, and handle `pay_link.paid` / `pay_link.overpaid`.\n4. Never log the signing secret. When verified, [describe what action you want here].",
+            ),
+        ],
+    ),
+    (
+        "own-domain",
+        &[ai_prompt(
+            "Walk me click-by-click through adding my DNS A record",
+            "My domain registrar is [Cloudflare / Namecheap / Porkbun / GoDaddy / Squarespace Domains]. I want to point [pay.mydomain.com] to my Easy Bitcoin Payments server IPv4 address [paste your server's public IPv4 address] without changing my main website or email records.\n\nPlease give me exact click-by-click instructions to:\n1. Add a single A record for host/name `pay` (or `@` if using a root domain).\n2. Make sure any proxy / orange-cloud setting is turned OFF (DNS only) so HTTPS certificates work.\n3. Check when DNS has propagated so I can press Check in EBP (Settings → Use your own address).",
+        )],
+    ),
+    (
+        "test-order-on-hold",
+        &[ai_prompt(
+            "Exclude /?wc-api=ebp_bitcoin from WordPress caching or firewall rules",
+            "My WooCommerce site uses [Cloudflare / Wordfence / WP Rocket / LiteSpeed Cache / SiteGround Optimizer / Sucuri]. Bitcoin payments succeed on my Easy Bitcoin Payments server, but WooCommerce orders stay On hold because payment webhooks to `https://[myshop.com]/?wc-api=ebp_bitcoin` are being cached, rate-limited, or blocked by a WAF/bot rule.\n\nGive me step-by-step instructions to:\n1. Bypass page cache and bot/WAF challenges specifically for POST requests to `/?wc-api=ebp_bitcoin`.\n2. Keep all other security protections on the rest of my WordPress site intact.\n3. Verify it works using EBP's Connect → Send a test notification button.",
+        )],
+    ),
+    (
+        "shop-not-connected",
+        &[ai_prompt(
+            "Read my EBP Doctor report and troubleshoot shop notifications",
+            "My Easy Bitcoin Payments server says my WooCommerce shop is not receiving payment notices. Here is my EBP Doctor report (EBP already removes passwords, keys, recovery words, addresses, and host names):\n\n[paste your Doctor report here]\n\nAnd here is the last error message shown in EBP's Connect → Notification log (with any secrets removed):\n[paste the short error text here]\n\nExplain in plain English what is most likely blocking notifications and the safest step-by-step fix using my WordPress/hosting dashboard and EBP's Connect tab.",
+        )],
+    ),
+    (
+        "wallet-not-answering",
+        &[ai_prompt(
+            "Read my EBP Doctor report safely (no secrets)",
+            "My Easy Bitcoin Payments dashboard says the wallet is not answering. Here is my EBP Doctor report (EBP already strips passwords, keys, recovery words, addresses, and host names):\n\n[paste your Doctor report here]\n\nExplain in plain English what each non-OK line means, whether my money is safe, and what I should check first before touching anything on my server.",
+        )],
+    ),
+    (
+        "phone-alerts",
+        &[ai_prompt(
+            "Set up ntfy phone alerts on iPhone or Android without battery silencing",
+            "I use Easy Bitcoin Payments with ntfy phone alerts on my [iPhone / Android phone (model)]. Walk me step-by-step through:\n1. Installing the official ntfy app and subscribing to my private topic (I will type my own topic name myself — do not ask me for it).\n2. Adjusting iOS or Android notification and battery-optimization settings so payment alerts arrive right away even when my screen is locked.\n3. Testing delivery using EBP's Alerts → Send test alert button.",
+        )],
+    ),
+    (
+        "ports",
+        &[ai_prompt(
+            "Check firewall rules for ports 80 and 443 on my VPS",
+            "I host Easy Bitcoin Payments on [DigitalOcean / Hetzner / Vultr / Linode / other VPS] running Ubuntu 24.04, and my browser cannot open the HTTPS address. Explain in plain English:\n1. Why both TCP port 80 (HTTP, used for automatic HTTPS certificates) and TCP port 443 (HTTPS) must be open in my hosting company's cloud firewall.\n2. Where to check and open ports 80 and 443 in my hosting provider's web dashboard without exposing any internal ports.",
+        )],
+    ),
+    (
+        "onchain-address-list",
+        &[ai_prompt(
+            "Export a CSV of unused public Bitcoin receiving addresses from my wallet",
+            "I want to upload a CSV list of fresh, unused public Bitcoin receiving addresses (`bc1...`) to Easy Bitcoin Payments (Settings → Where your money goes → Advanced CSV address list) from my [Sparrow / Electrum / Coldcard / Trezor / Ledger / BitBox] wallet.\n\nImportant: I will ONLY export public receiving addresses — never my seed phrase, xprv, or private keys.\n\nWalk me step-by-step through exporting 20 to 50 unused mainnet receiving addresses (`bc1...`) into a plain CSV with one address per line, and verifying the first few addresses on my hardware wallet screen before uploading.",
+        )],
+    ),
+    (
+        "bookkeeping",
+        &[ai_prompt(
+            "Import EBP's QuickBooks, Xero, or Monthly Statement CSV without double-counting",
+            "I accept Bitcoin with Easy Bitcoin Payments and exported its CSV files (QuickBooks CSV, Xero CSV, Monthly Statement CSV, Payments CSV, and Transfers CSV) for [month or year] in [USD / EUR / GBP / CAD / AUD / CHF / JPY].\n\nWalk me step-by-step through importing these into [QuickBooks Online / Xero / Wave / Excel / Google Sheets]:\n1. Which CSV file to import for sales income.\n2. How to record transfers from my EBP server to my own Bitcoin wallet as internal transfers (not a second sale or expense) so nothing is double-counted.\n3. What to double-check on rows marked \"estimated value\" before giving the files to my accountant.",
+        )],
+    ),
 ];
 
 pub const WARNINGS: &[WarningHelp] = &[
@@ -1242,6 +1368,15 @@ pub const WARNINGS: &[WarningHelp] = &[
 /// Every answer book article, in curated order.
 pub fn all() -> &'static [Topic] {
     TOPICS
+}
+
+/// Optional copy-paste AI helper prompts for one topic (empty when none apply).
+pub fn ai_prompts_for(topic_id: &str) -> &'static [AiPrompt] {
+    AI_PROMPTS
+        .iter()
+        .find(|(id, _)| *id == topic_id)
+        .map(|(_, prompts)| *prompts)
+        .unwrap_or(&[])
 }
 
 /// Lightweight index for labelling related answers.
@@ -1901,6 +2036,10 @@ mod tests {
             ("How do I change my shop name or logo?", "shop-brand"),
             ("What does till mean?", "glossary"),
             ("What is a sweep?", "glossary"),
+            (
+                "How do I export my payments for QuickBooks or Xero?",
+                "bookkeeping",
+            ),
         ];
         for (q, expected) in sheet {
             let hits = search(q);
@@ -1989,5 +2128,45 @@ mod tests {
         assert_eq!(idx.len(), TOPICS.len());
         let ids: HashSet<&str> = idx.iter().map(|e| e.id).collect();
         assert_eq!(ids.len(), TOPICS.len());
+    }
+
+    #[test]
+    fn every_ai_prompt_maps_to_a_real_topic_and_has_no_shell_commands() {
+        let ids = topic_ids();
+        let mut seen = HashSet::new();
+        assert!(!AI_PROMPTS.is_empty());
+        for (topic_id, prompts) in AI_PROMPTS {
+            assert!(
+                ids.contains(topic_id),
+                "AI_PROMPTS references missing topic: {topic_id}"
+            );
+            assert!(
+                seen.insert(*topic_id),
+                "duplicate AI_PROMPTS entry for topic: {topic_id}"
+            );
+            assert!(!prompts.is_empty(), "{topic_id} has empty AI_PROMPTS");
+            assert_eq!(ai_prompts_for(topic_id).len(), prompts.len());
+            for p in *prompts {
+                assert!(!p.label.trim().is_empty(), "{topic_id}: empty prompt label");
+                assert!(!p.prompt.trim().is_empty(), "{topic_id}: empty prompt body");
+                assert!(
+                    !p.prompt.contains("Shop notification log"),
+                    "{topic_id}: prompt must use current heading 'Notification log'"
+                );
+                for forbidden in [
+                    "cd /opt",
+                    "docker compose",
+                    "sudo ",
+                    "ebp admin",
+                    "./scripts/",
+                ] {
+                    assert!(
+                        !p.prompt.contains(forbidden),
+                        "{topic_id}: AI prompt must not include terminal command {forbidden}"
+                    );
+                }
+            }
+        }
+        assert!(ai_prompts_for("nonexistent-topic").is_empty());
     }
 }

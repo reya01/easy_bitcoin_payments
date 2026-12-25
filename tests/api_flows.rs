@@ -590,6 +590,25 @@ async fn help_answer_book_is_owner_only_searchable_and_maps_warnings_to_topics()
         .await
         .unwrap();
     assert_eq!(by_topic["topics"][0]["id"], "backup");
+    assert!(by_topic["topics"][0].get("ai_prompts").is_none());
+    let wb: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/help"))
+        .query(&[("topic", "website-button")])
+        .header("host", "localhost")
+        .bearer_auth("adm1n-help-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wb["topics"][0]["id"], "website-button");
+    assert!(
+        wb["topics"][0]["ai_prompts"]
+            .as_array()
+            .is_some_and(|a| a.len() >= 2),
+        "website-button should include additive ai_prompts: {wb}"
+    );
     let by_warning: serde_json::Value = client
         .get(format!("{base}/api/v1/admin/help"))
         .query(&[("warning", "own_address_problem")])
@@ -602,6 +621,12 @@ async fn help_answer_book_is_owner_only_searchable_and_maps_warnings_to_topics()
         .await
         .unwrap();
     assert_eq!(by_warning["topics"][0]["id"], "own-domain");
+    assert!(
+        by_warning["topics"][0]["ai_prompts"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "own-domain should include an additive ai_prompt: {by_warning}"
+    );
 
     // A query with no known words is a plain empty result, not an error or guess.
     let none: serde_json::Value = client

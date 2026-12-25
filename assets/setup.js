@@ -200,24 +200,34 @@ pwHelper("admin-pw", "admin-pw-show", "admin-pw-count");
           }
         }
         if (!res.ok) {
-          throw new Error(errorText(data) || (res.status === 429 ? "Too many tries. Wait a minute, then try again." : res.status >= 500 ? "The server had a problem. Try again in a minute; if it keeps happening, see Known issues in the docs." : "The server did not accept that (error " + res.status + ")."));
+          var err = new Error(errorText(data) || (res.status === 429 ? "Too many tries. Wait a minute, then try again." : res.status >= 500 ? "The server had a problem. Try again in a minute; if it keeps happening, see Known issues in the docs." : "The server did not accept that (error " + res.status + ")."));
+          err.status = res.status;
+          throw err;
         }
         return data;
       });
     });
   }
 
-  els.btnCode.addEventListener("click", function () {
+  function submitSetupCode() {
+    if (els.btnCode.disabled) return;
     clearFail(els.codeError);
     setupToken = els.codeInput.value.trim();
     if (!setupToken) { fail(els.codeError, "Type the setup code first."); return; }
+    els.btnCode.disabled = true;
     api("POST", "/setup/verify-code", {})
       .then(function () { resume(lastStatus, true); })
-      .catch(function () {
+      .catch(function (err) {
         setupToken = "";
-        fail(els.codeError, "That code did not match. Check the SETUP CODE shown where you started the server.");
-      });
-  });
+        var msg = (err && (err.status === 429 || (err.status && err.status >= 500) || !err.status))
+          ? err.message
+          : "That code did not match. Check the SETUP CODE shown where you started the server.";
+        fail(els.codeError, msg);
+      })
+      .finally(function () { els.btnCode.disabled = false; });
+  }
+  els.btnCode.addEventListener("click", submitSetupCode);
+  els.codeInput.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); submitSetupCode(); } });
 
   // The banner and address wording follow the server's mode: the network
   // chosen on this page once the wallet exists, else how it was started.
@@ -494,6 +504,13 @@ pwHelper("admin-pw", "admin-pw-show", "admin-pw-count");
       .catch(function () { throw new Error("Can't reach your server right now. Check that it is running, then try again."); })
       .then(function (res) {
         return res.json().catch(function () { return {}; }).then(function (data) {
+          if (res.status === 401 && data.error === "setup_token_required") {
+            setupToken = "";
+            if (lastStatus) {
+              show("code");
+              fail(els.codeError, "Your setup code is no longer valid (it changes whenever the server restarts). That's OK, your progress is saved. Enter the new code shown in your payment server's Console.");
+            }
+          }
           if (!res.ok) throw new Error(errorText(data) || (res.status === 429 ? "Too many tries. Wait a minute, then try again." : "The server did not accept that (error " + res.status + ")."));
           return data;
         });
@@ -505,6 +522,9 @@ pwHelper("admin-pw", "admin-pw-show", "admin-pw-count");
         waitForRestart();
       })
       .catch(function (err) { fail(rfError, err.message); btnRf.disabled = false; btnRf.textContent = "Restore from this backup"; });
+  });
+  document.getElementById("rf-pw").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") { e.preventDefault(); btnRf.click(); }
   });
 
   // The expose-mnemonic ceremony: reads the words straight from barkd
@@ -563,6 +583,9 @@ pwHelper("admin-pw", "admin-pw-show", "admin-pw-count");
       input.setAttribute("autocorrect", "off");
       input.spellcheck = false;
       input.setAttribute("data-pos", String(pos));
+      input.addEventListener("keydown", function (e) {
+        if (e.key === "Enter") { e.preventDefault(); document.getElementById("btn-quiz").click(); }
+      });
       box.appendChild(label);
       box.appendChild(input);
     });
@@ -645,6 +668,9 @@ pwHelper("admin-pw", "admin-pw-show", "admin-pw-count");
       })
       .catch(function (err) { fail(els.tokenError, err.message); })
       .finally(function () { els.btnToken.disabled = false; });
+  });
+  els.tokenInput.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") { e.preventDefault(); els.btnToken.click(); }
   });
 
   els.btnStore.addEventListener("click", function () {
@@ -732,18 +758,24 @@ pwHelper("admin-pw", "admin-pw-show", "admin-pw-count");
     show("done");
   });
 
-  // Back/forward cache restore would resurrect any secret still in the
-  // DOM: wipe them on every persisted pageshow.
+  function wipeSetupSecrets() {
+    if (typeof hideWords === "function") hideWords();
+    if (els.words) { els.words.textContent = ""; els.words.classList.add("hidden"); }
+    if (els.wordsManual) { els.wordsManual.textContent = ""; }
+    var rw = document.getElementById("restore-words"); if (rw) { rw.value = ""; updateRestoreCount(); }
+    var rp = document.getElementById("rf-pw"); if (rp) { rp.value = ""; }
+    var ap = document.getElementById("admin-pw"); if (ap) { ap.value = ""; ap.type = "password"; }
+    var as = document.getElementById("admin-pw-show"); if (as) { as.textContent = "Show"; }
+    if (els.tokenInput) { els.tokenInput.value = ""; }
+    if (els.codeInput) { els.codeInput.value = ""; }
+    document.querySelectorAll("#quiz-fields input").forEach(function (i) { i.value = ""; });
+    if (els.apiKey) { els.apiKey.textContent = ""; }
+    if (els.webhookSecret) { els.webhookSecret.textContent = ""; }
+    if (els.storeSecrets) { els.storeSecrets.classList.add("hidden"); }
+  }
+  // Wipe setup secrets before navigation/bfcache snapshot and on persisted restore.
+  window.addEventListener("pagehide", wipeSetupSecrets);
   window.addEventListener("pageshow", function (event) {
-    if (event.persisted) {
-      if (typeof hideWords === "function") hideWords();
-      if (els.words) { els.words.textContent = ""; els.words.classList.add("hidden"); }
-      if (els.wordsManual) { els.wordsManual.textContent = ""; }
-      var rw = document.getElementById("restore-words"); if (rw) { rw.value = ""; updateRestoreCount(); }
-      var rp = document.getElementById("rf-pw"); if (rp) { rp.value = ""; }
-      if (els.apiKey) { els.apiKey.textContent = ""; }
-      if (els.webhookSecret) { els.webhookSecret.textContent = ""; }
-      if (els.storeSecrets) { els.storeSecrets.classList.add("hidden"); }
-    }
+    if (event.persisted) wipeSetupSecrets();
   });
 })();

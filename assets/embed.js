@@ -161,6 +161,8 @@
     dialog.style.boxShadow = "0 18px 48px rgba(0, 0, 0, 0.35)";
     dialog.style.maxWidth = "400px";
     dialog.style.width = "100%";
+    dialog.style.maxHeight = "calc(100vh - 32px)";
+    dialog.style.overflowY = "auto";
     dialog.style.padding = "22px";
     dialog.style.boxSizing = "border-box";
     dialog.style.fontFamily = "system-ui,-apple-system,sans-serif";
@@ -191,8 +193,8 @@
     closeBtn.style.color = "#1d1530";
     closeBtn.style.border = "1.5px solid #d0cadb";
     closeBtn.style.borderRadius = "8px";
-    closeBtn.style.width = "36px";
-    closeBtn.style.height = "36px";
+    closeBtn.style.width = "44px";
+    closeBtn.style.height = "44px";
     closeBtn.style.padding = "0";
     closeBtn.style.margin = "0";
     closeBtn.style.flexShrink = "0";

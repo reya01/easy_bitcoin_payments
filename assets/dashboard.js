@@ -89,7 +89,8 @@ function askConfirm(o) {
       else if (e.key === "Tab") {
         // keep focus inside the box
         var first = no, last = yes;
-        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        if (document.activeElement !== first && document.activeElement !== last) { e.preventDefault(); (e.shiftKey ? last : first).focus(); }
+        else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
         else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
       }
     }
@@ -165,7 +166,8 @@ function apiCall(method, path, body) {
 // click. Any mutation (non-GET request other than read-only `*/status` probes)
 // or sign-out clears this map immediately so edits always show up fresh.
 var FRESH = {};
-var GEN = { home: 0, payout: 0, brand: 0 };
+var SESSION_EPOCH = 0;
+var GEN = { home: 0, payout: 0, brand: 0, twofa: 0, invList: 0, orders: 0, deliveries: 0, audit: 0, sweeps: 0, upkeep: 0, branta: 0 };
 var LAST_VERSION = null;
 var TAB_FRESH_MS = 30000;
 function clearFresh() { FRESH = {}; }
@@ -523,7 +525,7 @@ function show(name) {
     }
   }
   if (name === "set") loadTwofa();
-  else if (name === "home") staleLoad("twofa", loadTwofa);
+  else if (name === "home" || name === "hooks" || name === "alerts") staleLoad("twofa", loadTwofa);
   if (name === "home") staleLoad("recon", loadRecon);
 }
 function applyLoginPasskeyFirst() {
@@ -533,13 +535,55 @@ function applyLoginPasskeyFirst() {
   $("login-form").classList.toggle("hidden", showFirst);
   $("login-pw-toggle").classList.toggle("hidden", !showFirst);
 }
-function signedOut() { LAST_PHONE = null; LAST_VERSION = null; GEN.home++; GEN.payout++; GEN.brand++; clearFresh(); twofaBusy = false; clearOneTimeSecrets(); if ($("twofa-card")) clear($("twofa-card")); var n = $("login-note"); if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); } csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null; INV.enabled = false; PL.enabled = false; PL.links = []; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false; $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); applyLoginPasskeyFirst(); show("login"); }
-function signedIn(token) { clearFresh(); csrf = token; staleLoad("invSettings", loadInvSettings); staleLoad("payLinks", loadPayLinks); renderSoundCard(); $("tabs").classList.remove("hidden"); $("logout").classList.remove("hidden"); $("base").textContent = location.origin; show(location.hash === "#test" ? "orders" : "home"); if (location.hash === "#test") { try { $("tp-sats").focus(); } catch (e) {} } }
+function clearSensitiveOnSignOut() {
+  var secretInputs = document.querySelectorAll('input[type="password"], input[id$="-pw"], input[id$="-code"], #branta-key, #pw, #code, #kl-addr, #po-addr');
+  for (var i = 0; i < secretInputs.length; i++) secretInputs[i].value = "";
+  if ($("pw-new")) $("pw-new").type = "password";
+  if ($("pw-new-show")) $("pw-new-show").textContent = "Show";
+  if ($("po-pool-file")) $("po-pool-file").value = "";
+  if ($("po-pool-file-info")) $("po-pool-file-info").textContent = "";
+  if ($("doc-text")) $("doc-text").value = "";
+  if ($("doc-box")) $("doc-box").classList.add("hidden");
+  if (typeof resetPkInputs === "function") resetPkInputs();
+  ["phone-home", "phone-set", "orders", "inv-list", "inv-out", "wh-list", "deliveries", "unmatched", "sweeps", "upkeep", "audit", "branta-card", "health", "balance", "attention", "update", "twofa-prompt", "pause-card", "paused-card"].forEach(function (id) {
+    if ($(id)) clear($(id));
+  });
+}
+function signedOut() {
+  SESSION_EPOCH++;
+  if (typeof updStop === "function") updStop();
+  if (typeof UPD !== "undefined") UPD.busy = false;
+  if (typeof verStop === "function") verStop();
+  if (typeof odStopPoll === "function") odStopPoll();
+  if (typeof invStopWatch === "function") invStopWatch();
+  if (typeof exTimer !== "undefined" && exTimer) { clearInterval(exTimer); exTimer = null; }
+  LAST_PHONE = null; LAST_VERSION = null;
+  Object.keys(GEN).forEach(function (k) { GEN[k]++; });
+  clearFresh();
+  twofaBusy = false;
+  if (typeof PO !== "undefined") { PO.csvText = ""; PO.pool = null; }
+  if (typeof ACCT !== "undefined") { ACCT.loaded = false; ACCT.by = {}; }
+  clearOneTimeSecrets();
+  clearSensitiveOnSignOut();
+  if ($("twofa-card")) clear($("twofa-card"));
+  var n = $("login-note");
+  if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); }
+  csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null;
+  INV.enabled = false; PL.enabled = false; PL.links = []; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false;
+  $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden");
+  applyLoginPasskeyFirst(); show("login");
+}
+function signedIn(token) { clearFresh(); csrf = token; staleLoad("twofa", loadTwofa); staleLoad("invSettings", loadInvSettings); staleLoad("payLinks", loadPayLinks); renderSoundCard(); $("tabs").classList.remove("hidden"); $("logout").classList.remove("hidden"); $("base").textContent = location.origin; show(location.hash === "#test" ? "orders" : "home"); if (location.hash === "#test") { try { $("tp-sats").focus(); } catch (e) {} } }
 
 function boot() {
   fetch("/admin/session", { credentials: "same-origin" }).then(function (r) { return r.json(); }).then(function (s) {
     passkeyFirstLogin = !!s.passkey_first_login;
-    if (s.authenticated) { twofaOn = !!s.twofa; twofaDeclined = !!s.twofa_declined; paused = !!s.paused; passkeysOn = !!s.passkeys; passkeyFirstOn = !!s.passkey_first; return signedIn(s.csrf); }
+    if (s.authenticated) {
+      twofaOn = !!s.twofa; twofaDeclined = !!s.twofa_declined; paused = !!s.paused; passkeysOn = !!s.passkeys; passkeyFirstOn = !!s.passkey_first;
+      applyTwofa(twofaOn, twofaDeclined);
+      decoratePasskeyInputs();
+      return signedIn(s.csrf);
+    }
     $("nopw").classList.toggle("hidden", !!s.password_set);
     applyLoginPasskeyFirst();
     show("login");
@@ -578,9 +622,38 @@ $("login-form").addEventListener("submit", function (e) {
 });
 $("logout").addEventListener("click", function () { api("POST", "/admin/logout", {}).then(signedOut).catch(signedOut); });
 document.querySelectorAll("#tabs button").forEach(function (b) { b.addEventListener("click", function () { show(b.getAttribute("data-v")); }); });
+function copyFallback(text) {
+  try {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = document.execCommand && document.execCommand("copy");
+    document.body.removeChild(ta);
+    return !!ok;
+  } catch (e) { return false; }
+}
 document.addEventListener("click", function (e) {
-  var id = e.target && e.target.getAttribute && e.target.getAttribute("data-copy");
-  if (id && navigator.clipboard) navigator.clipboard.writeText($(id).textContent).then(function () { e.target.textContent = "Copied"; });
+  var btn = e.target && e.target.closest ? e.target.closest("[data-copy]") : e.target;
+  var id = btn && btn.getAttribute && btn.getAttribute("data-copy");
+  if (!id || !$(id)) return;
+  var txt = $(id).textContent || "";
+  if (!txt) return;
+  var label = btn.getAttribute("data-label") || btn.textContent;
+  btn.setAttribute("data-label", label);
+  function markCopied() {
+    if (btn._copyTimer) clearTimeout(btn._copyTimer);
+    btn.textContent = "Copied";
+    btn._copyTimer = setTimeout(function () { btn._copyTimer = null; btn.textContent = label; }, 1500);
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(markCopied, function () { if (copyFallback(txt)) markCopied(); });
+  } else if (copyFallback(txt)) {
+    markCopied();
+  }
 });
 
 // ---- Updates (Home tab: the Version row and the Update card) ----
@@ -647,6 +720,7 @@ function renderVersionRow(v) {
 // the image that is running with the one this project's release workflow signed for this
 // version, and checks that signature. Only when the owner asks; it changes nothing.
 var VER = { timer: null, until: 0, id: "" };
+function verStop() { if (VER.timer) { clearTimeout(VER.timer); VER.timer = null; } }
 function verifyLine(v) {
   if (!v.helper_can_verify) return null;
   var st = v.verify_status && v.verify_status.version === v.current ? v.verify_status : null;
@@ -689,10 +763,14 @@ function verifyStart() {
   });
 }
 function verifyPoll() {
-  if (VER.timer) clearTimeout(VER.timer);
+  verStop();
+  var epoch = SESSION_EPOCH;
+  if (!csrf) return;
   VER.timer = setTimeout(function () {
     VER.timer = null;
+    if (epoch !== SESSION_EPOCH || !csrf) return;
     api("GET", "/api/v1/admin/version").then(function (v) {
+      if (epoch !== SESSION_EPOCH || !csrf) return;
       var st = v.verify_status;
       var waiting = Date.now() < VER.until && (!st || st.state === "checking" || (VER.id && st.request_id && st.request_id !== VER.id));
       if (waiting) { VER.timer = setTimeout(function () { VER.timer = null; verifyPoll(); }, 0); }
@@ -797,8 +875,13 @@ function startCheck(v, b) {
 }
 function pollCheck() {
   updStop();
+  var epoch = SESSION_EPOCH;
+  if (!csrf) { UPD.busy = false; return; }
   UPD.timer = setTimeout(function () {
+    UPD.timer = null;
+    if (epoch !== SESSION_EPOCH || !csrf) { UPD.busy = false; return; }
     api("GET", "/api/v1/admin/version").then(function (v) {
+      if (epoch !== SESSION_EPOCH || !csrf) { UPD.busy = false; return; }
       var st = v.helper_status;
       if (st && st.request_id === UPD.waitId && st.state !== "checking") { UPD.busy = false; renderVersionRow(v); renderUpdate(v); return; }
       if (Date.now() - UPD.started > 4 * 60 * 1000) {
@@ -809,7 +892,17 @@ function pollCheck() {
         return;
       }
       pollCheck();
-    }).catch(function () { pollCheck(); });
+    }).catch(function (e) {
+      if (epoch !== SESSION_EPOCH || !csrf || (e && e.status === 401)) { UPD.busy = false; return; }
+      if (Date.now() - UPD.started > 4 * 60 * 1000) {
+        UPD.busy = false; var u = $("update"); clear(u);
+        u.appendChild(el("strong", "The update helper did not answer", "bad"));
+        u.appendChild(el("p", "Could not reach the server to check the update status. Try again in a minute.", "muted"));
+        u.appendChild(button("Try again", function () { loadVersion(); }, "small"));
+        return;
+      }
+      pollCheck();
+    });
   }, 3000);
 }
 
@@ -1769,9 +1862,16 @@ function loadHome() {
         d.appendChild(helpBtn);
       }
       if (go[k.id] && k.level !== "ok") {
-        d.style.cursor = "pointer";
-        d.addEventListener("click", function () {
+        var openCheck = function () {
           if (go[k.id] === "backup") { show("set"); openFold("fold-backup"); } else show(go[k.id]);
+        };
+        d.style.cursor = "pointer";
+        d.tabIndex = 0;
+        d.setAttribute("role", "button");
+        d.addEventListener("click", openCheck);
+        d.addEventListener("keydown", function (ev) {
+          if (ev.target && (ev.target.tagName === "BUTTON" || ev.target.tagName === "A")) return;
+          if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openCheck(); }
         });
       }
       if (k.id === "transfer_unknown") {
@@ -1819,7 +1919,21 @@ function loadHome() {
     } else { bal.classList.add("hidden"); }
     var c = s.counters || {}, a = $("attention"), asec = $("attention-sec"); clear(a);
     var n = 0;
-    function add(label, count, view, foldId) { if (count > 0) { n++; var r = row(label, String(count), "bad"); r.style.cursor = "pointer"; r.addEventListener("click", function () { show(view); if (foldId) openFold(foldId); }); a.appendChild(r); } }
+    function add(label, count, view, foldId) {
+      if (count > 0) {
+        n++;
+        var r = row(label, String(count), "bad");
+        var openRow = function () { show(view); if (foldId) openFold(foldId); };
+        r.style.cursor = "pointer";
+        r.tabIndex = 0;
+        r.setAttribute("role", "button");
+        r.addEventListener("click", openRow);
+        r.addEventListener("keydown", function (ev) {
+          if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openRow(); }
+        });
+        a.appendChild(r);
+      }
+    }
     add("Payments that need you", c.unmatched_payments_open || 0, "alerts");
     var shopFail = c.shop_webhooks_failed != null ? c.shop_webhooks_failed : (c.webhooks_failed || 0);
     var customFail = c.custom_webhooks_failed || 0;
@@ -1911,7 +2025,9 @@ function mempoolTxUrl(address, txid) {
   return "https://mempool.space/" + (main ? "" : "signet/") + "tx/" + txid;
 }
 function loadSettlementList(group, key, boxId) {
+  var g = ++GEN[key];
   api("GET", "/api/v1/admin/settlements?group=" + group + "&" + pageQuery(key)).then(function (list) {
+    if (g !== GEN[key]) return;
     var box = $(boxId); clear(box);
     var again = function () { loadSettlementList(group, key, boxId); };
     if (pageGone(key, list.length, again)) return;
@@ -1951,7 +2067,7 @@ function loadSettlementList(group, key, boxId) {
         : "None yet.", "muted"));
     }
     pagerFor(box, key, list.length, again);
-  }).catch(function (e) { $(boxId).textContent = e.message; });
+  }).catch(function (e) { if (g === GEN[key]) $(boxId).textContent = e.message; });
 }
 function loadSettlementLists() {
   loadSettlementList("transfers", "sweeps", "sweeps");
@@ -2001,7 +2117,9 @@ $("min-new").addEventListener("input", function () { clearTimeout(minTimer); $("
 // (No preview on "change", for the same reason as the box above.)
 
 function loadOrders() {
+  var g = ++GEN.orders;
   api("GET", "/api/v1/invoices?" + pageQuery("orders")).then(function (list) {
+    if (g !== GEN.orders) return;
     if (pageGone("orders", list.length, loadOrders)) return;
     var o = $("orders"); clear(o);
     list.slice(0, PAGE_SIZE.orders).forEach(function (i) {
@@ -2011,7 +2129,7 @@ function loadOrders() {
     });
     if (!list.length) o.appendChild(el("span", "No payments yet. Try one above to see your checkout.", "muted"));
     pagerFor(o, "orders", list.length, loadOrders);
-  }).catch(function (e) { $("orders").textContent = e.message; });
+  }).catch(function (e) { if (g === GEN.orders) $("orders").textContent = e.message; });
 }
 
 // Both CSV buttons: fetch the file with the session, then save it under a dated name.
@@ -2192,7 +2310,9 @@ function loadAlerts() {
 }
 
 function loadDeliveries() {
+  var g = ++GEN.deliveries;
   api("GET", "/api/v1/webhook-deliveries?" + pageQuery("deliveries")).then(function (list) {
+    if (g !== GEN.deliveries) return;
     if (pageGone("deliveries", list.length, loadDeliveries)) return;
     var d = $("deliveries"); clear(d);
     list.slice(0, PAGE_SIZE.deliveries).forEach(function (x) {
@@ -2201,8 +2321,9 @@ function loadDeliveries() {
       var who = x.endpoint_label ? " [" + x.endpoint_label + "]" : (isDeleted ? " [deleted webhook]" : (x.endpoint_id ? " [custom]" : ""));
       var statusLabel = (x.status === "pending" && isPaused) ? "paused" : x.status;
       var r = row(x.event + who + " · " + when(x.created_at), statusLabel, x.status === "delivered" ? "ok" : x.status === "failed" ? "bad" : isPaused ? "warn" : "");
-      if ((x.status === "failed" || x.status === "delivered") && !isDeleted && !isPaused) {
-        var b = el("button", "Resend", "small"); b.type = "button"; b.style.marginLeft = "8px";
+      var canRetryNow = x.status === "pending" && !!x.last_error;
+      if ((x.status === "failed" || x.status === "delivered" || canRetryNow) && !isDeleted && !isPaused) {
+        var b = el("button", canRetryNow ? "Retry now" : "Resend", "small"); b.type = "button"; b.style.marginLeft = "8px";
         b.addEventListener("click", function () {
           b.disabled = true;
           api("POST", "/api/v1/webhook-deliveries/" + encodeURIComponent(x.id) + "/resend", {}).then(function () {
@@ -2224,7 +2345,7 @@ function loadDeliveries() {
     });
     if (!list.length) d.appendChild(el("span", "No notifications sent yet.", "muted"));
     pagerFor(d, "deliveries", list.length, loadDeliveries);
-  }).catch(function (e) { $("deliveries").textContent = e.message; });
+  }).catch(function (e) { if (g === GEN.deliveries) $("deliveries").textContent = e.message; });
 }
 
 function hook(body, doneMsg) {
@@ -2249,9 +2370,12 @@ $("hook-test").addEventListener("click", function () {
   var btn = $("hook-test"); btn.disabled = true;
   say("test-msg", "Sending…");
   api("POST", "/api/v1/stores/webhook/test", {}).then(function () {
+    var epoch = SESSION_EPOCH;
     var tries = 0;
     (function check() {
+      if (epoch !== SESSION_EPOCH || !csrf) { btn.disabled = false; return; }
       api("GET", "/api/v1/webhook-deliveries?limit=10").then(function (list) {
+        if (epoch !== SESSION_EPOCH || !csrf) { btn.disabled = false; return; }
         var t = null;
         for (var i = 0; i < list.length; i++) if (list[i].event === "webhook.test" && !list[i].endpoint_id) { t = list[i]; break; }
         if (t && t.status === "delivered") { say("test-msg", "Your shop received the test. You're connected."); celebrate("dad", "Now we\u2019re cookin\u2019!", "Your shop received the test \u2014 you\u2019re connected."); btn.disabled = false; loadDeliveries(); return; }
@@ -2259,11 +2383,18 @@ $("hook-test").addEventListener("click", function () {
         if (++tries > 15) { say("test-msg", "No answer yet. It keeps retrying; see the delivery log below.", true); btn.disabled = false; loadDeliveries(); return; }
         if (t && t.attempts > 0 && t.last_error) say("test-msg", "Not there yet, retrying… (" + String(t.last_error).slice(0, 80) + ")", true);
         setTimeout(check, 2000);
-      }).catch(function (e) { say("test-msg", e.message, true); btn.disabled = false; });
+      }).catch(function (e) { if (epoch === SESSION_EPOCH && csrf) say("test-msg", e.message, true); btn.disabled = false; });
     })();
   }).catch(function (e) { say("test-msg", e.message, true); btn.disabled = false; });
 });
 
+function focusStepUpField(pwEl, codeEl) {
+  var target = null;
+  if (pwEl && !pwEl.classList.contains("pkf-hide")) target = pwEl;
+  else if (codeEl && codeEl.nextElementSibling && codeEl.nextElementSibling.classList.contains("pkuse")) target = codeEl.nextElementSibling.querySelector(".pkbtn") || codeEl;
+  else target = pwEl || codeEl;
+  if (target) try { target.focus(); } catch (e) {}
+}
 function showCustomHookSecret(secret, label, epId) {
   var box = $("wh-secret-box");
   if (!box) return;
@@ -2313,11 +2444,14 @@ function loadCustomWebhooks() {
           say("wh-msg", "Sending test notification to " + ep.label + "…");
           api("POST", "/api/v1/admin/webhook-endpoints/" + encodeURIComponent(ep.id) + "/test", {})
             .then(function (res) {
+              var epoch = SESSION_EPOCH;
               var targetId = res && res.delivery_id;
               loadDeliveries();
               var tries = 0;
               (function check() {
+                if (epoch !== SESSION_EPOCH || !csrf) { btn.disabled = false; return; }
                 api("GET", "/api/v1/webhook-deliveries?limit=10").then(function (list) {
+                  if (epoch !== SESSION_EPOCH || !csrf) { btn.disabled = false; return; }
                   var t = null;
                   for (var i = 0; i < list.length; i++) {
                     if (targetId ? list[i].id === targetId : (list[i].event === "webhook.test" && list[i].endpoint_id === ep.id)) {
@@ -2330,7 +2464,7 @@ function loadCustomWebhooks() {
                   if (++tries > 6) { say("wh-msg", "Test queued for " + ep.label + ". Check the Notification log below.", false); btn.disabled = false; loadDeliveries(); return; }
                   if (t && t.attempts > 0 && t.last_error) say("wh-msg", ep.label + " has not accepted it yet, retrying… (" + String(t.last_error).slice(0, 80) + ")", true);
                   setTimeout(check, 2000);
-                }).catch(function (e) { say("wh-msg", (e && e.message) || "Could not check test delivery status.", true); btn.disabled = false; loadDeliveries(); });
+                }).catch(function (e) { if (epoch === SESSION_EPOCH && csrf) { say("wh-msg", (e && e.message) || "Could not check test delivery status.", true); loadDeliveries(); } btn.disabled = false; });
               })();
             })
             .catch(function (e) { say("wh-msg", e.message, true); btn.disabled = false; });
@@ -2353,7 +2487,7 @@ function loadCustomWebhooks() {
         var codeVal = codeEl ? codeEl.value.trim() : "";
         if (!pwVal && codeVal.indexOf("pkf:") !== 0) {
           say("wh-msg", "Enter your admin password above (or approve with your passkey) before making a new signing secret.", true);
-          if (pwEl) try { pwEl.focus(); } catch (e) {}
+          focusStepUpField(pwEl, codeEl);
           return;
         }
         askConfirm({
@@ -2411,7 +2545,7 @@ if ($("wh-add")) {
     if (!events.length) return say("wh-msg", "Choose at least one event to send.", true);
     if (!pwVal && codeVal.indexOf("pkf:") !== 0) {
       say("wh-msg", "Enter your admin password (or approve with your passkey) first.", true);
-      if (pwEl) try { pwEl.focus(); } catch (e) {}
+      focusStepUpField(pwEl, codeEl);
       return;
     }
     btn.disabled = true;
@@ -2871,14 +3005,16 @@ function applyTwofa(on, declined) {
   for (var i = 0; i < f.length; i++) f[i].classList.toggle("hidden", !on);
 }
 function loadTwofa() {
+  var g = ++GEN.twofa;
   var clicksAtStart = pauseClicks;
   return fetch("/admin/session", { credentials: "same-origin" }).then(function (r) { if (!r.ok) throw new Error("session"); return r.json(); }).then(function (s) {
+    if (g !== GEN.twofa || !csrf || !s || !s.authenticated) return;
     applyTwofa(!!s.twofa, !!s.twofa_declined);
     passkeysOn = !!s.passkeys; passkeyFirstOn = !!s.passkey_first; passkeyFirstLogin = !!s.passkey_first_login; decoratePasskeyInputs();
     if (clicksAtStart === pauseClicks) { paused = !!s.paused; renderPause(); }
     renderPrompt();
     if (!twofaBusy) renderTwofaCard();
-  }).catch(function () { delete FRESH.twofa; });
+  }).catch(function () { if (g === GEN.twofa) delete FRESH.twofa; });
 }
 var twofaBusy = false;
 function field(id, label, type, ph) {
@@ -3194,8 +3330,8 @@ function passkeyErrorText(e) {
   return (e && e.message) || "That did not work.";
 }
 function loadPasskeys() {
-  var box = $("pk-box"); if (!box) return;
-  api("POST", "/admin/passkeys/status", {}).then(function (d) { renderPasskeys(d || {}); })
+  var box = $("pk-box"); if (!box) return Promise.resolve();
+  return api("POST", "/admin/passkeys/status", {}).then(function (d) { renderPasskeys(d || {}); })
     .catch(function () { clear(box); box.appendChild(el("p", "Passkeys could not be loaded. Reload the page to try again.", "muted")); });
 }
 function pkFormButtons(go, label, again) {
@@ -3255,10 +3391,9 @@ function showPasskeyModeForm(turnOn) {
     btn.disabled = true;
     api("POST", "/admin/passkeys/mode", { passkey_first: turnOn, admin_password: $("pk-pw").value, code: $("pk-code").value })
       .then(function () {
-        loadPasskeys();
-        setTimeout(function () {
+        return loadPasskeys().then(function () {
           if ($("pk-msg")) say("pk-msg", turnOn ? "Passkey-only sign-in & approvals turned on." : "Passkey-only sign-in & approvals turned off.", false);
-        }, 300);
+        });
       })
       .catch(function (e) { say("pk-msg", e.message, true); btn.disabled = false; });
   }, turnOn ? "Turn on passkey-only" : "Turn off passkey-only", loadPasskeys));
@@ -3283,7 +3418,11 @@ function showPasskeyAdd() {
         client_data_json: bufToB64u(cred.response.clientDataJSON),
         attestation_object: bufToB64u(cred.response.attestationObject)
       });
-    }).then(function () { loadPasskeys(); setTimeout(function () { if ($("pk-msg")) say("pk-msg", "Passkey added. Test it by signing out and back in once you can, and keep your backup codes.", false); }, 300); })
+    }).then(function () {
+      return loadPasskeys().then(function () {
+        if ($("pk-msg")) say("pk-msg", "Passkey added. Test it by signing out and back in once you can, and keep your backup codes.", false);
+      });
+    })
       .catch(function (e) { say("pk-msg", passkeyErrorText(e), true); btn.disabled = false; });
   }, "Add passkey", loadPasskeys));
   var m = el("p", "", "msg hidden"); m.id = "pk-msg"; box.appendChild(m);
@@ -3374,7 +3513,9 @@ function showRecovery(codes) {
 }
 
 function loadAudit() {
+  var g = ++GEN.audit;
   api("GET", "/api/v1/audit-log?" + pageQuery("audit")).then(function (list) {
+    if (g !== GEN.audit) return;
     if (pageGone("audit", list.length, loadAudit)) return;
     var a = $("audit"); clear(a);
     list.slice(0, PAGE_SIZE.audit).forEach(function (x) {
@@ -3393,7 +3534,7 @@ function loadAudit() {
     });
     if (!list.length) a.appendChild(el("span", "Nothing yet.", "muted"));
     pagerFor(a, "audit", list.length, loadAudit);
-  }).catch(function (e) { $("audit").textContent = e.message; });
+  }).catch(function (e) { if (g === GEN.audit) $("audit").textContent = e.message; });
 }
 
 // ---- Emergency withdrawal (Settings). Folded away; nothing starts on its own.
@@ -4915,8 +5056,10 @@ function renderInvoice(r) {
 }
 
 function loadInvList() {
+  var g = ++GEN.invList;
   var q = $("inv-q").value.trim();
   api("GET", "/api/v1/admin/invoices?limit=100" + (q ? "&q=" + encodeURIComponent(q) : "")).then(function (list) {
+    if (g !== GEN.invList) return;
     var start = PAGE.inv * PAGE_SIZE.inv;
     if (start >= list.length && PAGE.inv > 0) { PAGE.inv = 0; start = 0; }
     var slice = list.slice(start, start + PAGE_SIZE.inv);
@@ -4942,7 +5085,7 @@ function loadInvList() {
     });
     if (!list.length) box.appendChild(el("span", q ? "No invoice matches that search." : "No invoices yet. Make your first one above.", "muted"));
     else pagerFor(box, "inv", list.length - start, loadInvList);
-  }).catch(function (e) { $("inv-list").textContent = e.message; });
+  }).catch(function (e) { if (g === GEN.invList) $("inv-list").textContent = e.message; });
 }
 
 function invHint() {
@@ -5157,7 +5300,12 @@ function renderHelpArticle(t) {
 
 function loadBranta() {
   var box = $("branta-card"); if (!box) return;
-  return api("POST", "/admin/branta/status", {}).then(renderBranta).catch(function (e) {
+  var g = ++GEN.branta;
+  return api("POST", "/admin/branta/status", {}).then(function (d) {
+    if (g !== GEN.branta) return;
+    renderBranta(d);
+  }).catch(function (e) {
+    if (g !== GEN.branta) return;
     delete FRESH.branta;
     box.textContent = "";
     box.appendChild(el("p", "Could not load Branta settings: " + e.message, "muted"));
@@ -5288,7 +5436,7 @@ function renderBranta(d) {
     var codeVal = (ci.value || "").trim();
     if (!pwInp.value && codeVal.indexOf("pkf:") !== 0) {
       say("branta-msg", "Enter your admin password (or approve with your passkey) first.", true);
-      try { pwInp.focus(); } catch (e) {}
+      focusStepUpField(pwInp, ci);
       return true;
     }
     return false;

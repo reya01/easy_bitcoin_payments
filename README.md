@@ -12,7 +12,7 @@
 > but it is still experimental and not ready for production: keep only a few
 > thousand sats on a server, an amount you can afford to lose.
 
-[Donate/tip using EasyBitcoinPayments here](https://pay.easybitcoinpayments.xyz/pay/coffee)
+[Tip/Donate to the project using Easy Bitcoin Payments Pay Pages feature](https://pay.easybitcoinpayments.xyz/pay/beer)
 
 ## Goals
 

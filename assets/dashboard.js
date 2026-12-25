@@ -5306,6 +5306,42 @@ function renderHelpArticle(t) {
     more.appendChild(el("p", t.details, "muted"));
     box.appendChild(more);
   }
+  if (t.ai_prompts && t.ai_prompts.length) {
+    var ai = document.createElement("details"); ai.className = "more"; ai.id = "help-ai";
+    ai.appendChild(el("summary", t.ai_prompts.length === 1 ? "Ask an AI helper (copy-paste prompt)" : "Ask an AI helper (" + t.ai_prompts.length + " copy-paste prompts)"));
+    ai.appendChild(el("p", "Replace the [brackets] before pasting into ChatGPT, Claude, Gemini, or another AI assistant. Never paste your admin password, 12 recovery words, API key, or webhook signing secret.", "notice warn help-ai-warn"));
+    t.ai_prompts.forEach(function (item) {
+      var card = el("div", "", "help-prompt");
+      card.appendChild(el("strong", String(item.label || "Prompt example")));
+      var pre = el("pre", String(item.prompt || ""), "help-prompt-code");
+      card.appendChild(pre);
+      var btns = el("div", "", "btns");
+      btns.appendChild(button("Copy prompt", function (btn) {
+        var txt = String(item.prompt || "");
+        function flash() {
+          var orig = btn.getAttribute("data-orig-label") || btn.textContent;
+          btn.setAttribute("data-orig-label", orig);
+          btn.textContent = "\u2713 Copied!";
+          setTimeout(function () { btn.textContent = orig; }, 1800);
+        }
+        function fallback() {
+          var ta = document.createElement("textarea");
+          ta.value = txt; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+          document.body.appendChild(ta); ta.select();
+          var ok = false;
+          try { ok = document.execCommand("copy"); } catch (e) {}
+          document.body.removeChild(ta);
+          if (ok) flash();
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(flash, fallback);
+        } else fallback();
+      }, "small primary"));
+      card.appendChild(btns);
+      ai.appendChild(card);
+    });
+    box.appendChild(ai);
+  }
   if (t.source) box.appendChild(el("p", "Based on " + t.source + ".", "muted help-source"));
   if (t.related && t.related.length) {
     var rel = el("div", "", "help-related");

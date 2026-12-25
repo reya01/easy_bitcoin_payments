@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Help tab: copy-paste "Ask an AI helper" prompts & bookkeeping guide (`src/help.rs`, `src/routes/help.rs`, `assets/dashboard.js`, `assets/dashboard.css`, `tests/e2e/dashboard_states.py`, `tests/api_flows.rs`):** added additive `ai_prompts` on `GET /api/v1/admin/help` with 12 ready-to-copy, beginner-safe AI assistant prompts across 10 Help topics (`website-button`, `custom-webhooks`, `own-domain`, `test-order-on-hold`, `shop-not-connected`, `wallet-not-answering`, `phone-alerts`, `ports`, `onchain-address-list`, and a new `bookkeeping` topic for QuickBooks/Xero/CSV exports), displayed inside a folded **Ask an AI helper** section with a secret-safety banner and one-tap **Copy prompt** button. No breaking changes and no database schema change.
+
 - **Help tab: step-by-step website button & Pay Page link guides (`src/help.rs`, `assets/dashboard.js`):** added a dedicated `website-button` Help article (*"How do I add a Pay Page link or Bitcoin button to my website?"*) with beginner-friendly, verified instructions for Carrd (Free `Buttons` vs Pro Standard `Embed`), WordPress (WordPress.org & WordPress.com), Squarespace (Basic vs Core+ Code block), Ghost, Substack, Wix, Linktree/social bios, and plain HTML — clarifying that plain links on free plans still trigger `pay_link.paid` custom webhooks — and added a direct shortcut button inside the Pay Page **Website button** drawer. No breaking changes and no database schema change.
 
 ## 0.3.9-rc1 — Buyer receipt links, custom webhook endpoints, Pay Page Website button + embed.js, Kani ledger proofs & full-codebase security/money/UX/WooCommerce hardening (25 December 2026)

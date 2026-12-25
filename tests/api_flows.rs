@@ -3907,9 +3907,10 @@ async fn right_tries_are_free_at_the_password_brake_and_wrong_ones_are_capped() 
             "right try {i} must not be held up"
         );
     }
-    // Wrong tries still count: with the sign-in that is five in the minute, so the fifth is
-    // answered normally (400) and the sixth is refused (429)...
-    for i in 0..4 {
+    // Wrong tries still count: signed-in sessions have their own per-IP bucket
+    // (isolated from unauthenticated login attempts), so all five wrong tries in
+    // the minute are answered normally (400) and the sixth is refused (429)...
+    for i in 0..5 {
         let r = post("/admin/alerts/new-topic", wrong()).await.unwrap();
         assert_eq!(r.status().as_u16(), 400, "wrong try {i}");
     }

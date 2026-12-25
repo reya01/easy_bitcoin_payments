@@ -991,8 +991,26 @@ mod tests {
         };
         assert_eq!(
             next_watch_action(&kept, Some(name), at(30)),
+            WatchAction::WarnRetire,
+            "postponed within 3 days still sends the 3-day reminder when not yet warned"
+        );
+        let kept_warned = MoveState {
+            told: vec!["own_address_backup_soon".into()],
+            ..kept.clone()
+        };
+        assert_eq!(
+            next_watch_action(&kept_warned, Some(name), at(30)),
             WatchAction::Nothing,
-            "postponed"
+            "postponed and already warned"
+        );
+        let kept_far = MoveState {
+            keep_backup_until: Some(at(35)),
+            ..base.clone()
+        };
+        assert_eq!(
+            next_watch_action(&kept_far, Some(name), at(30)),
+            WatchAction::Nothing,
+            "postponed more than 3 days ahead"
         );
         let early = MoveState {
             last_check_at: Some(at(27)),
@@ -1327,6 +1345,7 @@ mod tests {
         };
         let until = MoveState {
             keep_backup_until: Some(at(30)),
+            told: vec!["own_address_backup_soon".into()],
             ..base.clone()
         };
         assert_eq!(

@@ -2180,7 +2180,10 @@ async fn wizard_store_step_sets_the_admin_password() {
     let (base, state, _store_id, _key) = serve_with(config).await;
     state
         .db
-        .call(|c| easy_bitcoin_payments::settings::set(c, "setup_complete", "false"))
+        .call(|c| {
+            easy_bitcoin_payments::settings::set(c, "setup_complete", "false")?;
+            easy_bitcoin_payments::config::save_mode(c, "test")
+        })
         .await
         .unwrap();
     let client = reqwest::Client::new();
@@ -5685,6 +5688,70 @@ async fn setup_resumes_with_a_wallet_its_own_earlier_attempt_made() {
 }
 
 #[tokio::test]
+async fn fresh_setup_defaults_to_mainnet_and_requires_confirmation() {
+    let barkd = wallet_already_there_barkd().await;
+    let (base, _state) = serve_fresh_setup(barkd.clone(), false).await;
+    let client = reqwest::Client::new();
+
+    // 1. Fresh install with no EBP_MODE override opens /setup in live (mainnet) mode.
+    let status: serde_json::Value = client
+        .get(format!("{base}/setup/status"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["mode"], "live", "{status}");
+
+    // 2. Omitting network and mainnet_understood is refused with the tick-box message.
+    let resp = client
+        .post(format!("{base}/setup/wallet"))
+        .header("host", "localhost")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 400);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("Tick the box"), "{body}");
+
+    // 3. Explicit EBP_MODE=test still starts /setup on signet (test mode).
+    let config = Arc::new(Config {
+        barkd_url: barkd,
+        barkd_token: Some("t".into()),
+        public_base_url: "http://localhost:8080".into(),
+        mode: "test".into(),
+        mode_explicit: true,
+        ..Config::default()
+    });
+    let state = AppState {
+        db: Db::open(":memory:").unwrap(),
+        config,
+        rates: Arc::new(RateService::new()),
+        wallet: Arc::new(StubWallet::new()),
+        webhooks: Arc::new(WebhookEmitter::new(5)),
+        pow: easy_bitcoin_payments::pow::PowTracker::new(),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let test_base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router(state)).await;
+    });
+    let test_status: serde_json::Value = client
+        .get(format!("{test_base}/setup/status"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(test_status["mode"], "test", "{test_status}");
+}
+
+#[tokio::test]
 async fn running_the_shop_step_again_never_changes_payout_or_password() {
     const FIRST: &str = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
     const OTHER: &str = "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7";
@@ -5692,6 +5759,7 @@ async fn running_the_shop_step_again_never_changes_payout_or_password() {
     state
         .db
         .call(|c| {
+            easy_bitcoin_payments::config::save_mode(c, "test")?;
             store::create(c, "Shop", None)?;
             easy_bitcoin_payments::payout::set_initial(c, FIRST, "test")?;
             easy_bitcoin_payments::admin_auth::set_password(c, "the first long password 1", 1_000)

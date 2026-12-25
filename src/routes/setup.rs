@@ -123,13 +123,14 @@ const DEFAULT_SIGNET_ASP: &str = "https://ark.signet.2nd.dev";
 const DEFAULT_MAINNET_ASP: &str = "https://ark.second.tech";
 
 /// The network, Ark server and server mode a new (or restored) wallet gets,
-/// from the owner's choice on the setup page: `signet` (play money, test
-/// mode) or `mainnet` (real bitcoin, live mode). Nothing chosen means the
-/// default for how the server was started (`EBP_MODE`, itself `test` by
-/// default). A barkd wallet belongs to one network for good, so mainnet
-/// needs the owner's explicit "I understand" and the Ark server must belong
-/// to the chosen network. An empty server address means Second's server for
-/// that network.
+/// from the owner's choice on the setup page: `mainnet` (real bitcoin, live
+/// mode — the setup wizard's default, requiring the owner's explicit "I
+/// understand" confirmation) or `signet` (play money, test mode). Nothing
+/// chosen means `default_mode` (`"live"` by default, or `"test"` when
+/// `EBP_MODE=test` was explicitly set). A barkd wallet belongs to one network
+/// for good, so mainnet always needs `mainnet_understood: true` and the Ark
+/// server must belong to the chosen network. An empty server address means
+/// Second's server for that network.
 fn resolve_wallet_choice(
     default_mode: &str,
     network: Option<&str>,
@@ -168,12 +169,23 @@ fn resolve_wallet_choice(
     Ok((network, asp_url, mode))
 }
 
+/// Default mode offered on the setup page before a wallet is created:
+/// `"live"` (mainnet, with the warning and required confirmation box) unless
+/// the operator explicitly configured `EBP_MODE` / TOML `mode`.
+fn wizard_default_mode(config: &crate::config::Config) -> &str {
+    if config.mode_explicit {
+        &config.mode
+    } else {
+        "live"
+    }
+}
+
 /// The server's mode as the setup page sees it: the network chosen on this
-/// page (saved when the wallet was made) wins over how the server was
-/// started, because the wallet itself is on that network.
+/// page (saved when the wallet was made) wins over the initial default,
+/// because the wallet itself is on that network.
 async fn wizard_mode(state: &AppState) -> Result<String, AppError> {
     let saved = state.db.call(|c| crate::config::saved_mode(c)).await?;
-    Ok(saved.unwrap_or_else(|| state.config.mode.clone()))
+    Ok(saved.unwrap_or_else(|| wizard_default_mode(&state.config).to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -881,7 +893,7 @@ pub async fn create_wallet(
     ensure_wizard_open(&state).await?;
 
     let (network, asp_url, mode) = resolve_wallet_choice(
-        &state.config.mode,
+        wizard_default_mode(&state.config),
         req.network.as_deref(),
         req.asp_url.as_deref(),
         req.mainnet_understood,

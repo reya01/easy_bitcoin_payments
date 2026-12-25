@@ -499,15 +499,34 @@ fn restoring_onto_a_server_that_already_has_a_wallet_is_refused() {
 // -- the runtime token override ----------------------------------------
 
 #[test]
-fn signet_is_the_default_and_mainnet_needs_the_tick_box() {
-    // Nothing chosen: signet, unless the server was started in live mode.
+fn wizard_defaults_to_mainnet_and_mainnet_always_needs_the_tick_box() {
+    // Fresh default config: setup wizard defaults to mainnet ("live"), unless
+    // the operator explicitly configured EBP_MODE / TOML mode.
+    let mut cfg = crate::config::Config::default();
+    assert_eq!(wizard_default_mode(&cfg), "live");
+    cfg.mode_explicit = true;
+    assert_eq!(wizard_default_mode(&cfg), "test");
+    cfg.mode = "live".to_string();
+    assert_eq!(wizard_default_mode(&cfg), "live");
+
+    // Nothing chosen in live default mode requires the mainnet tick-box.
+    let err = resolve_wallet_choice("live", None, None, false).unwrap_err();
+    let AppError::BadRequest(msg) = err else {
+        panic!("expected a plain refusal")
+    };
+    assert!(msg.contains("Tick the box"), "{msg}");
+    let (net, asp, mode) = resolve_wallet_choice("live", None, None, true).unwrap();
+    assert_eq!(
+        (net.as_str(), asp.as_str(), mode),
+        ("mainnet", DEFAULT_MAINNET_ASP, "live")
+    );
+
+    // Explicit test default still yields signet when nothing is chosen.
     let (net, asp, mode) = resolve_wallet_choice("test", None, None, false).unwrap();
     assert_eq!(
         (net.as_str(), asp.as_str(), mode),
         ("signet", DEFAULT_SIGNET_ASP, "test")
     );
-    let (net, _, mode) = resolve_wallet_choice("live", None, None, true).unwrap();
-    assert_eq!((net.as_str(), mode), ("mainnet", "live"));
     // Choosing mainnet on a server started in test mode works, with the
     // tick-box, and gets Second's mainnet server.
     let err = resolve_wallet_choice("test", Some("mainnet"), Some(""), false).unwrap_err();

@@ -3,9 +3,10 @@
 The recommended path is [DigitalOcean](START_HERE.md). EBP is plain Docker, so
 it is never tied to one company: anything that runs Docker works, and moving
 later means restoring your encrypted backup on the new host. **Still
-experimental, but running on real bitcoin (mainnet) in small amounts is okay**
-(the setup page starts on play money / signet if you want zero-cost practice
-first; see [START_HERE.md](START_HERE.md#real-money-experimental)).
+experimental, and fresh setup defaults to real bitcoin (mainnet) in small
+amounts** with a warning and confirmation box (switch to play money / signet on
+the setup page or set `EBP_MODE=test` if you want zero-cost practice first; see
+[START_HERE.md](START_HERE.md#real-money-experimental)).
 
 ## What you are trusting, on any host
 

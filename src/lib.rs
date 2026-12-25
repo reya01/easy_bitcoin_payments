@@ -1,11 +1,12 @@
 //! Easy Bitcoin Payments — Phase 1 code-complete, EXPERIMENTAL.
 //!
 //! A free, open-source, self-hosted Bitcoin payments server for online stores.
-//! The payment loop is implemented against a barkd 0.9.0 sidecar: invoice API,
+//! The payment loop is implemented against a barkd 0.9.1 sidecar: invoice API,
 //! hosted checkout, polling watcher with a persisted cursor, VTXO expiry queue,
 //! settlement engine, setup wizard, and signed webhooks. This build is
-//! EXPERIMENTAL. Signet (play money) is the default; mainnet is opt-in with
-//! `EBP_MODE=live` and is for very small amounts only.
+//! EXPERIMENTAL (unaudited — keep amounts small): fresh setup defaults to
+//! mainnet (with a permanent-choice warning and confirmation checkbox), and
+//! signet (play money) remains selectable on the setup page or via `EBP_MODE=test`.
 
 pub mod accounting;
 pub mod admin_auth;

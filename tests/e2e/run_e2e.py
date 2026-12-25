@@ -336,6 +336,19 @@ def main():
 
         @step("wizard: create wallet, show words once, wrong quiz refused, right quiz accepted", critical=True)
         def _():
+            # Fresh install defaults to mainnet with the warning and required tick-box.
+            assert page.input_value("#network") == "mainnet", page.input_value("#network")
+            assert page.is_visible("#mainnet-warn"), "mainnet warning must be visible by default"
+            assert page.is_visible("#mainnet-ok-box"), "mainnet confirmation checkbox must be visible by default"
+            assert not page.is_checked("#mainnet-ok"), "mainnet confirmation checkbox must start unticked"
+            assert page.input_value("#asp") == "https://ark.second.tech", page.input_value("#asp")
+            page.click("#btn-wallet")
+            page.wait_for_selector("#wallet-error:not(.hidden)")
+            assert "Tick the box" in page.inner_text("#wallet-error"), page.inner_text("#wallet-error")
+            # Switch to signet (play money) for the rest of the E2E suite against fake_barkd.
+            page.select_option("#network", "signet")
+            assert not page.is_visible("#mainnet-warn"), "mainnet warning should hide on signet"
+            assert page.input_value("#asp") == "https://ark.signet.2nd.dev", page.input_value("#asp")
             page.click("#btn-wallet")
             page.wait_for_selector("#step-backup:not(.hidden)")
             page.check("#safe-check")

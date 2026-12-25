@@ -66,11 +66,17 @@ pub struct Config {
     /// Which Bitcoin-price sources to ask (`rates_sources` in the config
     /// file, `EBP_RATES_SOURCES` in the environment). Default: the usual five.
     pub rates_sources: Vec<crate::rates::SourceKind>,
-    /// Deployment mode: `"test"` (default — signet, play money, test
-    /// invoices flagged in metadata and excluded from the accounting
-    /// export) or `"live"` (mainnet). Set via `mode` in the config file or
-    /// the `EBP_MODE` environment variable.
+    /// Deployment mode: `"test"` (signet, play money) or `"live"` (mainnet).
+    /// Set via `mode` in the config file or the `EBP_MODE` environment
+    /// variable. Runtime defaults to `"test"` when unset so existing pre-
+    /// `server_mode` signet installs never silently flip on upgrade; the
+    /// first-run setup wizard defaults to `"live"` (mainnet, with warning and
+    /// confirmation checkbox) whenever `mode_explicit` is `false`.
     pub mode: String,
+    /// True when the operator explicitly configured `mode` via `EBP_MODE` or
+    /// the TOML config file (used by `/setup` to distinguish an intentional
+    /// `EBP_MODE=test` from an unset default).
+    pub mode_explicit: bool,
     /// Max requests per client per minute on the public `/i/*` checkout
     /// routes (beta hardening). 0 disables the limiter. See ratelimit.rs.
     pub public_rate_limit_per_min: u32,
@@ -135,6 +141,7 @@ impl Default for Config {
             rates_timeout_secs: 4,
             rates_sources: crate::rates::DEFAULT_SOURCE_KINDS.to_vec(),
             mode: "test".to_string(),
+            mode_explicit: false,
             public_rate_limit_per_min: 120,
             trust_proxy_headers: false,
             setup_token: None,
@@ -194,7 +201,9 @@ mod mode_tests {
 
     #[test]
     fn mode_defaults_to_test() {
-        assert_eq!(Config::default().mode, "test");
+        let c = Config::default();
+        assert_eq!(c.mode, "test");
+        assert!(!c.mode_explicit);
     }
 
     #[test]
@@ -210,11 +219,31 @@ mod mode_tests {
     }
 
     #[test]
+    fn mode_env_treats_empty_compose_default_as_unset_and_marks_explicit_values() {
+        let mut c = Config::default();
+        c.apply_mode_env(Some("")).unwrap();
+        c.apply_mode_env(Some("   ")).unwrap();
+        assert_eq!(c.mode, "test");
+        assert!(!c.mode_explicit);
+
+        c.apply_mode_env(Some("test")).unwrap();
+        assert_eq!(c.mode, "test");
+        assert!(c.mode_explicit);
+
+        c.apply_mode_env(Some("live")).unwrap();
+        assert_eq!(c.mode, "live");
+        assert!(c.mode_explicit);
+
+        assert!(c.apply_mode_env(Some("banana")).is_err());
+    }
+
+    #[test]
     fn mode_flows_through_the_config_file_layer() {
         let file: FileConfig = toml::from_str("mode = \"live\"").unwrap();
         let mut config = Config::default();
         config.apply_file(file).unwrap();
         assert_eq!(config.mode, "live");
+        assert!(config.mode_explicit);
 
         // Unknown modes are rejected at apply time (parse_mode), not TOML time.
         let mut bad_config = Config::default();
@@ -339,11 +368,23 @@ impl Config {
         config.apply_env(|key| std::env::var(key).ok())?;
         // `mode` is parsed here rather than inside `apply_env` so the env
         // override shares the same validation as the config file.
-        if let Ok(v) = std::env::var("EBP_MODE") {
-            config.mode = Config::parse_mode(&v)?;
-        }
+        let mode_env = std::env::var("EBP_MODE").ok();
+        config.apply_mode_env(mode_env.as_deref())?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Apply `EBP_MODE`. Empty/whitespace is treated as unset (Compose passes
+    /// `${EBP_MODE:-}` as an empty string); any non-empty value must be valid
+    /// (`test` or `live`) and marks `mode_explicit = true`.
+    fn apply_mode_env(&mut self, raw: Option<&str>) -> Result<(), ConfigError> {
+        if let Some(v) = raw {
+            if !v.trim().is_empty() {
+                self.mode = Config::parse_mode(v)?;
+                self.mode_explicit = true;
+            }
+        }
+        Ok(())
     }
 
     fn apply_file(&mut self, file: FileConfig) -> Result<(), ConfigError> {
@@ -422,6 +463,7 @@ impl Config {
         }
         if let Some(v) = file.mode {
             self.mode = Config::parse_mode(&v)?;
+            self.mode_explicit = true;
         }
         if let Some(v) = file.public_rate_limit_per_min {
             self.public_rate_limit_per_min = v;

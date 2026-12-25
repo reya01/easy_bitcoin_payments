@@ -23,10 +23,11 @@ services:
     build:
       context: .
     environment:
-      # The setup page's DEFAULT network: test = play money (signet), live =
-      # real bitcoin (mainnet, experimental). The owner chooses on the setup
-      # page; once the wallet exists that choice is saved and always wins.
-      EBP_MODE: ${EBP_MODE:-test}
+      # Optional override for the setup page's initial network: leave blank for
+      # the default (mainnet / real bitcoin, experimental, with confirmation), or
+      # set test for play money (signet). Once the wallet exists, the choice made
+      # on the setup page is saved and always wins.
+      EBP_MODE: ${EBP_MODE:-}
       # Largest single payment request (sats). For a first real-money test,
       # set a small value such as 5000.
       EBP_MAX_INVOICE_SATS: ${EBP_MAX_INVOICE_SATS:-100000000}

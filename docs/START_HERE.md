@@ -49,7 +49,7 @@ If the user asked you to execute this guide on their desktop browser, follow the
 
 </details>
 
-**Experimental, but real bitcoin (mainnet) in small amounts is okay.** EBP is still pre-release and has not had an independent security audit, so keep amounts small (a few dollars / a few thousand sats — EBP automatically moves earnings to your own wallet). Starting right away on **real bitcoin (mainnet)** with small amounts is okay and is the smoothest path if you use **Noah** (Android) or **Arké** (iPhone): on Step 4's **Create your wallet** screen, pick **Mainnet: real bitcoin (experimental)** (see [Real money (experimental)](#real-money-experimental)). The setup screen starts on **Signet: play money** if you would rather practice with worthless test coins first (note that Noah and Arké are mainnet-only, so Signet practice uses a `tb1…` signet wallet or Bark signet CLI).
+**Experimental, and defaults to real bitcoin (mainnet) in small amounts.** EBP is still pre-release and has not had an independent security audit, so keep amounts small (a few dollars / a few thousand sats — EBP automatically moves earnings to your own wallet). Step 4's **Create your wallet** screen starts on **Mainnet: real bitcoin (experimental)** with a clear warning and required confirmation checkbox, so it works out of the box with **Noah** (Android) and **Arké** (iPhone) (see [Real money (experimental)](#real-money-experimental)). If you would rather practice with worthless test coins first, switch the **Network** dropdown to **Signet: play money (for testing)** before creating the wallet (note that Noah and Arké are mainnet-only, so Signet practice uses a `tb1…` signet wallet or Bark signet CLI).
 
 > **Browsers.** We only test with Google Chrome and Brave, with and without the Mullvad and Obscura VPNs. We do not plan to support other browsers, so please do not open issues about them.
 
@@ -175,7 +175,7 @@ Open the web address from the box (it ends in `/setup`) and follow the page. (Th
 
 1. **Enter your setup code.** Type the code from the Console box and click **Continue**.
 2. **Create your wallet.**
-   - **Network:** Pick **Mainnet: real bitcoin (experimental)** if you want to take real bitcoin in small amounts right away (and tick the permanent-choice confirmation box), or leave **Signet: play money** to practice with worthless test coins first. This choice is permanent for this server.
+   - **Network:** Starts on **Mainnet: real bitcoin (experimental)** with a clear warning — read it and tick the permanent-choice confirmation box to continue with real bitcoin in small amounts, or switch to **Signet: play money (for testing)** to practice with worthless test coins first. This choice is permanent for this server.
    - Leave **Ark server** as the page fills it in, then click **Create the wallet** (this can take up to a minute).
 3. **Write down your recovery words.** Tick the privacy checkbox and click **Show my recovery words**. 12 words appear for 60 seconds at a time (you can show them again if needed). Write them on paper, **twice**, and keep the two copies in different safe places. Never photograph them or type them anywhere else — anyone with these words can take the till wallet's money. Tick the second checkbox, click **Check my backup**, type the three numbered words it asks for, and click **Check and continue**.
 4. **Name your store.**
@@ -247,16 +247,16 @@ Then check it: open **Settings → Backups → Check a backup**, pick the file, 
 
 EBP is still experimental and unaudited, so treat a real-money server like a small cash register — keep amounts small (a few dollars / a few thousand sats). Starting straight on real bitcoin with small amounts is okay, and it lets you use **Noah** (Android) or **Arké** (iPhone) right away.
 
-A server is either play money or real money, for good: its wallet is made for one network when you click **Create the wallet**. To run on real bitcoin:
+A server is either play money or real money, for good: its wallet is made for one network when you click **Create the wallet**. On a fresh install, **Mainnet: real bitcoin (experimental)** is selected by default:
 
 1. Use a **new** server (an existing play-money server cannot be switched).
-2. **On the setup page, at Create your wallet:** change **Network** from Signet to **Mainnet: real bitcoin (experimental)**. Read the warning, tick the box, and leave **Ark server** as the page fills it in (`https://ark.second.tech`). Your Ark payout wallet (such as Noah or Arké) must also use `ark.second.tech`.
+2. **On the setup page, at Create your wallet:** leave **Network** on **Mainnet: real bitcoin (experimental)**, read the warning, tick the confirmation box, and leave **Ark server** as the page fills it in (`https://ark.second.tech`). Your Ark payout wallet (such as Noah or Arké) must also use `ark.second.tech`.
 3. Optional, for extra peace of mind on your first test: cap any single payment at 5,000 sats. **In the server's Console** (log in as `root`): `cd /opt/ebp`, then `echo "EBP_MAX_INVOICE_SATS=5000" >> .env`, then `./scripts/start.sh`.
 4. Test with a small amount (for example, under a dollar). EBP automatically sweeps your till into your own wallet as soon as it passes your threshold (1,500 sats by default for Ark), so the server holds very little at any moment. The emergency withdrawal (in **Settings**; turning it on sets fee money aside) has been tested end to end on mainnet (~1 day, ~0.7% in fees), but is still new.
 
 At the end of setup the server restarts once by itself to switch to real money; if the page stops answering for about a minute, wait, then refresh.
 
-*(Advanced: setting `EBP_MODE=live` in `.env` before setup makes Mainnet the setup page's initial default instead of Signet. Once the wallet exists, the network chosen on the page always wins.)*
+*(Advanced: setting `EBP_MODE=test` in `.env` before setup makes Signet the setup page's initial selection instead of Mainnet. Once the wallet exists, the network chosen on the page always wins.)*
 
 ## Later
 
@@ -278,8 +278,8 @@ At the end of setup the server restarts once by itself to switch to real money; 
 
 The full list is in [GLOSSARY.md](GLOSSARY.md) and in the **Help** tab of your payment server.
 
-- **Signet:** a practice Bitcoin network with worthless coins (the setup page's initial default).
-- **Mainnet:** real Bitcoin. Chosen on the setup page under **Create your wallet** (or made the initial default with `EBP_MODE=live`).
+- **Signet:** a practice Bitcoin network with worthless coins (available on the setup page under **Network**, or pre-selected with `EBP_MODE=test`).
+- **Mainnet:** real Bitcoin (the setup page's default on fresh installs, with a warning and confirmation box).
 - **Till:** the small wallet on your server that receives payments. EBP moves its contents to your own wallet automatically.
 - **Two-step sign-in:** a second lock on the admin page: your password plus a 6-digit code from an app on your phone (or a passkey / **Passkey-only** approval).
 - **Recovery words:** 12 words that can rebuild the till wallet.

@@ -402,31 +402,46 @@ pub async fn transfer_outcome(
             ))
         }
     };
+    // Serialize against SettlementEngine::cycle so an unclear transfer cannot
+    // change between checking wallet history and recording the owner's answer.
+    let _cycle = crate::wallet::settlement::lock_cycle().await;
     // "It did not arrive" lets the transfer be sent again, so it is checked
     // against the wallet's own history first: if the history shows it, saying it
     // did not arrive would send the money twice. If the history cannot be read
     // the answer is refused too ("try again in a minute"), never guessed.
-    if !arrived {
+    let expected_id = if !arrived {
         let client = crate::wallet::barkd::BarkdClient::shared_from_app_config(&state.config)
             .map_err(AppError::from)?;
-        let shows = crate::wallet::settlement::unsettled_shows_in_history(&client, &state.db)
-            .await
-            .map_err(|_| {
-                AppError::BadRequest(
-                    "The server could not read the wallet's history just now, so it cannot check your answer. Nothing was changed and nothing is sent. Try again in a minute.".into(),
-                )
-            })?;
-        if shows == Some(true) {
-            return Err(AppError::BadRequest(
-                "The wallet's history shows this transfer going out (it may still be on its way). Saying it did not arrive could send the money twice. Check your payout wallet again; if it is really not there, wait a few minutes and try again.".into(),
-            ));
+        let checked = crate::wallet::settlement::unsettled_shows_in_history_with_id(
+            &client, &state.db,
+        )
+        .await
+        .map_err(|_| {
+            AppError::BadRequest(
+                "The server could not read the wallet's history just now, so it cannot check your answer. Nothing was changed and nothing is sent. Try again in a minute.".into(),
+            )
+        })?;
+        match checked {
+            Some((_, true)) => {
+                return Err(AppError::BadRequest(
+                    "The wallet's history shows this transfer going out (it may still be on its way). Saying it did not arrive could send the money twice. Check your payout wallet again; if it is really not there, wait a few minutes and try again.".into(),
+                ));
+            }
+            Some((id, false)) => Some(id),
+            None => None,
         }
-    }
+    } else {
+        None
+    };
     let found = state
         .db
         .call(move |c| {
             let unclear = crate::wallet::settlement::unsettled_send_older_than(c, 120)?;
-            let found = crate::wallet::settlement::resolve_unsettled(c, arrived)?;
+            let target_id = expected_id.as_deref();
+            let found = match target_id {
+                Some(id) => crate::wallet::settlement::resolve_unsettled_by_id(c, id, arrived)?,
+                None => crate::wallet::settlement::resolve_unsettled(c, arrived)?,
+            };
             if found {
                 let what = unclear
                     .map(|u| format!("{} {} sats ({})", u.kind, u.amount_sats, u.id))

@@ -101,6 +101,7 @@ check( 'a changed total does not match', ! EBP_Core::amounts_match( 'USD', '10.0
 check( 'a one-cent difference does not match', ! EBP_Core::amounts_match( 'USD', '10.00', 'USD', 10.01, 2 ) );
 check( 'a different currency does not match', ! EBP_Core::amounts_match( 'EUR', '10.00', 'USD', 10, 2 ) );
 check( 'missing invoice amount does not match', ! EBP_Core::amounts_match( '', '', 'USD', 10, 2 ) && ! EBP_Core::amounts_match( 'USD', null, 'USD', 10, 2 ) );
+check( 'currency_decimals handles zero, two, and three decimal currencies', 0 === EBP_Core::currency_decimals( 'JPY', 2 ) && 3 === EBP_Core::currency_decimals( 'KWD', 2 ) && 2 === EBP_Core::currency_decimals( 'USD', 2 ) );
 
 echo $fail ? "\n$fail failed\n" : "\nall passed\n";
 exit( $fail ? 1 : 0 );

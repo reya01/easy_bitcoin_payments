@@ -479,6 +479,16 @@ pub fn expire_if_due(conn: &Connection, id: &str) -> Result<Option<Invoice>, App
 /// from them. Without this sweep, an invoice whose checkout page is never
 /// opened would stay `pending` in the database forever.
 pub fn expire_due(conn: &mut Connection) -> Result<Vec<Invoice>, AppError> {
+    expire_due_excluding(conn, &std::collections::HashSet::new())
+}
+
+/// Like [`expire_due`], but skips any invoice whose Ark address or Lightning
+/// BOLT11 is listed in `skip_addresses` (used by the watcher when an incoming
+/// payment for that address hit a transient DB error earlier in the same tick).
+pub fn expire_due_excluding(
+    conn: &mut Connection,
+    skip_addresses: &std::collections::HashSet<String>,
+) -> Result<Vec<Invoice>, AppError> {
     let now = now_unix();
     let due: Vec<Invoice> = {
         let mut stmt = conn.prepare(
@@ -491,6 +501,29 @@ pub fn expire_due(conn: &mut Connection) -> Result<Vec<Invoice>, AppError> {
 
     let mut expired = Vec::with_capacity(due.len());
     for mut invoice in due {
+        if !skip_addresses.is_empty() {
+            if skip_addresses.contains(&invoice.ark_address) {
+                continue;
+            }
+            let bolt11_hit = {
+                let mut hstmt = conn.prepare(
+                    "SELECT bolt11 FROM ln_invoice_history WHERE invoice_id = ?1
+                     UNION
+                     SELECT bolt11 FROM ln_invoices WHERE invoice_id = ?1",
+                )?;
+                let mut hit = false;
+                for row in hstmt.query_map(params![&invoice.id], |r| r.get::<_, String>(0))? {
+                    if skip_addresses.contains(&row?) {
+                        hit = true;
+                        break;
+                    }
+                }
+                hit
+            };
+            if bolt11_hit {
+                continue;
+            }
+        }
         let changed = conn.execute(
             "UPDATE invoices SET status = ?1
              WHERE id = ?2 AND status IN ('pending', 'underpaid')",

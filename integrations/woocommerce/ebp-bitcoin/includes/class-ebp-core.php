@@ -78,6 +78,18 @@ class EBP_Core {
 		return 0;
 	}
 
+	/** Minor-unit decimals for a currency code (multi-currency safe). */
+	public static function currency_decimals( $currency, $fallback = 2 ) {
+		$code = strtoupper( trim( (string) $currency ) );
+		if ( in_array( $code, array( 'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'MGA', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF' ), true ) ) {
+			return 0;
+		}
+		if ( in_array( $code, array( 'BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND' ), true ) ) {
+			return 3;
+		}
+		return max( 0, (int) $fallback );
+	}
+
 	/** Money as a plain decimal string with the shop currency's number of decimals. */
 	public static function format_amount( $total, $decimals ) {
 		return number_format( (float) $total, max( 0, (int) $decimals ), '.', '' );

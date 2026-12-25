@@ -30,6 +30,7 @@
 # release's files part-way through, and bash reads a script as it runs, so the
 # whole file is read before anything changes.
 set -euo pipefail
+export LC_ALL=C
 
 REPO="reya01/easy_bitcoin_payments"
 IMAGE_REPO="ghcr.io/${REPO}"
@@ -98,19 +99,23 @@ version_cmp() {
     case "$sa" in *[!0-9]*) na=1 ;; esac
     case "$sb" in *[!0-9]*) nb=1 ;; esac
     if [ "$na" = 0 ] && [ "$nb" = 0 ]; then
-      if [ "$sa" -lt "$sb" ]; then echo -1; return; fi
-      if [ "$sa" -gt "$sb" ]; then echo 1; return; fi
+      if [ "$((10#$sa))" -lt "$((10#$sb))" ]; then echo -1; return; fi
+      if [ "$((10#$sa))" -gt "$((10#$sb))" ]; then echo 1; return; fi
     elif [ "$na" = 0 ]; then echo -1; return      # numbers sort before words
     elif [ "$nb" = 0 ]; then echo 1; return
     else
-      # Words like rc9 and rc10: compare the word, then the number as a number
-      # (strict semver would put rc10 before rc9; people expect the opposite).
+      # Words like rc9 and rc10: compare the word, then the trailing number when
+      # both suffixes are pure digits; otherwise compare lexically in C locale.
       local wa="${sa%%[0-9]*}" wb="${sb%%[0-9]*}" da="${sa#"${sa%%[0-9]*}"}" db="${sb#"${sb%%[0-9]*}"}"
       if [[ "$wa" < "$wb" ]]; then echo -1; return; fi
       if [[ "$wa" > "$wb" ]]; then echo 1; return; fi
-      case "$da$db" in *[!0-9]*) da=0; db=0 ;; esac
-      if [ "${da:-0}" -lt "${db:-0}" ]; then echo -1; return; fi
-      if [ "${da:-0}" -gt "${db:-0}" ]; then echo 1; return; fi
+      if [[ "$da" =~ ^[0-9]+$ && "$db" =~ ^[0-9]+$ ]]; then
+        if [ "$((10#$da))" -lt "$((10#$db))" ]; then echo -1; return; fi
+        if [ "$((10#$da))" -gt "$((10#$db))" ]; then echo 1; return; fi
+      else
+        if [[ "$sa" < "$sb" ]]; then echo -1; return; fi
+        if [[ "$sa" > "$sb" ]]; then echo 1; return; fi
+      fi
     fi
   done
   echo 0
@@ -119,6 +124,12 @@ version_cmp() {
 # Run git with hooks and fsmonitor disabled (M9).
 safe_git() {
   git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
+}
+
+current_git_ref() {
+  safe_git symbolic-ref -q --short HEAD 2>/dev/null \
+    || safe_git rev-parse -q --verify HEAD 2>/dev/null \
+    || true
 }
 
 # Write or replace KEY=VALUE in .env atomically (0600, symlink-safe; M5).
@@ -430,6 +441,8 @@ main() {
   status updating ok
 
   # 5. Switch. The folder's files move to the release's own files first.
+  local prev_ref
+  prev_ref="$(current_git_ref)"
   safe_git -c advice.detachedHead=false checkout -q "$tag" || die "could not switch this folder to the release files (do you have local changes? run: git status)" checkout_failed
   local previous
   previous="$(get_env EBP_IMAGE)"
@@ -437,7 +450,8 @@ main() {
   export EBP_IMAGE="$ref"
   if ! EBP_REQUIRE_PREBUILT=1 ./scripts/start.sh; then
     if [ -n "$previous" ]; then set_env EBP_IMAGE "$previous"; else unset_env EBP_IMAGE; fi
-    say "The update did not finish. The image setting was put back." >&2
+    if [ -n "$prev_ref" ]; then safe_git -c advice.detachedHead=false checkout -q "$prev_ref" || true; fi
+    say "The update did not finish. The previous files and image setting were put back." >&2
     say "Your data was not touched. Run ./scripts/start.sh to start the version you had." >&2
     status failed start_failed
     exit 1
@@ -466,16 +480,25 @@ from_source_update() {
   say "This takes several minutes (10 or more on a small server). No signed image is used."
   if [ -n "$check_only" ]; then say "Check only: nothing was changed."; exit 0; fi
   if [ -z "$assume_yes" ]; then
-    [ -t 0 ] || die "this needs a person to type yes (or add --yes)"
+    [ -t 0 ] || die "this needs a person to type yes (or add --yes)" needs_person
     printf 'Type yes to build and update now: '
     local answer=""
     read -r answer
-    [ "$answer" = "yes" ] || die "you did not type yes"
+    [ "$answer" = "yes" ] || die "you did not type yes" not_confirmed
   fi
-  safe_git -c advice.detachedHead=false checkout -q "$tag" || die "could not switch this folder to the release files (do you have local changes? run: git status)"
+  local prev_ref previous
+  prev_ref="$(current_git_ref)"
+  previous="$(get_env EBP_IMAGE)"
+  safe_git -c advice.detachedHead=false checkout -q "$tag" || die "could not switch this folder to the release files (do you have local changes? run: git status)" checkout_failed
   unset_env EBP_IMAGE
   unset EBP_IMAGE
-  ./scripts/start.sh
+  if ! ./scripts/start.sh; then
+    if [ -n "$previous" ]; then set_env EBP_IMAGE "$previous"; else unset_env EBP_IMAGE; fi
+    if [ -n "$prev_ref" ]; then safe_git -c advice.detachedHead=false checkout -q "$prev_ref" || true; fi
+    say "The build/update did not finish. The previous files and image setting were put back." >&2
+    say "Your data was not touched. Run ./scripts/start.sh to start the version you had." >&2
+    exit 1
+  fi
   record_installed_version "$version"
   say "Updated to $version (built here)."
 }

@@ -371,6 +371,9 @@ pub fn set_env_keys(env_path: &Path, pairs: &[(&str, &str)]) -> Result<(), Strin
         }
     }
 
+    if fs::symlink_metadata(env_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(".env is a symlink; refusing to modify it".into());
+    }
     let existing = match fs::read(env_path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
@@ -440,6 +443,24 @@ fn serialize_status(state: &'static str, code: &'static str, id: &str, at: i64) 
     })
 }
 
+fn verify_helper_dir(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("address helper: cannot stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "address helper: {} must be a real directory (not a symlink)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn extract_valid_id(bytes: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let id = v.get("id").and_then(serde_json::Value::as_str)?;
+    is_valid_id(id).then(|| id.to_string())
+}
+
 /// Run the full own-domain address helper cycle in pure Rust.
 pub fn run_address_helper(root_dir: &Path, updates_dir: Option<&Path>) -> Result<(), String> {
     run_address_helper_with_docker(root_dir, updates_dir, "docker")
@@ -462,6 +483,8 @@ fn run_address_helper_with_docker(
             outdir.display()
         ));
     }
+    verify_helper_dir(&dir)?;
+    verify_helper_dir(&outdir)?;
 
     let helper_json = serde_json::to_string(&AddressHelperStamp {
         helper_version: ADDRESS_HELPER_VERSION,
@@ -475,7 +498,16 @@ fn run_address_helper_with_docker(
         return Ok(());
     };
 
-    let parsed = parse_address_request_file(&req_path);
+    let raw_bytes = read_regular_no_symlink(&req_path, MAX_ADDRESS_REQ_BYTES);
+    let parsed = raw_bytes
+        .as_deref()
+        .map_err(Clone::clone)
+        .and_then(parse_address_request_bytes);
+    let fallback_id = raw_bytes
+        .as_deref()
+        .ok()
+        .and_then(extract_valid_id)
+        .unwrap_or_default();
     // `symlink_metadata().file_type().is_dir()` is false for symlinks to directories,
     // so symlinks are always unlinked safely while real directories are cleared so
     // systemd `PathExists=` cannot spin forever on a planted directory.
@@ -489,7 +521,7 @@ fn run_address_helper_with_docker(
     let req = match parsed {
         Ok(r) => r,
         Err(_) => {
-            let body = serialize_status("failed", "bad_request", "", now_unix());
+            let body = serialize_status("failed", "bad_request", &fallback_id, now_unix());
             write_json_atomic(&status_file, &body)?;
             return Ok(());
         }
@@ -500,6 +532,14 @@ fn run_address_helper_with_docker(
 
     let env_path = root_dir.join(".env");
     let log_path = outdir.join("address-last-run.log");
+
+    if fs::symlink_metadata(&env_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let msg = "refusing to modify symlink .env\n";
+        let _ = write_file_atomic(&log_path, msg.as_bytes(), 0o644);
+        let fail = serialize_status("failed", "restart_failed", &req.id, now_unix());
+        let _ = write_json_atomic(&status_file, &fail);
+        return Err(".env is a symlink; refusing to modify it".into());
+    }
 
     // Snapshot `.env` before editing so a failed compose restart restores the
     // previous working config instead of leaving `.env` diverged from Caddy/EBP.
@@ -561,6 +601,12 @@ fn run_address_helper_with_docker(
                 let _ = fs::remove_file(&env_path);
             }
         }
+        // Re-converge containers back to the restored `.env` so a partial failure
+        // cannot leave Caddy and EBP on mismatched domain settings.
+        let _ = Command::new(docker_bin)
+            .args(["compose", "up", "-d", "--no-deps", "caddy", "ebp"])
+            .current_dir(root_dir)
+            .output();
     }
 
     let final_body = serialize_status(

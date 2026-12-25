@@ -359,9 +359,12 @@ impl PollingWatcher {
         // error is kept and returned at the end, and the cursor does not
         // advance while any payment is unsaved, so it is tried again.
         let mut first_error: Option<AppError> = None;
+        let mut failed_addresses: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for payment in payments {
             newest = newest.max(payment.detected_at);
             let wallet_seen_at = payment.detected_at;
+            let payment_address = payment.address.clone();
             match self.handle_payment(payment).await {
                 Ok(true) => {
                     applied += 1;
@@ -377,6 +380,7 @@ impl PollingWatcher {
                 Ok(false) => {}
                 Err(err) => {
                     tracing::warn!(error = %err, "a payment could not be saved; carrying on with the others");
+                    failed_addresses.insert(payment_address);
                     let now = now_unix();
                     if let Err(note_err) =
                         self.db.call(move |conn| note_save_trouble(conn, now)).await
@@ -446,8 +450,13 @@ impl PollingWatcher {
         // Expire invoices whose rate lock has lapsed even when no checkout
         // page is open to notice, so stores receive `invoice.expired` and
         // `GET /api/v1/invoices/{id}` stops reporting `pending` for dead
-        // invoices.
-        let expired = self.db.call(invoice::expire_due).await?;
+        // invoices. Invoices whose payment failed to save earlier in this tick
+        // are skipped so a transient DB error never prematurely expires an
+        // on-time payment.
+        let expired = self
+            .db
+            .call(move |conn| invoice::expire_due_excluding(conn, &failed_addresses))
+            .await?;
         for invoice in expired {
             tracing::info!(invoice_id = %invoice.id, "invoice expired");
             self.emit_invoice_event(&invoice.store_id, &invoice, InvoiceStatus::Expired, false)
@@ -957,12 +966,15 @@ pub fn credited_amount_for_sats(
     invoice_amount_sats: i64,
     quoted_fee_sats: i64,
 ) -> i64 {
-    if !is_lightning {
+    if !is_lightning || received_sats <= 0 || invoice_amount_sats <= 0 {
         return received_sats;
     }
     let quoted_fee = quoted_fee_sats.max(0);
     let margin = quoted_fee.saturating_add((invoice_amount_sats / 100).max(10));
-    if received_sats.abs_diff(invoice_amount_sats) <= (margin as u64) {
+    let min_downside = (invoice_amount_sats / 2) + (invoice_amount_sats % 2);
+    if received_sats >= min_downside
+        && received_sats.abs_diff(invoice_amount_sats) <= (margin as u64)
+    {
         invoice_amount_sats
     } else {
         received_sats
@@ -1321,6 +1333,12 @@ mod tests {
         assert_eq!(credited_amount(&ln(102_000), &with_fee), 100_000);
         assert_eq!(credited_amount(&ln(97_500), &with_fee), 100_000);
         assert_eq!(credited_amount(&ln(96_000), &with_fee), 96_000);
+        // Zero/negative or below half of a tiny invoice must never snap up to full credit (M5).
+        assert_eq!(credited_amount_for_sats(0, true, 10, 50), 0);
+        assert_eq!(credited_amount_for_sats(-5, true, 10, 50), -5);
+        assert_eq!(credited_amount_for_sats(1, true, 10, 50), 1);
+        assert_eq!(credited_amount_for_sats(4, true, 10, 50), 4);
+        assert_eq!(credited_amount_for_sats(5, true, 10, 50), 10);
         // Not Lightning: always what arrived.
         let mut ark = ln(99_999);
         ark.address = "tark1qqq".to_string();

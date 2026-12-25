@@ -89,7 +89,9 @@ pub(crate) fn locked_in_rounds(
     spendable
         .iter()
         .filter(|v| held.contains(v.id.as_str()))
-        .fold((0, 0), |(sats, n), v| (sats + v.amount_sats, n + 1))
+        .fold((0i64, 0usize), |(sats, n), v| {
+            (sats.saturating_add(v.amount_sats.max(0)), n + 1)
+        })
 }
 
 // The sweep minimums and the smallest Ark payment live in `payout_rule`, the file the
@@ -234,7 +236,9 @@ pub(crate) fn too_small_note(
     tip: Option<&crate::wallet::barkd::Tip>,
     now: i64,
 ) -> Option<(i64, Option<i64>)> {
-    let total: i64 = spendable.iter().map(|v| v.amount_sats).sum();
+    let total: i64 = spendable
+        .iter()
+        .fold(0i64, |acc, v| acc.saturating_add(v.amount_sats.max(0)));
     if total <= 0 || total >= MIN_RENEW_SATS {
         return None;
     }
@@ -242,7 +246,7 @@ pub(crate) fn too_small_note(
         .iter()
         .filter_map(|v| vtxo_expiry_unix(v, tip))
         .min();
-    let near = soonest.is_none_or(|t| t - now <= TOO_SMALL_WARN_SECS);
+    let near = soonest.is_none_or(|t| t.saturating_sub(now) <= TOO_SMALL_WARN_SECS);
     near.then_some((total, soonest))
 }
 
@@ -288,8 +292,10 @@ pub(crate) fn select_vtxos_covering(
     vtxos: &[crate::wallet::barkd::Vtxo],
     target: i64,
 ) -> (Vec<String>, i64) {
-    let mut sorted: Vec<&crate::wallet::barkd::Vtxo> =
-        vtxos.iter().filter(|v| !v.id.is_empty()).collect();
+    let mut sorted: Vec<&crate::wallet::barkd::Vtxo> = vtxos
+        .iter()
+        .filter(|v| !v.id.is_empty() && v.amount_sats > 0)
+        .collect();
     sorted.sort_by_key(|v| std::cmp::Reverse(v.amount_sats));
     let (mut ids, mut total) = (Vec::new(), 0i64);
     for v in sorted {
@@ -297,7 +303,7 @@ pub(crate) fn select_vtxos_covering(
             break;
         }
         ids.push(v.id.clone());
-        total += v.amount_sats;
+        total = total.saturating_add(v.amount_sats);
     }
     (ids, total)
 }
@@ -395,6 +401,16 @@ pub fn resolve_unsettled(conn: &Connection, arrived: bool) -> Result<bool, AppEr
     let Some(u) = unsettled_send_older_than(conn, SENDING_SHOWN_AFTER_SECS)? else {
         return Ok(false);
     };
+    resolve_unsettled_by_id(conn, &u.id, arrived)
+}
+
+/// Resolve one specific unclear transfer by ID (only while it is still
+/// `unknown` or `sending`).
+pub fn resolve_unsettled_by_id(
+    conn: &Connection,
+    id: &str,
+    arrived: bool,
+) -> Result<bool, AppError> {
     let (status, detail) = if arrived {
         ("broadcast", "You confirmed it arrived.")
     } else {
@@ -403,11 +419,12 @@ pub fn resolve_unsettled(conn: &Connection, arrived: bool) -> Result<bool, AppEr
             "You confirmed it did not arrive; nothing was sent.",
         )
     };
-    conn.execute(
-        "UPDATE settlements SET status = ?1, detail = ?2 WHERE id = ?3",
-        params![status, detail, u.id],
+    let changed = conn.execute(
+        "UPDATE settlements SET status = ?1, detail = ?2
+         WHERE id = ?3 AND status IN ('unknown', 'sending')",
+        params![status, detail, id],
     )?;
-    Ok(true)
+    Ok(changed > 0)
 }
 
 /// Before the owner's "It did not arrive" is accepted: does the wallet's own
@@ -498,6 +515,17 @@ pub async fn unsettled_shows_in_history(
     client: &BarkdClient,
     db: &Db,
 ) -> Result<Option<bool>, AppError> {
+    Ok(unsettled_shows_in_history_with_id(client, db)
+        .await?
+        .map(|(_, shows)| shows))
+}
+
+/// Like [`unsettled_shows_in_history`], also returning the checked settlement's
+/// `id` so the caller can bind resolution to the exact transfer that was verified.
+pub async fn unsettled_shows_in_history_with_id(
+    client: &BarkdClient,
+    db: &Db,
+) -> Result<Option<(String, bool)>, AppError> {
     let Some(u) = db
         .call(|c| unsettled_send_older_than(c, SENDING_SHOWN_AFTER_SECS))
         .await?
@@ -506,10 +534,9 @@ pub async fn unsettled_shows_in_history(
     };
     let already_sent = load_already_sent(db, &u).await?;
     let page = client.history().await?;
-    Ok(Some(history_may_show_send_unclaimed(
-        &u,
-        &page.entries,
-        &already_sent,
+    Ok(Some((
+        u.id.clone(),
+        history_may_show_send_unclaimed(&u, &page.entries, &already_sent),
     )))
 }
 
@@ -823,7 +850,10 @@ impl SettlementEngine {
             .iter()
             .any(|v| v.expires_at.is_none() && v.expiry_height.is_some());
         let tip = if needs_tip && !vtxos.spendable.is_empty() {
-            let total_spendable: i64 = vtxos.spendable.iter().map(|v| v.amount_sats).sum();
+            let total_spendable: i64 = vtxos
+                .spendable
+                .iter()
+                .fold(0i64, |acc, v| acc.saturating_add(v.amount_sats.max(0)));
             if total_spendable > 0 && total_spendable < MIN_RENEW_SATS {
                 self.client.bitcoin_tip().await.ok()
             } else {
@@ -941,8 +971,7 @@ impl SettlementEngine {
             .spendable
             .iter()
             .filter(|v| in_round.contains(&v.id))
-            .map(|v| v.amount_sats)
-            .sum();
+            .fold(0i64, |acc, v| acc.saturating_add(v.amount_sats.max(0)));
         report.held_back = held_back_parts(locked_sats, &balances);
         if crate::payout_rule::locked_coins_hold_automatic_sweep(locked_sats, manual) {
             self.forget_refusal();
@@ -1251,10 +1280,17 @@ impl SettlementEngine {
                     self.alert_transfer_unknown().await?;
                     return Ok(report);
                 }
-                // A clear "no": nothing left the till, so the journal line goes.
+                // A clear "no": nothing left the till, so the journal line goes
+                // and any pooled address reserved for this send is returned to
+                // the pool so transient outages do not burn fresh addresses.
                 self.db
                     .call(move |conn| {
-                        conn.execute("DELETE FROM settlements WHERE id = ?1", params![send_id])?;
+                        let tx = conn.unchecked_transaction()?;
+                        if let Some(row_id) = pool_row_id {
+                            crate::payout_pool::release_unused(&tx, row_id, &send_id)?;
+                        }
+                        tx.execute("DELETE FROM settlements WHERE id = ?1", params![send_id])?;
+                        tx.commit()?;
                         Ok(())
                     })
                     .await?;
@@ -1263,6 +1299,7 @@ impl SettlementEngine {
                         "Your wallet software is too old for the Ark server and needs an update. Your money is safe. ({reason})"
                     );
                 }
+                report.sweep_refused = Some(reason.clone());
                 let dest = destination.clone();
                 self.db
                     .call(move |conn| {

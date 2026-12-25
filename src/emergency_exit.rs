@@ -299,7 +299,8 @@ pub fn pending_onchain_sats(v: &Json) -> i64 {
     ["trusted_pending_sat", "untrusted_pending_sat"]
         .iter()
         .filter_map(|k| v.get(*k).and_then(Json::as_i64))
-        .sum()
+        .filter(|&n| n > 0)
+        .fold(0_i64, i64::saturating_add)
 }
 
 /// One coin's exit as `GET /exits/status/live` reports it.
@@ -355,7 +356,8 @@ pub fn state_words(state: &str) -> &'static str {
 /// from the server's terms (`vtxo_exit_delta`).
 pub fn start_deadline(expiries: &[i64], exit_delta_blocks: Option<i64>) -> Option<i64> {
     let earliest = *expiries.iter().min()?;
-    Some(earliest - exit_delta_blocks.unwrap_or(0).max(0) * 600)
+    let delta_secs = exit_delta_blocks.unwrap_or(0).max(0).saturating_mul(600);
+    Some(earliest.saturating_sub(delta_secs))
 }
 
 /// The claim destination: an on-chain address for this server's network,

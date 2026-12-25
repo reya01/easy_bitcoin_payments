@@ -26,6 +26,9 @@ fn client(state: &AppState) -> Result<std::sync::Arc<BarkdClient>, AppError> {
 /// With `strict` (before anything moves money) an unreadable network also
 /// refuses: the lock must not open because a request failed.
 async fn switched_off(state: &AppState, c: &BarkdClient, strict: bool) -> Option<&'static str> {
+    if ee::ENABLED_ON_MAINNET {
+        return None;
+    }
     let net = c.ark_network().await.ok().flatten();
     if strict && net.is_none() {
         return Some(
@@ -350,6 +353,9 @@ pub async fn start(
     if let Some(off) = switched_off(&state, &c, true).await {
         return Err(AppError::BadRequest(off.into()));
     }
+    // Serialize against automatic sweeps and concurrent starts before reading
+    // balances, syncing on-chain, or recording the exit destination.
+    let _cycle = crate::wallet::settlement::lock_cycle().await;
     let already = state
         .db
         .call(|c| crate::settings::get(c, ee::EXIT_STARTED_AT_KEY))
@@ -398,9 +404,27 @@ pub async fn start(
         .db
         .call(move |conn| crate::settings::set(conn, EXIT_DESTINATION_KEY, &dest_saved))
         .await?;
-    // No automatic transfer may run while the coins are handed to the withdrawal.
-    let _cycle = crate::wallet::settlement::lock_cycle().await;
-    c.start_exit_all().await?;
+    if let Err(err) = c.start_exit_all().await {
+        if crate::wallet::settlement::send_outcome_unknown(&err) {
+            // Outcome ambiguous (timeout / 502 / 504): mark started so sweeps
+            // stay paused until exit_pause reconciles against live exits.
+            let now = crate::util::now_unix();
+            let _ = state
+                .db
+                .call(move |conn| {
+                    crate::settings::set(conn, ee::EXIT_STARTED_AT_KEY, &now.to_string())
+                })
+                .await;
+        } else {
+            // Clear refusal: remove the saved destination so it is never left
+            // orphaned and cannot override a later adopted exit.
+            let _ = state
+                .db
+                .call(|conn| crate::settings::delete(conn, EXIT_DESTINATION_KEY))
+                .await;
+        }
+        return Err(err.into());
+    }
     let now = crate::util::now_unix();
     let detail = format!(
         "emergency withdrawal started: {ark_sats} sats, about {} sats in network fees, to {}",

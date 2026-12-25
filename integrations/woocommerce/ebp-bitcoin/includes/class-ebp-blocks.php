@@ -20,7 +20,12 @@ final class EBP_Blocks extends AbstractPaymentMethodType {
 	}
 
 	public function is_active() {
-		return ! empty( $this->settings['enabled'] ) && 'yes' === $this->settings['enabled'];
+		if ( empty( $this->settings['enabled'] ) || 'yes' !== $this->settings['enabled'] ) {
+			return false;
+		}
+		$server_url = isset( $this->settings['server_url'] ) ? $this->settings['server_url'] : '';
+		$api_key    = isset( $this->settings['api_key'] ) ? (string) $this->settings['api_key'] : '';
+		return '' !== EBP_Core::normalize_server_url( $server_url ) && '' !== $api_key;
 	}
 
 	public function get_payment_method_script_handles() {

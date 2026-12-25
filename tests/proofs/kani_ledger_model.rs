@@ -58,13 +58,14 @@ pub fn credited_amount(
     invoice_amount: i64,
     quoted_fee: i64,
 ) -> i64 {
-    if !coin_lightning {
+    if !coin_lightning || coin_amount <= 0 || invoice_amount <= 0 {
         return coin_amount;
     }
     let fee = if quoted_fee > 0 { quoted_fee } else { 0 };
     let pct = invoice_amount / 100;
     let margin = fee.saturating_add(if pct > 10 { pct } else { 10 });
-    if coin_amount.abs_diff(invoice_amount) <= (margin as u64) {
+    let min_downside = (invoice_amount / 2) + (invoice_amount % 2);
+    if coin_amount >= min_downside && coin_amount.abs_diff(invoice_amount) <= (margin as u64) {
         invoice_amount
     } else {
         coin_amount
@@ -863,7 +864,8 @@ mod kani_proofs {
 
         let pct = due / 100;
         let margin = ln_fee.saturating_add(if pct > 10 { pct } else { 10 }) as u64;
-        let within = coin.amount_sats.abs_diff(due) <= margin;
+        let min_downside = (due / 2) + (due % 2);
+        let within = coin.amount_sats >= min_downside && coin.amount_sats.abs_diff(due) <= margin;
 
         assert!(db.handle_payment(coin) == HandleOutcome::Credited { invoice_id: 1 });
         let inv = db.invoices[0].unwrap();

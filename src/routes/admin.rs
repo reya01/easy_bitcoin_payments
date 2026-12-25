@@ -83,6 +83,29 @@ fn latest_completed_sweep_at(conn: &rusqlite::Connection) -> Result<Option<i64>,
     .optional()
 }
 
+/// Map a row from the `settlements` list queries into its admin JSON object.
+fn map_settlement_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let kind = row.get::<_, String>(0)?;
+    let destination = row.get::<_, Option<String>>(2)?;
+    let detail = row.get::<_, Option<String>>(4)?;
+    let txid = offboard_txid(detail.as_deref());
+    let mempool_url = txid
+        .as_deref()
+        .and_then(|t| crate::display::mempool_tx_url(destination.as_deref(), t));
+    Ok(json!({
+        "kind": kind,
+        "kind_label": kind_label(&kind),
+        "amount_sats": row.get::<_, i64>(1)?,
+        "destination": destination,
+        "status": row.get::<_, String>(3)?,
+        "txid": txid,
+        "mempool_url": mempool_url,
+        "detail": detail,
+        "created_at": to_rfc3339(row.get::<_, i64>(5)?),
+        "sent_later": row.get::<_, i64>(6)? != 0,
+    }))
+}
+
 /// `GET /api/v1/admin/settlements?group=&limit=&offset=` — one page of the
 /// wallet's transfers or upkeep, newest first.
 pub async fn settlements(
@@ -110,34 +133,13 @@ pub async fn settlements(
             } else {
                 latest_completed_sweep_at(conn)?
             };
-            let map_row = |row: &rusqlite::Row<'_>| {
-                let kind = row.get::<_, String>(0)?;
-                let destination = row.get::<_, Option<String>>(2)?;
-                let detail = row.get::<_, Option<String>>(4)?;
-                let txid = offboard_txid(detail.as_deref());
-                let mempool_url = txid
-                    .as_deref()
-                    .and_then(|t| crate::display::mempool_tx_url(destination.as_deref(), t));
-                Ok(json!({
-                    "kind": kind,
-                    "kind_label": kind_label(&kind),
-                    "amount_sats": row.get::<_, i64>(1)?,
-                    "destination": destination,
-                    "status": row.get::<_, String>(3)?,
-                    "txid": txid,
-                    "mempool_url": mempool_url,
-                    "detail": detail,
-                    "created_at": to_rfc3339(row.get::<_, i64>(5)?),
-                    "sent_later": row.get::<_, i64>(6)? != 0,
-                }))
-            };
             let rows = if upkeep {
                 let mut stmt = conn.prepare(
                     "SELECT kind, amount_sats, destination, status, detail, created_at, 0
                      FROM settlements WHERE kind IN ('renew', 'consolidate')
                      ORDER BY created_at DESC, id LIMIT ?1 OFFSET ?2",
                 )?;
-                stmt.query_map(params![limit, offset], map_row)?
+                stmt.query_map(params![limit, offset], map_settlement_row)?
                     .collect::<Result<Vec<_>, _>>()?
             } else {
                 let mut stmt = conn.prepare(
@@ -146,7 +148,7 @@ pub async fn settlements(
                      FROM settlements WHERE kind NOT IN ('renew', 'consolidate')
                      ORDER BY created_at DESC, id LIMIT ?1 OFFSET ?2",
                 )?;
-                stmt.query_map(params![limit, offset, latest_sent], map_row)?
+                stmt.query_map(params![limit, offset, latest_sent], map_settlement_row)?
                     .collect::<Result<Vec<_>, _>>()?
             };
             Ok(rows)

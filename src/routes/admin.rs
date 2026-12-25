@@ -128,33 +128,29 @@ pub async fn settlements(
             // small to send) whose money went out with a later transfer. Each transfer
             // sends everything that is free, so once a later one went out, the held
             // amount went with it; the line is shown as sent instead of waiting forever.
-            let latest_sent = if upkeep {
-                None
-            } else {
-                latest_completed_sweep_at(conn)?
-            };
-            let rows;
             if upkeep {
                 let mut stmt = conn.prepare(
                     "SELECT kind, amount_sats, destination, status, detail, created_at, 0
                      FROM settlements WHERE kind IN ('renew', 'consolidate')
                      ORDER BY created_at DESC, id LIMIT ?1 OFFSET ?2",
                 )?;
-                rows = stmt
+                let rows = stmt
                     .query_map(params![limit, offset], map_settlement_row)?
                     .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
             } else {
+                let latest_sent = latest_completed_sweep_at(conn)?;
                 let mut stmt = conn.prepare(
                     "SELECT kind, amount_sats, destination, status, detail, created_at,
                             (status = 'waiting' AND kind LIKE 'sweep%' AND ?3 IS NOT NULL AND created_at < ?3)
                      FROM settlements WHERE kind NOT IN ('renew', 'consolidate')
                      ORDER BY created_at DESC, id LIMIT ?1 OFFSET ?2",
                 )?;
-                rows = stmt
+                let rows = stmt
                     .query_map(params![limit, offset, latest_sent], map_settlement_row)?
                     .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
             }
-            Ok(rows)
         })
         .await?;
     Ok(Json(rows))

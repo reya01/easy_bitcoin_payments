@@ -80,9 +80,25 @@ On a desktop, with your phone next to you. Use small amounts. You are updating f
 4. **Buyer receipt link & Pay Page Website button**:
    - Open **Get Paid**, expand **Website button** on an active Pay Page, confirm the live preview, HTML/Markdown copy snippets, and folded optional `embed.js` snippet.
    - Make 1 small Pay Page payment; on the paid screen click **View / save receipt** (`/r/{token}`) and confirm the clean printable receipt (`RCPT-…`, no raw invoice ID or customer note) and that `RCPT-…` appears in **Payments**.
-5. **Connect step-up auth & custom webhooks**:
+5. **Connect step-up auth & custom webhooks (including testing with a Carrd website):**
    - Open **Connect**: confirm the WooCommerce webhook save/rotate/off and API key rotation controls show the admin password + 2FA (or **Passkey-only** approve) step-up inputs.
-   - Optionally test adding/pausing/deleting a custom webhook endpoint under **Paid notifications for your own tools** (or verify the fold opens cleanly).
+   - **Test with a Carrd website (Website button + custom webhook):**
+     - *Note:* Carrd is a static website builder, so the **Pay Page button** goes on Carrd itself, while the **custom webhook** (`pay_link.paid`) goes to an HTTPS receiver/automation tool you connect alongside Carrd (such as **Zapier** Webhooks, **Make** Custom Webhook, **n8n**, **Pipedream**, a Cloudflare Worker, or a temporary test URL from `https://webhook.site`).
+     - **A. Add the payment button to your Carrd site:**
+       1. On your EBP server, open **Get Paid**, press **Website button** on an active Pay Page, edit **Button text** if desired, and press **Copy HTML button** (zero JavaScript) — or expand **Optional: checkout panel script (`embed.js`)** and press **Copy panel embed** to test the confirmation panel.
+       2. In **Carrd (Pro):** click **+** → **Embed**, set **Type** to `Code` and **Style** to `Inline`, paste the snippet into **Code**, click **Done**, and **Publish** the site *(Carrd does not run embedded scripts inside the editor preview, so test on the live published URL)*.
+       3. In **Carrd (Free, without Embed):** click **+** → **Button**, set the button label, paste your Pay Page URL from **Copy link** (`https://YOUR-DOMAIN/pay/<slug>`) into **URL**, and **Publish**.
+       4. *(Optional)* Set your Carrd thank-you page URL as the Pay Page's **Return URL** so buyers land back on your Carrd site after paying.
+     - **B. Connect the custom webhook (`pay_link.paid`):**
+       1. Grab the `https://` webhook URL from your receiver/automation tool (e.g., Zapier/Make/n8n/Pipedream or `https://webhook.site` for a quick live check).
+       2. On your EBP server, open **Connect → Paid notifications for your own tools (Pay Pages & custom webhooks)**.
+       3. Fill in **Name (for your own list)** (e.g., `Carrd test`), paste the `https://` **Webhook address**, and keep **Pay Page paid (`pay_link.paid`, `pay_link.overpaid`)** ticked.
+       4. Enter your admin password + 2FA code (or press **Approve with passkey**), click **Add webhook**, and **Copy** the one-time **Signing secret** (`X-EBP-Signature: t=<unix>, v1=<hmac-sha256>`) into your receiver if it verifies signatures.
+       5. Press **Test** on the new endpoint and confirm it shows delivered in both your receiver and the **Notification log** below.
+     - **C. End-to-end Carrd payment test:**
+       1. Open your published Carrd site, click your Bitcoin button, verify it opens the confirmation panel (if using `embed.js`) and your Pay Page, and pay a small amount.
+       2. Confirm your receiver gets a signed `pay_link.paid` POST containing `amount_sats`, `paid_sats`, `fiat_currency`, `fiat_amount`, `pay_link` (`id`, `slug`, `title`), and any optional buyer `note`, and confirm the **Notification log** marks it delivered.
+       3. When done testing, press **Pause** or **Delete** on the test webhook endpoint if you only used a temporary test URL.
 6. **WooCommerce plugin (`0.3.9-rc1`)**:
    - Upload `ebp-bitcoin-woocommerce.zip` on your WooCommerce site and confirm version `0.3.9-rc1` on the Plugins page.
    - Send a **Test notification** from **Connect**, and run 1 small WooCommerce order + sweep to confirm end-to-end checkout, webhook delivery, and receipt/bookkeeping reconciliation.

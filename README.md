@@ -12,6 +12,8 @@
 > but it is still experimental and not ready for production: keep only a few
 > thousand sats on a server, an amount you can afford to lose.
 
+[Pay with Bitcoin](https://pay.easybitcoinpayments.xyz/pay/coffee)
+
 ## Goals
 
 Accept Bitcoin **while holding your own keys**, in a way that is as easy as

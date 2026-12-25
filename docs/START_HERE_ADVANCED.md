@@ -7,9 +7,10 @@ a server in a rack at home, and so on). **If you are new to this, use
 
 > **Status.** The steps below are the same scripts the DigitalOcean path uses,
 > and CI rehearses them on a clean Ubuntu 24.04 machine. **We have not run them
-> on other hosting companies.** Where something is untested it says so. Play money
-> (signet) is the default; real money is experimental
-> ([START_HERE.md](START_HERE.md#real-money-experimental)).
+> on other hosting companies.** Where something is untested it says so. EBP is
+> still experimental, though running on real bitcoin (mainnet) in small amounts
+> is okay (the setup page starts on play money / signet if you want zero-cost
+> practice first; see [START_HERE.md](START_HERE.md#real-money-experimental)).
 
 What you are trusting on any host is in [OTHER_HOSTS.md](OTHER_HOSTS.md): the
 host company can see the server's disk, the code you run, and yourself.
@@ -87,7 +88,7 @@ print the IP. If your company offers a proxy ("orange cloud" and similar), turn 
 ## 4. Get the code, at a release
 
 Pick a release from the [Releases page](https://github.com/reya01/easy_bitcoin_payments/releases)
-(these steps say `VERSION`; an example is `0.3.7-rc2`). Release candidates are
+(these steps say `VERSION`; an example is `0.3.9-rc1`). Release candidates are
 marked pre-release.
 
 ```

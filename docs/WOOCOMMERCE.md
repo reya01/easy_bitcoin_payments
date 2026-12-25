@@ -16,10 +16,10 @@ get payment notices; use a shop with a public address.
 > **Never give an AI, or anyone, your passwords, API key, signing secret or
 > recovery words.** Describe what you see instead, or hide those values first.
 
-**Test version:** a play-money (signet) payment server is the default and the
-safe way to try this. A real-money server is experimental and has so far been
-tried only with small amounts: if you use one, test with a product priced under
-one dollar and keep amounts tiny.
+**Experimental — small real-money tests are okay:** EBP is still pre-release
+and unaudited, so keep amounts small (for example, test with a product priced
+under one dollar). You can run on real bitcoin (mainnet) with small amounts or
+start on play money (signet) first.
 
 **Tested on:** WooCommerce.com hosting (a WordPress.com site running WooCommerce
 11), on 9 November 2026, with a signet Lightning payment: the order moved from
@@ -63,7 +63,7 @@ Open both in their own browser tabs and keep them side by side:
 | Box on your WooCommerce site (plugin settings) | Where to get it, on your payment server |
 | --- | --- |
 | Server address | Card 1 on your payment server's **Connect** tab (your padlock address) |
-| API key | The key you were shown during setup (you saved it in your password manager). Only if you lost it: card 2 on your payment server's **Connect** tab, **Make a new API key** (the old one stops working at once; shown once, copy it right away) |
+| API key | The key you were shown during setup (you saved it in your password manager). Only if you lost it: card 2 on your payment server's **Connect** tab, **Make a new API key** (asks for your admin password and 2FA code, or a **Passkey-only** approval; the old key stops working at once; shown once, copy it right away) |
 | Signing secret | Card 3 on your payment server's **Connect** tab: appears once when you save the notification address |
 
 ### The signing secret, step by step
@@ -80,7 +80,7 @@ notification address. Do this in order, with both pages open:
 2. **On your payment server**, on the **Connect** tab, scroll to card **3. Payment
    notifications to your shop**. Paste the address into the box **Your shop's
    webhook address**.
-3. **On your payment server:** tap **Save address**. A box appears that says **Signing secret, shown once**.
+3. **On your payment server:** enter your admin password and 2FA code (or approve with your passkey when **Passkey-only** mode is on) and tap **Save address**. A box appears that says **Signing secret — shown once.**
    Tap **Copy** under it, and also save it in your password manager (the same
    place as your API key). The box disappears when you leave the page, so do this
    and the next step right away.
@@ -92,11 +92,11 @@ notification address. Do this in order, with both pages open:
 
 **No secret box appeared in step 3?** Your payment server only shows a secret the
 first time you save the address. If you saved the address before, tap **New
-signing secret** (next to Save address, on your payment server) instead. It makes a fresh secret and shows it
+signing secret** (next to Save address, on your payment server; asks for your admin password and 2FA code, or passkey approval) instead. It makes a fresh secret and shows it
 once. Paste that one into the plugin.
 
 **Lost it, or it says the signature does not match?** Do the same thing: tap
-**New signing secret** on your payment server, copy the new one, paste it into the plugin on your WooCommerce site, and save.
+**New signing secret** on your payment server (with your admin password and 2FA code, or passkey approval), copy the new one, paste it into the plugin on your WooCommerce site, and save.
 The old secret stops working at once.
 
 Never paste the signing secret anywhere except that one plugin box.
@@ -236,11 +236,11 @@ or show customers a wrong address. So:
 
 ## Known limits
 
-- After paying, the checkout page returns the customer to your shop automatically
+- After paying, the checkout page shows a **View / save receipt** button (a private,
+  printable receipt link at `/r/…`) and returns the customer to your shop automatically
   after a short countdown (6 seconds; 10 seconds for an overpaid order), with a
-  **Stay on this page** button. Without a return page it shows **Done — return to
-  <your shop>**, which opens their WooCommerce order page. Order emails still go
-  out as usual.
+  **Stay on this page** button and a **Done: return to <your shop>** link back to
+  their WooCommerce order page. Order emails still go out as usual.
 - Refunds are done by hand from your own wallet.
 - Prices are converted at the moment the order is placed, using the Bitcoin price your
   server looks up every ten minutes (a median of the public sources; five by default, and the owner can choose at least two in Settings). An order can

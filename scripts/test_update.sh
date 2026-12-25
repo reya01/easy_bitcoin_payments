@@ -34,6 +34,10 @@ new_sandbox() {
   cat > "$work/bin/docker" <<'F'
 #!/usr/bin/env bash
 case "$*" in
+  *"compose pull"*)
+    echo "$*" >> "$FAKE_WORK/pull.log"
+    [ "${FAKE_PULL_FAIL:-}" = 1 ] && exit 1
+    exit 0 ;;
   *"exec -T ebp curl"*)
     [ -n "${FAKE_RUNNING:-}" ] && echo "{\"status\":\"ok\",\"version\":\"$FAKE_RUNNING\"}"
     exit 0 ;;
@@ -64,7 +68,7 @@ echo "[{\"critical\":{},\"optional\":{\"githubWorkflowSha\":\"${FAKE_SHA}\"}}]"
 F
   chmod +x "$work/bin/"*
   export FAKE_WORK="$work" FAKE_SHA="$sha" FAKE_REF="$REF_OK" FAKE_RUNNING="0.2.0-rc5"
-  unset FAKE_COSIGN_FAIL FAKE_START_FAILS FAKE_NO_EXT
+  unset FAKE_COSIGN_FAIL FAKE_START_FAILS FAKE_NO_EXT FAKE_PULL_FAIL
 }
 run() { PATH="$work/bin:$PATH" ./scripts/update.sh "$@" 2>&1 || true; }
 no_change() { # what: .env untouched and start.sh never ran
@@ -281,6 +285,61 @@ verify export FAKE_NOT_RUNNING=1
 [ "$(vstatus)" = "refused not_running" ] || fail "a stopped server was not said: $(cat "$work/verify.json")"
 out="$(run --verify-running 0.2.1-rc1)"; printf '%s' "$out" | grep -q "takes no version" || fail "verify with a version should be refused: $out"
 echo "ok  verify: a stopped server is said; a version argument is refused"
+rm -rf "$work"; trap - EXIT
+
+# --prepare-only: fresh install verifies signature, checks out tag, writes EBP_IMAGE, pulls without starting.
+new_sandbox; export FAKE_RUNNING=""
+PATH="$work/bin:$PATH" ./scripts/update.sh --prepare-only --allow-unknown-running-version --yes 0.2.1-rc1 >/dev/null
+grep -qx "EBP_IMAGE=$REF_OK" .env || fail "--prepare-only did not store EBP_IMAGE"
+[ "$(stat -c %a .env)" = 600 ] || fail "--prepare-only .env was not 0600"
+grep -q "compose pull ebp" "$work/pull.log" || fail "--prepare-only did not pull ebp"
+[ ! -f "$work/start.log" ] || fail "--prepare-only must not call start.sh"
+[ "$(git rev-parse HEAD)" = "$FAKE_SHA" ] || fail "--prepare-only did not check out the release tag"
+echo "ok  --prepare-only verifies, checks out tag, stores EBP_IMAGE, pulls without starting"
+rm -rf "$work"; trap - EXIT
+
+# --prepare-only on a shallow --depth 1 clone when main is ahead of the release tag (like deploy/cloud-init.yaml).
+new_sandbox; export FAKE_RUNNING=""
+git checkout -q v0.2.1-rc1
+echo three >> file.txt
+git add file.txt; git commit -q -m ahead
+git push -q origin HEAD:refs/heads/main 2>/dev/null
+git clone -q --depth 1 --branch main "file://$work/origin.git" "$work/shallow"
+cp "$here/scripts/update.sh" "$work/shallow/scripts/"
+cd "$work/shallow"
+PATH="$work/bin:$PATH" ./scripts/update.sh --prepare-only --allow-unknown-running-version --yes 0.2.1-rc1 >/dev/null
+grep -qx "EBP_IMAGE=$REF_OK" .env || fail "shallow --prepare-only did not store EBP_IMAGE"
+[ "$(git rev-parse HEAD)" = "$FAKE_SHA" ] || fail "shallow --prepare-only did not check out tag"
+echo "ok  --prepare-only works on a shallow --depth 1 clone ahead of the release tag"
+rm -rf "$work"; trap - EXIT
+
+# --prepare-only when HEAD is already at the release tag (no EBP_IMAGE yet) still prepares the signed image.
+new_sandbox; export FAKE_RUNNING=""
+git checkout -q v0.2.1-rc1
+PATH="$work/bin:$PATH" ./scripts/update.sh --prepare-only --allow-unknown-running-version --yes 0.2.1-rc1 >/dev/null
+grep -qx "EBP_IMAGE=$REF_OK" .env || fail "--prepare-only at tag HEAD skipped storing EBP_IMAGE"
+grep -q "compose pull ebp" "$work/pull.log" || fail "--prepare-only at tag HEAD did not pull"
+echo "ok  --prepare-only still prepares when HEAD is already at the release tag"
+rm -rf "$work"; trap - EXIT
+
+# --prepare-only rolls back .env and git checkout if docker compose pull fails.
+new_sandbox; export FAKE_RUNNING="" FAKE_PULL_FAIL=1
+before_sha="$(git rev-parse HEAD)"
+out="$(run --prepare-only --allow-unknown-running-version --yes 0.2.1-rc1)"
+printf '%s' "$out" | grep -q "Could not download" || fail "failed pull not explained: $out"
+no_change prepare-pull-fail
+[ "$(git rev-parse HEAD)" = "$before_sha" ] || fail "failed pull did not restore git HEAD"
+echo "ok  --prepare-only rolls back .env and git ref when pull fails"
+rm -rf "$work"; trap - EXIT
+
+# --prepare-only is refused for the update helper and with --from-source.
+new_sandbox
+out="$(PATH="$work/bin:$PATH" EBP_UPDATE_STATUS="$work/s.json" ./scripts/update.sh --prepare-only --yes 0.2.1-rc1 2>&1 || true)"
+printf '%s' "$out" | grep -q "always starts" || fail "helper was allowed --prepare-only: $out"
+out="$(run --prepare-only --from-source --yes 0.2.1-rc1)"
+printf '%s' "$out" | grep -q "signed prebuilt images only" || fail "--prepare-only --from-source allowed: $out"
+no_change prepare-guards
+echo "ok  --prepare-only refused for update helper and --from-source"
 rm -rf "$work"; trap - EXIT
 
 echo "update.sh tests passed"

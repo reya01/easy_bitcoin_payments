@@ -125,18 +125,20 @@ release workflow built:
 ./scripts/update.sh VERSION                   # asks you to type yes
 ```
 
-**Option B, skip the long build (not yet rehearsed from an empty server).** The
-update script can be the first thing you run: it checks the signature, saves the
-signed image's address in `.env`, and starts that image without ever compiling.
+**Option B, skip the long build (fast signed image, x86-64 only).** The update
+script can verify the release signature, save the signed image's address in `.env`,
+and pull the image without compiling:
 
 ```
 ./scripts/update.sh --check --allow-unknown-running-version VERSION
-./scripts/update.sh --allow-unknown-running-version VERSION      # type yes
+./scripts/update.sh --prepare-only --allow-unknown-running-version VERSION   # type yes
 ./scripts/start.sh --https                    # or --domain pay.myshop.com: adds the padlock
 ```
 
-The first command skips only the "never go backwards" check, because there is no
-running server to compare with. If any command errors, use Option A.
+The first two commands skip only the "never go backwards" check, because there is no
+running server to compare with. (This is also what `scripts/vps-setup.sh` now does
+automatically on fresh x86-64 cloud-init installs; pass `EBP_BUILD_FROM_SOURCE=1` to
+compile locally instead.) If any command errors, use Option A.
 
 Either way, finish setup in the browser at the padlock address. Make a **test
 payment** with play money ([START_HERE step 5](START_HERE.md#5-make-a-test-payment)).

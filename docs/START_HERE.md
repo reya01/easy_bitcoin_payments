@@ -45,7 +45,7 @@ If the user asked you to execute this guide on their desktop browser, follow the
   6. **One-time API key & webhook signing secret (Steps 4 & 6):** Let the user copy the API key (Step 4) and the WooCommerce webhook signing secret (Step 6) into their password manager and shop settings.
   7. **Two-step sign-in (2FA) & passkeys (Step 4):** Let the user scan the authenticator QR, type the 6-digit code, save the 10 backup codes, and register any passkey.
   8. **Sending bitcoin (Steps 5 & 6):** Let the user confirm every real or play-money payment in their wallet app.
-- **Troubleshooting safely:** Never paste raw secrets into logs or prompts. If setup stalls after 30 minutes, remove any `SETUP CODE:` line before reading `/var/log/ebp-vps-setup.log`. Once `/admin` is running, use **Settings → Backups → Get help: a report for whoever helps you → Make the report** (secret-free).
+- **Troubleshooting safely:** Never paste raw secrets into logs or prompts. If setup stalls after 15 minutes, remove any `SETUP CODE:` line before reading `/var/log/ebp-vps-setup.log`. Once `/admin` is running, use **Settings → Backups → Get help: a report for whoever helps you → Make the report** (secret-free).
 
 </details>
 
@@ -126,32 +126,34 @@ DigitalOcean's screens change from time to time. If a label differs, look for
 
 ## 3. Wait, then check it is ready
 
-Installing takes **15 to 30 minutes**. Until then there is nothing to see: the
-green "Active" dot only means the empty server is on.
+Installing usually takes **2 to 5 minutes** (downloading the latest cosign-verified
+server image and getting your HTTPS padlock; on non-x86 servers or when building
+from source it takes 15 to 30 minutes). Until it finishes there is nothing to see:
+the green "Active" dot only means the empty server is on.
 
 1. Open your Droplet and click **Console** (top right). Click inside it and press
    **Enter**. If it asks you to log in, use `root` and your Droplet password.
 2. **A box titled "Easy Bitcoin Payments" showing a web address and a SETUP CODE**
    means the install finished.
-3. Just a plain `login:` prompt means it is still installing. Wait 5 minutes and
+3. Just a plain `login:` prompt means it is still installing. Wait 2 minutes and
    look again.
 4. A box saying "No setup code yet" or "still starting": wait 2 minutes, log in as
    `root`, type `ebp-info` and press Enter.
 5. It is truly ready when the web address opens in your browser with a padlock
-   and asks for the code. If it does not open, wait 5 minutes and try again.
+   and asks for the code. If it does not open, wait 2 minutes and try again.
 
-If nothing has appeared after 30 minutes, log in and run `cloud-init status` and
+If nothing has appeared after 15 minutes, log in and run `cloud-init status` and
 `tail -n 40 /var/log/ebp-vps-setup.log`. If you share those lines, delete the one
 containing the SETUP CODE. If the address never opens, check that a DigitalOcean
 **Firewall** (if you made one) allows ports 80 and 443.
 
 <details>
-<summary>Stuck after 30 minutes? Copy-paste prompt to have an AI read your install log safely</summary>
+<summary>Stuck after 15 minutes? Copy-paste prompt to have an AI read your install log safely</summary>
 
 **Delete any line showing `SETUP CODE:` first**, then paste into ChatGPT, Claude, or Gemini:
 
 ```text
-I am installing Easy Bitcoin Payments on DigitalOcean following docs/START_HERE.md and it has been over 30 minutes.
+I am installing Easy Bitcoin Payments on DigitalOcean following docs/START_HERE.md and it has been over 15 minutes.
 I removed any SETUP CODE line before pasting.
 
 cloud-init status output:
@@ -161,7 +163,7 @@ Last 40 lines of /var/log/ebp-vps-setup.log:
 [paste log lines here]
 
 Tell me in plain English:
-1. Is it still installing/compiling, waiting on ports 80/443, or did a step fail?
+1. Is it still installing/downloading, waiting on ports 80/443, or did a step fail?
 2. What is the simplest, safest next step?
 ```
 

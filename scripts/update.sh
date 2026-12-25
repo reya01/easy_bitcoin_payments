@@ -9,6 +9,8 @@
 #   ./scripts/update.sh --check 0.2.1-rc1      # only check it, change nothing
 #   ./scripts/update.sh --from-source 0.2.1-rc1  # build it yourself (slow, fully independent)
 #   ./scripts/update.sh --verify-running       # is the server running exactly its signed release?
+#   ./scripts/update.sh --prepare-only --allow-unknown-running-version --yes 0.2.1-rc1
+#                                              # verify, checkout, store EBP_IMAGE, pull (used by vps-setup.sh)
 #
 # The update helper (scripts/update-helper.sh) runs this same script when the owner
 # presses Update on the admin page's Home tab. It sets EBP_UPDATE_STATUS so each
@@ -320,7 +322,7 @@ usage() {
 main() {
   cd "$(dirname "$0")/.."
 
-  local check_only="" assume_yes="" from_source="" allow_unknown="" version="" expect_digest="" verify_running=""
+  local check_only="" assume_yes="" from_source="" allow_unknown="" version="" expect_digest="" verify_running="" prepare_only=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --check) check_only=1 ;;
@@ -328,6 +330,7 @@ main() {
       --from-source) from_source=1 ;;
       --allow-unknown-running-version) allow_unknown=1 ;;
       --verify-running) verify_running=1 ;;
+      --prepare-only) prepare_only=1 ;;
       --expect-digest)
         shift
         [ "$#" -gt 0 ] || die "--expect-digest needs a value like sha256:..." bad_request
@@ -345,6 +348,11 @@ main() {
   if [ -n "$STATUS_FILE" ]; then
     [ -z "$allow_unknown" ] || die "the update helper never skips the downgrade check" not_allowed
     [ -z "$from_source" ] || die "the update helper only installs the signed image" not_allowed
+    [ -z "$prepare_only" ] || die "the update helper always starts the updated server" not_allowed
+  fi
+
+  if [ -n "$prepare_only" ] && { [ -n "$from_source" ] || [ -n "$verify_running" ]; }; then
+    die "--prepare-only is for signed prebuilt images only" bad_request
   fi
 
   if [ -n "$verify_running" ]; then
@@ -377,9 +385,14 @@ main() {
     local cmp
     cmp="$(version_cmp "$version" "$now")"
     if [ "$cmp" = 0 ]; then
-      status refused same_version
-      say "This server already runs $now. Nothing to do."
-      exit 0
+      # On a fresh clone of a release tag (or main right at a release commit),
+      # HEAD already matches $tag even though EBP_IMAGE has not been configured
+      # yet; --prepare-only still verifies and pulls the signed image.
+      if [ -z "$prepare_only" ] || [ -n "$(get_env EBP_IMAGE)" ]; then
+        status refused same_version
+        say "This server already runs $now. Nothing to do."
+        exit 0
+      fi
     fi
     if [ "$cmp" = -1 ]; then
       die "$version is OLDER than the $now this server runs. EBP does not go backwards (an older version refuses to start on newer data). If you really need an older version, restore a backup (docs/UPGRADING.md, 'The safety net')." older
@@ -448,6 +461,18 @@ main() {
   previous="$(get_env EBP_IMAGE)"
   set_env EBP_IMAGE "$ref"
   export EBP_IMAGE="$ref"
+  if [ -n "$prepare_only" ]; then
+    if ! docker compose pull ebp; then
+      if [ -n "$previous" ]; then set_env EBP_IMAGE "$previous"; else unset_env EBP_IMAGE; fi
+      if [ -n "$prev_ref" ]; then safe_git -c advice.detachedHead=false checkout -q "$prev_ref" || true; fi
+      say "Could not download the signed server image. The previous files and image setting were put back." >&2
+      exit 1
+    fi
+    record_installed_version "$version"
+    say
+    say "Prepared signed release $version ($digest). Start the server with ./scripts/start.sh (or ./scripts/start.sh --https)."
+    return
+  fi
   if ! EBP_REQUIRE_PREBUILT=1 ./scripts/start.sh; then
     if [ -n "$previous" ]; then set_env EBP_IMAGE "$previous"; else unset_env EBP_IMAGE; fi
     if [ -n "$prev_ref" ]; then safe_git -c advice.detachedHead=false checkout -q "$prev_ref" || true; fi

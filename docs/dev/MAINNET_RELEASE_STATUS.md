@@ -1,4 +1,4 @@
-# First real-money release: where things stand (updated 22 December 2026)
+# First real-money release: where things stand (updated 25 December 2026)
 
 This is the one page to read before deciding to cut a release that is meant to be
 tried with real money. It replaces older signet-only wording in
@@ -32,6 +32,7 @@ repository. Results are described in words.
 | Manual Invoices (Lightning & Ark) + styled PDF receipts + Pay Pages (`/pay/{slug}`) | Worked end to end on mainnet: paid Lightning invoice with PDF receipt, multiple Pay Page payments with auto-return and two-decimal USD formatting | owner's run, 12–20 Dec (`v0.3.6-rc5`–`v0.3.7-rc2`) |
 | `v0.3.7-rc1` & `v0.3.7-rc2` signed Home updates on `barkd 0.9.1` (117 cumulative mainnet payments, 776,857 sats, 34 sweeps) | Worked: Home update cleanly moved to `0.3.7-rc2` + WooCommerce `0.3.7-rc2`; framed logos, Get Paid tab, Help tab, mascot celebrations, fiat comma guard (`1,500` refused), 8/8 Doctor checks OK, and penny-exact reconciliation across Payments, Transfers, QuickBooks, Xero, and Monthly Statement CSVs | owner's run, 17 & 20 Dec (`v0.3.7-rc1`/`rc2`) |
 | `v0.3.8-rc1` signed Home update + **1,000,000-sat milestone** (135 cumulative mainnet payments, **1,098,922 sats**, 0 sats held) | Worked: 2 WooCommerce orders + 1 Pay Page payment, Passkey-only sign-in, mobile native Share, test notification, 8/8 Doctor checks OK (DB schema 21), and penny-exact reconciliation across all 5 CSVs | owner's run, 22 Dec (`v0.3.8-rc1`) |
+| `v0.3.9-rc1` signed Home update + WooCommerce `0.3.9-rc1` + buyer receipt links + HTML Website button (143 cumulative mainnet payments, **1,107,677 sats**) | Worked: 5 WooCommerce orders + 2 Pay Page payments (including via pasted HTML Website button + auto-return), printable buyer receipts (`/r/{token}` with `RCPT-…`), Ark auto-sweep (4,444 sats exact), 8/8 Doctor checks OK (DB schema 23, plugin `0.3.9-rc1`), and sat-/penny-exact reconciliation across all 5 CSVs | owner's run, 25 Dec (`v0.3.9-rc1`) |
 
 ## 2. Built before the later live runs, checked by CI and browser tests first
 

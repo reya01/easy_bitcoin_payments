@@ -48,6 +48,7 @@ This is a release candidate. Try it with play money first, and with small amount
   - `scripts/start.sh` rejects symlink `.env`, polls `/api/v1/health` inside the container, prints `SETUP CODE:` once healthy, and exits non-zero on crash-loops; `scripts/update.sh` anchors downgrade protection to host-owned `installed-version` + git tag, writes `.env` atomically (`0600`), and rolls back both git ref and `EBP_IMAGE` on startup failure.
   - Host helpers (`update-helper.sh`, `address-helper.sh`, `install-update-helper.sh`, `src/host_helper.rs`) serialize on a shared `.lock`, require single-use root-owned `last-check.json` receipts, verify root ownership and reject symlinks, stage `last-run.log` atomically, disable git hooks/fsmonitor, and restart Caddy/EBP on address-helper rollback.
   - `.github/workflows/release.yml` gates Docker publication and GitHub release creation on artifact + image hygiene checks, verifies release tags are ancestors of `origin/main`, and attaches `IMAGE_DIGEST` atomically.
+  - Release hygiene: `.gitignore` and `.dockerignore` now exclude `.env*` variants (`.env.new`, `.env.bak.*`, `.env.[0-9a-f]*`), `backups/`, `updates/`, `bin/`, `dist/`, and `dist-repro*` from the repository and Docker build context.
 
 ### Updating
 

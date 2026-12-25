@@ -128,6 +128,19 @@ class EBP_Gateway extends WC_Payment_Gateway {
 				) );
 			return $saved;
 		}
+		// Clear any stale "server not answering" admin notice once a live health check succeeds.
+		if ( class_exists( 'EBP_Watch' ) ) {
+			update_option( EBP_Watch::FAILURES, 0, false );
+			$issues = get_option( EBP_Watch::ISSUES, array() );
+			if ( is_array( $issues ) && isset( $issues['server_down'] ) ) {
+				unset( $issues['server_down'] );
+				if ( empty( $issues ) ) {
+					delete_option( EBP_Watch::ISSUES );
+				} else {
+					update_option( EBP_Watch::ISSUES, $issues, false );
+				}
+			}
+		}
 		$key = $client->check_key();
 		if ( is_wp_error( $key ) ) {
 			WC_Admin_Settings::add_error( __( 'Bitcoin: the server answered, but the API key was not accepted. Make a new one in the dashboard and paste it here.', 'ebp-bitcoin' ) );
@@ -141,10 +154,58 @@ class EBP_Gateway extends WC_Payment_Gateway {
 		return $saved;
 	}
 
+	/** Decimal places matching the order's currency (safe on multi-currency shops). */
+	private function order_decimals( $order ) {
+		$order_currency = strtoupper( (string) $order->get_currency() );
+		if ( function_exists( 'get_woocommerce_currency' ) && strtoupper( (string) get_woocommerce_currency() ) === $order_currency ) {
+			return wc_get_price_decimals();
+		}
+		return EBP_Core::currency_decimals( $order_currency, wc_get_price_decimals() );
+	}
+
+	/**
+	 * Run a short critical section under a per-order lock so concurrent webhooks
+	 * and the hourly safety check never apply duplicate transitions on stale order data.
+	 */
+	private function with_order_lock( $order_id, callable $fn ) {
+		if ( ! function_exists( 'add_option' ) || ! function_exists( 'delete_option' ) ) {
+			return $fn();
+		}
+		$lock_key = 'ebp_bitcoin_lock_' . (int) $order_id;
+		$now      = time();
+		$acquired = false;
+		for ( $attempt = 0; $attempt < 6; $attempt++ ) {
+			if ( add_option( $lock_key, $now, '', 'no' ) ) {
+				$acquired = true;
+				break;
+			}
+			$started = (int) get_option( $lock_key, 0 );
+			if ( $started > 0 && ( $now - $started ) > 15 ) {
+				delete_option( $lock_key );
+				continue;
+			}
+			usleep( 100000 );
+			$now = time();
+		}
+		try {
+			return $fn();
+		} finally {
+			if ( $acquired ) {
+				delete_option( $lock_key );
+			}
+		}
+	}
+
 	public function process_payment( $order_id ) {
 		$order = wc_get_order( $order_id );
 		if ( ! $order ) {
 			return array( 'result' => 'failure' );
+		}
+		if ( $order->is_paid() ) {
+			return array(
+				'result'   => 'success',
+				'redirect' => $this->get_return_url( $order ),
+			);
 		}
 
 		$existing = $order->get_meta( '_ebp_checkout_url' );
@@ -152,7 +213,7 @@ class EBP_Gateway extends WC_Payment_Gateway {
 			$order->get_id(),
 			$order->get_currency(),
 			$order->get_total(),
-			wc_get_price_decimals(),
+			$this->order_decimals( $order ),
 			null,
 			$this->get_return_url( $order )
 		);
@@ -177,7 +238,9 @@ class EBP_Gateway extends WC_Payment_Gateway {
 			wc_reduce_stock_levels( $order->get_id() );
 		}
 		$order->save();
-		WC()->cart->empty_cart();
+		if ( function_exists( 'WC' ) && WC()->cart && ( ! function_exists( 'is_wc_endpoint_url' ) || ! is_wc_endpoint_url( 'order-pay' ) ) ) {
+			WC()->cart->empty_cart();
+		}
 
 		return array(
 			'result'   => 'success',
@@ -220,46 +283,79 @@ class EBP_Gateway extends WC_Payment_Gateway {
 			$this->reply( 401, 'bad signature' );
 		}
 		$event = json_decode( $body, true );
-		if ( ! is_array( $event ) || empty( $event['invoice_id'] ) ) {
+		if ( ! is_array( $event ) || empty( $event['invoice_id'] ) || ! is_scalar( $event['invoice_id'] ) ) {
 			// Signed but not about an invoice (for example the dashboard's test message).
 			$this->reply( 200, 'ok' );
 		}
-		$invoice_id = (string) $event['invoice_id'];
+		$invoice_id = trim( (string) $event['invoice_id'] );
+		if ( '' === $invoice_id ) {
+			$this->reply( 200, 'ok' );
+		}
 
-		$orders = wc_get_orders(
-			array(
-				'limit'      => 1,
-				'meta_key'   => '_ebp_invoice_id', // phpcs:ignore WordPress.DB.SlowDBQuery
-				'meta_value' => $invoice_id, // phpcs:ignore WordPress.DB.SlowDBQuery
-			)
-		);
-		// Source of truth: ask the server, do not trust the notification alone.
+		// Source of truth: ask the server BEFORE loading/locking the order.
 		$invoice = $this->client()->get_invoice( $invoice_id );
 		if ( is_wp_error( $invoice ) ) {
 			$this->log( 'warning', 'Payment notice for invoice ' . $invoice_id . ': could not confirm with the payment server (' . $invoice->get_error_message() . ').' );
 			$this->reply( 503, 'could not confirm with the payment server' );
 		}
-		if ( empty( $orders ) ) {
+
+		$order_ids = wc_get_orders(
+			array(
+				'limit'      => 1,
+				'return'     => 'ids',
+				'meta_key'   => '_ebp_invoice_id', // phpcs:ignore WordPress.DB.SlowDBQuery
+				'meta_value' => $invoice_id, // phpcs:ignore WordPress.DB.SlowDBQuery
+			)
+		);
+		$order_id  = ! empty( $order_ids ) ? (int) $order_ids[0] : 0;
+		$earlier   = false;
+		if ( 0 === $order_id ) {
 			// Not the order's newest invoice: the server makes a new one when an
 			// order's amount changes, and an older one can still be paid. Find the
 			// order by the reference on the server's own record of the invoice
 			// (the amounts are still checked before anything is marked paid).
-			$by_ref = wc_get_order( EBP_Core::order_id_from_ref( isset( $invoice['order_id'] ) ? $invoice['order_id'] : '' ) );
-			if ( ! $by_ref || $this->id !== $by_ref->get_payment_method() ) {
-				$this->log( 'warning', 'Payment notice for invoice ' . $invoice_id . ' ignored: no order here has that invoice.' );
-				$this->reply( 200, 'unknown invoice' );
-			}
-			$this->log( 'info', 'Payment notice for an earlier invoice (' . $invoice_id . ') of order ' . $by_ref->get_id() . '.' );
-			$orders = array( $by_ref );
+			$order_id = EBP_Core::order_id_from_ref( isset( $invoice['order_id'] ) ? $invoice['order_id'] : '' );
+			$earlier  = true;
 		}
-		$order = $orders[0];
-		if ( EBP_Core::order_id_from_ref( isset( $invoice['order_id'] ) ? $invoice['order_id'] : '' ) !== $order->get_id() ) {
-			$this->log( 'warning', 'Payment notice for order ' . $order->get_id() . ' ignored: the invoice belongs to order reference "' . ( isset( $invoice['order_id'] ) ? (string) $invoice['order_id'] : '' ) . '".' );
-			$this->reply( 200, 'invoice does not belong to this order' );
+		if ( $order_id <= 0 ) {
+			$this->log( 'warning', 'Payment notice for invoice ' . $invoice_id . ' ignored: no order here has that invoice.' );
+			$this->reply( 200, 'unknown invoice' );
 		}
 
-		$status = $this->apply_invoice( $order, $invoice_id, $invoice );
-		$this->log( 'info', 'Payment notice handled: order ' . $order->get_id() . ', server says "' . $status . '", order is now "' . $order->get_status() . '".' );
+		$outcome = $this->with_order_lock(
+			$order_id,
+			function () use ( $order_id, $invoice_id, $invoice, $earlier ) {
+				$order = wc_get_order( $order_id );
+				if ( ! $order || $this->id !== $order->get_payment_method() ) {
+					return array( 'ignored' => 'unknown invoice' );
+				}
+				if ( EBP_Core::order_id_from_ref( isset( $invoice['order_id'] ) ? $invoice['order_id'] : '' ) !== $order->get_id() ) {
+					return array(
+						'ignored' => 'invoice does not belong to this order',
+						'ref'     => isset( $invoice['order_id'] ) ? (string) $invoice['order_id'] : '',
+					);
+				}
+				if ( $earlier ) {
+					$this->log( 'info', 'Payment notice for an earlier invoice (' . $invoice_id . ') of order ' . $order->get_id() . '.' );
+				}
+				$status = $this->apply_invoice( $order, $invoice_id, $invoice );
+				return array(
+					'status'       => $status,
+					'order_status' => $order->get_status(),
+				);
+			}
+		);
+
+		if ( ! empty( $outcome['ignored'] ) ) {
+			if ( 'unknown invoice' === $outcome['ignored'] ) {
+				$this->log( 'warning', 'Payment notice for invoice ' . $invoice_id . ' ignored: no matching Bitcoin order found.' );
+			} else {
+				$this->log( 'warning', 'Payment notice for order ' . $order_id . ' ignored: the invoice belongs to order reference "' . ( isset( $outcome['ref'] ) ? $outcome['ref'] : '' ) . '".' );
+			}
+			$this->reply( 200, $outcome['ignored'] );
+		}
+
+		$this->log( 'info', 'Payment notice handled: order ' . $order_id . ', server says "' . $outcome['status'] . '", order is now "' . $outcome['order_status'] . '".' );
 		$this->reply( 200, 'ok' );
 	}
 
@@ -287,7 +383,7 @@ class EBP_Gateway extends WC_Payment_Gateway {
 					isset( $invoice['fiat_amount'] ) ? $invoice['fiat_amount'] : '',
 					$order->get_currency(),
 					$order->get_total(),
-					wc_get_price_decimals()
+					$this->order_decimals( $order )
 				) ) {
 					if ( (string) $order->get_meta( '_ebp_mismatch_invoice' ) !== $invoice_id ) {
 						$order->update_meta_data( '_ebp_mismatch_invoice', $invoice_id );
@@ -321,8 +417,9 @@ class EBP_Gateway extends WC_Payment_Gateway {
 				}
 				break;
 			case 'expired':
-				if ( $order->has_status( 'on-hold' ) ) {
-					$order->update_meta_data( '_ebp_cancelled_for_expiry', 'yes' );
+				// Only cancel when this is still the order's current active invoice
+				// (a superseded earlier invoice expiring must never cancel an active order).
+				if ( $order->has_status( 'on-hold' ) && (string) $order->get_meta( '_ebp_invoice_id' ) === (string) $invoice_id ) {
 					$order->update_status( 'cancelled', __( 'The Bitcoin payment window ended without a full payment.', 'ebp-bitcoin' ) );
 				}
 				break;
@@ -361,15 +458,28 @@ class EBP_Gateway extends WC_Payment_Gateway {
 			$this->log( 'warning', 'Hourly check for order ' . $order->get_id() . ': could not reach the payment server (' . $invoice->get_error_message() . ').' );
 			return false;
 		}
-		if ( EBP_Core::order_id_from_ref( isset( $invoice['order_id'] ) ? $invoice['order_id'] : '' ) !== $order->get_id() ) {
+		$order_id = $order->get_id();
+		if ( EBP_Core::order_id_from_ref( isset( $invoice['order_id'] ) ? $invoice['order_id'] : '' ) !== $order_id ) {
 			return true;
 		}
-		$before = $order->get_status();
-		$status = $this->apply_invoice( $order, $invoice_id, $invoice );
-		if ( $order->get_status() !== $before ) {
-			$order->add_order_note( __( 'Found by the hourly check: the notice from your payment server about this order had not arrived. Check the notification address on your payment server (Connect tab, card 3).', 'ebp-bitcoin' ) );
-			$this->log( 'info', 'Hourly check: order ' . $order->get_id() . ', server says "' . $status . '", order is now "' . $order->get_status() . '" (its notice had not arrived).' );
-		}
+		$this->with_order_lock(
+			$order_id,
+			function () use ( $order, $order_id, $invoice_id, $invoice ) {
+				$fresh = function_exists( 'wc_get_order' ) ? wc_get_order( $order_id ) : $order;
+				if ( ! $fresh ) {
+					return;
+				}
+				if ( method_exists( $fresh, 'get_payment_method' ) && $this->id !== $fresh->get_payment_method() ) {
+					return;
+				}
+				$before = $fresh->get_status();
+				$status = $this->apply_invoice( $fresh, $invoice_id, $invoice );
+				if ( $fresh->get_status() !== $before ) {
+					$fresh->add_order_note( __( 'Found by the hourly check: the notice from your payment server about this order had not arrived. Check the notification address on your payment server (Connect tab, card 3).', 'ebp-bitcoin' ) );
+					$this->log( 'info', 'Hourly check: order ' . $fresh->get_id() . ', server says "' . $status . '", order is now "' . $fresh->get_status() . '" (its notice had not arrived).' );
+				}
+			}
+		);
 		return true;
 	}
 }

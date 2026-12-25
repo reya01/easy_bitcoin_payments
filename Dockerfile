@@ -16,8 +16,9 @@ ENV CARGO_INCREMENTAL=0 \
     RUSTFLAGS="--remap-path-prefix=/src=/build --remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/usr/local/rustup=/rustup"
 
 # Build dependencies first so source edits do not invalidate the dep cache.
-# The lockfile is copied so image builds are reproducible and match CI.
-COPY Cargo.toml Cargo.lock ./
+# The toolchain pin and lockfile are copied so image builds stay reproducible
+# and match CI and scripts/repro-build.sh.
+COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 RUN mkdir -p src && \
     printf 'fn main() {}\n' > src/main.rs && \
     printf '' > src/lib.rs && \

@@ -24,9 +24,10 @@ class EBP_Client {
 			return new WP_Error( 'ebp_config', 'The payment server address is not set.' );
 		}
 		$args = array(
-			'method'  => $method,
-			'timeout' => 15,
-			'headers' => array( 'Accept' => 'application/json' ),
+			'method'      => $method,
+			'timeout'     => 15,
+			'redirection' => 0,
+			'headers'     => array( 'Accept' => 'application/json' ),
 		);
 		if ( defined( 'EBP_BITCOIN_VERSION' ) ) {
 			// Lets the payment server tell you on its Home page when this plugin is older than it is.

@@ -50,6 +50,15 @@ button,a.btn{font:inherit;font-weight:600;min-height:44px;padding:0 16px;border-
 button.primary{background:var(--accent);color:var(--on-accent);font-weight:700;box-shadow:0 3px 0 var(--shadow)}
 button.primary:active{transform:translateY(2px);box-shadow:0 1px 0 var(--shadow)}
 button.plain{background:transparent}
+button.ghost{background:transparent;color:var(--fg);border-color:var(--soft);box-shadow:none}
+button.ghost:hover{border-color:var(--line);background:var(--bg)}
+.notice{border:2px solid var(--line);border-radius:14px;padding:12px 14px;margin:10px 0;font-size:14px;line-height:1.45;background:var(--soft);color:var(--fg)}
+.notice strong{display:block;margin-bottom:4px}
+.notice p{margin:4px 0 0}
+.notice.warn{background:var(--warn-bg);color:var(--fg)}
+.notice.warn strong{color:var(--warn)}
+.notice.ok{background:var(--ok-bg);color:var(--fg)}
+.notice.ok strong{color:var(--ok)}
 button.small,a.btn.small{min-height:36px;padding:0 12px;font-size:14px}
 #tp-link{display:inline-block;padding:12px 0;font-weight:600}
 button:disabled{opacity:.5}

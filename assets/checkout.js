@@ -74,7 +74,7 @@ function render() {
   // What is scanned, copied and shown is the same thing.
   s.copyValue = shown;
   drawQr(s.copyValue, s.data ? svgs[s.tab] : null);
-  if (els.copy.textContent !== "Copied!") els.copy.textContent = copyLabel();
+  if (!els.copy.classList.contains("copied")) els.copy.textContent = copyLabel();
   // The two choices (Lightning on top, Ark below) are offered only while there is a
   // Lightning invoice, and not during a top-up (a top-up can only be paid over Ark).
   // Both are always shown; a check mark says which one is selected.
@@ -129,14 +129,37 @@ if (els.choice) {
     if (target) target.focus();
   });
 }
+function fallbackCopy(t) {
+  try {
+    var ta = document.createElement("textarea");
+    ta.value = t;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = document.execCommand && document.execCommand("copy");
+    document.body.removeChild(ta);
+    return !!ok;
+  } catch (e) { return false; }
+}
 function copyText(t, btn, label) {
   if (!t || t === "—") return;
   var done = function () {
+    if (btn._copyTimer) clearTimeout(btn._copyTimer);
     btn.textContent = "\u2713 Copied!";
     btn.classList.add("copied");
-    setTimeout(function () { btn.textContent = label; btn.classList.remove("copied"); }, 1500);
+    btn._copyTimer = setTimeout(function () {
+      btn._copyTimer = null;
+      btn.textContent = btn === els.copy ? copyLabel() : label;
+      btn.classList.remove("copied");
+    }, 1500);
   };
-  try { navigator.clipboard.writeText(t).then(done, function () {}); } catch (e) {}
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(t).then(done, function () { if (fallbackCopy(t)) done(); });
+  } else if (fallbackCopy(t)) {
+    done();
+  }
 }
 // The main button and the visible payment details copy the same thing.
 // What the copy button copies, in its own words.
@@ -184,14 +207,17 @@ function startAutoReturn(shop, delaySecs) {
     secs--;
     if (secs <= 0) {
       clearInterval(timer);
+      s.autoRetTimer = null;
       try { if (window.sessionStorage) window.sessionStorage.setItem(retKey, "1"); } catch (e) {}
       try { window.location.assign(href); } catch (e) {}
     } else {
       draw();
     }
   }, 1000);
+  s.autoRetTimer = timer;
   function cancel() {
     clearInterval(timer);
+    s.autoRetTimer = null;
     box.classList.add("hidden");
     try { if (window.sessionStorage) window.sessionStorage.setItem(retKey, "1"); } catch (e) {}
   }
@@ -245,64 +271,80 @@ function applyBrand(b) {
     }
   } catch (e) { /* the standard look stays */ }
 }
-fetch("/i/" + encodeURIComponent(id) + "/json", { headers: { "accept": "application/json" } })
-  .then(function (r) { return r.ok ? r.json() : null; })
-  .then(function (d) {
-    if (!d) {
-      closeCard(); stop();
-      els.store.textContent = "Payment not found";
-      els.amount.textContent = ""; els.sats.textContent = "";
-      setStatus("We could not find this payment. Please go back to the shop and try again.", "err");
-      return;
-    }
-    s.data = d;
-    var open = d.status === "pending" || d.status === "underpaid";
-    if (!s.done && open) {
-      s.deadline = d.expires_at_unix || 0;
-    }
-    if (d.lightning && d.lightning.bolt11) s.ln = d.lightning;
-    // Lightning first when there is an invoice for it; otherwise Ark is the only way to pay.
-    // Never switch away from Ark if a part-paid top-up already landed first.
-    s.tab = (!s.part && s.ln) ? "ln" : "ark";
-    if (d.test_mode) {
-      els.banner.classList.remove("hidden");
-    } else if (d.test_mode === false) {
-      els.banner.textContent = "REAL MONEY. Experimental: keep amounts small.";
-      els.banner.removeAttribute("title");
-      els.banner.classList.remove("hidden");
-    }
-    els.store.textContent = d.store_name || "This store";
-    applyBrand(d.brand);
-    // Only plain http(s) links are ever followed (the server checks too).
-    if (d.return_url && /^https?:\/\//i.test(d.return_url)) {
-      s.back = d.return_url;
-      els.backLink.href = d.return_url;
-      var shop = d.store_name || "the shop";
-      if (s.done && s.last && (s.last.status === "paid" || s.last.status === "overpaid")) {
-        goBackLabel("Done: return to " + shop);
-        startAutoReturn(shop, s.last.status === "overpaid" ? 10 : 6);
-      } else {
-        // If a status answer already chose the wording (it can beat this one), keep it.
-        goBackLabel(s.backText || "Back to " + shop);
+function loadInvoice() {
+  fetch("/i/" + encodeURIComponent(id) + "/json", { headers: { "accept": "application/json" } })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (d) {
+      if (!d) {
+        closeCard(); stop();
+        els.store.textContent = "Payment not found";
+        els.amount.textContent = ""; els.sats.textContent = "";
+        setStatus("We could not find this payment. Please go back to the shop and try again.", "err");
+        return;
       }
-    }
-    var satTip = "sats are tiny pieces of a bitcoin: 100 million sats make one bitcoin.";
-    setTotals();
-    els.sats.title = satTip;
-    s.lastOk = Date.now();
-    if (!s.done && open) {
-      render();
-    } else if (!open) {
-      closeCard();
-      if (d.status === "paid" || d.status === "overpaid") showReceipt(d.receipt_url);
-    }
-  })
-  .catch(function () {
-    closeCard(); stop();
-    els.store.textContent = "Could not load payment";
-    els.amount.textContent = ""; els.sats.textContent = "";
-    setStatus("We could not load this payment. Please check your connection, or go back to the shop and try again.", "err");
-  });
+      s.data = d;
+      var open = d.status === "pending" || d.status === "underpaid";
+      if (!s.done && open) {
+        s.deadline = d.expires_at_unix || 0;
+      }
+      if (d.lightning && d.lightning.bolt11) s.ln = d.lightning;
+      // Lightning first when there is an invoice for it; otherwise Ark is the only way to pay.
+      // Never switch away from Ark if a part-paid top-up already landed first.
+      s.tab = (!s.part && s.ln) ? "ln" : "ark";
+      if (d.test_mode) {
+        els.banner.classList.remove("hidden");
+      } else if (d.test_mode === false) {
+        els.banner.textContent = "REAL MONEY. Experimental: keep amounts small.";
+        els.banner.removeAttribute("title");
+        els.banner.classList.remove("hidden");
+      }
+      els.store.textContent = d.store_name || "This store";
+      applyBrand(d.brand);
+      // Only plain http(s) links are ever followed (the server checks too).
+      if (d.return_url && /^https?:\/\//i.test(d.return_url)) {
+        s.back = d.return_url;
+        els.backLink.href = d.return_url;
+        var shop = d.store_name || "the shop";
+        if (s.done && s.last && (s.last.status === "paid" || s.last.status === "overpaid")) {
+          goBackLabel("Done: return to " + shop);
+          startAutoReturn(shop, s.last.status === "overpaid" ? 10 : 6);
+        } else {
+          // If a status answer already chose the wording (it can beat this one), keep it.
+          goBackLabel(s.backText || "Back to " + shop);
+        }
+      }
+      var satTip = "sats are tiny pieces of a bitcoin: 100 million sats make one bitcoin.";
+      setTotals();
+      els.sats.title = satTip;
+      s.lastOk = Date.now();
+      if (!s.done && open) {
+        render();
+        $("pay-card").classList.remove("hidden");
+      } else if (!open) {
+        closeCard();
+        if (d.status === "paid" || d.status === "overpaid") showReceipt(d.receipt_url);
+      }
+    })
+    .catch(function () {
+      closeCard(); stop();
+      els.store.textContent = "Could not load payment";
+      els.amount.textContent = ""; els.sats.textContent = "";
+      setStatus("We could not load this payment. Please check your connection, or go back to the shop and try again.", "err");
+      var retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "btn small";
+      retry.textContent = "Try again";
+      retry.addEventListener("click", function () {
+        retry.disabled = true;
+        s.done = false;
+        setStatus(WAITING, "");
+        loadInvoice();
+        poll();
+      });
+      els.st.appendChild(retry);
+    });
+}
+loadInvoice();
 var EXPIRED_TEXT = "This payment request expired. Don't send money to it: anything sent now won't pay this order. The store can make a new one if you still want your items.";
 function expiredOffline() {
   s.offExp = true;
@@ -343,7 +385,15 @@ function wake() {
 }
 document.addEventListener("visibilitychange", wake);
 window.addEventListener("focus", wake);
-window.addEventListener("pageshow", function (e) { if (e.persisted) wake(); });
+window.addEventListener("pagehide", function () {
+  if (s.autoRetTimer) { clearInterval(s.autoRetTimer); s.autoRetTimer = null; }
+});
+window.addEventListener("pageshow", function (e) {
+  if (e && e.persisted) {
+    if (!s.data) { s.done = false; loadInvoice(); }
+    wake();
+  }
+});
 function showLost() {
   if (s.lost || s.offExp) return;
   s.lost = true;
@@ -455,8 +505,13 @@ function poll() {
         return stop();
       }
       if (b.status === "underpaid") {
-        if (typeof b.remaining_sats === "number" && b.remaining_sats > 0) { showPart(b); }
-        else { setStatus("We received part of your payment, but not all of it. Please contact the store so they can help.", "warn"); }
+        if (typeof b.remaining_sats === "number" && b.remaining_sats > 0) {
+          showPart(b);
+          if (b.topup_window_open === false) return stop();
+        } else {
+          setStatus("We received part of your payment, but not all of it. Please contact the store so they can help.", "warn");
+          if (b.topup_window_open === false) { closeCard(); return stop(); }
+        }
         return again();
       }
       if (b.status === "expired") {

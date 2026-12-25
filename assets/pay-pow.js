@@ -10,6 +10,10 @@
   var buttons = form.querySelectorAll('button[type="submit"]');
   if (!challengeInput || !nonceInput) return;
 
+  window.addEventListener("pageshow", function (e) {
+    if (e && e.persisted) window.location.reload();
+  });
+
   var bits = parseInt(form.getAttribute("data-pow-bits") || "14", 10);
   var challenge = challengeInput.value || "";
   function setBusy(busy) {
@@ -19,8 +23,7 @@
   if (status) status.textContent = "Quick anti-spam check…";
 
   if (!window.crypto || !window.crypto.subtle || typeof TextEncoder === "undefined") {
-    setBusy(false);
-    if (status) status.textContent = "Quick check needs a modern HTTPS browser; please reload.";
+    if (status) status.textContent = "Quick check needs a modern HTTPS browser; please reload over HTTPS.";
     return;
   }
 
@@ -60,14 +63,12 @@
         }
         nonce = base + BATCH;
         if (nonce >= MAX_NONCE) {
-          setBusy(false);
           if (status) status.textContent = "Quick check failed; please reload.";
           return;
         }
         setTimeout(runBatch, 0);
       })
       .catch(function () {
-        setBusy(false);
         if (status) status.textContent = "Quick check could not run; please reload.";
       });
   }

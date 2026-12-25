@@ -4155,7 +4155,12 @@ function renderPayLinksList() {
         var bbox = el("div", "", "pl-btn-box");
         bbox.setAttribute("data-pl-button-box", l.slug);
         bbox.appendChild(el("strong", "Put a button on any website"));
-        bbox.appendChild(el("p", "Paste this into Ghost, Squarespace, Carrd, WordPress, Substack, or any HTML page. No plugin or JavaScript needed — visitors go straight to your Pay Page.", "muted"));
+        bbox.appendChild(el("p", "Paste this into Carrd, WordPress, Squarespace, Ghost, Wix, or any HTML page — or use Copy link with a regular button on free plans or Substack. No plugin or JavaScript needed.", "muted"));
+        var helpActs = el("div", "", "btns");
+        helpActs.appendChild(button("Step-by-step website guides (Carrd, WordPress, …)", function () {
+          openHelpTopic("website-button");
+        }, "small"));
+        bbox.appendChild(helpActs);
         if (plIsLocalBase(PL.base)) {
           bbox.appendChild(el("p", "This uses your server's current address. Once you connect your own domain (Settings → Use your own address), copy the button again.", "muted"));
         }

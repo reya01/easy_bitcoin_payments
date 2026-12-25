@@ -20,9 +20,12 @@ const COMPUTER: &str = "On your computer";
 const DNS: &str = "At your domain company's website";
 const BROWSER: &str = "In your browser";
 const WALLET: &str = "In your Bitcoin wallet app on your phone";
+const WEBSITE: &str = "On your website";
 
 #[cfg(test)]
-const PLACES: &[&str] = &[SERVER, SHOP, PHONE, HOST, COMPUTER, DNS, BROWSER, WALLET];
+const PLACES: &[&str] = &[
+    SERVER, SHOP, PHONE, HOST, COMPUTER, DNS, BROWSER, WALLET, WEBSITE,
+];
 
 /// One numbered step. `place` always says where the step happens, so a beginner
 /// never has to guess which website or device is meant.
@@ -981,21 +984,19 @@ pub const TOPICS: &[Topic] = &[
             "How do I make an invoice?",
             "An invoice was paid",
             "How do I turn on Invoices or Pay Pages?",
-            "How do I put a Pay with Bitcoin button on my website?",
             "Where are my invoices?",
             "How long does an invoice stay payable?",
         ],
         keywords: &[
             "invoice", "invoices", "pay page", "pay pages", "invoice paid", "invoice paid late",
             "make an invoice", "pay links", "tip page", "donation page", "24 hours",
-            "website button", "html button", "embed", "carrd", "ghost", "squarespace", "substack",
         ],
         cause: "Invoices and Pay Pages are optional features that let you take Bitcoin payments outside your WooCommerce shop and share them by link, website button, email or chat. Both switches live on the Get Paid tab at the bottom of your payment server.",
         steps: &[
             step(SERVER, "Open the Get Paid tab at the bottom of the admin page and turn on Invoices or Pay Pages."),
             step(SERVER, "Under Invoices, enter the amount and what it is for (optional), and press Make the invoice. You can copy the text or save the picture to send to your customer."),
             step(SERVER, "For a shareable page, turn on Pay Pages, press + New pay page, choose a template, fill in the details and save it."),
-            step(SERVER, "To put a button on any website (Ghost, Squarespace, Carrd, WordPress, Substack, or plain HTML), press Website button on any active Pay Page and press Copy HTML button or Copy Markdown. No plugin or JavaScript is needed."),
+            step(SERVER, "To put a Pay Page link or button on your website (Carrd, WordPress, Squarespace, Ghost, Substack, Wix, or plain HTML), press Copy link or Website button on any active Pay Page. Open the related guide below for step-by-step instructions for each website builder."),
             step(SERVER, "After a customer finishes paying on the checkout page, a View / save receipt button gives them a private, printable receipt link (no buyer account or email needed)."),
             step(SERVER, "To notify your own tool (Zapier, n8n, Make, or a custom script) whenever a Pay Page is paid, open Connect → Paid notifications for your own tools and add a webhook address."),
             step(SERVER, "An invoice can be paid for 24 hours, with Lightning or Ark. If a customer pays late, the money still reaches your wallet and shows under Alerts and on the invoice; open Alerts to mark it handled."),
@@ -1003,8 +1004,42 @@ pub const TOPICS: &[Topic] = &[
         ],
         existing_action: Some("On your payment server: Get Paid → Invoices / Pay Pages; Alerts → Mark as handled for a late payment."),
         details: "Invoices are payable for 24 hours by Lightning or Ark; a full payment that covers the whole amount within 3 hours after the deadline still counts and shows Paid. Later or partial payments after the deadline are not counted automatically and are listed under Alerts. A payment to a cancelled or already-paid invoice is listed too. EBP cannot protect the message you send the invoice in. Invoices and Pay Pages are off until switched on in Get Paid.",
-        related: &["payments-needing-you", "phone-alerts"],
+        related: &["website-button", "custom-webhooks", "payments-needing-you", "phone-alerts"],
         source: "EBP guide: docs/KNOWN_ISSUES.md",
+    },
+    Topic {
+        id: "website-button",
+        title: "How do I add a Pay Page link or Bitcoin button to my website?",
+        questions: &[
+            "How do I put a Pay with Bitcoin button on my website?",
+            "How do I add a Bitcoin button to Carrd?",
+            "How do I embed an HTML button on WordPress, Squarespace, Ghost, Wix, or Substack?",
+            "Do I need a paid website plan or JavaScript for a Pay Page button?",
+            "Does a regular button link still trigger custom webhooks?",
+        ],
+        keywords: &[
+            "website button", "html button", "embed", "embed.js", "panel embed", "carrd",
+            "wordpress", "squarespace", "ghost", "substack", "wix", "linktree",
+            "pay page link", "copy link", "copy html button", "copy markdown",
+            "put a button", "add button", "button on my website",
+        ],
+        cause: "You have two easy ways to put a Pay Page on any website. The simplest way (works on every website, including free plans, with zero code) is to press Copy link and paste that address into your website builder's normal Button or link. If you want EBP's styled brand button — or the optional confirmation panel — press Website button and paste the HTML snippet. Both ways open the same Pay Page, give buyers a printable receipt, and still fire your custom webhooks (pay_link.paid) from your payment server.",
+        steps: &[
+            step(SERVER, "Open Get Paid, make sure Pay Pages is turned on, and find your active Pay Page under Your pay pages. Press Copy link if you want to use your website's own button, or press Website button → Copy HTML button (or open Optional: checkout panel script (embed.js) → Copy panel embed). You can change Button text before copying."),
+            step(WEBSITE, "Carrd (Free or any plan — easiest): in the Carrd editor click Add Element (+) → Buttons, click the button to edit it, set Label (for example Pay with Bitcoin), paste your Pay Page address from Copy link into URL, click Done, and Publish. This works on Carrd Free and still triggers your custom webhooks."),
+            step(WEBSITE, "Carrd (Pro Standard or higher — HTML button or panel): click Add Element (+) → Embed, set Type to Code and Style to Inline, paste Copy HTML button (or Copy panel embed) into Code, click Done, and Publish your site. Carrd does not display custom embeds inside the editor, so open your published site to see and test the button."),
+            step(WEBSITE, "WordPress (WordPress.org and WordPress.com): edit your page or post, click + and add a Buttons block (paste Copy link into the link box), or click + (or type /html) and add a Custom HTML block to paste Copy HTML button, then Save or Publish. The optional embed.js panel works on self-hosted WordPress and on WordPress.com paid plans with hosting features activated (WordPress.com free plans remove <script> tags)."),
+            step(WEBSITE, "Squarespace: edit your page, click + Add Block → Button to link your Pay Page URL on any plan, or click + Add Block → Code, click the pencil icon, leave Mode set to HTML (with Display Source turned off), paste Copy HTML button, and Save. Plain HTML buttons work in Code blocks on every Squarespace plan; the optional embed.js panel requires Core, Plus, Advanced, or a legacy Business/Commerce plan."),
+            step(WEBSITE, "Ghost: in your post or page editor, click + → Button to paste Copy link, or click + → HTML to paste Copy HTML button (or Copy panel embed), then Publish."),
+            step(WEBSITE, "Substack: Substack posts do not allow custom HTML or JavaScript embeds, so use a built-in button. In the post editor click + (or Buttons) → Custom button, type your button text, paste your Pay Page address from Copy link, click OK, and Publish. You can also add your Pay Page link to your publication's navigation bar."),
+            step(WEBSITE, "Wix: the cleanest choice is a normal Wix button — click + (Add Elements) → Button, pick a style, click Link → Web Address, paste Copy link, and Publish. If you want the EBP HTML button instead, click + → Embed Code → Embed HTML (HTML iframe) → Enter Code → Code, paste Copy HTML button, click Update, resize the box so the button fits, and Publish. Skip the embed.js panel on Wix, because Wix puts HTML embeds inside a small sandboxed frame."),
+            step(WEBSITE, "Linktree, social bios, emails, or plain HTML sites: paste Copy link anywhere you can add a web address (Linktree, X or Instagram bio, email signature), use Copy Markdown for newsletters or GitHub, or paste Copy HTML button (or Copy panel embed) directly into any HTML page."),
+            step(BROWSER, "Click your new button on the live published page to check that it opens your Pay Page cleanly. If you set a Return URL on the Pay Page (for example your website's thank-you page), buyers are sent back there after paying."),
+        ],
+        existing_action: Some("On your payment server: Get Paid → Your pay pages → Copy link or Website button."),
+        details: "Every Pay Page button — whether a plain link, a zero-JavaScript HTML button, or the optional embed.js panel — sends visitors to your own server's https://…/pay/<slug> address. No third-party scripts or plugins are loaded: even embed.js is served straight from your own server with no external dependencies, and falls back to a normal link if a visitor blocks JavaScript. Custom webhooks (Connect → Paid notifications for your own tools) fire from your payment server whenever the Pay Page is paid, so they work identically even with a plain link on a free website plan. To test an HTML button or embed.js panel on your own computer for free before publishing, save the pasted snippet inside a local test-button.html file and open it in your browser. Note that embed.js's confirmation panel only activates when your payment server uses https:// (or localhost for local testing); on a plain http:// local address it still works as a normal link.",
+        related: &["invoices", "custom-webhooks", "shop-brand", "own-domain"],
+        source: "EBP guides: docs/dev/COMMERCE.md and docs/KNOWN_ISSUES.md",
     },
     Topic {
         id: "wallet-apps",
@@ -1853,6 +1888,15 @@ mod tests {
                 "emergency-fee-money",
             ),
             ("How do I make an invoice?", "invoices"),
+            ("How do I add a Bitcoin button to Carrd?", "website-button"),
+            (
+                "How do I put a Pay with Bitcoin button on my website?",
+                "website-button",
+            ),
+            (
+                "How do I embed an HTML button on Squarespace?",
+                "website-button",
+            ),
             ("Which wallet app should I use?", "wallet-apps"),
             ("How do I change my shop name or logo?", "shop-brand"),
             ("What does till mean?", "glossary"),

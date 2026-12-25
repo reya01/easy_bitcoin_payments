@@ -76,6 +76,23 @@ The same screen and check work with any DNS provider. Add this record where your
 - Delete or fix any **AAAA** (IPv6) record on that name that points somewhere else.
 - If your domain has **CAA** records, one of them must allow `letsencrypt.org`.
 
+<details>
+<summary>Optional: copy-paste prompt for click-by-click DNS steps at your registrar</summary>
+
+Replace the `[brackets]` and paste into ChatGPT, Claude, or Gemini:
+
+```text
+My domain registrar is [Namecheap / Porkbun / GoDaddy / Squarespace Domains / other].
+I want to point [pay.mydomain.com] to my Easy Bitcoin Payments server IPv4 address [paste server IPv4] without changing my main website or email records.
+
+Give me click-by-click steps in my registrar's DNS screen to:
+1. Add one A record for host/name `pay` (or `@` for a bare domain) pointing to that IPv4 address.
+2. Make sure any proxy / CDN switch on that record is turned OFF (DNS only) and check that no conflicting AAAA record exists on that subdomain.
+3. Verify DNS has propagated so I can press Check in EBP (Settings → Use your own address).
+```
+
+</details>
+
 ## Without the admin page (Console)
 
 The admin page changes the address through a small helper on the server (installed with the update helper:

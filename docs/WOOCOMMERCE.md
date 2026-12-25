@@ -139,6 +139,24 @@ server but stayed On hold are found by the plugin's hourly check and moved to
 **Processing** within about an hour, with a note saying the notice had not arrived.
 Still fix the address: until you do, every order waits up to an hour.
 
+<details>
+<summary>Optional: copy-paste prompt if a caching or firewall plugin is blocking payment notices</summary>
+
+Replace the `[brackets]` and paste into ChatGPT, Claude, or Gemini (**never paste your API key or signing secret**):
+
+```text
+My WooCommerce site uses [Cloudflare / Wordfence / WP Rocket / LiteSpeed Cache / SiteGround Optimizer / other].
+Bitcoin payments succeed on my Easy Bitcoin Payments server, but WooCommerce orders stay On hold because payment notices to `https://[myshop.com]/?wc-api=ebp_bitcoin` are being cached, challenged, or blocked.
+
+Give me step-by-step instructions to:
+1. Exclude POST requests to `/?wc-api=ebp_bitcoin` from page caching and bot/WAF challenges while keeping security enabled on the rest of my WordPress site.
+2. Check WooCommerce → Status → Logs (`ebp-bitcoin`) and verify with EBP's Connect → Send a test notification button.
+
+Do not ask for my EBP API key, webhook signing secret, or WordPress password.
+```
+
+</details>
+
 ## What your customers see
 
 They pick **Bitcoin** at checkout and land on your payment server's checkout

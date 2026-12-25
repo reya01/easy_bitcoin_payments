@@ -46,6 +46,28 @@ If it says the padlock address is not answering, ports 80/443 are closed or (own
 domain) the name does not point at the server yet. Fix that and run the same
 command again; nothing is lost.
 
+<details>
+<summary>Optional: copy-paste prompt to translate these steps for your cloud host</summary>
+
+Replace the `[brackets]` and paste into ChatGPT, Claude, or Gemini:
+
+```text
+Please read these two Easy Bitcoin Payments guides:
+- https://github.com/reya01/easy_bitcoin_payments/blob/main/docs/START_HERE.md
+- https://github.com/reya01/easy_bitcoin_payments/blob/main/docs/OTHER_HOSTS.md
+
+I want to host Easy Bitcoin Payments on [Hetzner / Vultr / Linode / AWS Lightsail / other VPS] instead of DigitalOcean.
+
+Give me click-by-click instructions for my host's web dashboard to:
+1. Create an Ubuntu 24.04 x64 server with at least 2 GB RAM.
+2. Open inbound TCP ports 80 and 443 in the host's firewall (leaving internal ports closed).
+3. Paste the cloud-init setup text (or tell me if my host does not have a user-data / startup-script box and what to run instead).
+
+Never ask me for my server password, SSH private key, SETUP CODE, admin password, or 12 recovery words.
+```
+
+</details>
+
 ## Your own computer
 
 Install Docker and git (Mac, Windows with WSL, or Linux), then:

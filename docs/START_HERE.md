@@ -12,6 +12,29 @@ do not need a terminal.
 > **Never give an AI, or anyone, your passwords, API key, signing secret or
 > recovery words.** Describe what you see instead, or hide those values first.
 
+<details>
+<summary>Optional: copy-paste prompt to have an AI assistant walk you through setup step by step</summary>
+
+Replace the `[brackets]` and paste into ChatGPT, Claude, or Gemini:
+
+```text
+Please read this Easy Bitcoin Payments guide and walk me through setup ONE step at a time:
+https://github.com/reya01/easy_bitcoin_payments/blob/main/docs/START_HERE.md
+
+My setup:
+- Hosting: DigitalOcean (or [other host])
+- Payout wallet on my phone: [Noah (Android) / Arké (iPhone) / Sparrow or other on-chain wallet]
+- How I plan to take payments: [WooCommerce shop / Pay Pages & Invoices only / both]
+- Mode: [play money (signet) first / real money (mainnet, experimental)]
+
+Rules for helping me:
+1. Give me only ONE small step at a time and wait for me to confirm before moving on.
+2. Explain any unfamiliar words in plain English.
+3. Never ask me to paste passwords, my SETUP CODE, my 12 recovery words, my API key, or my webhook signing secret.
+```
+
+</details>
+
 **This page sets up a test server with play money (signet).** Real bitcoin
 (mainnet) is possible and has been tried end to end with small amounts of real
 money, but it is still experimental; it has
@@ -104,6 +127,28 @@ If nothing has appeared after 30 minutes, log in and run `cloud-init status` and
 `tail -n 40 /var/log/ebp-vps-setup.log`. If you share those lines, delete the one
 containing the SETUP CODE. If the address never opens, check that a DigitalOcean
 **Firewall** (if you made one) allows ports 80 and 443.
+
+<details>
+<summary>Stuck after 30 minutes? Copy-paste prompt to have an AI read your install log safely</summary>
+
+**Delete any line showing `SETUP CODE:` first**, then paste into ChatGPT, Claude, or Gemini:
+
+```text
+I am installing Easy Bitcoin Payments on DigitalOcean following docs/START_HERE.md and it has been over 30 minutes.
+I removed any SETUP CODE line before pasting.
+
+cloud-init status output:
+[paste cloud-init status here]
+
+Last 40 lines of /var/log/ebp-vps-setup.log:
+[paste log lines here]
+
+Tell me in plain English:
+1. Is it still installing/compiling, waiting on ports 80/443, or did a step fail?
+2. What is the simplest, safest next step?
+```
+
+</details>
 
 ## 4. Finish setup in your browser
 

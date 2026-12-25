@@ -864,7 +864,8 @@ mod kani_proofs {
 
         let pct = due / 100;
         let margin = ln_fee.saturating_add(if pct > 10 { pct } else { 10 }) as u64;
-        let within = coin.amount_sats.abs_diff(due) <= margin;
+        let min_downside = (due / 2) + (due % 2);
+        let within = coin.amount_sats >= min_downside && coin.amount_sats.abs_diff(due) <= margin;
 
         assert!(db.handle_payment(coin) == HandleOutcome::Credited { invoice_id: 1 });
         let inv = db.invoices[0].unwrap();

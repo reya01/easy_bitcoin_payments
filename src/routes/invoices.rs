@@ -735,7 +735,7 @@ pub async fn create(
     // be credited to the wrong order). Check and insert in one transaction so
     // two concurrent creations cannot claim the same address; if the wallet
     // repeats an in-use address, ask once more, then refuse.
-    let mut inserted: Option<crate::invoice::Invoice> = None;
+    let mut inserted: Option<crate::models::Invoice> = None;
     for attempt in 0..2 {
         let addresses = fresh_addresses().await?;
         let new_invoice = NewInvoice {

@@ -441,7 +441,7 @@ fn read_status_snapshot(
     };
     let payout = crate::payout::status(conn, settlement_destination, mode).ok();
     let payout_pool_pending_at = crate::payout_pool::status(conn, mode).ok().and_then(|ps| {
-        (ps.pending_total > 0)
+        (ps.pending_count > 0)
             .then_some(ps.pending_effective_at)
             .flatten()
     });

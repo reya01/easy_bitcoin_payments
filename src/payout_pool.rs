@@ -524,14 +524,14 @@ pub fn release_unused(
     conn: &Connection,
     pool_id: i64,
     settlement_id: &str,
-) -> Result<(), AppError> {
-    conn.execute(
+) -> Result<bool, AppError> {
+    let changed = conn.execute(
         "UPDATE payout_address_pool
          SET used_at = NULL, settlement_id = NULL
          WHERE id = ?1 AND settlement_id = ?2",
         params![pool_id, settlement_id],
     )?;
-    Ok(())
+    Ok(changed > 0)
 }
 
 /// Snapshot of the pool for `GET /api/v1/payout`.

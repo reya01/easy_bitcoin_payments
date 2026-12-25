@@ -83,12 +83,16 @@ pub fn sweep_message(swept_sats: i64, held_back: &[(&str, i64)], note: Option<&s
             "Sent {} to your payout address. It can take a few minutes to arrive.{not_inc}",
             format_sats(swept_sats)
         )
+    } else if let Some(note) = note.filter(|s| !s.trim().is_empty()) {
+        if parts.is_empty() {
+            note.to_string()
+        } else {
+            format!("{note}{tail}")
+        }
     } else if !parts.is_empty() {
         format!("Nothing could be moved right now.{tail}")
     } else {
-        note.filter(|s| !s.trim().is_empty())
-            .unwrap_or("Nothing to move right now.")
-            .to_string()
+        "Nothing to move right now.".to_string()
     }
 }
 
@@ -171,6 +175,13 @@ mod tests {
             sweep_message(0, &[], Some("Till is empty.")),
             "Till is empty."
         );
+        let refused_with_held = sweep_message(
+            0,
+            &[("renewing", 1_000)],
+            Some("Your wallet could not send right now."),
+        );
+        assert!(refused_with_held.contains("Your wallet could not send right now."));
+        assert!(refused_with_held.contains("1,000 sats are being renewed"));
     }
 
     #[test]

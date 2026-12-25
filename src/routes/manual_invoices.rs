@@ -257,9 +257,13 @@ pub async fn list(
         .db
         .call(move |conn| manual_invoice::list(conn, &store_id, query.q.as_deref(), limit))
         .await?;
+    let now = now_unix();
     Ok(Json(
-        rows.iter()
-            .map(|m| to_response(m, &state, &auth.store.name))
+        rows.into_iter()
+            .map(|mut m| {
+                m.invoice = invoice::with_display_expiry(m.invoice, now);
+                to_response(&m, &state, &auth.store.name)
+            })
             .collect(),
     ))
 }
@@ -321,9 +325,17 @@ pub(crate) async fn issue_lightning(
                 .db
                 .call(move |conn| {
                     invoice::set_lightning_invoice(conn, &id, &ln.bolt11, ln.identifier.as_deref())?;
-                    // Remember the fee shown, like checkout does.
+                    // Remember the fee shown, like checkout does. Keep the largest
+                    // estimate seen while pending so a late refresh never lowers
+                    // tolerance for an already-issued BOLT11 or mutates a paid row.
                     conn.execute(
-                        "UPDATE invoices SET metadata_json = json_set(metadata_json, '$.lightning_fee_estimate_sat', ?2) WHERE id = ?1 AND json_valid(metadata_json)",
+                        "UPDATE invoices
+                         SET metadata_json = json_set(
+                             metadata_json,
+                             '$.lightning_fee_estimate_sat',
+                             MAX(COALESCE(CAST(json_extract(metadata_json, '$.lightning_fee_estimate_sat') AS INTEGER), 0), ?2)
+                         )
+                         WHERE id = ?1 AND status = 'pending' AND json_valid(metadata_json)",
                         rusqlite::params![id, fee],
                     )?;
                     Ok(())
@@ -431,36 +443,6 @@ pub async fn create(
     let now = now_unix();
     let seconds_open = manual_invoice::OPEN_SECS;
 
-    // A fresh Ark address that no open payment request is using.
-    let fresh_address = || {
-        let wallet = state.wallet.clone();
-        let id = invoice_id.clone();
-        async move {
-            tokio::task::spawn_blocking(move || wallet.receive_addresses(&id))
-                .await
-                .map_err(|e| AppError::Internal(format!("wallet task failed: {e}")))?
-                .map_err(|e| AppError::Internal(format!("wallet unavailable: {e}")))
-        }
-    };
-    let mut addresses = fresh_address().await?;
-    for attempt in 0..2 {
-        let ark = addresses.ark_address.clone();
-        let taken = state
-            .db
-            .call(move |conn| invoice::ark_address_in_use(conn, &ark))
-            .await?;
-        if !taken {
-            break;
-        }
-        if attempt == 1 {
-            return Err(AppError::Unavailable(
-                "The wallet could not give a new payment address just now. Please try again in a moment.".into(),
-            ));
-        }
-        tracing::warn!("the wallet repeated a payment address that is still in use; asking again");
-        addresses = fresh_address().await?;
-    }
-
     let mut metadata = serde_json::Map::new();
     if state.config.mode == "test" {
         metadata.insert("test".into(), serde_json::Value::Bool(true));
@@ -482,42 +464,84 @@ pub async fn create(
             );
         }
     }
-    let new_invoice = NewInvoice {
-        id: invoice_id.clone(),
-        store_id: auth.store.id.clone(),
-        order_id: None,
-        amount_sats,
-        fiat_currency,
-        fiat_amount,
-        rate,
-        rate_source,
-        rate_locked_at,
-        ark_address: addresses.ark_address,
-        expires_at: now + seconds_open,
-        confs_required: 1,
-        metadata_json: serde_json::Value::Object(metadata).to_string(),
+    let metadata_json = serde_json::Value::Object(metadata).to_string();
+
+    // A fresh Ark address that no open payment request is using. Check, insert,
+    // and stamp manual-invoice fields in one transaction so concurrent creations
+    // cannot share an address or leave an untagged row.
+    let fresh_address = || {
+        let wallet = state.wallet.clone();
+        let id = invoice_id.clone();
+        async move {
+            tokio::task::spawn_blocking(move || wallet.receive_addresses(&id))
+                .await
+                .map_err(|e| AppError::Internal(format!("wallet task failed: {e}")))?
+                .map_err(|e| AppError::Internal(format!("wallet unavailable: {e}")))
+        }
     };
-    let store_id = auth.store.id.clone();
-    let number_for_db = number.clone();
-    state
-        .db
-        .call(move |conn| {
-            invoice::insert_with_cap(
-                conn,
-                &new_invoice,
-                invoice::MAX_OPEN_INVOICES,
-                invoice::MAX_OPEN_INVOICES_PER_STORE,
-            )?;
-            manual_invoice::finish_new(
-                conn,
-                &store_id,
-                &new_invoice.id,
-                note.as_deref(),
-                &number_for_db,
-                &customer_name,
-            )
-        })
-        .await?;
+    let mut created_ok = false;
+    for attempt in 0..2 {
+        let addresses = fresh_address().await?;
+        let new_invoice = NewInvoice {
+            id: invoice_id.clone(),
+            store_id: auth.store.id.clone(),
+            order_id: None,
+            amount_sats,
+            fiat_currency: fiat_currency.clone(),
+            fiat_amount: fiat_amount.clone(),
+            rate: rate.clone(),
+            rate_source: rate_source.clone(),
+            rate_locked_at,
+            ark_address: addresses.ark_address,
+            expires_at: now + seconds_open,
+            confs_required: 1,
+            metadata_json: metadata_json.clone(),
+        };
+        let store_id = auth.store.id.clone();
+        let number_for_db = number.clone();
+        let note_for_db = note.clone();
+        let customer_for_db = customer_name.clone();
+        let inserted = state
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                if invoice::ark_address_in_use(&tx, &new_invoice.ark_address)? {
+                    return Ok(false);
+                }
+                invoice::insert_with_cap(
+                    &tx,
+                    &new_invoice,
+                    invoice::MAX_OPEN_INVOICES,
+                    invoice::MAX_OPEN_INVOICES_PER_STORE,
+                )?;
+                manual_invoice::finish_new(
+                    &tx,
+                    &store_id,
+                    &new_invoice.id,
+                    note_for_db.as_deref(),
+                    &number_for_db,
+                    &customer_for_db,
+                )?;
+                tx.commit()?;
+                Ok(true)
+            })
+            .await?;
+        if inserted {
+            created_ok = true;
+            break;
+        }
+        if attempt == 1 {
+            return Err(AppError::Unavailable(
+                "The wallet could not give a new payment address just now. Please try again in a moment.".into(),
+            ));
+        }
+        tracing::warn!("the wallet repeated a payment address that is still in use; asking again");
+    }
+    if !created_ok {
+        return Err(AppError::Unavailable(
+            "The wallet could not give a new payment address just now. Please try again in a moment.".into(),
+        ));
+    }
 
     issue_lightning(
         &state,
@@ -657,9 +681,11 @@ pub async fn get_one(
     let store_id = auth.store.id.clone();
     let load = || {
         let (store_id, id) = (store_id.clone(), id.clone());
-        state
-            .db
-            .call(move |conn| manual_invoice::get(conn, &store_id, &id)?.ok_or(AppError::NotFound))
+        state.db.call(move |conn| {
+            let mut m = manual_invoice::get(conn, &store_id, &id)?.ok_or(AppError::NotFound)?;
+            m.invoice = invoice::with_display_expiry(m.invoice, now_unix());
+            Ok(m)
+        })
     };
     let mut m = load().await?;
     let wait = q.wait.unwrap_or(0).min(MAX_WAIT_SECS);
@@ -704,6 +730,7 @@ pub async fn print_view(
         })
         .await?;
     let now = now_unix();
+    m.invoice = invoice::with_display_expiry(m.invoice, now);
     if !lightning_expiry(&m).is_some_and(|t| t > now) {
         m.bolt11 = None;
     }

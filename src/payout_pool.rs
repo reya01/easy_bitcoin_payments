@@ -317,20 +317,32 @@ pub fn promote_due(conn: &Connection, now: i64, mode: &str) -> Result<bool, AppE
                 "dropped {dropped} pending on-chain sweep addresses (invalid for {mode} mode)"
             ),
         );
+        let _ = crate::alerts::queue_notice(conn, "payout_dropped");
         return Ok(false);
     }
 
-    // Replace any previous active batch with the newly promoted batch.
-    conn.execute("DELETE FROM payout_address_pool WHERE state = 'active'", [])?;
-    let promoted = conn.execute(
-        "UPDATE payout_address_pool SET state = 'active' WHERE batch_id = ?1 AND state = 'pending'",
-        params![batch_id],
-    )?;
-    log_audit(
-        conn,
-        "payout.pool_activated",
-        &format!("{promoted} on-chain sweep addresses became active"),
-    );
+    // Replace any previous active batch with the newly promoted batch atomically.
+    let promoted = {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM payout_address_pool WHERE state = 'active'", [])?;
+        let promoted = tx.execute(
+            "UPDATE payout_address_pool SET state = 'active' WHERE batch_id = ?1 AND state = 'pending'",
+            params![batch_id],
+        )?;
+        if promoted > 0 {
+            let _ = crate::settings::set(&tx, crate::payout::KEY_CHANGED_AT, &now.to_string());
+        }
+        tx.commit()?;
+        promoted
+    };
+    if promoted > 0 {
+        log_audit(
+            conn,
+            "payout.pool_activated",
+            &format!("{promoted} on-chain sweep addresses became active"),
+        );
+        let _ = crate::alerts::queue_notice(conn, "payout_changed");
+    }
     Ok(promoted > 0)
 }
 
@@ -371,31 +383,47 @@ pub fn stage_upload(
         )
     };
 
-    if state == "active" {
-        conn.execute("DELETE FROM payout_address_pool", [])?;
-    } else {
-        conn.execute(
-            "DELETE FROM payout_address_pool WHERE state = 'pending'",
-            [],
-        )?;
-    }
-
-    let mut stmt = conn.prepare(
-        "INSERT INTO payout_address_pool (
-            batch_id, position, address, state, effective_at, used_at, settlement_id, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6)",
-    )?;
+    // Pre-encrypt before starting the transaction so an encryption error never
+    // leaves the previous pool deleted, and commit all rows atomically.
+    let mut encrypted_rows = Vec::with_capacity(addresses.len());
     for (idx, addr) in addresses.iter().enumerate() {
         let position = idx as i64;
         let encrypted = crate::secrets::get().encrypt(addr, &pool_aad(&batch_id, position))?;
-        stmt.execute(params![
-            batch_id,
-            position,
-            encrypted,
-            state,
-            effective_at,
-            now
-        ])?;
+        encrypted_rows.push((position, encrypted));
+    }
+
+    {
+        let tx = conn.unchecked_transaction()?;
+        if state == "active" {
+            tx.execute("DELETE FROM payout_address_pool", [])?;
+        } else {
+            tx.execute(
+                "DELETE FROM payout_address_pool WHERE state = 'pending'",
+                [],
+            )?;
+        }
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO payout_address_pool (
+                    batch_id, position, address, state, effective_at, used_at, settlement_id, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6)",
+            )?;
+            for (position, encrypted) in &encrypted_rows {
+                stmt.execute(params![
+                    batch_id,
+                    position,
+                    encrypted,
+                    state,
+                    effective_at,
+                    now
+                ])?;
+            }
+        }
+        if state == "active" {
+            let _ = crate::settings::set(&tx, crate::payout::KEY_CHANGED_AT, &now.to_string());
+        }
+        tx.commit()?;
     }
 
     let action = if state == "active" {
@@ -408,6 +436,11 @@ pub fn stage_upload(
         action,
         &format!("{} on-chain sweep addresses uploaded", addresses.len()),
     );
+    if state == "active" {
+        let _ = crate::alerts::queue_notice(conn, "payout_changed");
+    } else {
+        let _ = crate::alerts::queue_notice(conn, "payout_requested");
+    }
     Ok(outcome)
 }
 
@@ -482,6 +515,23 @@ pub fn mark_used(
         params![pool_id, now, settlement_id],
     )?;
     Ok(())
+}
+
+/// Release a pooled address when the sweep that reserved it failed with a
+/// clear refusal (nothing was broadcast). Never called on ambiguous/unknown
+/// send outcomes so an address that might have received funds is never reused.
+pub fn release_unused(
+    conn: &Connection,
+    pool_id: i64,
+    settlement_id: &str,
+) -> Result<bool, AppError> {
+    let changed = conn.execute(
+        "UPDATE payout_address_pool
+         SET used_at = NULL, settlement_id = NULL
+         WHERE id = ?1 AND settlement_id = ?2",
+        params![pool_id, settlement_id],
+    )?;
+    Ok(changed > 0)
 }
 
 /// Snapshot of the pool for `GET /api/v1/payout`.
@@ -900,5 +950,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn release_unused_returns_address_and_uploads_queue_alerts() {
+        let db = Db::open(":memory:").unwrap();
+        let due = db
+            .call(|conn| {
+                let res = stage_upload(
+                    conn,
+                    &[TB1_A.to_string(), TB1_B.to_string()],
+                    3600,
+                    false,
+                    "test",
+                )?;
+                let due = match res {
+                    StageResult::Pending { effective_at } => effective_at,
+                    StageResult::Now => panic!("expected delayed staging"),
+                };
+                let notices = crate::settings::get(conn, "alert_notices")?.unwrap_or_default();
+                assert!(
+                    notices.split(',').any(|n| n == "payout_requested"),
+                    "notices={notices}"
+                );
+                Ok(due)
+            })
+            .await
+            .unwrap();
+
+        db.call(move |conn| {
+            assert!(promote_due(conn, due + 1, "test")?);
+            let notices = crate::settings::get(conn, "alert_notices")?.unwrap_or_default();
+            assert!(
+                notices.split(',').any(|n| n == "payout_changed"),
+                "notices={notices}"
+            );
+            assert!(crate::settings::get(conn, crate::payout::KEY_CHANGED_AT)?.is_some());
+
+            let (row_id, addr) = peek_next(conn, due + 2, "test")?.unwrap();
+            assert_eq!(addr, TB1_A);
+            mark_used(conn, row_id, "set_1", due + 2)?;
+            // Wrong settlement_id must not release it.
+            assert!(!release_unused(conn, row_id, "set_other")?);
+            // Matching settlement_id releases it so the next sweep reuses the fresh address.
+            assert!(release_unused(conn, row_id, "set_1")?);
+            let (again_id, again_addr) = peek_next(conn, due + 3, "test")?.unwrap();
+            assert_eq!(again_id, row_id);
+            assert_eq!(again_addr, TB1_A);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

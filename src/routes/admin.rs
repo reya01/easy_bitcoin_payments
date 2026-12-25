@@ -148,6 +148,9 @@ fn kind_label(kind: &str) -> &str {
         "sweep_ark" => "Transfer to your wallet (Ark)",
         "sweep_onchain" => "Transfer to your wallet (on-chain)",
         "sweep_refused" => "Transfer blocked: payout address problem",
+        "exit_start" => "Emergency withdrawal started",
+        "exit_claim" => "Emergency withdrawal claimed",
+        "exit_leftover" => "Emergency fee balance returned",
         "renew" => "Routine wallet upkeep",
         "consolidate" => "Tidy-up",
         "offboard" => "Withdrawal",
@@ -281,6 +284,7 @@ struct StatusSnapshot {
     exit_started_at: Option<i64>,
     exit_claimable: bool,
     payout: Option<crate::payout::Status>,
+    payout_pool_pending_at: Option<i64>,
     plugin_seen: Option<String>,
     newest_payment_at: Option<i64>,
     price_sources_config: Value,
@@ -436,6 +440,11 @@ fn read_status_snapshot(
         _ => (None, false),
     };
     let payout = crate::payout::status(conn, settlement_destination, mode).ok();
+    let payout_pool_pending_at = crate::payout_pool::status(conn, mode).ok().and_then(|ps| {
+        (ps.pending_count > 0)
+            .then_some(ps.pending_effective_at)
+            .flatten()
+    });
     let plugin_seen = crate::settings::get(conn, crate::shop_plugin::KEY)
         .ok()
         .flatten();
@@ -473,6 +482,7 @@ fn read_status_snapshot(
         exit_started_at,
         exit_claimable,
         payout,
+        payout_pool_pending_at,
         plugin_seen,
         newest_payment_at,
         price_sources_config,
@@ -718,8 +728,17 @@ pub async fn status(
             .active
             .as_deref()
             .is_some_and(|a| crate::payout::check(a, &state.config.mode).is_err());
-        facts.payout = match (s.active.is_some(), s.effective_at) {
-            (_, Some(at)) if s.pending.is_some() => Payout::ChangePending(at),
+        let pending_at = match (
+            s.pending.as_ref().and(s.effective_at),
+            snap.payout_pool_pending_at,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        facts.payout = match (s.active.is_some(), pending_at) {
+            (_, Some(at)) => Payout::ChangePending(at),
             (true, _) if invalid => Payout::Invalid,
             (true, _) => Payout::Set,
             (false, _) => Payout::NotSet,

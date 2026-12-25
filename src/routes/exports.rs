@@ -33,22 +33,69 @@ struct Loaded {
     lines: Vec<Line>,
     transfers: Vec<(i64, i64)>,
     points: Vec<RatePoint>,
+    truncated: bool,
 }
 
-async fn load(state: &AppState) -> Result<Loaded, AppError> {
+/// Coarse UTC timestamp bounds for a local `from`/`to` date filter (`YYYY-MM-DD`).
+/// Widened by ±14 hours (the full range of valid UTC offsets) so SQL pre-filtering
+/// never drops any row that `accounting::in_range` would keep for any `tz`.
+fn coarse_bounds(from: Option<&str>, to: Option<&str>) -> (Option<i64>, Option<i64>) {
+    const MAX_TZ_SECS: i64 = 14 * 3600;
+    let from_ts = from.and_then(|d| {
+        chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
+            .ok()
+            .and_then(|nd| nd.and_hms_opt(0, 0, 0))
+            .map(|dt| dt.and_utc().timestamp().saturating_sub(MAX_TZ_SECS))
+    });
+    let to_ts = to.and_then(|d| {
+        chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
+            .ok()
+            .and_then(|nd| nd.and_hms_opt(23, 59, 59))
+            .map(|dt| dt.and_utc().timestamp().saturating_add(MAX_TZ_SECS))
+    });
+    (from_ts, to_ts)
+}
+
+async fn load(
+    state: &AppState,
+    from_ts: Option<i64>,
+    to_ts: Option<i64>,
+) -> Result<Loaded, AppError> {
     let live_mode = state.config.mode == "live";
     state
         .db
         .call(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT * FROM invoices WHERE paid_sats > 0 ORDER BY created_at ASC, id LIMIT ?1",
-            )?;
+            let cap = crate::invoice::EXPORT_MAX_ROWS;
+            let mut sql = String::from("SELECT * FROM invoices WHERE paid_sats > 0");
+            let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+            if let Some(lo) = from_ts {
+                args.push(Box::new(lo));
+                sql.push_str(&format!(
+                    " AND COALESCE(paid_at, created_at) >= ?{}",
+                    args.len()
+                ));
+            }
+            if let Some(hi) = to_ts {
+                args.push(Box::new(hi));
+                sql.push_str(&format!(
+                    " AND COALESCE(paid_at, created_at) <= ?{}",
+                    args.len()
+                ));
+            }
+            args.push(Box::new(cap.saturating_add(1)));
+            sql.push_str(&format!(
+                " ORDER BY COALESCE(paid_at, created_at) ASC, id LIMIT ?{}",
+                args.len()
+            ));
+            let arg_refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|a| a.as_ref()).collect();
+            let mut stmt = conn.prepare(&sql)?;
             let mut invoices = stmt
-                .query_map(
-                    params![crate::invoice::EXPORT_MAX_ROWS],
-                    crate::invoice::row_to_invoice,
-                )?
+                .query_map(arg_refs.as_slice(), crate::invoice::row_to_invoice)?
                 .collect::<Result<Vec<_>, _>>()?;
+            let truncated = (invoices.len() as i64) > cap;
+            if truncated {
+                invoices.truncate(cap as usize);
+            }
             if live_mode {
                 invoices.retain(|inv| !crate::invoice::is_test_invoice(&inv.metadata_json));
             }
@@ -67,13 +114,26 @@ async fn load(state: &AppState) -> Result<Loaded, AppError> {
                     ))
                 })?
                 .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
-            let mut stmt = conn.prepare(
+            let mut t_sql = String::from(
                 "SELECT created_at, amount_sats FROM settlements
-                 WHERE kind LIKE 'sweep%' AND status IN ('broadcast', 'done', 'confirmed')
-                 ORDER BY created_at ASC",
-            )?;
+                 WHERE kind LIKE 'sweep%' AND status IN ('broadcast', 'done', 'confirmed')",
+            );
+            let mut t_args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+            if let Some(lo) = from_ts {
+                t_args.push(Box::new(lo));
+                t_sql.push_str(&format!(" AND created_at >= ?{}", t_args.len()));
+            }
+            if let Some(hi) = to_ts {
+                t_args.push(Box::new(hi));
+                t_sql.push_str(&format!(" AND created_at <= ?{}", t_args.len()));
+            }
+            t_sql.push_str(" ORDER BY created_at ASC");
+            let t_refs: Vec<&dyn rusqlite::ToSql> = t_args.iter().map(|a| a.as_ref()).collect();
+            let mut stmt = conn.prepare(&t_sql)?;
             let transfers = stmt
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+                .query_map(t_refs.as_slice(), |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             // Every price on record, from any invoice (paid or not) and any
             // transfer: when it was quoted, the currency, and the price per bitcoin.
@@ -118,6 +178,7 @@ async fn load(state: &AppState) -> Result<Loaded, AppError> {
                 lines,
                 transfers,
                 points,
+                truncated,
             })
         })
         .await
@@ -163,7 +224,12 @@ pub async fn summary(
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     super::admin::authorize(&state, &headers).await?;
-    let Loaded { lines, points, .. } = load(&state).await?;
+    let Loaded {
+        lines,
+        points,
+        truncated,
+        ..
+    } = load(&state, None, None).await?;
     let without_price = lines.iter().filter(|l| l.value_cents.is_none()).count();
     let mut menu = accounting::currencies(&lines);
     if !menu.iter().any(|(c, _)| c == "USD") {
@@ -185,6 +251,7 @@ pub async fn summary(
         "payments": lines.len(),
         "currencies": currencies,
         "without_price": without_price,
+        "truncated": truncated,
     })))
 }
 
@@ -200,11 +267,13 @@ pub async fn file(
     let (from, to) = (valid_day(&q.from)?, valid_day(&q.to)?);
     let tz = q.tz.unwrap_or(0).clamp(-14 * 60, 14 * 60);
     let style = DateStyle::parse(q.dates.as_deref());
+    let (from_ts, to_ts) = coarse_bounds(from, to);
     let Loaded {
         lines: all,
         transfers,
         points,
-    } = load(&state).await?;
+        truncated,
+    } = load(&state, from_ts, to_ts).await?;
     let currency = currency_of(&q, &all)?;
     let lines: Vec<Line> = all
         .into_iter()
@@ -260,6 +329,12 @@ pub async fn file(
                 h.insert(k, v);
             }
         }
+    }
+    if truncated {
+        resp.headers_mut().insert(
+            "x-ebp-truncated",
+            axum::http::HeaderValue::from_static("true"),
+        );
     }
     Ok(resp)
 }

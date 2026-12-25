@@ -45,7 +45,7 @@ Cloudflare password or any key.
    - **An IPv6 (AAAA) record points elsewhere:** delete that record.
 6. Tap **Serve pay.myshop.com next to my current address**. Your server gets the padlock certificate for it,
    usually in under a minute. Both addresses now work: try `https://pay.myshop.com/admin` in a new tab.
-7. Tap **Make pay.myshop.com my main address**. New payment links and QR codes use it. Links you already sent
+7. Tap **Make pay.myshop.com my main address** (if two-step sign-in is on, enter your 6-digit code or approve with a passkey; if you have passkeys saved, it also asks you to confirm that you have your authenticator app or backup codes ready). New payment links and QR codes use it. Links you already sent
    keep working on the old address. **Passkeys you made on the old address only work there:** add a passkey on
    the new address afterwards, or sign in with your authenticator app code.
 8. **Update your shop:** on **your WooCommerce site** (WordPress), open **WooCommerce**, then **Settings**,

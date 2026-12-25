@@ -21,10 +21,10 @@ in `.ebpbackup`, locked with that same password. EBP never stores it.
   (the normal setup) the wallet folder is inside too. If you run a separate wallet
   container, the page says the wallet files are **not** inside; back up that
   container's data folder instead.
-- **Two-step sign-in is not in the file.** The file opens with your password alone,
-  so keeping the authenticator secret in it would let the password undo the second
-  lock. After a restore, two-step sign-in is off; the admin page offers to turn it
-  on again (Settings → Two-step sign-in).
+- **Two-step sign-in and passkeys are not in the file.** The file opens with your password alone,
+  so keeping the authenticator secret or passkeys in it would let the password undo the second
+  lock. After a restore, two-step sign-in and **Passkey-only** mode are off; the admin page offers
+  to turn them on again (**Settings → Safety → Two-step sign-in (2FA)**).
 - **Keep it off the server:** a password manager's file storage, a USB stick or
   another cloud account. A backup on the same disk is not a backup.
 - **Use a long password.** The file can contain the wallet, and anyone who gets it
@@ -64,7 +64,7 @@ it**.
 | | Brings back | Does not bring back |
 | --- | --- | --- |
 | **The 12 words** | The money still in the server's wallet | Order history, settings |
-| **The backup file** | Order history, your payout address, your admin password, your shop connection (API key and signing secret) | Money that moved after the download; two-step sign-in (it comes back **off**, turn it on again) |
+| **The backup file** | Order history, your payout address, your admin password, your shop connection (API key and signing secret) | Money that moved after the download; two-step sign-in, passkeys, and **Passkey-only** mode (they come back **off**, turn them on again) |
 
 The money always comes back from the words. The wallet folder inside the backup file
 is never used, because it may be out of date.
@@ -159,6 +159,7 @@ wallet, so losing the phone must not mean losing the business.
    no backup codes? See [IF_SOMETHING_LOOKS_WRONG.md](IF_SOMETHING_LOOKS_WRONG.md).
 4. **If the phone may have been stolen**, not just lost: change the admin password in
    Settings (this signs every device out), make a new API key on your payment server's **Connect** tab
+   (asks for your admin password and 2FA code, or passkey approval)
    and paste it into the plugin on your WooCommerce site, and download a fresh backup. With a separate
    wallet container, also rotate its token (`barkd secret refresh` on the server,
    update `EBP_BARKD_TOKEN`, restart).
@@ -180,7 +181,7 @@ walk-through, with checks and a "what to do if" table, is
    way you made the first. Never have both running at once.
 3. Follow **Restore on a new server** above, exactly as written.
 4. **Pass:** the balance, the orders, the payout address and the shop connection match
-   what you noted in step 1; a new test order completes; **Move my money now** works.
+   what you noted in step 1; a new test order completes; **Settings → Send my money now** works.
 5. Write down the date and anything that differed next to your paper copies.
 6. Keep only one server: delete the one you no longer use (if you keep the new one,
    delete the old one; if the practice failed, delete the new one and power the old

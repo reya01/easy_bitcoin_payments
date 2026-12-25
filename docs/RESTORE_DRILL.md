@@ -31,14 +31,14 @@ same process as a practice run, with checks.
    cd /opt/ebp
    ./scripts/update.sh VERSION
    ```
-   (`VERSION` is the newest one on the Releases page, for example `0.3.7-rc2`; see
+   (`VERSION` is the newest one on the Releases page, for example `0.3.9-rc1`; see
    [UPGRADING.md](UPGRADING.md). On a folder without `update.sh`, run `git pull` once first.)
 2. **In your browser, on the old server's `/admin` page,** open **Home** and
    **Settings**. Write down your answer key:
    - the **balance** ("Held on your server")
    - the **number of orders**
    - the **payout address**
-3. On **Home**, check that no "Routine wallet upkeep" is in progress and no order is
+3. On **Home**, check that no "Routine upkeep in progress" banner is showing and no order is
    waiting to be paid. If something is, wait until it finishes. Leave a few hundred
    sats on the server so there is something to bring back.
 4. **In Settings, press Download encrypted backup.** It is a file ending in
@@ -80,7 +80,7 @@ same process as a practice run, with checks.
 15. **In your browser,** open the new address followed by `/admin`. Sign in with your
     **old** admin password.
 16. **In Settings,** turn **two-step sign-in** back on. It always comes back **off**
-    after a restore, on purpose.
+    after a restore, on purpose (along with any passkeys and **Passkey-only** mode).
 
 ## Part 5: Check that it worked
 
@@ -93,8 +93,8 @@ same process as a practice run, with checks.
 19. **Place a small test order** (about 300 sats). **"Your shop is receiving payment
     notices" on Home can be carried over from the backup, so only a real test order
     proves the shop connection.** Check that the order completes.
-20. **In Settings, press Move my money to my payout address now.** Check that Home
-    shows a new row in "Recent transfers" and that the money arrives in your own
+20. **In Settings → Send my money now, press Move my money to my payout address now.** Check that Home
+    shows a new row in **Recent transfers to your own wallet** and that the money arrives in your own
     wallet. Part of the balance may say "still arriving or being renewed"; that part
     simply cannot be moved for a few minutes.
 21. **In Settings, download a fresh backup** from the new server, check it with
@@ -103,7 +103,7 @@ same process as a practice run, with checks.
     your answer key. Keep this next to your paper words.
 
 **You pass when** the balance, the orders, the payout address and the shop connection
-match your answer key, a new test order completes, and **Move my money now** sends
+match your answer key, a new test order completes, and **Settings → Send my money now** sends
 money to your own wallet.
 
 ## What the 12 words restore, and what they do not

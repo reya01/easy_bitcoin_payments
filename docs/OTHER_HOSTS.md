@@ -2,9 +2,10 @@
 
 The recommended path is [DigitalOcean](START_HERE.md). EBP is plain Docker, so
 it is never tied to one company: anything that runs Docker works, and moving
-later means restoring your encrypted backup on the new host. **Play money
-(signet) by default, on any host;** real money is experimental (see
-[START_HERE.md](START_HERE.md#real-money-experimental)).
+later means restoring your encrypted backup on the new host. **Still
+experimental, but running on real bitcoin (mainnet) in small amounts is okay**
+(the setup page starts on play money / signet if you want zero-cost practice
+first; see [START_HERE.md](START_HERE.md#real-money-experimental)).
 
 ## What you are trusting, on any host
 
@@ -114,6 +115,6 @@ from source. Render, like any host, can see the server's disk.
 A tampered server could still change the payout address or show customers its own
 address, which just looks like "money stopped arriving". Only your own wallet
 catches that, which is why the weekly check matters most. The dashboard's weekly
-"does your own wallet agree?" card and the WooCommerce plugin's warnings are
+**Time for your weekly wallet check** card and the WooCommerce plugin's warnings are
 tripwires, not proof. If you suspect a problem, disable the Bitcoin payment method
 in WooCommerce first, then investigate.

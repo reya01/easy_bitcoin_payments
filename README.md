@@ -1,16 +1,20 @@
 # Easy Bitcoin Payments
 
-**Easy Bitcoin Payments lets an online store accept Bitcoin without a payment company in the middle.** You run a small server of your own, and a plugin connects it to your WooCommerce shop. Customers pay with Bitcoin on a simple checkout page (Lightning or Ark), and the order is marked paid automatically. Your earnings are moved to a wallet that you control, and there are no software fees. It is free and open source, and for now it is for **testing**: play money by default, real bitcoin only in small amounts.
+**Easy Bitcoin Payments lets you accept Bitcoin without a payment company in the middle.** You run a small server of your own — connected to your **WooCommerce shop**, or standalone with **Pay Pages and Invoices** (no shop needed). Customers pay with Bitcoin on a simple checkout page (Lightning or Ark), receive a printable/saveable receipt link, and orders are marked paid automatically. Your earnings are moved to a wallet that you control, and there are no software fees. It is free and open source, still experimental, and fine to try on **real bitcoin (mainnet) in small amounts** (or practice on play money first).
 
 > **⚠ EXPERIMENTAL: NOT FOR PRODUCTION USE.** This is pre-release software. Its
 > wallet integration has not been audited and no independent security audit has
-> been completed. Play money (signet) is the default. Real bitcoin (mainnet) can
-> be switched on (`EBP_MODE=live`, see [START_HERE.md](docs/START_HERE.md#real-money-experimental))
-> and has been tried end to end with small amounts of real money (Lightning and
-> Ark payments, a WooCommerce shop, payouts to the owner's own wallet and a full
-> emergency withdrawal; results in [docs/dev/MAINNET_RELEASE_STATUS.md](docs/dev/MAINNET_RELEASE_STATUS.md)),
-> but it is still experimental and not ready for production: keep only a few
-> thousand sats on a server, an amount you can afford to lose.
+> been completed. Running on **real bitcoin (mainnet)** with small amounts is
+> okay — just pick **Mainnet: real bitcoin (experimental)** during setup (see
+> [START_HERE.md](docs/START_HERE.md#real-money-experimental); the setup page
+> starts on play money / signet if you want zero-cost practice first, or you can
+> pre-select mainnet with `EBP_MODE=live`). Mainnet has been tested end to end
+> across 140+ live payments (Lightning and Ark, WooCommerce, Pay Pages, website
+> buttons, buyer receipts, payouts to the owner's own wallet, and a full
+> emergency withdrawal; results in
+> [docs/dev/MAINNET_RELEASE_STATUS.md](docs/dev/MAINNET_RELEASE_STATUS.md)).
+> Still, treat it as experimental: keep only small amounts (a few thousand sats)
+> on the server — an amount you can afford to lose.
 
 [Tip/Donate to the project using Easy Bitcoin Payments Pay Pages feature](https://pay.easybitcoinpayments.xyz/pay/beer)
 
@@ -36,7 +40,7 @@ environment a hack is a matter of *when*, not *if*. We cannot fix that by "codin
 harder": every program has bugs we have not found yet. So EBP is built around
 choices that make a break-in matter less: keep little money on the server,
 keep the keys with you, make payouts go to one fixed address that takes a day to
-change, ask for a second lock (a code from your phone) before anything risky, and
+change, ask for a second lock (a code from your phone, or **Passkey-only** approval) before anything risky, and
 keep the amount of code and number of moving parts small. (Example: after the PHP2Shell bugs showed that any PHP shop can be taken over, we made sure a hacked shop cannot move your money, and added a one-click pause and optional limits on the shop's key.) We still write careful
 code and test it, but we plan as if something will go wrong and ask, "what is the
 worst that could happen then?"
@@ -46,15 +50,15 @@ worst that could happen then?"
 Being honest about this matters more than sounding safe.
 
 **Built to hold up if these happen:**
-- *Your shop website is hacked.* The shop's key can create payment requests but cannot change where your money goes. You can pause new payments with one switch.
-- *Someone learns your admin password.* With two-step sign-in on, they still need a code from your phone to sign in, change your payout address or change when the server sends money to you, and a changed address waits a day before it is used.
+- *Your shop website is hacked.* The shop's key can create payment requests (scoped to shop invoices only) but cannot change where your money goes. You can pause new payments with one switch.
+- *Someone learns your admin password.* With two-step sign-in on (or **Passkey-only** mode), they still need a code from your phone or a registered passkey to sign in, change your payout address, change shop/custom webhooks, rotate your API key, or change when the server sends money to you — and a changed payout address waits a day before it is used.
 - *The payment server is attacked.* It holds only a small amount at a time (the rest is moved to your own wallet), and nobody but you holds your keys.
 
 **Not protected, so please plan for it:**
 - Someone with full control of the payment server can take what it holds at that moment, and can read its keys.
 - Your recovery words, phone or authenticator in the wrong hands. Lose the recovery words and nobody, including us, can recover them.
 - A hacked shop can still show your customers a fake payment page. EBP cannot see that happen.
-- Bugs in the software we build on (including the Ark server and wallet) and in ours. No independent security audit has been done yet, which is why play money is the default and real money is limited to tiny experimental amounts.
+- Bugs in the software we build on (including the Ark server and wallet) and in ours. No independent security audit has been done yet, which is why real money should stay limited to small experimental amounts.
 
 The longer lists are in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) and [docs/dev/SHOP_COMPROMISE.md](docs/dev/SHOP_COMPROMISE.md).
 
@@ -70,19 +74,19 @@ We intentionally do not publish exact scan schedules, model choices, or internal
 
 ## Get started (beginner path)
 
-A small DigitalOcean server and a WooCommerce shop. No terminal needed.
+A small DigitalOcean server, plus either a WooCommerce shop or standalone Pay Pages & Invoices. No terminal needed.
 
 1. **Create the server** by pasting our ready-made setup text into DigitalOcean.
 2. **Wait 15 to 30 minutes**, then read the web address and setup code from the server's Console.
-3. **Open that address** and follow the setup page: admin password, 12 recovery words, your payout wallet.
-4. **Connect your shop** with the WooCommerce plugin.
+3. **Open that address** and follow the setup page: network choice, 12 recovery words, admin password, and your payout wallet.
+4. **Connect your shop** with the WooCommerce plugin — or turn on **Pay Pages / Invoices** under **Get Paid** with no shop at all.
 
-Every click is spelled out in **[docs/START_HERE.md](docs/START_HERE.md)**.
+Every click is spelled out in **[docs/START_HERE.md](docs/START_HERE.md)**. Once running, your dashboard also includes a searchable **Help** tab with plain-English guides and copy-paste AI helper prompts.
 
 ## Other ways to run it
 
 Another hosting company, or your own computer: [docs/OTHER_HOSTS.md](docs/OTHER_HOSTS.md). On a VPS from the command line: [docs/START_HERE_ADVANCED.md](docs/START_HERE_ADVANCED.md).
-WooCommerce is the supported, first-class shop. Invoices for customers outside your shop (send them as text or a picture, paid by Lightning or Ark) and Pay Pages (shareable pages for tips, donations, or fixed prices) are on the **Get Paid** tab; both are off until you turn them on there. Shopify comes after version 1.0 ([roadmap](docs/ROADMAP.md), [Shopify notes](docs/dev/SHOPIFY.md)). Optional wallet-side payment-address verification with Branta can be turned on in Settings (off by default; a separate paid Branta account/approval is required; [notes](docs/dev/BRANTA.md)).
+WooCommerce is the supported, first-class shop. On the **Get Paid** tab (off until you turn them on), you can also use **Invoices** (send as a link, printable invoice, or QR code) and **Pay Pages** (shareable pages for tips, donations, or fixed prices, plus an optional embeddable **Website button**, buyer receipt links at `/r/{token}`, and signed custom webhooks for `pay_link.paid`). Shopify comes after version 1.0 ([roadmap](docs/ROADMAP.md), [Shopify notes](docs/dev/SHOPIFY.md)). Optional wallet-side payment-address verification with Branta can be turned on in Settings (off by default; a separate paid Branta account/approval is required; [notes](docs/dev/BRANTA.md)).
 
 ## How it compares to BTCPay Server
 
@@ -100,7 +104,7 @@ the keys, no middleman) but aims at a different merchant.
 | Money on the server | Lightning keys and channel funds | A small "till", sent whole to your wallet automatically |
 | Setup | Sysadmin-grade | Paste one block of text, no terminal |
 | Lightning trust | No third party on the payment path | Depends on the Ark server |
-| Features | POS, crowdfunding, pay buttons, plugins | Invoice API, checkout page, WooCommerce plugin, Get Paid tab (invoices and pay pages) |
+| Features | POS, crowdfunding, pay buttons, plugins | Invoice API, checkout page, buyer receipts, WooCommerce plugin, Get Paid tab (invoices, pay pages, website buttons, custom webhooks), built-in Help |
 | Maturity | Thousands of merchants in production | Pre-release, unaudited |
 | Managed from | Desktop first | Phone friendly |
 
@@ -130,10 +134,13 @@ grows, more of it sits in colder storage. The full, blunt comparison:
 ## More
 
 - [docs/WOOCOMMERCE.md](docs/WOOCOMMERCE.md): connect a WooCommerce shop
+- [docs/OWN_DOMAIN.md](docs/OWN_DOMAIN.md): move from `sslip.io` to your own domain (like `pay.myshop.com`)
 - [docs/KEEPING_WORDPRESS_SAFE.md](docs/KEEPING_WORDPRESS_SAFE.md): keeping the shop itself safe
 - [docs/RECIPE_BACKUP.md](docs/RECIPE_BACKUP.md): backups and restore
 - [docs/RESTORE_DRILL.md](docs/RESTORE_DRILL.md): practice a restore on a new server, step by step
 - [docs/UPGRADING.md](docs/UPGRADING.md): updating
+- [docs/SILENT_PAYMENTS.md](docs/SILENT_PAYMENTS.md): using Silent Payments (`sp1…`) for on-chain sweeps
+- [docs/GLOSSARY.md](docs/GLOSSARY.md): plain-English glossary of terms
 - [docs/IF_SOMETHING_LOOKS_WRONG.md](docs/IF_SOMETHING_LOOKS_WRONG.md) and [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)
 - [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md): how this repository is continuously reviewed for security problems
 - [.github/SECURITY.md](.github/SECURITY.md): reporting a vulnerability

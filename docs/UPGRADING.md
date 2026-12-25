@@ -40,7 +40,7 @@ With the **update helper** installed, you can update without the Console:
      check for you. Make sure you still have them (paper or password manager), then tick
      *I still have my 12 recovery words...*
 4. Type your **admin password** and, if two-step sign-in is on, your **6-digit
-   code**, and press **Update now**. The helper checks everything again and installs only the
+   code** (or approve with your passkey when **Passkey-only** mode is on), and press **Update now**. The helper checks everything again and installs only the
    image you were shown. The page reloads itself when the new version answers.
 
 If anything is wrong the card says why in plain words (for example "older than the version you
@@ -69,11 +69,11 @@ and run these, one at a time (the folder name may differ; `ls` shows it):
 
 ```
 cd /opt/ebp
-./scripts/update.sh --check 0.3.7-rc2
-./scripts/update.sh 0.3.7-rc2
+./scripts/update.sh --check 0.3.9-rc1
+./scripts/update.sh 0.3.9-rc1
 ```
 
-Use the version you want instead of `0.3.7-rc2`. The first command only **checks**:
+Use the version you want instead of `0.3.9-rc1`. The first command only **checks**:
 it shows which version runs now, the version you asked for, the exact image
 (its "digest") and whether the signature is genuine, and changes nothing. The second
 shows the same and then asks you to **type yes** before it changes anything.
@@ -116,7 +116,7 @@ source on your own server:
 
 ```
 cd /opt/ebp
-./scripts/update.sh --from-source 0.3.7-rc2
+./scripts/update.sh --from-source 0.3.9-rc1
 ```
 
 It fetches that release's source, switches the folder to it, and builds the server there.
@@ -196,7 +196,7 @@ published somewhere other than GitHub, is planned for the final release.
 **Bare binary** (self-hosters without Docker):
 
 ```
-scripts/install.sh 0.3.7-rc2    # a specific release
+scripts/install.sh 0.3.9-rc1    # a specific release
 scripts/install.sh              # latest (newest full release, or newest pre-release while none exists)
 ```
 
@@ -212,7 +212,7 @@ fails it stops and installs nothing.
 `scripts/release.sh` builds the same artifacts locally without publishing.
 
 **What the signed update does not protect against.** `update.sh` itself comes from `git`, not from
-the signed release: it is about 200 lines, so read it before you run it. If the GitHub account or
+the signed release: it is about 500 lines, so read it before you run it. If the GitHub account or
 the release workflow were taken over, a validly signed bad image could be published; that is why
 releases are cut by hand, nothing updates by itself, and you see the version and digest first.
 The `ebp` binary and the musl download are reproducible: build a tag with

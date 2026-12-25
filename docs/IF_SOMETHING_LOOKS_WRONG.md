@@ -18,7 +18,7 @@ nothing is sent anywhere.
 <details>
 <summary>Optional: copy-paste prompt to have an AI read your EBP Doctor report safely</summary>
 
-Download your report on your payment server (**Settings → Get help → Make the report** — it already leaves out passwords, keys, recovery words, addresses, and host names), then paste into ChatGPT, Claude, or Gemini:
+Download your report on your payment server (**Settings → Backups → Get help: a report for whoever helps you → Make the report** — it already leaves out passwords, keys, recovery words, addresses, and host names), then paste into ChatGPT, Claude, or Gemini:
 
 ```text
 Here is my Easy Bitcoin Payments Doctor report (EBP already removed passwords, keys, recovery words, addresses, and host names):
@@ -78,10 +78,11 @@ plugin on your WooCommerce site. Do not reuse the old server.
   Console, sign in with your password, and turn it on
   again in Settings. This turns off your passkeys too (they are removed along
   with the app code), so add them again afterwards if you want them.
-- **Lost the device or password manager that holds your passkey:** sign in with
-  your password and the 6-digit code (or a backup code) as usual, then in
-  Settings turn off or remove that passkey and add a new one. Backup codes work
-  wherever a passkey does.
+- **Lost the device or password manager that holds your passkey:** even if
+  **Passkey-only** mode is on, click **Or sign in with password instead** on the
+  sign-in screen and sign in with your password and 6-digit app code (or a backup
+  code), then in Settings turn off or remove that passkey and add a new one. Backup
+  codes work wherever a passkey does.
 - **Recovery words seen by someone else:** treat the small wallet on that
   server as no longer private. Stop using that server, set up a new one with a
   **new wallet (new words)**, and point your shop at it. The small wallet on the server is kept small
@@ -91,7 +92,8 @@ plugin on your WooCommerce site. Do not reuse the old server.
 ## 3. Your API key or signing secret may have leaked
 
 On your payment server's dashboard, **Connect** tab: **Make a new API key** (the old key stops
-working immediately), and **New signing secret** (it is shown once). Paste both
+working immediately), and **New signing secret** (it is shown once). Both require your
+admin password and 2FA code (or a **Passkey-only** approval). Paste both
 into the plugin on your WooCommerce site and press **Save changes**. Then use **Send a test
 notification** to check it still works.
 
@@ -135,7 +137,7 @@ or if you see odd files, new admin users, unexplained orders or errors.
    method off in WooCommerce.
 2. **Look at your own wallet** and compare it with your paid orders since the
    problem may have started. This is the check that cannot be faked.
-3. **Make a new API key** and **New signing secret** on your payment server's **Connect** tab, and keep
+3. **Make a new API key** and **New signing secret** on your payment server's **Connect** tab (requires your admin password and 2FA code, or passkey approval), and keep
    them out of the shop until the shop is clean.
 4. **Clean the shop:** ask your host to restore a backup from before the problem
    and update PHP, WordPress and plugins, or rebuild it fresh. Change the passwords
@@ -148,19 +150,20 @@ or if you see odd files, new admin users, unexplained orders or errors.
 If you cannot tell whether the shop was exposed, do steps 3 and 6 anyway; they are
 quick and cost nothing.
 
-## 7. Home says "Renewing your coins is not working"
+## 7. Home says "Some coins are due for renewal"
 
-Your coins are renewed automatically a little before they would expire. This
-message means the last few renewals failed. Your money is safe for now, but coins
-that are never renewed eventually expire, so do not ignore it for more than a day.
+Your coins are renewed automatically by the wallet (`barkd`) before they would expire.
+This message means one or more coins are getting close to expiry without a completed
+renewal yet. Your money is safe for now, but coins that are never renewed eventually
+expire, so do not ignore it for more than a day.
 
 1. Look at the top of Home: is the wallet connected? If not, fix that first
    ([KNOWN_ISSUES.md](KNOWN_ISSUES.md)).
-2. Wait ten minutes and refresh. The payment server's rounds can be slow, and the
-   message clears on its own after a renewal succeeds.
+2. Wait ten minutes and refresh. The Ark server's rounds can take a little while, and
+   the message clears on its own after a renewal succeeds.
 3. Restart the server (on DigitalOcean, in the Console: `cd /opt/ebp && docker compose restart`).
-4. If it is still there after a day, or it turned red ("coins are due"), move
-   your money to your own wallet now: Settings, "Move my money to my payout address now".
+4. If it is still there after a day, or it turned red, move your money to your own
+   wallet now: **Settings → Send my money now → Move my money to my payout address now**.
    Your 12 recovery words always restore the wallet.
 
 ## 8. Home says "Bitcoin price" is missing or out of date
@@ -183,9 +186,9 @@ You hold the keys, so the money on your payment server can be taken out without 
 
 1. **On your payment server, in Settings**, open **Emergency: withdraw without the Ark server** (folded away at the bottom). Two-step sign-in must be on. If it says the emergency withdrawal is **turned off**, turn it on first (your password and a code; it takes a moment): that shows the withdrawal on the page and keeps fee money on the server. Starting the withdrawal itself asks for your password and code again. Also note that by default your server sends all of your money on to your payout address as soon as it reaches the minimum, so there may be little or nothing left to withdraw: an emergency withdrawal takes out whatever is on the server at that moment.
 2. It shows the Ark money on the server, the estimated network fees, and the deadline to start. **It refuses** unless there are at least 50,000 sats on the server and at least twice the fees: below that, the fees cost more than they rescue, and waiting for the Ark server to come back is better.
-3. If it is allowed: send the fee money it asks for to the deposit address shown (from any wallet or exchange), wait for 1 confirmation, type an on-chain address from a wallet you hold outside this server (see the note below), tick the box, enter your admin password and code, and press **Start**. Leave the server on, and download a fresh backup.
+3. If it is allowed: send the fee money it asks for to the deposit address shown (from any wallet or exchange), wait for 1 confirmation, type an on-chain address from a wallet you hold outside this server (see the note below), tick the box, enter your admin password and code, and press **Start the emergency withdrawal**. Leave the server on, and download a fresh backup.
    The address you type here is fixed for this withdrawal: the claim and any left-over fee money go there and nowhere else. Your phone gets an alert when a withdrawal is started.
-4. When Home says it is **ready to claim** (and your phone alert, if on), press **Send to my address** in the same place. Then send any left-over fee money back with **Send leftover to my address**.
+4. When Home says it is **ready to claim** (and your phone alert, if on), press **Send to my address** in the same place. To return extra fee money while emergency withdrawal stays on, press **Send back what is above 5,000 sats** (or turn emergency withdrawal off first and press **Send leftover to my address** to send all remaining fee money back).
 
 **Use an outside wallet for the address.** The final claim pays the address you typed directly (measured on real money), so the money never has to come back through this server or its wallet files. Use a regular Bitcoin address from a wallet you control and can open without this server: a hardware wallet, or a wallet app that shows an ordinary on-chain address. Arké is an Ark wallet that also shows a regular Bitcoin (on-chain) receive address (confirmed by the owner), so its on-chain address works well here. Any other Ark wallet app (Noah, say) works only if it can show an ordinary on-chain address too. Never use an Ark address (`ark1…`): this screen refuses it. Not yet tested: moving exited coins into a wallet kept on this server, which would need the wallet's database file, so avoid it.
 

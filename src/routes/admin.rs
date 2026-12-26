@@ -510,68 +510,230 @@ fn read_status_snapshot(
 }
 
 const WALLET_STATUS_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+/// Short negative cache TTL so an unresponsive barkd or multi-tab burst does
+/// not hammer the daemon on every dashboard poll while still recovering quickly.
+const WALLET_STATUS_ERROR_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+/// Wall-clock cap for best-effort barkd status probes on Home/Doctor.
+const WALLET_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 type WalletStatusKey = (String, bool);
-type WalletStatusEntry = (std::time::Instant, Value);
-type WalletStatusMap = std::collections::HashMap<WalletStatusKey, WalletStatusEntry>;
 
-static WALLET_STATUS_CACHE: std::sync::LazyLock<std::sync::Mutex<WalletStatusMap>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+struct WalletStatusEntry {
+    at: std::time::Instant,
+    ttl: std::time::Duration,
+    value: Value,
+}
+
+type InFlightEntry = (
+    u64,
+    std::sync::Arc<tokio::sync::watch::Sender<Option<Value>>>,
+);
+
+#[derive(Default)]
+struct WalletStatusState {
+    generation: u64,
+    next_flight_id: u64,
+    cache: std::collections::HashMap<WalletStatusKey, WalletStatusEntry>,
+    in_flight: std::collections::HashMap<WalletStatusKey, InFlightEntry>,
+}
+
+static WALLET_STATUS_STATE: std::sync::LazyLock<std::sync::Mutex<WalletStatusState>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(WalletStatusState::default()));
 
 /// Drop any cached Home wallet status (called after manual sweeps, exits, or
 /// wallet restarts so the next Home load reflects the updated balance immediately).
 pub fn invalidate_wallet_status_cache() {
-    WALLET_STATUS_CACHE
+    let mut state = WALLET_STATUS_STATE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+        .unwrap_or_else(|e| e.into_inner());
+    state.generation = state.generation.wrapping_add(1);
+    state.cache.clear();
+    state.in_flight.clear();
 }
 
-/// Cached wrapper around [`fetch_wallet_status`] (5-second TTL, keyed by
-/// `(barkd_url, renewals_waiting)`). Only caches reachable responses so
-/// recovery from a barkd outage is immediate.
-async fn fetch_wallet_status_cached(client: &BarkdClient, renewals_waiting: bool) -> Value {
-    let key = (client.config().base_url.clone(), renewals_waiting);
-    {
-        let cache = WALLET_STATUS_CACHE
+/// Remove an in-flight singleflight slot if the leader future is dropped or
+/// panics before publishing a result, waking waiting callers to retry cleanly.
+struct InFlightGuard {
+    key: WalletStatusKey,
+    flight_id: u64,
+    disarmed: bool,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let mut state = WALLET_STATUS_STATE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((at, val)) = cache.get(&key) {
-            if at.elapsed() < WALLET_STATUS_TTL {
-                return val.clone();
+        if state
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|(id, _)| *id == self.flight_id)
+        {
+            state.in_flight.remove(&self.key);
+        }
+    }
+}
+
+/// Cached, singleflight-coalesced wrapper around [`fetch_wallet_status`]
+/// (5-second positive and negative TTLs, 3-second probe timeout, keyed by
+/// `(barkd_url, renewals_waiting)`).
+async fn fetch_wallet_status_cached(client: &BarkdClient, renewals_waiting: bool) -> Value {
+    fetch_wallet_status_cached_with_timeout(client, renewals_waiting, WALLET_STATUS_TIMEOUT).await
+}
+
+async fn fetch_wallet_status_cached_with_timeout(
+    client: &BarkdClient,
+    renewals_waiting: bool,
+    timeout: std::time::Duration,
+) -> Value {
+    enum Action {
+        Hit(Value),
+        Wait(tokio::sync::watch::Receiver<Option<Value>>),
+        Lead {
+            generation: u64,
+            flight_id: u64,
+            tx: std::sync::Arc<tokio::sync::watch::Sender<Option<Value>>>,
+        },
+    }
+
+    let key = (client.config().base_url.clone(), renewals_waiting);
+    loop {
+        let action = {
+            let mut state = WALLET_STATUS_STATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = state.cache.get(&key).filter(|e| e.at.elapsed() < e.ttl) {
+                Action::Hit(entry.value.clone())
+            } else if let Some((_, tx)) = state.in_flight.get(&key) {
+                Action::Wait(tx.subscribe())
+            } else {
+                let flight_id = state.next_flight_id;
+                state.next_flight_id = state.next_flight_id.wrapping_add(1);
+                let (tx, _rx) = tokio::sync::watch::channel(None);
+                let tx = std::sync::Arc::new(tx);
+                state
+                    .in_flight
+                    .insert(key.clone(), (flight_id, std::sync::Arc::clone(&tx)));
+                Action::Lead {
+                    generation: state.generation,
+                    flight_id,
+                    tx,
+                }
+            }
+        };
+
+        match action {
+            Action::Hit(val) => return val,
+            Action::Wait(mut rx) => {
+                if let Some(val) = rx.borrow().clone() {
+                    return val;
+                }
+                if rx.changed().await.is_err() {
+                    // Leader was cancelled/dropped before answering; retry.
+                    continue;
+                }
+                if let Some(val) = rx.borrow().clone() {
+                    return val;
+                }
+            }
+            Action::Lead {
+                generation,
+                flight_id,
+                tx,
+            } => {
+                let mut guard = InFlightGuard {
+                    key: key.clone(),
+                    flight_id,
+                    disarmed: false,
+                };
+                let val = fetch_wallet_status_with_timeout(client, renewals_waiting, timeout).await;
+                let ttl = if val.get("offchain_sats").is_some() {
+                    WALLET_STATUS_TTL
+                } else {
+                    WALLET_STATUS_ERROR_TTL
+                };
+                {
+                    let mut state = WALLET_STATUS_STATE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if state
+                        .in_flight
+                        .get(&key)
+                        .is_some_and(|(id, _)| *id == flight_id)
+                    {
+                        state.in_flight.remove(&key);
+                    }
+                    if state.generation == generation {
+                        state.cache.retain(|_, e| e.at.elapsed() < e.ttl);
+                        if state.cache.len() >= 8 {
+                            state.cache.clear();
+                        }
+                        state.cache.insert(
+                            key,
+                            WalletStatusEntry {
+                                at: std::time::Instant::now(),
+                                ttl,
+                                value: val.clone(),
+                            },
+                        );
+                    }
+                }
+                guard.disarmed = true;
+                let _ = tx.send(Some(val.clone()));
+                return val;
             }
         }
     }
-    let val = fetch_wallet_status(client, renewals_waiting).await;
-    if val.get("offchain_sats").is_some() {
-        let mut cache = WALLET_STATUS_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.retain(|_, (at, _)| at.elapsed() < WALLET_STATUS_TTL);
-        if cache.len() >= 8 {
-            cache.clear();
-        }
-        cache.insert(key, (std::time::Instant::now(), val.clone()));
-    }
-    val
+}
+
+async fn timed_status_rpc<T, F>(
+    timeout: std::time::Duration,
+    fut: F,
+) -> Result<T, crate::wallet::WalletError>
+where
+    F: std::future::Future<Output = Result<T, crate::wallet::WalletError>>,
+{
+    tokio::time::timeout(timeout, fut)
+        .await
+        .unwrap_or_else(|_| {
+            Err(crate::wallet::WalletError::Unavailable(format!(
+                "barkd request timed out after {timeout:?}"
+            )))
+        })
 }
 
 /// Read all best-effort wallet figures from `barkd` concurrently so Home and
 /// Doctor load in one round trip instead of 6–7 sequential HTTP calls.
 async fn fetch_wallet_status(client: &BarkdClient, renewals_waiting: bool) -> Value {
+    fetch_wallet_status_with_timeout(client, renewals_waiting, WALLET_STATUS_TIMEOUT).await
+}
+
+async fn fetch_wallet_status_with_timeout(
+    client: &BarkdClient,
+    renewals_waiting: bool,
+    timeout: std::time::Duration,
+) -> Value {
+    let started = std::time::Instant::now();
     let mut out = serde_json::Map::new();
     let mut errors: Vec<String> = Vec::new();
 
     let (balances, onchain, vtxos, rounds, connected, network, pre_next_round) = tokio::join!(
-        client.balances(),
-        client.onchain_balance_raw(),
-        client.vtxos(),
-        client.round_participations(),
-        client.connected(),
-        client.ark_network(),
+        timed_status_rpc(timeout, client.balances()),
+        timed_status_rpc(timeout, client.onchain_balance_raw()),
+        timed_status_rpc(timeout, client.vtxos()),
+        timed_status_rpc(timeout, client.round_participations()),
+        timed_status_rpc(timeout, client.connected()),
+        timed_status_rpc(timeout, client.ark_network()),
         async {
             if renewals_waiting {
-                client.next_round_unix().await.ok().flatten()
+                tokio::time::timeout(timeout, client.next_round_unix())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
             } else {
                 None
             }
@@ -608,11 +770,20 @@ async fn fetch_wallet_status(client: &BarkdClient, renewals_waiting: bool) -> Va
     }
     // Only asked while a renewal is waiting for a round; best effort. If we
     // already knew a renewal was waiting, it ran in the join! above; otherwise
-    // fetch it now if the wallet itself has coins in a round.
+    // fetch it now within the remaining wall-clock budget.
     let next_round_at = if pre_next_round.is_some() {
         pre_next_round
     } else if !renewals_waiting && in_round_sats > 0 {
-        client.next_round_unix().await.ok().flatten()
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            None
+        } else {
+            tokio::time::timeout(remaining, client.next_round_unix())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+        }
     } else {
         None
     };
@@ -1285,5 +1456,159 @@ mod status_snapshot_tests {
         })
         .await
         .unwrap();
+    }
+
+    static TEST_CACHE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn wallet_status_cache_coalesces_concurrent_probes_into_single_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let _guard = TEST_CACHE_LOCK.lock().await;
+        let balance_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&balance_hits);
+
+        let (base, _) = crate::wallet::barkd::mock::spawn(move |req| {
+            std::thread::sleep(Duration::from_millis(120));
+            match req.route() {
+                "/api/v1/wallet/balance" => {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    (
+                        200,
+                        r#"{"spendable_sat":4200,"needs_refresh_sat":0}"#.to_string(),
+                    )
+                }
+                "/api/v1/onchain/balance" => (
+                    200,
+                    r#"{"trusted_spendable_sat":5000,"confirmed_sat":5000}"#.to_string(),
+                ),
+                "/api/v1/wallet/vtxos" => (200, "[]".to_string()),
+                "/api/v1/wallet/rounds" => (200, "[]".to_string()),
+                "/api/v1/wallet/connected" => (200, r#"{"connected":true}"#.to_string()),
+                "/api/v1/wallet/ark-info" => (200, r#"{"network":"signet"}"#.to_string()),
+                _ => (404, "{}".to_string()),
+            }
+        });
+
+        let client = Arc::new(
+            BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(base, "test-token")).unwrap(),
+        );
+        let mut tasks = Vec::new();
+        for _ in 0..10 {
+            let c = Arc::clone(&client);
+            tasks.push(tokio::spawn(async move {
+                fetch_wallet_status_cached(&c, false).await
+            }));
+        }
+        for t in tasks {
+            let w = t.await.unwrap();
+            assert_eq!(w["offchain_sats"], 4200);
+            assert_eq!(w["asp_connected"], true);
+        }
+        assert_eq!(
+            balance_hits.load(Ordering::SeqCst),
+            1,
+            "10 concurrent dashboard loads must coalesce into 1 barkd probe"
+        );
+
+        // Immediate follow-up hits the 5s positive cache (0 new RPCs).
+        let cached = fetch_wallet_status_cached(&client, false).await;
+        assert_eq!(cached["offchain_sats"], 4200);
+        assert_eq!(balance_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn wallet_status_cache_bounds_hung_barkd_and_caches_errors_until_invalidated() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let _guard = TEST_CACHE_LOCK.lock().await;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 512];
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = Arc::new(
+            BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(
+                format!("http://{addr}/api/v1"),
+                "test-token",
+            ))
+            .unwrap(),
+        );
+
+        // 6 concurrent callers against a hung barkd coalesce into 1 bounded probe.
+        let t0 = Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let c = Arc::clone(&client);
+            tasks.push(tokio::spawn(async move {
+                fetch_wallet_status_cached_with_timeout(&c, false, Duration::from_millis(200)).await
+            }));
+        }
+        for t in tasks {
+            let w = t.await.unwrap();
+            assert!(w.get("offchain_sats").is_none());
+            assert!(
+                w["error"].as_str().is_some_and(|e| e.contains("timed out")),
+                "expected timeout error, got: {w}"
+            );
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(850),
+            "hung barkd probe must complete near timeout, took {:?}",
+            t0.elapsed()
+        );
+        let hits_after_first = accepted.load(Ordering::SeqCst);
+        assert!(
+            hits_after_first <= 6,
+            "singleflight must issue at most 1 probe (6 RPCs), saw {hits_after_first}"
+        );
+
+        // Follow-up within the negative cache TTL returns immediately with 0 new RPCs.
+        let t1 = Instant::now();
+        let cached_err =
+            fetch_wallet_status_cached_with_timeout(&client, false, Duration::from_millis(200))
+                .await;
+        assert!(cached_err["error"].is_string());
+        assert!(
+            t1.elapsed() < Duration::from_millis(50),
+            "negative cache hit should be instant, took {:?}",
+            t1.elapsed()
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            hits_after_first,
+            "negative cache must prevent hammering hung barkd"
+        );
+
+        // Explicit invalidation clears the negative cache immediately.
+        invalidate_wallet_status_cache();
+        let _ = fetch_wallet_status_cached_with_timeout(&client, false, Duration::from_millis(150))
+            .await;
+        assert!(
+            accepted.load(Ordering::SeqCst) > hits_after_first,
+            "invalidation must trigger a fresh probe"
+        );
     }
 }

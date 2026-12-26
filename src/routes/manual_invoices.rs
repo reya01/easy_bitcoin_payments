@@ -307,20 +307,16 @@ pub(crate) async fn issue_lightning(
         );
         return Ok(());
     };
-    let wallet = state.wallet.clone();
-    let description = label.to_string();
     // EBP asks for as long as the invoice is open; the Ark server shortens it
     // to its own limit, and the real time is read back from the invoice.
-    let expiry_secs = seconds_left.max(60);
-    let result = tokio::task::spawn_blocking(move || {
-        wallet.lightning_invoice(ln_amount, &description, expiry_secs)
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(crate::wallet::WalletError::Unavailable(format!(
-            "wallet task failed: {e}"
-        )))
-    });
+    let result = crate::routes::invoices::create_lightning_invoice_bounded(
+        state.wallet.clone(),
+        ln_amount,
+        label.to_string(),
+        seconds_left.max(60),
+        crate::routes::invoices::LIGHTNING_INVOICE_TIMEOUT,
+    )
+    .await;
     match result {
         Ok(ln) => {
             let id = invoice_id.to_string();

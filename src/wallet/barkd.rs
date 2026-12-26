@@ -54,7 +54,7 @@
 
 use std::fmt;
 use std::future::Future;
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
@@ -447,7 +447,7 @@ impl BarkdClient {
     ) -> Result<std::sync::Arc<Self>, WalletError> {
         use sha2::{Digest, Sha256};
         use std::collections::HashMap;
-        use std::sync::{Arc, LazyLock};
+        use std::sync::LazyLock;
 
         type ClientKey = (String, [u8; 32]);
         type ClientMap = HashMap<ClientKey, Arc<BarkdClient>>;
@@ -957,10 +957,8 @@ impl BarkdClient {
 
     /// The server's exit delta in blocks (`vtxo_exit_delta` in ark-info).
     pub async fn exit_delta_blocks(&self) -> Result<Option<i64>, WalletError> {
-        let v: Json = self.get(PATH_ARK_INFO).await?;
-        Ok(v.get("vtxo_exit_delta")
-            .and_then(Json::as_i64)
-            .filter(|n| *n >= 0))
+        let v = self.ark_info_raw().await?;
+        Ok(parse_exit_delta_blocks(&v))
     }
 
     // -- Lightning ----------------------------------------------------------
@@ -1009,29 +1007,33 @@ impl BarkdClient {
 
     // -- Status -------------------------------------------------------------
 
+    /// Raw `GET /wallet/ark-info` JSON so callers needing more than one field
+    /// (e.g. `vtxo_exit_delta` and `network`) make a single HTTP round trip.
+    pub async fn ark_info_raw(&self) -> Result<Json, WalletError> {
+        self.get(PATH_ARK_INFO).await
+    }
+
     /// What the Ark server says about how long coins live and what a refresh
     /// costs, so renewal can wait for the free window instead of a fixed
     /// number of days. Callers fall back to the configured lead time when
     /// this cannot be read.
     pub async fn ark_terms(&self) -> Result<ArkTerms, WalletError> {
-        let v: Json = self.get(PATH_ARK_INFO).await?;
+        let v = self.ark_info_raw().await?;
         Ok(parse_ark_terms(&v))
     }
 
     /// The Bitcoin network of the wallet's Ark server (`network` in
     /// ark-info), lowercased. Mainnet answers `"bitcoin"`, signet `"signet"`.
     pub async fn ark_network(&self) -> Result<Option<String>, WalletError> {
-        let v: Json = self.get(PATH_ARK_INFO).await?;
-        Ok(v.get("network")
-            .and_then(Json::as_str)
-            .map(str::to_lowercase))
+        let v = self.ark_info_raw().await?;
+        Ok(parse_ark_network(&v))
     }
 
     /// The Ark server's public key (`server_pubkey` in ark-info), hex. The
     /// first 4 bytes of its SHA-256 appear in every Ark address made for that
     /// server (see `payout::ark_server_tag`).
     pub async fn ark_server_pubkey(&self) -> Result<Option<String>, WalletError> {
-        let v: Json = self.get(PATH_ARK_INFO).await?;
+        let v = self.ark_info_raw().await?;
         Ok(v.get("server_pubkey")
             .and_then(Json::as_str)
             .map(|k| k.trim().to_lowercase()))
@@ -1710,6 +1712,18 @@ pub fn parse_next_round(v: &Json) -> Option<i64> {
         .map(|d| d.timestamp())
 }
 
+pub fn parse_exit_delta_blocks(v: &Json) -> Option<i64> {
+    v.get("vtxo_exit_delta")
+        .and_then(Json::as_i64)
+        .filter(|n| *n >= 0)
+}
+
+pub fn parse_ark_network(v: &Json) -> Option<String> {
+    v.get("network")
+        .and_then(Json::as_str)
+        .map(str::to_lowercase)
+}
+
 pub fn parse_ark_terms(v: &Json) -> ArkTerms {
     let lifetime = v
         .get("vtxo_lifetime")
@@ -1848,19 +1862,26 @@ fn parse_history_page(v: Json) -> Result<HistoryPage, WalletError> {
     Ok(HistoryPage { entries })
 }
 
-type Job = Box<dyn FnOnce(&tokio::runtime::Runtime) + Send>;
-
 /// The synchronous [`WalletAdapter`] over a [`BarkdClient`].
 ///
-/// Each trait call is bridged to the async client on a dedicated
-/// current-thread tokio runtime owned by its own OS thread, so
-/// `Runtime::block_on` is never called from inside a runtime context (which
-/// would panic inside axum handlers). When the trait goes async, delete this
-/// bridge and keep only the client.
+/// Each trait call is spawned concurrently onto a dedicated tokio runtime
+/// owned by its own OS thread, so `Runtime::block_on` is never called from
+/// inside an outer runtime context (which would panic inside axum handlers)
+/// and concurrent calls multiplex over the shared keep-alive HTTP pool
+/// instead of queuing behind one blocking call. Timed-out calls drop their
+/// future inside the bridge runtime, cancelling the in-flight HTTP request
+/// immediately instead of leaving zombie RPCs behind.
 pub struct BarkdWallet {
     client: BarkdClient,
-    tx: Mutex<mpsc::Sender<Job>>,
-    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    runtime: tokio::runtime::Handle,
+    shutdown: Arc<tokio::sync::Notify>,
+    _handle: std::thread::JoinHandle<()>,
+}
+
+impl Drop for BarkdWallet {
+    fn drop(&mut self) {
+        self.shutdown.notify_one();
+    }
 }
 
 impl BarkdWallet {
@@ -1869,7 +1890,9 @@ impl BarkdWallet {
     }
 
     pub fn with_client(client: BarkdClient) -> Result<Self, WalletError> {
-        let (tx, rx) = mpsc::channel::<Job>();
+        let shutdown = Arc::new(tokio::sync::Notify::new());
+        let shutdown_wait = Arc::clone(&shutdown);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<tokio::runtime::Handle, String>>(1);
         let handle = std::thread::Builder::new()
             .name("ebp-barkd-bridge".to_string())
             .spawn(move || {
@@ -1880,20 +1903,35 @@ impl BarkdWallet {
                     Ok(runtime) => runtime,
                     Err(err) => {
                         tracing::error!(error = %err, "could not build the barkd bridge runtime");
+                        let _ = ready_tx.send(Err(err.to_string()));
                         return;
                     }
                 };
-                for job in rx {
-                    job(&runtime);
+                if ready_tx.send(Ok(runtime.handle().clone())).is_err() {
+                    return;
                 }
+                // Keep the runtime reactor and timer wheel driving all spawned
+                // barkd futures concurrently until `BarkdWallet` is dropped.
+                runtime.block_on(shutdown_wait.notified());
             })
             .map_err(|err| {
                 WalletError::Unavailable(format!("could not spawn the barkd bridge thread: {err}"))
             })?;
+        let runtime = ready_rx
+            .recv()
+            .map_err(|_| {
+                WalletError::Unavailable(
+                    "the barkd bridge thread exited before starting".to_string(),
+                )
+            })?
+            .map_err(|err| {
+                WalletError::Unavailable(format!("could not build the barkd bridge runtime: {err}"))
+            })?;
         Ok(Self {
             client,
-            tx: Mutex::new(tx),
-            handle: Mutex::new(Some(handle)),
+            runtime,
+            shutdown,
+            _handle: handle,
         })
     }
 
@@ -1907,40 +1945,118 @@ impl BarkdWallet {
         &self.client
     }
 
-    /// Run `fut` on the bridge runtime and wait for it.
+    /// Spawn `fut` concurrently on the bridge runtime and wait for its result.
     ///
-    /// BETA-HARDENING: this used to `panic!` when the bridge thread was gone
-    /// or a job was dropped, which took the caller (watcher / request
-    /// handler) down with it. Every failure mode now surfaces as
-    /// `WalletError::Unavailable`, and a panic INSIDE the future is caught on
-    /// the bridge thread so one bad response cannot kill the bridge for all
-    /// later calls.
+    /// When `timeout` is `Some(limit)`, the future is wrapped in
+    /// `tokio::time::timeout` inside the bridge runtime so an expired call
+    /// immediately drops the `reqwest` future (closing the socket) instead of
+    /// leaking a 30-second zombie RPC. Panics inside `fut` are isolated by
+    /// `tokio::spawn` and surfaced as `WalletError::Unavailable`.
+    fn block_on_inner<T, F>(&self, fut: F, timeout: Option<Duration>) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, WalletError>> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let task = self.runtime.spawn(async move {
+            let outcome = match timeout {
+                Some(limit) => match tokio::time::timeout(limit, fut).await {
+                    Ok(res) => res,
+                    Err(_) => Err(WalletError::Unavailable(format!(
+                        "barkd request timed out after {limit:?}"
+                    ))),
+                },
+                None => fut.await,
+            };
+            let _ = tx.send(outcome);
+        });
+        match timeout {
+            Some(limit) => {
+                // Defense-in-depth deadline on the blocking recv: if the
+                // bridge ever stalled, abort the spawned task and return.
+                let grace = limit.saturating_add(Duration::from_millis(250));
+                match rx.recv_timeout(grace) {
+                    Ok(res) => res,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        task.abort();
+                        Err(WalletError::Unavailable(format!(
+                            "barkd request timed out after {limit:?}"
+                        )))
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => Err(WalletError::Unavailable(
+                        "the barkd bridge task panicked or exited".to_string(),
+                    )),
+                }
+            }
+            None => match rx.recv() {
+                Ok(res) => res,
+                Err(_) => Err(WalletError::Unavailable(
+                    "the barkd bridge task panicked or exited".to_string(),
+                )),
+            },
+        }
+    }
+
     fn block_on<T: Send + 'static, F: Future<Output = Result<T, WalletError>> + Send + 'static>(
         &self,
         fut: F,
     ) -> Result<T, WalletError> {
-        let (tx, rx) = mpsc::channel();
-        let job: Job = Box::new(move |rt| {
-            let outcome =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(fut)))
-                    .unwrap_or_else(|_| {
-                        Err(WalletError::Unavailable(
-                            "the barkd bridge task panicked".to_string(),
-                        ))
-                    });
-            let _ = tx.send(outcome);
-        });
-        let sender = self
-            .tx
-            .lock()
-            .map_err(|_| WalletError::Unavailable("barkd bridge lock poisoned".to_string()))?;
-        sender.send(job).map_err(|_| {
-            WalletError::Unavailable("the barkd bridge thread has exited".to_string())
-        })?;
-        drop(sender);
-        rx.recv().map_err(|_| {
-            WalletError::Unavailable("the barkd bridge dropped a job without answering".to_string())
-        })?
+        self.block_on_inner(fut, None)
+    }
+
+    fn block_on_timeout<
+        T: Send + 'static,
+        F: Future<Output = Result<T, WalletError>> + Send + 'static,
+    >(
+        &self,
+        fut: F,
+        timeout: Duration,
+    ) -> Result<T, WalletError> {
+        self.block_on_inner(fut, Some(timeout))
+    }
+
+    fn map_health(result: Result<ConnectedStatus, WalletError>) -> WalletHealth {
+        match result {
+            Ok(status) => WalletHealth {
+                reachable: true,
+                balance_sats: None,
+                asp: status.asp_status(),
+                detail: status.describe(),
+            },
+            Err(err) => WalletHealth {
+                reachable: false,
+                balance_sats: None,
+                asp: AspStatus::Unknown,
+                detail: err.to_string(),
+            },
+        }
+    }
+
+    async fn create_lightning_invoice(
+        client: BarkdClient,
+        amount_sats: i64,
+        description: String,
+        expiry_secs: i64,
+    ) -> Result<LightningInvoice, WalletError> {
+        match client
+            .ln_invoice_with_expiry(amount_sats, &description, Some(expiry_secs))
+            .await
+        {
+            Ok(invoice) => Ok(invoice),
+            Err(err @ WalletError::Unavailable(_)) => Err(err),
+            Err(err @ WalletError::Rejected(_)) => {
+                // The Ark server has its own longest invoice lifetime and may
+                // refuse a longer one (4xx -> Rejected). Lightning must not
+                // vanish from checkout over that: ask again with its default.
+                // Never retry Unavailable (timeout / 5xx / connect failure),
+                // which would double outage latency and break Ark-only fallback.
+                tracing::warn!(
+                    error = %err,
+                    "lightning invoice with our expiry was refused; retrying with the server's default"
+                );
+                client.ln_invoice(amount_sats, &description).await
+            }
+        }
     }
 }
 
@@ -1967,20 +2083,12 @@ impl WalletAdapter for BarkdWallet {
 
     fn health(&self) -> WalletHealth {
         let client = self.client.clone();
-        match self.block_on(async move { client.connected().await }) {
-            Ok(status) => WalletHealth {
-                reachable: true,
-                balance_sats: None,
-                asp: status.asp_status(),
-                detail: status.describe(),
-            },
-            Err(err) => WalletHealth {
-                reachable: false,
-                balance_sats: None,
-                asp: AspStatus::Unknown,
-                detail: err.to_string(),
-            },
-        }
+        Self::map_health(self.block_on(async move { client.connected().await }))
+    }
+
+    fn health_with_timeout(&self, timeout: Duration) -> WalletHealth {
+        let client = self.client.clone();
+        Self::map_health(self.block_on_timeout(async move { client.connected().await }, timeout))
     }
 
     fn vtxos(&self) -> Result<Vec<WalletVtxo>, WalletError> {
@@ -2008,21 +2116,27 @@ impl WalletAdapter for BarkdWallet {
     ) -> Result<LightningInvoice, WalletError> {
         let client = self.client.clone();
         let description = description.to_string();
-        self.block_on(async move {
-            match client
-                .ln_invoice_with_expiry(amount_sats, &description, Some(expiry_secs))
-                .await
-            {
-                Ok(invoice) => Ok(invoice),
-                Err(err) => {
-                    // The Ark server has its own longest invoice lifetime and
-                    // may refuse a longer one. Lightning must not vanish
-                    // from checkout over that: ask again with its default.
-                    tracing::warn!(error = %err, "lightning invoice with our expiry was refused; retrying with the server's default");
-                    client.ln_invoice(amount_sats, &description).await
-                }
-            }
-        })
+        self.block_on(Self::create_lightning_invoice(
+            client,
+            amount_sats,
+            description,
+            expiry_secs,
+        ))
+    }
+
+    fn lightning_invoice_with_timeout(
+        &self,
+        amount_sats: i64,
+        description: &str,
+        expiry_secs: i64,
+        timeout: Duration,
+    ) -> Result<LightningInvoice, WalletError> {
+        let client = self.client.clone();
+        let description = description.to_string();
+        self.block_on_timeout(
+            Self::create_lightning_invoice(client, amount_sats, description, expiry_secs),
+            timeout,
+        )
     }
 }
 
@@ -3082,6 +3196,204 @@ mod tests {
         let health = wallet.health();
         assert!(!health.reachable);
         assert_eq!(health.asp, AspStatus::Unknown);
+    }
+
+    #[test]
+    fn bridge_executes_concurrent_calls_in_parallel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let cur = Arc::clone(&in_flight);
+        let peak = Arc::clone(&max_in_flight);
+
+        let (base, _) = mock::spawn(move |_| {
+            let now = cur.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(150));
+            cur.fetch_sub(1, Ordering::SeqCst);
+            (200, r#"{"address": "tark1qconcurrent"}"#.to_string())
+        });
+
+        let wallet = Arc::new(BarkdWallet::new(BarkdConfig::new(base, "t")).unwrap());
+        let t0 = Instant::now();
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let w = Arc::clone(&wallet);
+                std::thread::spawn(move || w.receive_addresses(&format!("inv_{i}")))
+            })
+            .collect();
+        for h in handles {
+            let addr = h.join().unwrap().unwrap();
+            assert_eq!(addr.ark_address, "tark1qconcurrent");
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 4,
+            "expected concurrent bridge execution, peak={}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "8 x 150ms calls should run concurrently (<900ms), took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lightning_invoice_does_not_retry_unavailable_errors() {
+        let (base, recorded) = mock::spawn(|_| (500, r#"{"message": "gateway down"}"#.to_string()));
+        let wallet = BarkdWallet::new(BarkdConfig::new(base, "t")).unwrap();
+        let err = wallet
+            .lightning_invoice(21_000, "order 1", 1_200)
+            .unwrap_err();
+        assert!(matches!(err, WalletError::Unavailable(_)), "got: {err:?}");
+        assert_eq!(
+            recorded.lock().unwrap().len(),
+            1,
+            "Unavailable errors must never be retried"
+        );
+    }
+
+    #[test]
+    fn timed_out_health_and_lightning_cancel_hung_rpcs_without_blocking_other_calls() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let closed_hung = Arc::new(AtomicUsize::new(0));
+        let closed_hung_srv = Arc::clone(&closed_hung);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let closed = Arc::clone(&closed_hung_srv);
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req.extend_from_slice(&buf[..n]);
+                                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&req);
+                    if head.starts_with("POST /api/v1/wallet/addresses/next") {
+                        let body = r#"{"address":"tark1qfast"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        return;
+                    }
+                    // Blackhole /wallet/connected and /lightning/receives/invoice:
+                    // never reply, and observe when the client drops the socket.
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => {
+                                closed.fetch_add(1, Ordering::SeqCst);
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::BrokenPipe
+                                        | std::io::ErrorKind::UnexpectedEof
+                                ) =>
+                            {
+                                closed.fetch_add(1, Ordering::SeqCst);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+        });
+
+        let wallet = Arc::new(
+            BarkdWallet::new(BarkdConfig::new(format!("http://{addr}/api/v1"), "t")).unwrap(),
+        );
+
+        // Start a hung health check (200ms timeout) and simultaneously run a fast address call.
+        let w_health = Arc::clone(&wallet);
+        let t0 = Instant::now();
+        let health_thread =
+            std::thread::spawn(move || w_health.health_with_timeout(Duration::from_millis(200)));
+
+        // Give the health call a moment to open its socket, then make a healthy call.
+        std::thread::sleep(Duration::from_millis(30));
+        let t_addr = Instant::now();
+        let addr_res = wallet.receive_addresses("inv_fast").unwrap();
+        assert_eq!(addr_res.ark_address, "tark1qfast");
+        assert!(
+            t_addr.elapsed() < Duration::from_millis(150),
+            "fast call must not wait behind hung health check: {:?}",
+            t_addr.elapsed()
+        );
+
+        let health = health_thread.join().unwrap();
+        assert!(!health.reachable);
+        assert!(
+            t0.elapsed() < Duration::from_millis(750),
+            "hung health check must return near its 200ms timeout: {:?}",
+            t0.elapsed()
+        );
+
+        // Hung lightning_invoice_with_timeout must fail once at 200ms without retrying.
+        let t_ln = Instant::now();
+        let ln_err = wallet
+            .lightning_invoice_with_timeout(5_000, "order 1", 900, Duration::from_millis(200))
+            .unwrap_err();
+        assert!(
+            matches!(ln_err, WalletError::Unavailable(_)),
+            "got: {ln_err:?}"
+        );
+        assert!(
+            t_ln.elapsed() < Duration::from_millis(750),
+            "hung LN invoice must return near its 200ms timeout: {:?}",
+            t_ln.elapsed()
+        );
+
+        // Both timed-out futures must have closed their sockets (zero zombie RPCs).
+        for _ in 0..20 {
+            if closed_hung.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            closed_hung.load(Ordering::SeqCst) >= 2,
+            "expected timed-out RPCs to close sockets, closed={}",
+            closed_hung.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn ark_info_raw_parses_exit_delta_and_network_in_one_call() {
+        let (base, recorded) = mock::spawn(|_| {
+            (
+                200,
+                r#"{"network":"Bitcoin","vtxo_exit_delta":144}"#.to_string(),
+            )
+        });
+        let raw = client(&base).ark_info_raw().await.unwrap();
+        assert_eq!(parse_ark_network(&raw).as_deref(), Some("bitcoin"));
+        assert_eq!(parse_exit_delta_blocks(&raw), Some(144));
+        assert_eq!(recorded.lock().unwrap().len(), 1);
     }
 
     #[test]

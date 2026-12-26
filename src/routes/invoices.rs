@@ -503,6 +503,39 @@ async fn claim_order(store_id: &str, order_id: &str) -> Result<OrderInProgress, 
     ))
 }
 
+/// Best-effort Lightning invoice creation timeout during checkout.
+/// A hung ASP/Lightning gateway must degrade cleanly to Ark-only `201 Created`
+/// within a few seconds instead of stalling checkout into the 60s request timeout.
+pub(crate) const LIGHTNING_INVOICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Best-effort Lightning invoice creation with a bounded timeout and clean
+/// cancellation on async-backed adapters (plus an outer timeout guard for custom
+/// synchronous adapters).
+pub(crate) async fn create_lightning_invoice_bounded(
+    wallet: std::sync::Arc<dyn crate::wallet::WalletAdapter>,
+    amount_sats: i64,
+    description: String,
+    expiry_secs: i64,
+    timeout: std::time::Duration,
+) -> Result<crate::wallet::LightningInvoice, crate::wallet::WalletError> {
+    match tokio::time::timeout(
+        timeout.saturating_add(std::time::Duration::from_millis(250)),
+        tokio::task::spawn_blocking(move || {
+            wallet.lightning_invoice_with_timeout(amount_sats, &description, expiry_secs, timeout)
+        }),
+    )
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(crate::wallet::WalletError::Unavailable(format!(
+            "wallet task failed: {e}"
+        ))),
+        Err(_) => Err(crate::wallet::WalletError::Unavailable(format!(
+            "lightning invoice timed out after {timeout:?}"
+        ))),
+    }
+}
+
 pub async fn create(
     State(state): State<AppState>,
     auth: StoreAuth,
@@ -660,27 +693,10 @@ pub async fn create(
         }
     }
 
-    // Lightning gateway fee (Phase 1 close-out): fetched from the ASP's
-    // live fee table at invoice time when LN receive is on. Best effort —
-    // an unavailable or unrecognised fee is reported as `null`, never
-    // guessed, and never blocks checkout.
-    let lightning_fee_estimate_sat = if state.config.lightning_receive_enabled {
-        fetch_lightning_fee_estimate(&state.config, amount_sats).await
-    } else {
-        None
-    };
-
-    let invoice_id = new_id("inv");
-    let now = now_unix();
-
-    // BARK INTEGRATION: Phase 1 derives these from the Bark wallet.
-    //
-    // The wallet adapter is synchronous (barkd = blocking HTTP bridge), so it
-    // runs on the blocking pool, never on an async worker (beta hardening).
     // Metadata carries the store's own key/value data plus internal server
     // markers (`test`, `lightning_fee_estimate_sat`, `return_url`). Reject
-    // non-object metadata so callers cannot bypass marker insertion or reserved
-    // key stripping.
+    // non-object metadata before touching barkd so invalid requests never mint
+    // an address or query the fee table.
     let mut metadata = match req.metadata.clone() {
         None | Some(serde_json::Value::Null) => serde_json::Value::Object(serde_json::Map::new()),
         Some(obj @ serde_json::Value::Object(_)) => obj,
@@ -690,6 +706,42 @@ pub async fn create(
             ));
         }
     };
+
+    let invoice_id = new_id("inv");
+    let now = now_unix();
+
+    // BARK INTEGRATION: Phase 1 derives these from the Bark wallet.
+    //
+    // The wallet adapter is synchronous (barkd = blocking HTTP bridge), so it
+    // runs on the blocking pool, never on an async worker (beta hardening).
+    let fresh_addresses = || {
+        let wallet = state.wallet.clone();
+        let id = invoice_id.clone();
+        async move {
+            tokio::task::spawn_blocking(move || wallet.receive_addresses(&id))
+                .await
+                .map_err(|e| AppError::Internal(format!("wallet task failed: {e}")))?
+                .map_err(|e| AppError::Internal(format!("wallet unavailable: {e}")))
+        }
+    };
+
+    // Lightning gateway fee (Phase 1 close-out): fetched from the ASP's
+    // live fee table at invoice time when LN receive is on. Run concurrently
+    // with the first Ark address derivation so LN-enabled checkouts avoid an
+    // extra serial round trip. Best effort — an unavailable or unrecognised
+    // fee is reported as `null`, never guessed, and never blocks checkout.
+    let (lightning_fee_estimate_sat, first_addresses) = tokio::join!(
+        async {
+            if state.config.lightning_receive_enabled {
+                fetch_lightning_fee_estimate(&state.config, amount_sats).await
+            } else {
+                None
+            }
+        },
+        fresh_addresses(),
+    );
+    let mut first_addresses = Some(first_addresses?);
+
     if let Some(fields) = metadata.as_object_mut() {
         // Reserved keys are server-set: a shop must never forge `test`,
         // `lightning_fee_estimate_sat`, `return_url`, `est_price` (accounting
@@ -721,23 +773,16 @@ pub async fn create(
     }
     let metadata_json = metadata.to_string();
 
-    let fresh_addresses = || {
-        let wallet = state.wallet.clone();
-        let id = invoice_id.clone();
-        async move {
-            tokio::task::spawn_blocking(move || wallet.receive_addresses(&id))
-                .await
-                .map_err(|e| AppError::Internal(format!("wallet task failed: {e}")))?
-                .map_err(|e| AppError::Internal(format!("wallet unavailable: {e}")))
-        }
-    };
     // Two open payment requests must never share an address (a payment could
     // be credited to the wrong order). Check and insert in one transaction so
     // two concurrent creations cannot claim the same address; if the wallet
     // repeats an in-use address, ask once more, then refuse.
     let mut inserted: Option<crate::models::Invoice> = None;
     for attempt in 0..2 {
-        let addresses = fresh_addresses().await?;
+        let addresses = match first_addresses.take() {
+            Some(addr) => addr,
+            None => fresh_addresses().await?,
+        };
         let new_invoice = NewInvoice {
             id: invoice_id.clone(),
             store_id: auth.store.id.clone(),
@@ -789,8 +834,8 @@ pub async fn create(
     })?;
 
     // Lightning receive (Phase 1): ask the wallet for an LN invoice through
-    // the ASP's gateway. Best effort — when the gateway is unavailable the
-    // checkout still works over Ark.
+    // the ASP's gateway. Best effort — when the gateway is unavailable or hung
+    // the checkout degrades cleanly to Ark-only within `LIGHTNING_INVOICE_TIMEOUT`.
     // Lightning is offered only when the Ark server's receive fee is known:
     // the invoice must ask for the order amount plus that fee, or a customer
     // who pays it in full would show as paying too little.
@@ -813,21 +858,15 @@ pub async fn create(
         None
     };
     let lightning_invoice = if let Some(ln_amount) = checked_ln_amount {
-        let ln_result = {
-            let wallet = state.wallet.clone();
-            let description = format!("invoice {}", invoice.id);
+        let ln_result = create_lightning_invoice_bounded(
+            state.wallet.clone(),
+            ln_amount,
+            format!("invoice {}", invoice.id),
             // Payable only for as long as the payment request is open.
-            let expiry_secs = expiry_minutes * 60;
-            tokio::task::spawn_blocking(move || {
-                wallet.lightning_invoice(ln_amount, &description, expiry_secs)
-            })
-            .await
-            .unwrap_or_else(|e| {
-                Err(crate::wallet::WalletError::Unavailable(format!(
-                    "wallet task failed: {e}"
-                )))
-            })
-        };
+            expiry_minutes * 60,
+            LIGHTNING_INVOICE_TIMEOUT,
+        )
+        .await;
         match ln_result {
             Ok(ln) => {
                 let bolt11 = ln.bolt11.clone();
@@ -1315,5 +1354,193 @@ mod return_url_tests {
         }
         let long = format!("https://a.example/{}", "x".repeat(2100));
         assert!(!valid_return_url(&long));
+    }
+}
+
+#[cfg(test)]
+mod lightning_timeout_tests {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::Json;
+
+    use super::{create, create_lightning_invoice_bounded, CreateInvoiceRequest};
+    use crate::auth::StoreAuth;
+    use crate::config::Config;
+    use crate::db::Db;
+    use crate::rates::RateService;
+    use crate::routes::AppState;
+    use crate::wallet::barkd::{BarkdConfig, BarkdWallet};
+    use crate::wallet::{
+        AspStatus, LightningInvoice, ReceiveAddresses, WalletAdapter, WalletError, WalletHealth,
+        WalletPayment,
+    };
+    use crate::webhook::WebhookEmitter;
+
+    struct SlowSyncWallet;
+
+    impl WalletAdapter for SlowSyncWallet {
+        fn receive_addresses(&self, _invoice_id: &str) -> Result<ReceiveAddresses, WalletError> {
+            Ok(ReceiveAddresses {
+                ark_address: "tark1qslow".to_string(),
+            })
+        }
+
+        fn balance_sats(&self) -> Result<i64, WalletError> {
+            Ok(0)
+        }
+
+        fn poll_payments(&self, _since: i64) -> Result<Vec<WalletPayment>, WalletError> {
+            Ok(Vec::new())
+        }
+
+        fn health(&self) -> WalletHealth {
+            WalletHealth {
+                reachable: true,
+                balance_sats: Some(0),
+                asp: AspStatus::Ok,
+                detail: "ok".to_string(),
+            }
+        }
+
+        fn lightning_invoice(
+            &self,
+            _amount_sats: i64,
+            _description: &str,
+            _expiry_secs: i64,
+        ) -> Result<LightningInvoice, WalletError> {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(LightningInvoice {
+                bolt11: "lntbs1late".to_string(),
+                identifier: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_lightning_invoice_times_out_against_hung_barkd_and_custom_adapter() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let barkd: Arc<dyn WalletAdapter> = Arc::new(
+            BarkdWallet::new(BarkdConfig::new(format!("http://{addr}/api/v1"), "t")).unwrap(),
+        );
+        let t0 = Instant::now();
+        let err = create_lightning_invoice_bounded(
+            barkd,
+            5_000,
+            "inv_hung".to_string(),
+            900,
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, WalletError::Unavailable(_)), "got: {err:?}");
+        assert!(
+            t0.elapsed() < Duration::from_millis(750),
+            "hung barkd LN call should time out promptly, took {:?}",
+            t0.elapsed()
+        );
+
+        let custom: Arc<dyn WalletAdapter> = Arc::new(SlowSyncWallet);
+        let t1 = Instant::now();
+        let err2 = create_lightning_invoice_bounded(
+            custom,
+            5_000,
+            "inv_slow".to_string(),
+            900,
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err2, WalletError::Unavailable(_)), "got: {err2:?}");
+        assert!(
+            t1.elapsed() < Duration::from_millis(750),
+            "slow custom adapter should be bounded by outer timeout, took {:?}",
+            t1.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn checkout_degrades_to_ark_only_when_lightning_returns_unavailable() {
+        let (base, recorded) = crate::wallet::barkd::mock::spawn(|req| match req.route() {
+            "/api/v1/fees/lightning/receive" => (200, r#"{"fee_sat": 10}"#.to_string()),
+            "/api/v1/wallet/addresses/next" => {
+                (200, r#"{"address": "tark1qfallbackaddr"}"#.to_string())
+            }
+            "/api/v1/lightning/receives/invoice" => {
+                (500, r#"{"message": "asp gateway unavailable"}"#.to_string())
+            }
+            _ => (404, "{}".to_string()),
+        });
+
+        let db = Db::open(":memory:").unwrap();
+        let (store, _, _) = db
+            .call(|conn| crate::store::create(conn, "Fallback Shop", None))
+            .await
+            .unwrap();
+        let config = Arc::new(Config {
+            barkd_url: base.clone(),
+            barkd_token: Some("test-token".to_string()),
+            lightning_receive_enabled: true,
+            ..Config::default()
+        });
+        let wallet: Arc<dyn WalletAdapter> =
+            Arc::new(BarkdWallet::new(BarkdConfig::new(base, "test-token")).unwrap());
+        let state = AppState {
+            db,
+            config,
+            rates: Arc::new(RateService::new()),
+            wallet,
+            webhooks: Arc::new(WebhookEmitter::new(5)),
+            pow: crate::pow::PowTracker::new(),
+        };
+
+        let (status, Json(resp)) = create(
+            State(state),
+            StoreAuth {
+                store,
+                is_owner: false,
+            },
+            Json(CreateInvoiceRequest {
+                order_id: Some("ord-fallback".to_string()),
+                fiat: None,
+                sats: Some(5_000),
+                expiry_minutes: Some(15),
+                return_url: None,
+                metadata: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(resp.ark_address, "tark1qfallbackaddr");
+        assert!(
+            resp.lightning_invoice.is_none(),
+            "unavailable LN must fall back to Ark-only"
+        );
+        let ln_hits = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.route() == "/api/v1/lightning/receives/invoice")
+            .count();
+        assert_eq!(ln_hits, 1, "must not retry Unavailable LN errors");
     }
 }

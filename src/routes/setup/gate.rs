@@ -90,12 +90,19 @@ pub async fn setup_token_guard(
 /// `None` when setup is complete. Also usable directly inside handlers:
 /// `if let Some(response) = gate_response(&state).await { return Ok(response); }`.
 pub async fn gate_response(state: &AppState) -> Option<Response> {
+    // Fast path: `setup_complete` transitions monotonically `false -> true`
+    // once the wizard closes, so after observing `true` on this DB handle we
+    // avoid a `spawn_blocking` hop + SQLite mutex lock on every gated request.
+    if state.db.is_setup_complete_cached() {
+        return None;
+    }
     let complete = state
         .db
         .call(|conn| settings::get_bool(conn, "setup_complete"))
         .await
         .unwrap_or(false);
     if complete {
+        state.db.mark_setup_complete();
         return None;
     }
     Some(setup_incomplete_response())
@@ -110,4 +117,73 @@ pub fn setup_incomplete_response() -> Response {
         "setup_url": "/setup",
     });
     (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::config::Config;
+    use crate::db::Db;
+    use crate::rates::RateService;
+    use crate::wallet::StubWallet;
+    use crate::webhook::WebhookEmitter;
+
+    fn fresh_state() -> AppState {
+        AppState {
+            db: Db::open(":memory:").unwrap(),
+            config: Arc::new(Config::default()),
+            rates: Arc::new(RateService::new()),
+            wallet: Arc::new(StubWallet::new()),
+            webhooks: Arc::new(WebhookEmitter::new(5)),
+            pow: crate::pow::PowTracker::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn gate_caches_setup_complete_per_db_without_leaking_across_states() {
+        let state = fresh_state();
+        let other = fresh_state();
+
+        // Pre-setup: gated with 503 and latch stays false.
+        let pre = gate_response(&state).await.expect("pre-setup must gate");
+        assert_eq!(pre.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!state.db.is_setup_complete_cached());
+
+        // Mark setup complete in SQLite: first check reads DB and latches true.
+        state
+            .db
+            .call(|conn| settings::set(conn, "setup_complete", "true"))
+            .await
+            .unwrap();
+        assert!(gate_response(&state).await.is_none());
+        assert!(state.db.is_setup_complete_cached());
+
+        // Per-instance isolation: a second AppState with its own Db is unaffected.
+        assert!(!other.db.is_setup_complete_cached());
+        let other_pre = gate_response(&other)
+            .await
+            .expect("independent AppState must still gate");
+        assert_eq!(other_pre.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Prove subsequent calls hit the AtomicBool fast path without reading SQLite.
+        state
+            .db
+            .call(|conn| settings::set(conn, "setup_complete", "false"))
+            .await
+            .unwrap();
+        assert!(
+            gate_response(&state).await.is_none(),
+            "latched gate should skip SQLite on steady-state requests"
+        );
+
+        // Explicit invalidation forces a fresh SQLite read.
+        state.db.invalidate_setup_complete_cache();
+        assert!(!state.db.is_setup_complete_cached());
+        let re_gated = gate_response(&state)
+            .await
+            .expect("invalidated cache must re-read SQLite");
+        assert_eq!(re_gated.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
 }

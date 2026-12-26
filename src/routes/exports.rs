@@ -135,10 +135,12 @@ fn query_raw(
         t_sql.push_str(" ORDER BY created_at ASC");
         let t_refs: Vec<&dyn rusqlite::ToSql> = t_args.iter().map(|a| a.as_ref()).collect();
         let mut stmt = conn.prepare(&t_sql)?;
-        stmt.query_map(t_refs.as_slice(), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?
+        let rows = stmt
+            .query_map(t_refs.as_slice(), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
     } else {
         Vec::new()
     };

@@ -10,6 +10,17 @@ name: reproducible-build
 on:
   push:
     branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "Dockerfile"
+      - "src/**"
+      - "assets/**"
+      - "migrations/**"
+      - "scripts/repro-build.sh"
+      - "scripts/repro-build-musl.sh"
+      - ".github/workflows/reproducible-build.yml"
   pull_request:
     paths:
       - "Cargo.toml"

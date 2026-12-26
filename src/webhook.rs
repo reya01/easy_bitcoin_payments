@@ -317,11 +317,41 @@ fn looks_like_html_document(body: &[u8]) -> bool {
         || prefix.contains("<html")
 }
 
+/// Cap for draining successful (`2xx`) webhook response bodies so HTTP/1.1
+/// keep-alive connections return cleanly to `reqwest`'s pool without ever
+/// allocating unbounded memory or lingering on a huge/hostile response body.
+const MAX_DRAIN_BODY_BYTES: usize = 8 * 1024;
+
+/// Drain up to [`MAX_DRAIN_BODY_BYTES`] of a successful response body so
+/// HTTP/1.1 keep-alive connections return cleanly to `reqwest`'s pool.
+///
+/// Drops immediately when `Content-Length` already exceeds the cap, discards
+/// each chunk without buffering, and ignores drain I/O errors because the
+/// receiver already acknowledged delivery with a `2xx` status.
+async fn drain_for_keepalive(response: &mut reqwest::Response, already_read: usize) {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_DRAIN_BODY_BYTES as u64)
+    {
+        return;
+    }
+    let mut drained = already_read;
+    while drained <= MAX_DRAIN_BODY_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                drained = drained.saturating_add(chunk.len().max(1));
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+}
+
 /// Delivers signed webhook events to a store.
 ///
 /// The emitter performs a single delivery attempt with a timeout. Retries
 /// with backoff (1m / 5m / 30m / 2h / 12h), the delivery log, and one-tap
 /// re-send are future work and require the `webhook_deliveries` table.
+#[derive(Clone)]
 pub struct WebhookEmitter {
     client: reqwest::Client,
 }
@@ -421,19 +451,30 @@ impl WebhookEmitter {
                     return Err(WebhookError::WebPage);
                 }
                 let mut sample = Vec::with_capacity(512);
+                let mut total_read = 0usize;
+                let mut eof = false;
                 while sample.len() < 4096 {
                     match response.chunk().await {
                         Ok(Some(chunk)) => {
+                            total_read = total_read.saturating_add(chunk.len());
                             let take = (4096 - sample.len()).min(chunk.len());
                             sample.extend_from_slice(&chunk[..take]);
                         }
-                        Ok(None) => break,
+                        Ok(None) => {
+                            eof = true;
+                            break;
+                        }
                         Err(e) => return Err(WebhookError::Transport(transport_reason(e))),
                     }
                 }
                 if looks_like_html_document(&sample) {
                     return Err(WebhookError::CustomWebPage);
                 }
+                if !eof {
+                    drain_for_keepalive(&mut response, total_read).await;
+                }
+            } else {
+                drain_for_keepalive(&mut response, 0).await;
             }
             Ok(())
         } else {
@@ -815,5 +856,260 @@ mod tests {
             let header = sign_payload(SECRET, t, b"x");
             assert!(!verify_signature(SECRET, &header, b"x", now, 300));
         }
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream, buf: &mut Vec<u8>) -> bool {
+        use std::io::Read as _;
+        let mut tmp = [0u8; 4096];
+        let hdr_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..hdr_end]);
+        let content_len = head
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let total = hdr_end + 4 + content_len;
+        while buf.len() < total {
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+        buf.drain(..total);
+        true
+    }
+
+    #[tokio::test]
+    async fn keep_alive_reuses_one_tcp_connection_for_short_2xx_webhook_responses() {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let requests_srv = Arc::clone(&requests);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let reqs = Arc::clone(&requests_srv);
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let body = b"{\"ok\":true}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                        body.len()
+                    );
+                    while read_http_request(&mut stream, &mut buf) {
+                        reqs.fetch_add(1, Ordering::SeqCst);
+                        if stream.write_all(resp.as_bytes()).is_err()
+                            || stream.write_all(body).is_err()
+                            || stream.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let emitter = WebhookEmitter::new(5);
+        let url = format!("http://{addr}/hook");
+        let payload = serde_json::json!({"event": "invoice.paid"});
+        for i in 0..5 {
+            emitter
+                .emit(&url, SECRET, "invoice.paid", &format!("ka-{i}"), &payload)
+                .await
+                .unwrap();
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "draining short 200 OK JSON bodies must return the socket to reqwest's keep-alive pool"
+        );
+    }
+
+    #[tokio::test]
+    async fn keep_alive_drain_is_bounded_for_huge_2xx_responses() {
+        use std::io::Write as _;
+
+        // Case 1: huge declared Content-Length (1 MiB) where the peer never sends
+        // the full body — emit must return Ok immediately without waiting or buffering.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_cl = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                if read_http_request(&mut stream, &mut buf) {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1048576\r\n\r\n{\"ok\":true}",
+                    );
+                    let _ = stream.flush();
+                    // Hold the socket open briefly to prove the client does not wait for 1 MiB.
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
+        });
+
+        let emitter = WebhookEmitter::new(5);
+        let started = std::time::Instant::now();
+        emitter
+            .emit(
+                &format!("http://{addr_cl}/huge-cl"),
+                SECRET,
+                "invoice.paid",
+                "huge-cl-1",
+                &serde_json::json!({"event": "invoice.paid"}),
+            )
+            .await
+            .expect("200 OK with huge Content-Length must succeed without waiting");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "must not linger trying to drain a 1 MiB response body"
+        );
+
+        // Case 2: chunked response streaming > MAX_DRAIN_BODY_BYTES stops draining
+        // once the 8 KiB cap is exceeded.
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_chunked = listener2.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener2.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                if read_http_request(&mut stream, &mut buf) {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    );
+                    let chunk_data = vec![b'x'; 4096];
+                    let chunk_hdr = format!("{:x}\r\n", chunk_data.len());
+                    for _ in 0..8 {
+                        if stream.write_all(chunk_hdr.as_bytes()).is_err()
+                            || stream.write_all(&chunk_data).is_err()
+                            || stream.write_all(b"\r\n").is_err()
+                            || stream.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                    // Do not send the terminating 0-chunk immediately: client must have
+                    // stopped draining after MAX_DRAIN_BODY_BYTES anyway.
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
+        });
+
+        let started = std::time::Instant::now();
+        emitter
+            .emit(
+                &format!("http://{addr_chunked}/huge-chunked"),
+                SECRET,
+                "invoice.paid",
+                "huge-chunked-1",
+                &serde_json::json!({"event": "invoice.paid"}),
+            )
+            .await
+            .expect("200 OK with huge chunked body must succeed after bounded drain");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "must stop draining chunked stream once cap is exceeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_text_html_small_ack_reuses_connection_and_html_doc_is_rejected() {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let body = b"OK";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                        body.len()
+                    );
+                    while read_http_request(&mut stream, &mut buf) {
+                        if stream.write_all(resp.as_bytes()).is_err()
+                            || stream.write_all(body).is_err()
+                            || stream.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let emitter = WebhookEmitter::new(5);
+        let url = format!("http://{addr}/custom-ok");
+        let payload = serde_json::json!({"event": "pay_link.paid"});
+        for i in 0..3 {
+            emitter
+                .emit_custom(&url, SECRET, "pay_link.paid", &format!("c-{i}"), &payload)
+                .await
+                .unwrap();
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // Full HTML document still rejected with CustomWebPage.
+        let html_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let html_addr = html_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = html_listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                if read_http_request(&mut stream, &mut buf) {
+                    let body = b"<!DOCTYPE html><html><body>Homepage</body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                }
+            }
+        });
+        let err = emitter
+            .emit_custom(
+                &format!("http://{html_addr}/page"),
+                SECRET,
+                "pay_link.paid",
+                "c-html",
+                &payload,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WebhookError::CustomWebPage), "got: {err}");
     }
 }

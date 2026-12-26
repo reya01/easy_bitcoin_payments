@@ -12,7 +12,7 @@
 //! loses nothing; re-delivered payments are deduped by the payments table's
 //! unique VTXO/txid guards, so at-least-once polling is safe.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -58,16 +58,75 @@ fn late_payment_is_for_manual_invoice(
 /// shortcut below.
 const HANDLED_FULL_PASS_SECS: i64 = 3_600;
 
-/// Time to look at every wallet entry again (once an hour, or when the
-/// "already handled" memory grows too big)? Skipping only saves work: the
-/// database's unique checks keep every payment single either way.
-fn full_pass_due(now: i64, last_full_pass: i64, remembered: usize) -> bool {
-    now - last_full_pass >= HANDLED_FULL_PASS_SECS || remembered > HANDLED_MAX
+/// Time to look at every wallet entry again (once an hour)? Skipping only
+/// saves work: the database's unique checks keep every payment single either
+/// way. Size bounding is handled incrementally by [`HandledCache`] so crossing
+/// [`HANDLED_MAX`] never clears the whole cache on every tick.
+fn full_pass_due(now: i64, last_full_pass: i64) -> bool {
+    now - last_full_pass >= HANDLED_FULL_PASS_SECS
 }
 
-/// Upper bound on remembered entries (about 100 bytes each). Past it the set is
-/// emptied and refilled by the next pass.
+/// Upper bound on remembered entries (about 100 bytes each). Past it the oldest
+/// remembered entries are evicted incrementally (FIFO) rather than wiping the
+/// entire set.
 const HANDLED_MAX: usize = 50_000;
+
+/// Bounded, insertion-ordered cache of wallet history entries already recorded
+/// in SQLite. Keeps memory capped at `max_entries` without triggering a
+/// full-history re-scan every tick once a merchant's wallet exceeds
+/// [`HANDLED_MAX`] payments.
+struct HandledCache {
+    entries: HashSet<Arc<str>>,
+    order: VecDeque<Arc<str>>,
+    last_full_pass: i64,
+    max_entries: usize,
+}
+
+impl HandledCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashSet::new(),
+            order: VecDeque::new(),
+            last_full_pass: 0,
+            max_entries,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.entries.contains(key)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn insert(&mut self, key: String) {
+        if self.max_entries == 0 || self.entries.contains(key.as_str()) {
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                self.entries.clear();
+                break;
+            }
+        }
+        let shared: Arc<str> = Arc::from(key);
+        self.entries.insert(Arc::clone(&shared));
+        self.order.push_back(shared);
+    }
+}
 
 /// `settings` key holding the persisted history cursor (UNIX seconds).
 const HISTORY_CURSOR_KEY: &str = "watcher.history_cursor";
@@ -156,7 +215,7 @@ pub struct PollingWatcher {
     /// being looked up again. Only entries found in the database are added, so
     /// a failed write is retried on the next tick. In memory only: a restart
     /// does one full pass.
-    handled: Mutex<(HashSet<String>, i64)>,
+    handled: Mutex<HandledCache>,
 }
 
 /// What identifies one wallet history entry for the "already handled" set. Two
@@ -229,7 +288,7 @@ impl PollingWatcher {
             interval,
             cursor: Mutex::new(0),
             renewal_lead_secs,
-            handled: Mutex::new((HashSet::new(), 0)),
+            handled: Mutex::new(HandledCache::new(HANDLED_MAX)),
         }
     }
 
@@ -340,13 +399,13 @@ impl PollingWatcher {
         {
             let mut guard = self.handled.lock().unwrap_or_else(|e| e.into_inner());
             let now = now_unix();
-            if full_pass_due(now, guard.1, guard.0.len()) {
-                guard.0.clear();
-                guard.1 = now;
+            if full_pass_due(now, guard.last_full_pass) {
+                guard.clear();
+                guard.last_full_pass = now;
             }
-            if !guard.0.is_empty() {
+            if !guard.is_empty() {
                 payments.retain(|p| match handled_key(p) {
-                    Some(k) => !guard.0.contains(&k),
+                    Some(k) => !guard.contains(&k),
                     None => true,
                 });
             }
@@ -394,20 +453,24 @@ impl PollingWatcher {
 
         // Remember the entries that the database now provably holds. An entry
         // that was ignored or whose write failed is not remembered, so it is
-        // looked at again next tick.
-        for p in looked_at {
-            let Some(key) = handled_key(&p) else { continue };
-            let (vtxo, txid) = (p.vtxo_id.clone(), p.txid.clone());
-            let held = self
+        // looked at again next tick. Checked in one batched DB call.
+        let candidates: Vec<(String, Option<String>, Option<String>)> = looked_at
+            .into_iter()
+            .filter_map(|p| {
+                let key = handled_key(&p)?;
+                Some((key, p.vtxo_id, p.txid))
+            })
+            .collect();
+        if !candidates.is_empty() {
+            let held_keys = self
                 .db
-                .call(move |conn| invoice::already_recorded(conn, vtxo.as_deref(), txid.as_deref()))
+                .call(move |conn| recorded_keys(conn, &candidates))
                 .await?;
-            if held {
-                self.handled
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0
-                    .insert(key);
+            if !held_keys.is_empty() {
+                let mut guard = self.handled.lock().unwrap_or_else(|e| e.into_inner());
+                for key in held_keys {
+                    guard.insert(key);
+                }
             }
         }
 
@@ -466,15 +529,9 @@ impl PollingWatcher {
         // Fill any gap in the shop's events (idempotent: an event already
         // queued is not queued again). Two days is far inside how long
         // delivered events are kept, so nothing is ever sent twice.
-        let recent = self
-            .db
-            .call(|conn| invoice::recently_finished(conn, 2 * 86_400, 200))
+        self.db
+            .call(|conn| gap_fill_recent_events(conn, 2 * 86_400, 200))
             .await?;
-        for invoice in recent {
-            let store_id = invoice.store_id.clone();
-            self.emit_invoice_event(&store_id, &invoice, invoice.status, false)
-                .await;
-        }
 
         // A payment that could not be saved: the rest of this check is done,
         // and the error is reported (the cursor did not move, so it is retried).
@@ -735,212 +792,485 @@ impl PollingWatcher {
         // only queued here (it repeated every minute in 0.3.3-rc2/rc3).
         new_payment: bool,
     ) {
-        let _ = (status, new_payment);
-        let inv_id = invoice.id.clone();
-        let (source, note) = match self
-            .db
-            .call(move |conn| {
-                use rusqlite::OptionalExtension;
-                let row: Option<(String, Option<String>)> = conn
-                    .query_row(
-                        "SELECT source, note FROM invoices WHERE id = ?1",
-                        rusqlite::params![inv_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                Ok(row.unwrap_or_else(|| ("shop".to_string(), None)))
-            })
-            .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                tracing::warn!(error = %err, "could not check the invoice's source; no webhook queued");
-                return;
-            }
-        };
-
-        // 1. Pay Page invoices never hit the WooCommerce shop webhook (`stores.webhook_url`),
-        //    but DO fire signed `pay_link.paid` / `pay_link.overpaid` events to any active
-        //    custom webhook endpoints subscribed to them.
-        if source == "pay_link" {
-            let event = match status {
-                InvoiceStatus::Paid => "pay_link.paid",
-                InvoiceStatus::Overpaid => "pay_link.overpaid",
-                InvoiceStatus::Underpaid
-                | InvoiceStatus::Expired
-                | InvoiceStatus::Cancelled
-                | InvoiceStatus::Pending => return,
-            };
-            let meta = serde_json::from_str::<serde_json::Value>(&invoice.metadata_json)
-                .unwrap_or(serde_json::Value::Null);
-            let payload = serde_json::json!({
-                "event": event,
-                "invoice_id": invoice.id,
-                "store_id": invoice.store_id,
-                "status": invoice.status.as_str(),
-                "amount_sats": invoice.amount_sats,
-                "paid_sats": invoice.paid_sats,
-                "fiat_currency": invoice.fiat_currency,
-                "fiat_amount": invoice.fiat_amount,
-                "paid_at": invoice.paid_at.map(to_rfc3339),
-                "pay_link": {
-                    "id": meta.get("pay_link_id").and_then(|v| v.as_str()),
-                    "slug": meta.get("pay_link_slug").and_then(|v| v.as_str()),
-                    "title": meta.get("pay_link_title").and_then(|v| v.as_str()),
-                },
-                "note": note,
-            });
-            let sid = invoice.store_id.clone();
-            let inv_id = invoice.id.clone();
-            let paid_sats = invoice.paid_sats;
-            let event_name = event.to_string();
-            let event_ts = invoice.paid_at.unwrap_or(invoice.created_at);
-            if let Err(err) = self
-                .db
-                .call(move |conn| {
-                    let endpoints = crate::webhook_endpoints::matching_for_event(
-                        conn,
-                        &sid,
-                        &event_name,
-                        event_ts,
-                    )?;
-                    for ep_id in endpoints {
-                        let key = format!("{inv_id}:{event_name}:{paid_sats}:{ep_id}");
-                        crate::webhook_outbox::enqueue_for_endpoint(
-                            conn,
-                            &sid,
-                            &inv_id,
-                            Some(&ep_id),
-                            &event_name,
-                            &key,
-                            &payload,
-                        )?;
-                    }
-                    Ok(())
-                })
-                .await
-            {
-                tracing::error!(error = %err, event, "could not queue pay_link webhook event");
-            }
-            return;
-        }
-
-        let event = match status {
-            InvoiceStatus::Paid => "invoice.paid",
-            InvoiceStatus::Overpaid => "invoice.overpaid",
-            InvoiceStatus::Underpaid => "invoice.underpaid",
-            InvoiceStatus::Expired => "invoice.expired",
-            InvoiceStatus::Cancelled | InvoiceStatus::Pending => return,
-        };
-
-        let payload = serde_json::json!({
-            "event": event,
-            "invoice_id": invoice.id,
-            "store_id": invoice.store_id,
-            "order_id": invoice.order_id,
-            "source": source,
-            "status": invoice.status.as_str(),
-            "amount_sats": invoice.amount_sats,
-            "paid_sats": invoice.paid_sats,
-            "paid_at": invoice.paid_at.map(to_rfc3339),
-        });
-
-        // 2. Shop orders (`source == "shop"`) still go to the store's legacy shop webhook
-        //    (`stores.webhook_url`) with the exact same idempotency key as before.
-        //    Manual invoices never hit the shop webhook.
-        if source == "shop" {
-            let store_id_lookup = store_id.to_string();
-            let store = match self
-                .db
-                .call(move |conn| store::get(conn, &store_id_lookup))
-                .await
-            {
-                Ok(Some(store)) => Some(store),
-                Ok(None) => None,
-                Err(err) => {
-                    tracing::warn!(error = %err, "could not load store for webhook");
-                    None
-                }
-            };
-            if let Some(store) = store {
-                if store.webhook_url.is_some() && store.webhook_secret.is_some() {
-                    let idempotency_key = format!("{}:{}:{}", invoice.id, event, invoice.paid_sats);
-                    let (sid, inv_id) = (invoice.store_id.clone(), invoice.id.clone());
-                    let event_name = event.to_string();
-                    let payload_shop = payload.clone();
-                    if let Err(err) = self
-                        .db
-                        .call(move |conn| {
-                            crate::webhook_outbox::enqueue(
-                                conn,
-                                &sid,
-                                &inv_id,
-                                &event_name,
-                                &idempotency_key,
-                                &payload_shop,
-                            )
-                        })
-                        .await
-                    {
-                        tracing::error!(error = %err, event, "could not queue webhook event");
-                    }
-                }
-            }
-        }
-
-        // 3. Any custom webhook endpoints explicitly subscribed to `invoice.*`
-        //    that existed when the event happened also receive it (paused ones
-        //    stay pending in the outbox until resumed).
-        let sid = invoice.store_id.clone();
-        let inv_id = invoice.id.clone();
-        let paid_sats = invoice.paid_sats;
-        let event_name = event.to_string();
-        let base_event_ts = match status {
-            InvoiceStatus::Paid | InvoiceStatus::Overpaid => {
-                invoice.paid_at.unwrap_or(invoice.created_at)
-            }
-            InvoiceStatus::Expired => invoice.expires_at,
-            _ => invoice.created_at,
-        };
-        let is_underpaid = status == InvoiceStatus::Underpaid;
+        let _ = new_payment;
+        let store_id = store_id.to_string();
+        let invoice = invoice.clone();
         if let Err(err) = self
             .db
             .call(move |conn| {
-                let event_ts = if is_underpaid {
-                    conn.query_row(
-                        "SELECT MAX(detected_at) FROM payments WHERE invoice_id = ?1",
-                        params![inv_id],
-                        |r| r.get::<_, Option<i64>>(0),
-                    )?
-                    .unwrap_or(base_event_ts)
-                } else {
-                    base_event_ts
-                };
-                let endpoints = crate::webhook_endpoints::matching_for_event(
-                    conn,
-                    &sid,
-                    &event_name,
-                    event_ts,
-                )?;
-                for ep_id in endpoints {
-                    let key = format!("{inv_id}:{event_name}:{paid_sats}:{ep_id}");
-                    crate::webhook_outbox::enqueue_for_endpoint(
-                        conn,
-                        &sid,
-                        &inv_id,
-                        Some(&ep_id),
-                        &event_name,
-                        &key,
-                        &payload,
-                    )?;
-                }
+                emit_invoice_event_conn(conn, &store_id, &invoice, status);
                 Ok(())
             })
             .await
         {
-            tracing::error!(error = %err, event, "could not queue custom webhook event");
+            tracing::warn!(error = %err, "could not acquire database lock to queue webhook event");
         }
     }
+}
+
+fn pay_link_event_name(status: InvoiceStatus) -> Option<&'static str> {
+    match status {
+        InvoiceStatus::Paid => Some("pay_link.paid"),
+        InvoiceStatus::Overpaid => Some("pay_link.overpaid"),
+        InvoiceStatus::Underpaid
+        | InvoiceStatus::Expired
+        | InvoiceStatus::Cancelled
+        | InvoiceStatus::Pending => None,
+    }
+}
+
+fn invoice_event_name(status: InvoiceStatus) -> Option<&'static str> {
+    match status {
+        InvoiceStatus::Paid => Some("invoice.paid"),
+        InvoiceStatus::Overpaid => Some("invoice.overpaid"),
+        InvoiceStatus::Underpaid => Some("invoice.underpaid"),
+        InvoiceStatus::Expired => Some("invoice.expired"),
+        InvoiceStatus::Cancelled | InvoiceStatus::Pending => None,
+    }
+}
+
+fn build_pay_link_payload(
+    invoice: &crate::models::Invoice,
+    event: &str,
+    note: Option<&str>,
+) -> serde_json::Value {
+    let meta = serde_json::from_str::<serde_json::Value>(&invoice.metadata_json)
+        .unwrap_or(serde_json::Value::Null);
+    serde_json::json!({
+        "event": event,
+        "invoice_id": invoice.id,
+        "store_id": invoice.store_id,
+        "status": invoice.status.as_str(),
+        "amount_sats": invoice.amount_sats,
+        "paid_sats": invoice.paid_sats,
+        "fiat_currency": invoice.fiat_currency,
+        "fiat_amount": invoice.fiat_amount,
+        "paid_at": invoice.paid_at.map(to_rfc3339),
+        "pay_link": {
+            "id": meta.get("pay_link_id").and_then(|v| v.as_str()),
+            "slug": meta.get("pay_link_slug").and_then(|v| v.as_str()),
+            "title": meta.get("pay_link_title").and_then(|v| v.as_str()),
+        },
+        "note": note,
+    })
+}
+
+fn build_invoice_payload(
+    invoice: &crate::models::Invoice,
+    event: &str,
+    source: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "event": event,
+        "invoice_id": invoice.id,
+        "store_id": invoice.store_id,
+        "order_id": invoice.order_id,
+        "source": source,
+        "status": invoice.status.as_str(),
+        "amount_sats": invoice.amount_sats,
+        "paid_sats": invoice.paid_sats,
+        "paid_at": invoice.paid_at.map(to_rfc3339),
+    })
+}
+
+fn event_timestamp_for_custom_webhooks(
+    conn: &Connection,
+    invoice: &crate::models::Invoice,
+    status: InvoiceStatus,
+) -> Result<i64, AppError> {
+    let base_event_ts = match status {
+        InvoiceStatus::Paid | InvoiceStatus::Overpaid => {
+            invoice.paid_at.unwrap_or(invoice.created_at)
+        }
+        InvoiceStatus::Expired => invoice.expires_at,
+        _ => invoice.created_at,
+    };
+    if status == InvoiceStatus::Underpaid {
+        Ok(conn
+            .query_row(
+                "SELECT MAX(detected_at) FROM payments WHERE invoice_id = ?1",
+                params![invoice.id],
+                |r| r.get::<_, Option<i64>>(0),
+            )?
+            .unwrap_or(base_event_ts))
+    } else {
+        Ok(base_event_ts)
+    }
+}
+
+/// Queue shop and custom webhook events for one invoice inside a single DB lock.
+fn emit_invoice_event_conn(
+    conn: &Connection,
+    store_id: &str,
+    invoice: &crate::models::Invoice,
+    status: InvoiceStatus,
+) {
+    use rusqlite::OptionalExtension;
+    let (source, note) = match conn
+        .query_row(
+            "SELECT source, note FROM invoices WHERE id = ?1",
+            params![invoice.id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+    {
+        Ok(row) => row.unwrap_or_else(|| ("shop".to_string(), None)),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not check the invoice's source; no webhook queued");
+            return;
+        }
+    };
+
+    // 1. Pay Page invoices never hit the WooCommerce shop webhook (`stores.webhook_url`),
+    //    but DO fire signed `pay_link.paid` / `pay_link.overpaid` events to any active
+    //    custom webhook endpoints subscribed to them.
+    if source == "pay_link" {
+        let Some(event) = pay_link_event_name(status) else {
+            return;
+        };
+        let payload = build_pay_link_payload(invoice, event, note.as_deref());
+        let event_ts = invoice.paid_at.unwrap_or(invoice.created_at);
+        let res: Result<(), AppError> = (|| {
+            let endpoints = crate::webhook_endpoints::matching_for_event(
+                conn,
+                &invoice.store_id,
+                event,
+                event_ts,
+            )?;
+            for ep_id in endpoints {
+                let key = format!("{}:{}:{}:{ep_id}", invoice.id, event, invoice.paid_sats);
+                crate::webhook_outbox::enqueue_for_endpoint(
+                    conn,
+                    &invoice.store_id,
+                    &invoice.id,
+                    Some(&ep_id),
+                    event,
+                    &key,
+                    &payload,
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            tracing::error!(error = %err, event, "could not queue pay_link webhook event");
+        }
+        return;
+    }
+
+    let Some(event) = invoice_event_name(status) else {
+        return;
+    };
+    let payload = build_invoice_payload(invoice, event, &source);
+
+    // 2. Shop orders (`source == "shop"`) still go to the store's legacy shop webhook
+    //    (`stores.webhook_url`) with the exact same idempotency key as before.
+    //    Manual invoices never hit the shop webhook.
+    if source == "shop" {
+        let store = match store::get(conn, store_id) {
+            Ok(store) => store,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not load store for webhook");
+                None
+            }
+        };
+        if let Some(store) = store {
+            if store.webhook_url.is_some() && store.webhook_secret.is_some() {
+                let idempotency_key = format!("{}:{}:{}", invoice.id, event, invoice.paid_sats);
+                if let Err(err) = crate::webhook_outbox::enqueue(
+                    conn,
+                    &invoice.store_id,
+                    &invoice.id,
+                    event,
+                    &idempotency_key,
+                    &payload,
+                ) {
+                    tracing::error!(error = %err, event, "could not queue webhook event");
+                }
+            }
+        }
+    }
+
+    // 3. Any custom webhook endpoints explicitly subscribed to `invoice.*`
+    //    that existed when the event happened also receive it (paused ones
+    //    stay pending in the outbox until resumed).
+    let res: Result<(), AppError> = (|| {
+        let event_ts = event_timestamp_for_custom_webhooks(conn, invoice, status)?;
+        let endpoints =
+            crate::webhook_endpoints::matching_for_event(conn, &invoice.store_id, event, event_ts)?;
+        for ep_id in endpoints {
+            let key = format!("{}:{}:{}:{ep_id}", invoice.id, event, invoice.paid_sats);
+            crate::webhook_outbox::enqueue_for_endpoint(
+                conn,
+                &invoice.store_id,
+                &invoice.id,
+                Some(&ep_id),
+                event,
+                &key,
+                &payload,
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = res {
+        tracing::error!(error = %err, event, "could not queue custom webhook event");
+    }
+}
+
+struct CachedEndpoint {
+    id: String,
+    store_id: String,
+    events: Vec<String>,
+    created_at: i64,
+}
+
+/// Fill any missing webhook outbox entries for recently finished invoices inside
+/// a single DB lock, skipping invoices whose deliveries already exist without
+/// issuing redundant reads, JSON serializations, or write-attempted `INSERT OR
+/// IGNORE` statements.
+fn gap_fill_recent_events(conn: &Connection, window_secs: i64, limit: i64) -> Result<(), AppError> {
+    let since = now_unix() - window_secs;
+
+    let endpoints: Vec<CachedEndpoint> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, store_id, events_json, created_at
+             FROM webhook_endpoints
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        stmt.query_map([], |r| {
+            let raw_events: String = r.get(2)?;
+            let events = serde_json::from_str::<Vec<String>>(&raw_events)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| crate::webhook_endpoints::ALLOWED_EVENTS.contains(&e.as_str()))
+                .collect();
+            Ok(CachedEndpoint {
+                id: r.get(0)?,
+                store_id: r.get(1)?,
+                events,
+                created_at: r.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+
+    // Fast path (no custom webhook endpoints configured): push the entire
+    // already-queued filter into SQLite so 200 already-finalized shop invoices
+    // return 0 rows with zero writes and zero JSON work.
+    if endpoints.is_empty() {
+        let missing: Vec<crate::models::Invoice> = {
+            let mut stmt = conn.prepare(
+                "SELECT i.*
+                 FROM (
+                     SELECT * FROM invoices
+                     WHERE status IN ('paid', 'overpaid', 'underpaid', 'expired')
+                       AND created_at >= ?1
+                     ORDER BY created_at DESC
+                     LIMIT ?2
+                 ) i
+                 JOIN stores s ON s.id = i.store_id
+                 WHERE i.source = 'shop'
+                   AND s.webhook_url IS NOT NULL
+                   AND s.webhook_secret IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM webhook_deliveries wd
+                       WHERE wd.idempotency_key = i.id || ':invoice.' || i.status || ':' || i.paid_sats
+                   )",
+            )?;
+            stmt.query_map(params![since, limit], invoice::row_to_invoice)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for inv in missing {
+            let Some(event) = invoice_event_name(inv.status) else {
+                continue;
+            };
+            let payload = build_invoice_payload(&inv, event, "shop");
+            let idempotency_key = format!("{}:{}:{}", inv.id, event, inv.paid_sats);
+            if let Err(err) = crate::webhook_outbox::enqueue(
+                conn,
+                &inv.store_id,
+                &inv.id,
+                event,
+                &idempotency_key,
+                &payload,
+            ) {
+                tracing::error!(error = %err, event, "could not queue webhook event");
+            }
+        }
+        return Ok(());
+    }
+
+    // General path (at least one custom endpoint exists): still a single DB lock
+    // with one prepared UNIQUE-index `EXISTS` check per candidate key, building
+    // JSON and writing only for genuinely missing deliveries.
+    let rows: Vec<(crate::models::Invoice, String, Option<String>, bool)> = {
+        let mut stmt = conn.prepare(
+            "SELECT i.*,
+                    (s.webhook_url IS NOT NULL AND s.webhook_secret IS NOT NULL) AS has_shop_webhook
+             FROM (
+                 SELECT * FROM invoices
+                 WHERE status IN ('paid', 'overpaid', 'underpaid', 'expired')
+                   AND created_at >= ?1
+                 ORDER BY created_at DESC
+                 LIMIT ?2
+             ) i
+             JOIN stores s ON s.id = i.store_id",
+        )?;
+        stmt.query_map(params![since, limit], |r| {
+            Ok((
+                invoice::row_to_invoice(r)?,
+                r.get::<_, String>("source")?,
+                r.get::<_, Option<String>>("note")?,
+                r.get::<_, i64>("has_shop_webhook")? != 0,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut has_key_stmt =
+        conn.prepare("SELECT EXISTS(SELECT 1 FROM webhook_deliveries WHERE idempotency_key = ?1)")?;
+
+    for (inv, source, note, has_shop_webhook) in rows {
+        if source == "pay_link" {
+            let Some(event) = pay_link_event_name(inv.status) else {
+                continue;
+            };
+            let event_ts = inv.paid_at.unwrap_or(inv.created_at);
+            let mut payload: Option<serde_json::Value> = None;
+            for ep in &endpoints {
+                if ep.store_id != inv.store_id
+                    || ep.created_at > event_ts
+                    || !ep.events.iter().any(|e| e == event)
+                {
+                    continue;
+                }
+                let key = format!("{}:{}:{}:{}", inv.id, event, inv.paid_sats, ep.id);
+                let exists: bool = has_key_stmt.query_row(params![key], |r| r.get(0))?;
+                if !exists {
+                    let body = payload.get_or_insert_with(|| {
+                        build_pay_link_payload(&inv, event, note.as_deref())
+                    });
+                    if let Err(err) = crate::webhook_outbox::enqueue_for_endpoint(
+                        conn,
+                        &inv.store_id,
+                        &inv.id,
+                        Some(&ep.id),
+                        event,
+                        &key,
+                        body,
+                    ) {
+                        tracing::error!(error = %err, event, "could not queue pay_link webhook event");
+                    }
+                }
+            }
+            continue;
+        }
+
+        let Some(event) = invoice_event_name(inv.status) else {
+            continue;
+        };
+        let mut payload: Option<serde_json::Value> = None;
+
+        if source == "shop" && has_shop_webhook {
+            let key = format!("{}:{}:{}", inv.id, event, inv.paid_sats);
+            let exists: bool = has_key_stmt.query_row(params![key], |r| r.get(0))?;
+            if !exists {
+                let body =
+                    payload.get_or_insert_with(|| build_invoice_payload(&inv, event, &source));
+                if let Err(err) =
+                    crate::webhook_outbox::enqueue(conn, &inv.store_id, &inv.id, event, &key, body)
+                {
+                    tracing::error!(error = %err, event, "could not queue webhook event");
+                }
+            }
+        }
+
+        let any_matching_ep = endpoints
+            .iter()
+            .any(|ep| ep.store_id == inv.store_id && ep.events.iter().any(|e| e == event));
+        if any_matching_ep {
+            let event_ts = match event_timestamp_for_custom_webhooks(conn, &inv, inv.status) {
+                Ok(ts) => ts,
+                Err(err) => {
+                    tracing::error!(error = %err, event, "could not compute custom webhook event timestamp");
+                    continue;
+                }
+            };
+            for ep in &endpoints {
+                if ep.store_id != inv.store_id
+                    || ep.created_at > event_ts
+                    || !ep.events.iter().any(|e| e == event)
+                {
+                    continue;
+                }
+                let key = format!("{}:{}:{}:{}", inv.id, event, inv.paid_sats, ep.id);
+                let exists: bool = has_key_stmt.query_row(params![key], |r| r.get(0))?;
+                if !exists {
+                    let body =
+                        payload.get_or_insert_with(|| build_invoice_payload(&inv, event, &source));
+                    if let Err(err) = crate::webhook_outbox::enqueue_for_endpoint(
+                        conn,
+                        &inv.store_id,
+                        &inv.id,
+                        Some(&ep.id),
+                        event,
+                        &key,
+                        body,
+                    ) {
+                        tracing::error!(error = %err, event, "could not queue custom webhook event");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Return the subset of `(handled_key, vtxo_id, txid)` candidates already held
+/// in `payments` or `unmatched_payments`.
+///
+/// Prepared once inside a single `Db::call` and split into separate `vtxo_id`
+/// and `txid` statements so SQLite uses the covering partial indexes
+/// `idx_payments_vtxo` / `idx_unmatched_vtxo` instead of falling back to a full
+/// `SCAN payments` on an `OR` predicate.
+fn recorded_keys(
+    conn: &Connection,
+    candidates: &[(String, Option<String>, Option<String>)],
+) -> Result<Vec<String>, AppError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt_vtxo = conn.prepare(
+        "SELECT EXISTS(SELECT 1 FROM payments WHERE vtxo_id = ?1)
+             OR EXISTS(SELECT 1 FROM unmatched_payments WHERE vtxo_id = ?1)",
+    )?;
+    let mut stmt_txid = conn.prepare(
+        "SELECT EXISTS(SELECT 1 FROM payments WHERE txid = ?1)
+             OR EXISTS(SELECT 1 FROM unmatched_payments WHERE txid = ?1)",
+    )?;
+    let mut held_keys = Vec::new();
+    for (key, vtxo, txid) in candidates {
+        let vtxo_clean = invoice::clean_dedupe_id(vtxo.as_deref());
+        let txid_clean = invoice::clean_dedupe_id(txid.as_deref());
+        if vtxo_clean.is_none() && txid_clean.is_none() {
+            continue;
+        }
+        let held_by_vtxo = match vtxo_clean {
+            Some(v) => stmt_vtxo.query_row(params![v], |row| row.get(0))?,
+            None => false,
+        };
+        let held = if held_by_vtxo {
+            true
+        } else {
+            match txid_clean {
+                Some(t) => stmt_txid.query_row(params![t], |row| row.get(0))?,
+                None => false,
+            }
+        };
+        if held {
+            held_keys.push(key.clone());
+        }
+    }
+    Ok(held_keys)
 }
 
 /// Rebuild the expiry queue from the wallet's live VTXO list: upsert every
@@ -1026,31 +1356,67 @@ fn upsert_vtxo_expiry(
 ) -> Result<(), AppError> {
     let now = now_unix();
 
-    let mut stmt = conn.prepare("SELECT id FROM vtxo_expiry WHERE status = 'live'")?;
-    let live_ids: Vec<String> = stmt
-        .query_map([], |row| row.get(0))?
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut stmt = conn.prepare(
+        "SELECT id, amount_sats, expiry_at, renew_by, likely_lightning
+         FROM vtxo_expiry
+         WHERE status = 'live'",
+    )?;
+    let existing: HashMap<String, (i64, i64, i64, bool)> = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)? != 0,
+                ),
+            ))
+        })?
+        .collect::<Result<HashMap<_, _>, _>>()?;
     drop(stmt);
 
     let present: HashSet<&str> = vtxos.iter().map(|v| v.id.as_str()).collect();
-    for id in &live_ids {
-        if !present.contains(id.as_str()) {
-            conn.execute(
-                "UPDATE vtxo_expiry SET status = 'gone', updated_at = ?1 WHERE id = ?2",
-                params![now, id],
-            )?;
-        }
+    let gone_ids: Vec<&str> = existing
+        .keys()
+        .map(String::as_str)
+        .filter(|id| !present.contains(*id))
+        .collect();
+
+    let to_upsert: Vec<(&WalletVtxo, i64)> = vtxos
+        .iter()
+        .filter_map(|v| {
+            // Unknown expiries (0) get renew_by = now: the queue treats them as
+            // urgent rather than guessing a lifetime.
+            let renew_by = if v.expires_at > 0 {
+                v.expires_at - renewal_lead_secs
+            } else {
+                now
+            };
+            let unchanged = existing.get(&v.id).is_some_and(|&(amt, exp, rb, ln)| {
+                amt == v.amount_sats
+                    && exp == v.expires_at
+                    && ln == v.likely_lightning
+                    && ((v.expires_at == 0 && rb <= now) || rb == renew_by)
+            });
+            (!unchanged).then_some((v, renew_by))
+        })
+        .collect();
+
+    if gone_ids.is_empty() && to_upsert.is_empty() {
+        return Ok(());
     }
 
-    for v in vtxos {
-        // Unknown expiries (0) get renew_by = now: the queue treats them as
-        // urgent rather than guessing a lifetime.
-        let renew_by = if v.expires_at > 0 {
-            v.expires_at - renewal_lead_secs
-        } else {
-            now
-        };
-        conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    if !gone_ids.is_empty() {
+        let mut mark_gone =
+            tx.prepare("UPDATE vtxo_expiry SET status = 'gone', updated_at = ?1 WHERE id = ?2")?;
+        for id in gone_ids {
+            mark_gone.execute(params![now, id])?;
+        }
+    }
+    if !to_upsert.is_empty() {
+        let mut upsert = tx.prepare(
             "INSERT INTO vtxo_expiry (id, amount_sats, expiry_at, renew_by, likely_lightning, status, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 'live', ?6)
              ON CONFLICT(id) DO UPDATE SET
@@ -1059,10 +1425,25 @@ fn upsert_vtxo_expiry(
                 renew_by = excluded.renew_by,
                 likely_lightning = excluded.likely_lightning,
                 status = 'live',
-                updated_at = excluded.updated_at",
-            params![v.id, v.amount_sats, v.expires_at, renew_by, v.likely_lightning, now],
+                updated_at = excluded.updated_at
+             WHERE vtxo_expiry.amount_sats != excluded.amount_sats
+                OR vtxo_expiry.expiry_at != excluded.expiry_at
+                OR vtxo_expiry.renew_by != excluded.renew_by
+                OR vtxo_expiry.likely_lightning != excluded.likely_lightning
+                OR vtxo_expiry.status != 'live'",
         )?;
+        for (v, renew_by) in to_upsert {
+            upsert.execute(params![
+                v.id,
+                v.amount_sats,
+                v.expires_at,
+                renew_by,
+                v.likely_lightning,
+                now
+            ])?;
+        }
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -2095,7 +2476,7 @@ mod tests {
         })
         .await
         .unwrap();
-        watcher.handled.lock().unwrap().1 = 1;
+        watcher.handled.lock().unwrap().last_full_pass = 1;
         assert_eq!(
             watcher.tick().await.unwrap(),
             0,
@@ -2234,7 +2615,7 @@ mod tests {
         db.call(|c| crate::settings::set(c, "alert_notices", ""))
             .await
             .unwrap();
-        watcher.handled.lock().unwrap().1 = 1; // the hourly full pass
+        watcher.handled.lock().unwrap().last_full_pass = 1; // the hourly full pass
         watcher.tick().await.unwrap();
         let notices = db
             .call(|c| crate::settings::get(c, "alert_notices"))
@@ -2647,7 +3028,7 @@ mod tests {
     }
 
     fn remembered(w: &PollingWatcher) -> usize {
-        w.handled.lock().unwrap().0.len()
+        w.handled.lock().unwrap().len()
     }
 
     #[tokio::test]
@@ -2737,10 +3118,10 @@ mod tests {
         assert_eq!(remembered(&watcher), 1);
         // Pretend the last full pass was long ago: the next tick forgets,
         // reads everything again (a harmless no-op) and remembers it afresh.
-        watcher.handled.lock().unwrap().1 = 1;
+        watcher.handled.lock().unwrap().last_full_pass = 1;
         assert_eq!(watcher.tick().await.unwrap(), 0);
         assert_eq!(remembered(&watcher), 1);
-        assert!(watcher.handled.lock().unwrap().1 > 1_000_000);
+        assert!(watcher.handled.lock().unwrap().last_full_pass > 1_000_000);
     }
 
     #[tokio::test]
@@ -3038,5 +3419,285 @@ mod tests {
             ],
             "each event must evaluate custom-endpoint eligibility at its own status timestamp, not created_at"
         );
+    }
+
+    #[test]
+    fn handled_cache_evicts_oldest_without_wiping_above_limit() {
+        let mut cache = HandledCache::new(4);
+        cache.last_full_pass = 1_000;
+        for i in 0..6 {
+            cache.insert(format!("k_{i}"));
+        }
+        assert_eq!(cache.len(), 4, "cache size stays strictly bounded at max");
+        assert!(!cache.contains("k_0"), "oldest entry evicted first");
+        assert!(!cache.contains("k_1"), "second-oldest entry evicted");
+        for i in 2..6 {
+            assert!(
+                cache.contains(&format!("k_{i}")),
+                "recent entry k_{i} retained"
+            );
+        }
+        // Re-inserting an already-present key is a no-op and does not evict anything.
+        cache.insert("k_3".to_string());
+        assert_eq!(cache.len(), 4);
+        assert!(cache.contains("k_2"));
+        // Crossing the cap must never trigger full_pass_due before HANDLED_FULL_PASS_SECS.
+        assert!(!full_pass_due(
+            1_000 + HANDLED_FULL_PASS_SECS - 1,
+            cache.last_full_pass
+        ));
+        assert!(full_pass_due(
+            1_000 + HANDLED_FULL_PASS_SECS,
+            cache.last_full_pass
+        ));
+    }
+
+    #[tokio::test]
+    async fn watcher_above_handled_max_does_not_clear_entire_cache_every_tick() {
+        let (db, _) = setup(vec![]).await;
+        let now = now_unix();
+        // Record 5 payments (3 above a tiny test cap of 2) to verify incremental FIFO
+        // retention keeps recent entries cached across ticks instead of wiping everything.
+        let mut payments = Vec::new();
+        for i in 0..5 {
+            payments.push(WalletPayment {
+                address: "ark1qsomeone_else".to_string(),
+                rail: Rail::Ark,
+                amount_sats: 1000 + i,
+                vtxo_id: Some(format!("vtxo_cap_{i}")),
+                txid: None,
+                detected_at: now + i,
+                confirmed_at: None,
+            });
+        }
+        let watcher = quiet_watcher(db.clone(), payments);
+        watcher.handled.lock().unwrap().max_entries = 3;
+
+        watcher.tick().await.unwrap();
+        assert_eq!(remembered(&watcher), 3, "bounded at max_entries=3");
+        let pass_ts = watcher.handled.lock().unwrap().last_full_pass;
+        assert!(pass_ts > 0);
+
+        // Next tick immediately after must NOT trigger a full-pass wipe.
+        watcher.tick().await.unwrap();
+        assert_eq!(remembered(&watcher), 3);
+        assert_eq!(watcher.handled.lock().unwrap().last_full_pass, pass_ts);
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM unmatched_payments").await,
+            5,
+            "every payment is recorded exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn recorded_keys_batches_vtxo_and_txid_lookups_across_both_tables() {
+        let (db, _) = setup(vec![]).await;
+        let now = now_unix();
+        db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO payments (id, invoice_id, rail, amount_sats, vtxo_id, txid, detected_at)
+                 VALUES ('pay_v', 'inv_1', 'ark', 500, 'vtxo_in_payments', NULL, ?1)",
+                params![now],
+            )?;
+            conn.execute(
+                "INSERT INTO unmatched_payments
+                    (id, address, invoice_id, rail, amount_sats, vtxo_id, txid, reason, detected_at, created_at)
+                 VALUES ('unm_t', 'bc1q', NULL, 'onchain', 700, NULL, 'txid_in_unmatched', 'unknown_address', ?1, ?1)",
+                params![now],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let held = db
+            .call(|conn| {
+                recorded_keys(
+                    conn,
+                    &[
+                        (
+                            "k_vtxo".to_string(),
+                            Some("vtxo_in_payments".to_string()),
+                            None,
+                        ),
+                        (
+                            "k_txid".to_string(),
+                            None,
+                            Some("txid_in_unmatched".to_string()),
+                        ),
+                        (
+                            "k_missing".to_string(),
+                            Some("vtxo_nope".to_string()),
+                            Some("txid_nope".to_string()),
+                        ),
+                        ("k_empty".to_string(), None, None),
+                    ],
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(held, vec!["k_vtxo".to_string(), "k_txid".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn gap_fill_recent_events_enqueues_only_missing_shop_and_custom_deliveries() {
+        let db = Db::open(":memory:").unwrap();
+        let now = now_unix();
+        let store_id = db
+            .call(move |conn| {
+                let (store, _, _) =
+                    store::create(conn, "Gap Shop", Some("https://shop.example/hook"))?;
+                // Two finalized shop invoices: inv_done already has its delivery, inv_missing does not.
+                for (id, status, paid_sats, paid_at) in [
+                    ("inv_done", "paid", 1000i64, Some(now - 60)),
+                    ("inv_missing", "paid", 2000i64, Some(now - 30)),
+                ] {
+                    conn.execute(
+                        "INSERT INTO invoices
+                            (id, store_id, status, amount_sats, paid_sats, ark_address, onchain_address,
+                             expires_at, created_at, paid_at, source)
+                         VALUES (?1, ?2, ?3, ?4, ?4, ?5, '', ?6, ?7, ?8, 'shop')",
+                        params![id, store.id, status, paid_sats, format!("ark1{id}"), now + 600, now - 120, paid_at],
+                    )?;
+                }
+                crate::webhook_outbox::enqueue(
+                    conn,
+                    &store.id,
+                    "inv_done",
+                    "invoice.paid",
+                    "inv_done:invoice.paid:1000",
+                    &serde_json::json!({"event": "invoice.paid"}),
+                )?;
+                // Fast path (no custom endpoints): queues only inv_missing.
+                gap_fill_recent_events(conn, 2 * 86_400, 200)?;
+                let shop_keys: Vec<String> = {
+                    let mut st = conn.prepare(
+                        "SELECT idempotency_key FROM webhook_deliveries ORDER BY idempotency_key",
+                    )?;
+                    st.query_map([], |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                assert_eq!(
+                    shop_keys,
+                    vec![
+                        "inv_done:invoice.paid:1000".to_string(),
+                        "inv_missing:invoice.paid:2000".to_string(),
+                    ]
+                );
+
+                // General path (with a custom endpoint subscribed to invoice.paid + pay_link.paid):
+                let events: Vec<String> = vec!["invoice.paid".into(), "pay_link.paid".into()];
+                let (ep, _) = crate::webhook_endpoints::create(
+                    conn,
+                    &store.id,
+                    "Custom",
+                    "https://hooks.example.com/ebp",
+                    Some(&events),
+                    false,
+                    now - 100,
+                )?;
+                conn.execute(
+                    "INSERT INTO invoices
+                        (id, store_id, status, amount_sats, paid_sats, ark_address, onchain_address,
+                         expires_at, created_at, paid_at, source, note)
+                     VALUES ('inv_pl', ?1, 'paid', 3000, 3000, 'ark1pl', '', ?2, ?3, ?4, 'pay_link', 'hi')",
+                    params![store.id, now + 600, now - 50, now - 10],
+                )?;
+                gap_fill_recent_events(conn, 2 * 86_400, 200)?;
+                // Second pass must be a complete no-op.
+                gap_fill_recent_events(conn, 2 * 86_400, 200)?;
+
+                let custom_keys: Vec<String> = {
+                    let mut st = conn.prepare(
+                        "SELECT idempotency_key FROM webhook_deliveries
+                         WHERE endpoint_id = ?1 ORDER BY idempotency_key",
+                    )?;
+                    st.query_map(params![ep.id], |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                assert_eq!(
+                    custom_keys,
+                    vec![
+                        format!("inv_done:invoice.paid:1000:{}", ep.id),
+                        format!("inv_missing:invoice.paid:2000:{}", ep.id),
+                        format!("inv_pl:pay_link.paid:3000:{}", ep.id),
+                    ]
+                );
+                // Pay Page invoice must never get a shop webhook delivery.
+                let pl_shop: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM webhook_deliveries WHERE invoice_id = 'inv_pl' AND endpoint_id IS NULL",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(pl_shop, 0);
+                Ok(store.id)
+            })
+            .await
+            .unwrap();
+        assert!(!store_id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn upsert_vtxo_expiry_is_idempotent_and_skips_rewriting_unchanged_rows() {
+        let db = Db::open(":memory:").unwrap();
+        let now = now_unix();
+        let v1 = WalletVtxo {
+            id: "v_batch_1".into(),
+            amount_sats: 10_000,
+            expires_at: now + 20 * 86_400,
+            likely_lightning: false,
+        };
+        let v2 = WalletVtxo {
+            id: "v_batch_2".into(),
+            amount_sats: 2_500,
+            expires_at: 0, // unknown expiry -> urgent
+            likely_lightning: true,
+        };
+
+        db.call(move |conn| {
+            upsert_vtxo_expiry(conn, &[v1.clone(), v2.clone()], 604_800)?;
+            // Stamp an older updated_at on both rows so we can prove an unchanged
+            // re-sync does not rewrite them at all.
+            conn.execute("UPDATE vtxo_expiry SET updated_at = 12345", [])?;
+
+            let changes_before: i64 = conn.query_row("SELECT total_changes()", [], |r| r.get(0))?;
+            upsert_vtxo_expiry(conn, &[v1.clone(), v2.clone()], 604_800)?;
+            let changes_after: i64 = conn.query_row("SELECT total_changes()", [], |r| r.get(0))?;
+            assert_eq!(
+                changes_after, changes_before,
+                "unchanged VTXOs must trigger zero SQLite row writes"
+            );
+            let ts: i64 =
+                conn.query_row("SELECT MAX(updated_at) FROM vtxo_expiry", [], |r| r.get(0))?;
+            assert_eq!(ts, 12345);
+
+            // Removing v2 marks only v2 gone; v1 stays untouched.
+            upsert_vtxo_expiry(conn, &[v1.clone()], 604_800)?;
+            let (s1, u1): (String, i64) = conn.query_row(
+                "SELECT status, updated_at FROM vtxo_expiry WHERE id = 'v_batch_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let (s2, u2): (String, i64) = conn.query_row(
+                "SELECT status, updated_at FROM vtxo_expiry WHERE id = 'v_batch_2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!((s1.as_str(), u1), ("live", 12345));
+            assert_eq!(s2, "gone");
+            assert!(u2 > 12345);
+
+            // Re-appearing v2 is revived back to live.
+            upsert_vtxo_expiry(conn, &[v1, v2], 604_800)?;
+            let s2_revived: String = conn.query_row(
+                "SELECT status FROM vtxo_expiry WHERE id = 'v_batch_2'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(s2_revived, "live");
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

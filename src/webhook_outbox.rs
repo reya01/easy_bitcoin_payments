@@ -17,6 +17,7 @@
 //!   ([`crate::webhook::validate_webhook_url`]); a rejected URL is a
 //!   permanent failure, not a retry.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +36,25 @@ pub const BACKOFF_SECS: [i64; 5] = [30, 300, 1800, 7200, 43200];
 pub const MAX_ATTEMPTS: i64 = 6;
 /// Rows delivered per dispatcher pass.
 const BATCH: i64 = 20;
+/// Maximum concurrent outbound webhook deliveries across all targets.
+const MAX_IN_FLIGHT: usize = 8;
+/// Maximum concurrent outbound deliveries to any single target (shop or custom
+/// endpoint), so one hung or slow target can never starve other targets or
+/// overwhelm a small shared-hosting WooCommerce site.
+const MAX_IN_FLIGHT_PER_TARGET: usize = 2;
+
+/// Ensure the partial index backing [`claim_due`] exists.
+///
+/// Created idempotently on startup (`Db::from_connection`) without bumping the
+/// schema version, letting `claim_due` jump directly over paused or large
+/// per-target backlogs in O(log N) without scanning or window-sorting.
+pub(crate) fn ensure_outbox_index(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_pending_target
+             ON webhook_deliveries(status, COALESCE(endpoint_id, ''), next_attempt_at, id)
+             WHERE status = 'pending';",
+    )
+}
 
 /// Queue an event for the store's legacy shop webhook (`endpoint_id = NULL`).
 /// Returns `true` if a new row was written, `false` if this idempotency key
@@ -122,57 +142,92 @@ struct Due {
     idempotency_key: String,
     payload_json: String,
     attempts: i64,
+    next_attempt_at: i64,
 }
 
 fn claim_due(conn: &Connection, now: i64) -> Result<Vec<Due>, AppError> {
-    // Select up to `BATCH` due candidates per target (`''` = shop webhook,
-    // `ep_id` = custom endpoint) BEFORE interleaving round-robin, so a large
-    // backlog on one custom endpoint can never crowd out WooCommerce shop
-    // webhooks or other healthy endpoints.
-    let mut stmt = conn.prepare(
-        "SELECT id, store_id, endpoint_id, event, idempotency_key, payload_json, attempts
-         FROM (
-             SELECT id, store_id, endpoint_id, event, idempotency_key, payload_json, attempts,
-                    next_attempt_at,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY COALESCE(endpoint_id, '')
-                        ORDER BY next_attempt_at ASC, id ASC
-                    ) AS rn
-             FROM webhook_deliveries
-             WHERE status = 'pending' AND next_attempt_at <= ?1
-               AND NOT EXISTS (
-                   SELECT 1 FROM webhook_endpoints e
-                   WHERE e.id = webhook_deliveries.endpoint_id AND e.active = 0
-               )
+    // Discover distinct targets (`''` = shop webhook, `ep_id` = custom endpoint)
+    // with pending rows via a loose index scan over
+    // `idx_webhook_deliveries_pending_target`, jumping over arbitrarily large
+    // paused or active per-target backlogs in O(log N) per target, then fetch
+    // at most `BATCH` due rows per unpaused target in exact `(next_attempt_at,
+    // id)` order before round-robin interleaving.
+    let mut target_stmt = conn.prepare(
+        "WITH RECURSIVE distinct_targets(t) AS (
+             SELECT (
+                 SELECT COALESCE(endpoint_id, '')
+                 FROM webhook_deliveries
+                 WHERE status = 'pending' AND COALESCE(endpoint_id, '') >= ''
+                 ORDER BY COALESCE(endpoint_id, '') ASC
+                 LIMIT 1
+             )
+             UNION ALL
+             SELECT (
+                 SELECT COALESCE(endpoint_id, '')
+                 FROM webhook_deliveries
+                 WHERE status = 'pending' AND COALESCE(endpoint_id, '') > t
+                 ORDER BY COALESCE(endpoint_id, '') ASC
+                 LIMIT 1
+             )
+             FROM distinct_targets
+             WHERE t IS NOT NULL
          )
-         WHERE rn <= ?2
-         ORDER BY (endpoint_id IS NOT NULL) ASC, next_attempt_at ASC, id ASC",
+         SELECT d.t
+         FROM distinct_targets d
+         WHERE d.t IS NOT NULL
+           AND (d.t = '' OR NOT EXISTS (
+               SELECT 1 FROM webhook_endpoints e
+               WHERE e.id = d.t AND e.active = 0
+           ))",
     )?;
-    let candidates = stmt
-        .query_map(params![now, BATCH], |row| {
-            Ok(Due {
-                id: row.get(0)?,
-                store_id: row.get(1)?,
-                endpoint_id: row.get(2)?,
-                event: row.get(3)?,
-                idempotency_key: row.get(4)?,
-                payload_json: row.get(5)?,
-                attempts: row.get(6)?,
-            })
-        })?
+    let targets: Vec<String> = target_stmt
+        .query_map([], |row| row.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
+    drop(target_stmt);
 
-    let mut groups: Vec<(Option<String>, std::collections::VecDeque<Due>)> = Vec::new();
-    for item in candidates {
-        if let Some((_, q)) = groups.iter_mut().find(|(k, _)| *k == item.endpoint_id) {
-            q.push_back(item);
-        } else {
-            let key = item.endpoint_id.clone();
-            let mut q = std::collections::VecDeque::new();
-            q.push_back(item);
-            groups.push((key, q));
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut per_target_stmt = conn.prepare(
+        "SELECT id, store_id, endpoint_id, event, idempotency_key, payload_json, attempts, next_attempt_at
+         FROM webhook_deliveries
+         WHERE status = 'pending' AND COALESCE(endpoint_id, '') = ?1 AND next_attempt_at <= ?2
+         ORDER BY next_attempt_at ASC, id ASC
+         LIMIT ?3",
+    )?;
+
+    let mut groups: Vec<(Option<String>, VecDeque<Due>)> = Vec::with_capacity(targets.len());
+    for target in targets {
+        let rows: VecDeque<Due> = per_target_stmt
+            .query_map(params![target, now, BATCH], |row| {
+                Ok(Due {
+                    id: row.get(0)?,
+                    store_id: row.get(1)?,
+                    endpoint_id: row.get(2)?,
+                    event: row.get(3)?,
+                    idempotency_key: row.get(4)?,
+                    payload_json: row.get(5)?,
+                    attempts: row.get(6)?,
+                    next_attempt_at: row.get(7)?,
+                })
+            })?
+            .collect::<Result<VecDeque<_>, _>>()?;
+        if let Some(first) = rows.front() {
+            groups.push((first.endpoint_id.clone(), rows));
         }
     }
+    drop(per_target_stmt);
+
+    // Shop webhook (`endpoint_id = None`) always comes first, followed by custom
+    // endpoints ordered by their oldest due delivery.
+    groups.sort_by(|(ka, qa), (kb, qb)| {
+        ka.is_some().cmp(&kb.is_some()).then_with(|| {
+            let fa = qa.front().map(|d| (d.next_attempt_at, d.id.as_str()));
+            let fb = qb.front().map(|d| (d.next_attempt_at, d.id.as_str()));
+            fa.cmp(&fb)
+        })
+    });
 
     let mut out =
         Vec::with_capacity((BATCH as usize).min(groups.iter().map(|(_, q)| q.len()).sum()));
@@ -292,12 +347,18 @@ fn classify_webhook_error(err: WebhookError, is_custom: bool) -> DeliveryFailure
     }
 }
 
+enum DeliverOutcome {
+    Delivered,
+    Failed { transport: bool },
+    SkippedPaused,
+}
+
 async fn deliver_one(
-    db: &Db,
-    emitter: &WebhookEmitter,
+    db: Db,
+    emitter: WebhookEmitter,
     allow_private_targets: bool,
     item: Due,
-) -> Result<bool, AppError> {
+) -> Result<DeliverOutcome, AppError> {
     let is_custom = item.endpoint_id.is_some();
     // Resolve delivery target: either a custom webhook endpoint (`endpoint_id = Some`)
     // or the store's legacy shop webhook (`endpoint_id = None`).
@@ -312,7 +373,7 @@ async fn deliver_one(
             Ok(Some((_, _, false))) => {
                 // Paused between `claim_due` and delivery: leave the row pending
                 // so resuming the endpoint sends it cleanly without losing it.
-                return Ok(false);
+                return Ok(DeliverOutcome::SkippedPaused);
             }
             Ok(None) => Err(DeliveryFailure {
                 message: "webhook endpoint was deleted".to_string(),
@@ -360,8 +421,8 @@ async fn deliver_one(
         }
     };
 
-    let outcome: Result<(), DeliveryFailure> = match target {
-        Err(err) => Err(err),
+    let (outcome, transport_failure): (Result<(), DeliveryFailure>, bool) = match target {
+        Err(err) => (Err(err), false),
         Ok((url, secret)) => {
             let url_check = if is_custom {
                 validate_custom_webhook_url(&url, allow_private_targets)
@@ -369,11 +430,14 @@ async fn deliver_one(
                 validate_webhook_url(&url, allow_private_targets)
             };
             match url_check {
-                Err(reason) => Err(DeliveryFailure {
-                    message: format!("webhook url rejected: {reason}"),
-                    permanent: true,
-                    retry_after_secs: None,
-                }),
+                Err(reason) => (
+                    Err(DeliveryFailure {
+                        message: format!("webhook url rejected: {reason}"),
+                        permanent: true,
+                        retry_after_secs: None,
+                    }),
+                    false,
+                ),
                 Ok(()) => {
                     let payload: serde_json::Value =
                         serde_json::from_str(&item.payload_json).unwrap_or(serde_json::Value::Null);
@@ -398,7 +462,13 @@ async fn deliver_one(
                             )
                             .await
                     };
-                    res.map_err(|err| classify_webhook_error(err, is_custom))
+                    match res {
+                        Ok(()) => (Ok(()), false),
+                        Err(err) => {
+                            let is_transport = matches!(err, WebhookError::Transport(_));
+                            (Err(classify_webhook_error(err, is_custom)), is_transport)
+                        }
+                    }
                 }
             }
         }
@@ -413,48 +483,186 @@ async fn deliver_one(
     let attempts = item.attempts;
     db.call(move |conn| record_attempt(conn, &id, attempts, &outcome))
         .await?;
-    Ok(ok)
+    Ok(if ok {
+        DeliverOutcome::Delivered
+    } else {
+        DeliverOutcome::Failed {
+            transport: transport_failure,
+        }
+    })
 }
 
-/// Deliver every due row once (up to 4 in parallel per wave so one slow custom
-/// endpoint cannot stall WooCommerce shop notifications). Returns how many were
-/// delivered successfully.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DispatchStats {
+    claimed: usize,
+    delivered: usize,
+    progressed: usize,
+    deferred: usize,
+}
+
+fn should_continue_draining(stats: &DispatchStats) -> bool {
+    stats.claimed >= BATCH as usize
+        && stats.progressed > 0
+        && (stats.delivered > 0 || stats.deferred == 0)
+}
+
+struct InFlightResult {
+    target: Option<String>,
+    outcome: Result<DeliverOutcome, AppError>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_in_flight(
+    db: &Db,
+    emitter: &WebhookEmitter,
+    allow_private_targets: bool,
+    groups: &mut [(Option<String>, VecDeque<Due>)],
+    next_group: &mut usize,
+    in_flight_per_target: &mut HashMap<Option<String>, usize>,
+    throttled_targets: &HashSet<Option<String>>,
+    join_set: &mut tokio::task::JoinSet<InFlightResult>,
+) {
+    let n = groups.len();
+    if n == 0 {
+        return;
+    }
+    while join_set.len() < MAX_IN_FLIGHT {
+        let mut spawned_any = false;
+        for step in 0..n {
+            if join_set.len() >= MAX_IN_FLIGHT {
+                break;
+            }
+            let idx = (*next_group + step) % n;
+            let (ref target, ref mut queue) = groups[idx];
+            if queue.is_empty() || throttled_targets.contains(target) {
+                continue;
+            }
+            let active = in_flight_per_target.get(target).copied().unwrap_or(0);
+            if active >= MAX_IN_FLIGHT_PER_TARGET {
+                continue;
+            }
+            if let Some(item) = queue.pop_front() {
+                let target_key = target.clone();
+                *in_flight_per_target.entry(target_key.clone()).or_insert(0) += 1;
+                let db_clone = db.clone();
+                let emitter_clone = emitter.clone();
+                join_set.spawn(async move {
+                    let outcome =
+                        deliver_one(db_clone, emitter_clone, allow_private_targets, item).await;
+                    InFlightResult {
+                        target: target_key,
+                        outcome,
+                    }
+                });
+                *next_group = (idx + 1) % n;
+                spawned_any = true;
+            }
+        }
+        if !spawned_any {
+            break;
+        }
+    }
+}
+
+async fn dispatch_due_batch(
+    db: &Db,
+    emitter: &WebhookEmitter,
+    allow_private_targets: bool,
+) -> Result<DispatchStats, AppError> {
+    let now = now_unix();
+    let due = db.call(move |conn| claim_due(conn, now)).await?;
+    let claimed = due.len();
+    if claimed == 0 {
+        return Ok(DispatchStats::default());
+    }
+
+    let mut groups: Vec<(Option<String>, VecDeque<Due>)> = Vec::new();
+    for item in due {
+        if let Some((_, q)) = groups.iter_mut().find(|(k, _)| *k == item.endpoint_id) {
+            q.push_back(item);
+        } else {
+            let key = item.endpoint_id.clone();
+            let mut q = VecDeque::new();
+            q.push_back(item);
+            groups.push((key, q));
+        }
+    }
+
+    let mut join_set: tokio::task::JoinSet<InFlightResult> = tokio::task::JoinSet::new();
+    let mut in_flight_per_target: HashMap<Option<String>, usize> = HashMap::new();
+    let mut throttled_targets: HashSet<Option<String>> = HashSet::new();
+    let mut next_group = 0usize;
+    let mut delivered = 0usize;
+    let mut progressed = 0usize;
+
+    fill_in_flight(
+        db,
+        emitter,
+        allow_private_targets,
+        &mut groups,
+        &mut next_group,
+        &mut in_flight_per_target,
+        &throttled_targets,
+        &mut join_set,
+    );
+
+    while let Some(joined) = join_set.join_next().await {
+        let res = joined.map_err(|e| AppError::Internal(format!("webhook task failed: {e}")))?;
+        if let Some(count) = in_flight_per_target.get_mut(&res.target) {
+            *count = count.saturating_sub(1);
+        }
+        match res.outcome? {
+            DeliverOutcome::Delivered => {
+                delivered += 1;
+                progressed += 1;
+            }
+            DeliverOutcome::Failed { transport } => {
+                progressed += 1;
+                if transport {
+                    throttled_targets.insert(res.target);
+                }
+            }
+            DeliverOutcome::SkippedPaused => {}
+        }
+        fill_in_flight(
+            db,
+            emitter,
+            allow_private_targets,
+            &mut groups,
+            &mut next_group,
+            &mut in_flight_per_target,
+            &throttled_targets,
+            &mut join_set,
+        );
+    }
+
+    let deferred: usize = groups.iter().map(|(_, q)| q.len()).sum();
+    Ok(DispatchStats {
+        claimed,
+        delivered,
+        progressed,
+        deferred,
+    })
+}
+
+/// Deliver one batch of due rows with bounded work-stealing concurrency (up to
+/// [`MAX_IN_FLIGHT`] total and [`MAX_IN_FLIGHT_PER_TARGET`] per target, so one
+/// hung custom endpoint cannot stall WooCommerce shop notifications). Returns
+/// how many were delivered successfully.
 pub async fn dispatch_due(
     db: &Db,
     emitter: &WebhookEmitter,
     allow_private_targets: bool,
 ) -> Result<usize, AppError> {
-    let now = now_unix();
-    let due = db.call(move |conn| claim_due(conn, now)).await?;
-    let mut delivered = 0usize;
-    let mut iter = due.into_iter();
-
-    loop {
-        let a = iter.next();
-        let b = iter.next();
-        let c = iter.next();
-        let d = iter.next();
-        if a.is_none() {
-            break;
-        }
-        let run = |opt: Option<Due>| async move {
-            match opt {
-                Some(item) => deliver_one(db, emitter, allow_private_targets, item).await,
-                None => Ok(false),
-            }
-        };
-        let (ra, rb, rc, rd) = tokio::join!(run(a), run(b), run(c), run(d));
-        for res in [ra, rb, rc, rd] {
-            if res? {
-                delivered += 1;
-            }
-        }
-    }
-    Ok(delivered)
+    Ok(dispatch_due_batch(db, emitter, allow_private_targets)
+        .await?
+        .delivered)
 }
 
-/// Run the dispatcher forever (one pass every 5 s). Each pass runs in its own
-/// task so a panic is logged and the loop continues.
+/// Run the dispatcher forever: wakes every 5 s or immediately when an event is
+/// queued, and drains consecutive full batches without sleeping between them
+/// until the due queue is caught up. Each pass runs in its own task so a panic
+/// is logged and the loop continues.
 pub async fn run(db: Db, emitter: Arc<WebhookEmitter>, allow_private_targets: bool) {
     let mut ticker = tokio::time::interval(Duration::from_secs(5));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -464,16 +672,37 @@ pub async fn run(db: Db, emitter: Arc<WebhookEmitter>, allow_private_targets: bo
             _ = ticker.tick() => {}
             _ = crate::wake::outbox().notified() => {}
         }
-        let (db, emitter) = (db.clone(), Arc::clone(&emitter));
-        match tokio::spawn(async move { dispatch_due(&db, &emitter, allow_private_targets).await })
+        let mut drained_more = false;
+        loop {
+            let (db, emitter) = (db.clone(), Arc::clone(&emitter));
+            match tokio::spawn(async move {
+                dispatch_due_batch(&db, &emitter, allow_private_targets).await
+            })
             .await
-        {
-            Ok(Ok(n)) if n > 0 => tracing::info!(delivered = n, "webhooks delivered"),
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => tracing::warn!(error = %err, "webhook dispatch pass failed"),
-            Err(join_err) => {
-                tracing::error!(error = %join_err, "webhook dispatch PANICKED; continuing")
+            {
+                Ok(Ok(stats)) => {
+                    if stats.delivered > 0 {
+                        tracing::info!(delivered = stats.delivered, "webhooks delivered");
+                    }
+                    if should_continue_draining(&stats) {
+                        drained_more = true;
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    break;
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "webhook dispatch pass failed");
+                    break;
+                }
+                Err(join_err) => {
+                    tracing::error!(error = %join_err, "webhook dispatch PANICKED; continuing");
+                    break;
+                }
             }
+        }
+        if drained_more {
+            ticker.reset();
         }
     }
 }
@@ -499,6 +728,7 @@ mod tests {
             .unwrap();
         db.execute_batch(include_str!("../migrations/0023_webhook_endpoints.sql"))
             .unwrap();
+        ensure_outbox_index(&db).unwrap();
         db
     }
 
@@ -916,5 +1146,263 @@ mod tests {
             )
             .unwrap();
         assert_eq!(next, now);
+    }
+
+    #[test]
+    fn claim_due_skips_large_paused_backlog_and_interleaves_shop_first() {
+        let mut db = test_db();
+        db.execute(
+            "INSERT INTO stores (id, name, policy_json, created_at) VALUES ('s', 'Store', '{}', 0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO webhook_endpoints
+                (id, store_id, label, url, secret_hash, secret_enc, events_json, active, created_at, updated_at)
+             VALUES
+                ('whe_paused', 's', 'Paused', 'https://p.example/h', 'h', 'e', '[]', 0, 0, 0),
+                ('whe_active', 's', 'Active', 'https://a.example/h', 'h', 'e', '[]', 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+
+        let now = 2_000_000;
+        {
+            let tx = db.transaction().unwrap();
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO webhook_deliveries
+                        (id, store_id, invoice_id, endpoint_id, event, idempotency_key, payload_json,
+                         status, attempts, next_attempt_at, created_at)
+                     VALUES (?1, 's', 'inv', ?2, 'invoice.paid', ?3, '{}', 'pending', 0, ?4, ?4)",
+                )
+                .unwrap();
+            for i in 0..5_000 {
+                ins.execute(params![
+                    format!("whd_p_{i:05}"),
+                    "whe_paused",
+                    format!("kp_{i}"),
+                    now - 10_000 + i
+                ])
+                .unwrap();
+            }
+            for i in 0..25 {
+                ins.execute(params![
+                    format!("whd_a_{i:02}"),
+                    "whe_active",
+                    format!("ka_{i}"),
+                    now - 500 + i
+                ])
+                .unwrap();
+            }
+            for i in 0..4 {
+                ins.execute(params![
+                    format!("whd_s_{i:02}"),
+                    Option::<&str>::None,
+                    format!("ks_{i}"),
+                    now - 100 + i
+                ])
+                .unwrap();
+            }
+            drop(ins);
+            tx.commit().unwrap();
+        }
+
+        let claimed = claim_due(&db, now).unwrap();
+        assert_eq!(claimed.len(), BATCH as usize);
+        assert!(
+            claimed
+                .iter()
+                .all(|d| d.endpoint_id.as_deref() != Some("whe_paused")),
+            "paused endpoint backlog must never be claimed"
+        );
+        // Shop webhook (`None`) leads round-robin interleaving, followed by active custom endpoint.
+        assert_eq!(claimed[0].endpoint_id, None);
+        assert_eq!(claimed[0].id, "whd_s_00");
+        assert_eq!(claimed[1].endpoint_id.as_deref(), Some("whe_active"));
+        assert_eq!(claimed[1].id, "whd_a_00");
+        assert_eq!(
+            claimed.iter().filter(|d| d.endpoint_id.is_none()).count(),
+            4
+        );
+        assert_eq!(
+            claimed
+                .iter()
+                .filter(|d| d.endpoint_id.as_deref() == Some("whe_active"))
+                .count(),
+            16
+        );
+    }
+
+    #[test]
+    fn should_continue_draining_continues_only_on_full_progressing_batches() {
+        let full = BATCH as usize;
+        // Full healthy batch -> keep draining immediately without sleeping 5s.
+        assert!(should_continue_draining(&DispatchStats {
+            claimed: full,
+            delivered: full,
+            progressed: full,
+            deferred: 0,
+        }));
+        // Partial batch -> queue caught up, go idle.
+        assert!(!should_continue_draining(&DispatchStats {
+            claimed: full - 1,
+            delivered: full - 1,
+            progressed: full - 1,
+            deferred: 0,
+        }));
+        // Full batch with mixed healthy shop + deferred hung endpoint -> keep draining healthy backlog.
+        assert!(should_continue_draining(&DispatchStats {
+            claimed: full,
+            delivered: 10,
+            progressed: 12,
+            deferred: 8,
+        }));
+        // Full batch where ONLY hung endpoint timed out and deferred the rest -> pause before retrying.
+        assert!(!should_continue_draining(&DispatchStats {
+            claimed: full,
+            delivered: 0,
+            progressed: 2,
+            deferred: full - 2,
+        }));
+        // Full batch with fast non-transport failures (e.g. HTTP 500) -> keep backing them off.
+        assert!(should_continue_draining(&DispatchStats {
+            claimed: full,
+            delivered: 0,
+            progressed: full,
+            deferred: 0,
+        }));
+        // Full batch where every row was skipped (paused mid-pass) -> never busy-spin.
+        assert!(!should_continue_draining(&DispatchStats {
+            claimed: full,
+            delivered: 0,
+            progressed: 0,
+            deferred: 0,
+        }));
+    }
+
+    #[tokio::test]
+    async fn dispatch_due_isolates_healthy_shop_webhooks_from_hung_custom_endpoint() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        // Fast shop receiver: answers 200 OK immediately and records completion time.
+        let shop_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let shop_addr = shop_listener.local_addr().unwrap();
+        let shop_count = Arc::new(AtomicUsize::new(0));
+        let shop_last_done = Arc::new(Mutex::new(None::<std::time::Instant>));
+        let shop_count_srv = Arc::clone(&shop_count);
+        let shop_last_srv = Arc::clone(&shop_last_done);
+        std::thread::spawn(move || {
+            for stream in shop_listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let cnt = Arc::clone(&shop_count_srv);
+                let last = Arc::clone(&shop_last_srv);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                std::thread::spawn(move || {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            cnt.fetch_add(1, Ordering::SeqCst);
+                            *last.lock().unwrap() = Some(std::time::Instant::now());
+                            let body = b"{\"ok\":true}";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(body);
+                            let _ = stream.flush();
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // Hung custom endpoint: accepts TCP and never replies until long after client timeout.
+        let hung_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hung_addr = hung_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for incoming in hung_listener.incoming() {
+                let Ok(stream) = incoming else { break };
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(4));
+                    drop(stream);
+                });
+            }
+        });
+
+        let db = Db::open(":memory:").unwrap();
+        let shop_url = format!("http://{shop_addr}/shop");
+        let hung_url = format!("http://{hung_addr}/hung");
+        let now = now_unix();
+        db.call(move |conn| {
+            let (store, _, _) = crate::store::create(conn, "Fast Shop", Some(&shop_url))?;
+            let (ep, _) = crate::webhook_endpoints::create(
+                conn,
+                &store.id,
+                "Hung Hook",
+                &hung_url,
+                None,
+                true,
+                now,
+            )?;
+            for i in 0..6 {
+                enqueue(
+                    conn,
+                    &store.id,
+                    &format!("inv_s_{i}"),
+                    "invoice.paid",
+                    &format!("ks_{i}"),
+                    &serde_json::json!({"i": i}),
+                )?;
+            }
+            for i in 0..6 {
+                enqueue_for_endpoint(
+                    conn,
+                    &store.id,
+                    &format!("inv_h_{i}"),
+                    Some(&ep.id),
+                    "pay_link.paid",
+                    &format!("kh_{i}"),
+                    &serde_json::json!({"i": i}),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let emitter = WebhookEmitter::new(1);
+        let started = std::time::Instant::now();
+        let stats = dispatch_due_batch(&db, &emitter, true).await.unwrap();
+        let total_elapsed = started.elapsed();
+
+        assert_eq!(stats.delivered, 6, "all 6 healthy shop webhooks delivered");
+        assert_eq!(shop_count.load(Ordering::SeqCst), 6);
+        let shop_elapsed = shop_last_done
+            .lock()
+            .unwrap()
+            .expect("shop received webhooks")
+            .duration_since(started);
+        assert!(
+            shop_elapsed < Duration::from_millis(600),
+            "all 6 healthy shop webhooks must complete before the 1s hung endpoint times out (took {shop_elapsed:?})"
+        );
+        assert!(
+            total_elapsed < Duration::from_millis(2_500),
+            "timed-out custom target must defer remaining rows instead of stalling for multiple 1s timeout waves (took {total_elapsed:?})"
+        );
+        assert!(
+            stats.deferred > 0,
+            "remaining hung-endpoint rows must be deferred for this pass"
+        );
     }
 }

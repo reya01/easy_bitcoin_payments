@@ -44,7 +44,7 @@ jobs:
   targets:
     name: list libFuzzer targets
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     outputs:
       targets: ${{ steps.list.outputs.targets }}
     steps:
@@ -59,7 +59,20 @@ jobs:
             | sed 's/\.rs$//' | sort \
             | jq -R -s -c 'split("\n") | map(select(length > 0))')
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "ImageOS=${ImageOS:-${RUNNER_OS:-linux}}" >> "$GITHUB_ENV"
           echo "libFuzzer targets: $targets"
+      - name: Cache cargo-fuzz binary
+        id: fuzz-tool-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ env.ImageOS }}-${{ runner.arch }}-0.13.2
+      - name: Install Rust toolchain (for cargo-fuzz cache warm)
+        if: steps.fuzz-tool-cache.outputs.cache-hit != 'true'
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      - name: Install cargo-fuzz (pinned)
+        if: steps.fuzz-tool-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-fuzz@0.13.2
 
   libfuzzer:
     name: libFuzzer ${{ matrix.target }}
@@ -80,12 +93,14 @@ jobs:
           # the action otherwise reads the stable toolchain file at the repo root.
           toolchain: nightly-2026-11-15
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Expose runner image OS
+        run: echo "ImageOS=${ImageOS:-${RUNNER_OS:-linux}}" >> "$GITHUB_ENV"
       - name: Cache cargo-fuzz binary
         id: fuzz-tool-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-fuzz
-          key: cargo-fuzz-${{ runner.os }}-${{ runner.arch }}-0.13.2
+          key: cargo-fuzz-${{ env.ImageOS }}-${{ runner.arch }}-0.13.2
       - name: Install cargo-fuzz (pinned)
         if: steps.fuzz-tool-cache.outputs.cache-hit != 'true'
         run: cargo install --locked cargo-fuzz@0.13.2

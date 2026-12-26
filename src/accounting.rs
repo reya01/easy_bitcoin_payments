@@ -20,10 +20,11 @@
 //!
 //! Money values are worked out in whole cents with integer arithmetic, never floats.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use crate::models::Invoice;
-use crate::routes::invoices::csv_cell;
+use crate::routes::invoices::{csv_cell, push_csv_cell};
 
 /// How dates are written in the bookkeeping files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,13 +58,19 @@ pub fn local_date(ts: i64, tz_minutes: i64) -> (i32, u32, u32) {
     (d.year(), d.month(), d.day())
 }
 
-pub fn fmt_date(ts: i64, tz_minutes: i64, style: DateStyle) -> String {
+fn write_date(out: &mut String, ts: i64, tz_minutes: i64, style: DateStyle) {
     let (y, m, d) = local_date(ts, tz_minutes);
-    match style {
-        DateStyle::Iso => format!("{y:04}-{m:02}-{d:02}"),
-        DateStyle::Us => format!("{m:02}/{d:02}/{y:04}"),
-        DateStyle::Intl => format!("{d:02}/{m:02}/{y:04}"),
-    }
+    let _ = match style {
+        DateStyle::Iso => write!(out, "{y:04}-{m:02}-{d:02}"),
+        DateStyle::Us => write!(out, "{m:02}/{d:02}/{y:04}"),
+        DateStyle::Intl => write!(out, "{d:02}/{m:02}/{y:04}"),
+    };
+}
+
+pub fn fmt_date(ts: i64, tz_minutes: i64, style: DateStyle) -> String {
+    let mut out = String::with_capacity(10);
+    write_date(&mut out, ts, tz_minutes, style);
+    out
 }
 
 /// "2026-11" for the monthly statement.
@@ -100,11 +107,17 @@ pub fn cents(s: &str) -> Option<i128> {
     Some(c)
 }
 
-/// Cents as "1234.56".
-pub fn fmt_cents(c: i128) -> String {
+fn write_cents(out: &mut String, c: i128) {
     let sign = if c < 0 { "-" } else { "" };
     let a = c.abs();
-    format!("{sign}{}.{:02}", a / 100, a % 100)
+    let _ = write!(out, "{sign}{}.{:02}", a / 100, a % 100);
+}
+
+/// Cents as "1234.56".
+pub fn fmt_cents(c: i128) -> String {
+    let mut out = String::with_capacity(16);
+    write_cents(&mut out, c);
+    out
 }
 
 /// What the counted sats of an invoice were worth, in cents of its own currency:
@@ -143,6 +156,9 @@ pub struct Line {
 /// The market price kept in an invoice's `metadata_json` when it was made in sats
 /// (`est_price`: currency, rate and time), if any.
 fn kept_price(inv: &Invoice) -> Option<(String, i128, i64)> {
+    if !inv.metadata_json.contains("est_price") && !inv.metadata_json.contains("\\u") {
+        return None;
+    }
     let v: serde_json::Value = serde_json::from_str(&inv.metadata_json).ok()?;
     let e = v.get("est_price")?;
     let currency = e.get("currency")?.as_str()?.trim().to_ascii_uppercase();
@@ -157,6 +173,36 @@ fn kept_price(inv: &Invoice) -> Option<(String, i128, i64)> {
     Some((currency, rate, at))
 }
 
+fn line_for(inv: &Invoice, number: Option<&str>, name: Option<&str>) -> Line {
+    let number = number.unwrap_or("");
+    let name = name.unwrap_or("");
+    let what = if !number.is_empty() {
+        format!("invoice {number}")
+    } else if let Some(o) = inv.order_id.as_deref().filter(|o| !o.is_empty()) {
+        format!("order {o}")
+    } else {
+        format!("payment {}", inv.id)
+    };
+    let reference = if !number.is_empty() {
+        number.to_string()
+    } else {
+        inv.order_id.clone().unwrap_or_else(|| inv.id.clone())
+    };
+    Line {
+        at: inv.paid_at.unwrap_or(inv.created_at),
+        sats: inv.paid_sats,
+        currency: inv.fiat_currency.clone().filter(|c| !c.is_empty()),
+        value_cents: value_cents(inv),
+        kept: kept_price(inv),
+        description: format!(
+            "Bitcoin payment, {what} ({} sats)",
+            group_digits(inv.paid_sats)
+        ),
+        payee: name.to_string(),
+        reference,
+    }
+}
+
 /// The payments (invoices with counted sats), oldest first. `labels` are the
 /// owner's invoice numbers and customer names.
 pub fn lines(
@@ -169,34 +215,22 @@ pub fn lines(
         .map(|inv| {
             let (number, name) = labels
                 .get(&inv.id)
-                .map(|(n, c)| (n.clone().unwrap_or_default(), c.clone().unwrap_or_default()))
-                .unwrap_or_default();
-            let what = if !number.is_empty() {
-                format!("invoice {number}")
-            } else if let Some(o) = inv.order_id.as_deref().filter(|o| !o.is_empty()) {
-                format!("order {o}")
-            } else {
-                format!("payment {}", inv.id)
-            };
-            let reference = if !number.is_empty() {
-                number.clone()
-            } else {
-                inv.order_id.clone().unwrap_or_else(|| inv.id.clone())
-            };
-            Line {
-                at: inv.paid_at.unwrap_or(inv.created_at),
-                sats: inv.paid_sats,
-                currency: inv.fiat_currency.clone().filter(|c| !c.is_empty()),
-                value_cents: value_cents(inv),
-                kept: kept_price(inv),
-                description: format!(
-                    "Bitcoin payment, {what} ({} sats)",
-                    group_digits(inv.paid_sats)
-                ),
-                payee: name,
-                reference,
-            }
+                .map(|(n, c)| (n.as_deref(), c.as_deref()))
+                .unwrap_or((None, None));
+            line_for(inv, number, name)
         })
+        .collect();
+    out.sort_by_key(|l| l.at);
+    out
+}
+
+/// Like [`lines`], when each invoice row already carries its own
+/// `(invoice_number, customer_name)` columns without a separate lookup table.
+pub fn lines_with_labels(rows: &[(Invoice, Option<String>, Option<String>)]) -> Vec<Line> {
+    let mut out: Vec<Line> = rows
+        .iter()
+        .filter(|(inv, _, _)| inv.paid_sats > 0)
+        .map(|(inv, number, name)| line_for(inv, number.as_deref(), name.as_deref()))
         .collect();
     out.sort_by_key(|l| l.at);
     out
@@ -219,6 +253,9 @@ fn group_digits(n: i64) -> String {
 
 /// Which lines fall in the chosen dates (local, inclusive; "YYYY-MM-DD" or none).
 pub fn in_range(l: &Line, tz: i64, from: Option<&str>, to: Option<&str>) -> bool {
+    if from.is_none() && to.is_none() {
+        return true;
+    }
     let day = fmt_date(l.at, tz, DateStyle::Iso);
     from.is_none_or(|f| day.as_str() >= f) && to.is_none_or(|t| day.as_str() <= t)
 }
@@ -281,7 +318,7 @@ pub enum Basis {
 }
 
 /// A payment with its value in the chosen currency.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Valued<'a> {
     pub line: &'a Line,
     pub cents: i128,
@@ -304,6 +341,292 @@ fn sats_at(sats: i64, rate_cents: i128) -> Option<i128> {
         .checked_mul(rate_cents)?
         .checked_add(50_000_000)
         .map(|n| n / 100_000_000)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IndexedRate {
+    at: i64,
+    cents_per_btc: i128,
+    orig_idx: usize,
+}
+
+/// Pre-indexed bitcoin prices grouped by uppercase currency code and sorted by
+/// timestamp for `O(log P)` nearest-rate lookups, preserving the exact window,
+/// overflow, rounding, and tie-breaking semantics of [`value_in`].
+#[derive(Debug, Clone, Default)]
+pub struct RateIndex {
+    by_currency: HashMap<String, Vec<IndexedRate>>,
+}
+
+impl RateIndex {
+    /// Index a slice of [`RatePoint`]s (sorted or unsorted) by currency.
+    /// Runs in `O(P)` when each currency's points are already ordered by `at`
+    /// (as returned by [`merged_points`]).
+    pub fn from_points(points: &[RatePoint]) -> Self {
+        let mut by_currency: HashMap<String, (Vec<IndexedRate>, bool)> = HashMap::new();
+        for (orig_idx, p) in points.iter().enumerate() {
+            let entry = if p.currency.bytes().all(|b| !b.is_ascii_lowercase()) {
+                if let Some(e) = by_currency.get_mut(&p.currency) {
+                    e
+                } else {
+                    by_currency
+                        .entry(p.currency.clone())
+                        .or_insert_with(|| (Vec::new(), false))
+                }
+            } else {
+                by_currency
+                    .entry(p.currency.to_ascii_uppercase())
+                    .or_insert_with(|| (Vec::new(), false))
+            };
+            if entry.0.last().is_some_and(|prev| prev.at > p.at) {
+                entry.1 = true;
+            }
+            entry.0.push(IndexedRate {
+                at: p.at,
+                cents_per_btc: p.cents_per_btc,
+                orig_idx,
+            });
+        }
+        let by_currency = by_currency
+            .into_iter()
+            .map(|(cur, (mut rates, needs_sort))| {
+                if needs_sort {
+                    rates.sort_by_key(|r| (r.at, r.orig_idx));
+                }
+                (cur, rates)
+            })
+            .collect();
+        Self { by_currency }
+    }
+
+    /// Build a [`RateIndex`] directly from raw `(at, currency, rate_text)` rows
+    /// and payment `lines` (including each line's `kept` price), matching
+    /// `RateIndex::from_points(&merged_points(lines, parsed_points))` without
+    /// allocating or cloning an intermediate `Vec<RatePoint>`.
+    pub fn from_raw_and_lines(lines: &[Line], raw_rates: &[(i64, String, String)]) -> Self {
+        let mut by_currency: HashMap<String, Vec<IndexedRate>> = HashMap::new();
+        let mut push = |at: i64, currency: &str, cents_per_btc: i128| {
+            let bucket = if let Some(v) = by_currency.get_mut(currency) {
+                v
+            } else {
+                by_currency.entry(currency.to_string()).or_default()
+            };
+            bucket.push(IndexedRate {
+                at,
+                cents_per_btc,
+                orig_idx: 0,
+            });
+        };
+        for (at, currency, rate) in raw_rates {
+            let trimmed = currency.trim();
+            if trimmed.len() != 3 {
+                continue;
+            }
+            let Some(cents_per_btc) = cents(rate).filter(|c| *c > 0) else {
+                continue;
+            };
+            let mut buf = [0u8; 3];
+            buf.copy_from_slice(trimmed.as_bytes());
+            buf.make_ascii_uppercase();
+            if let Ok(cur) = std::str::from_utf8(&buf) {
+                push(*at, cur, cents_per_btc);
+            }
+        }
+        for l in lines {
+            if let Some((c, rate, at)) = &l.kept {
+                if c.bytes().all(|b| !b.is_ascii_lowercase()) {
+                    push(*at, c, *rate);
+                } else {
+                    let upper = c.to_ascii_uppercase();
+                    push(*at, &upper, *rate);
+                }
+            }
+        }
+        for rates in by_currency.values_mut() {
+            rates.sort_by_key(|r| (r.at, r.cents_per_btc));
+            for (i, r) in rates.iter_mut().enumerate() {
+                r.orig_idx = i;
+            }
+        }
+        Self { by_currency }
+    }
+
+    fn slice_for(&self, currency: &str) -> &[IndexedRate] {
+        if currency.bytes().all(|b| !b.is_ascii_lowercase()) {
+            self.by_currency.get(currency).map_or(&[], Vec::as_slice)
+        } else {
+            self.by_currency
+                .get(&currency.to_ascii_uppercase())
+                .map_or(&[], Vec::as_slice)
+        }
+    }
+
+    /// Indexed equivalent of [`value_in`].
+    pub fn value_in<'a>(&self, l: &'a Line, currency: &str) -> Option<Valued<'a>> {
+        value_in_with_slice(l, self.slice_for(currency), currency)
+    }
+
+    /// Indexed equivalent of [`estimate_counts`].
+    pub fn estimate_counts(&self, lines: &[Line], currency: &str) -> (usize, usize) {
+        estimate_counts_with_slice(lines, self.slice_for(currency), currency)
+    }
+
+    /// Indexed equivalent of [`quickbooks`].
+    pub fn quickbooks(&self, lines: &[Line], currency: &str, tz: i64, style: DateStyle) -> Made {
+        quickbooks_with_slice(lines, self.slice_for(currency), currency, tz, style)
+    }
+
+    /// Indexed equivalent of [`xero`].
+    pub fn xero(&self, lines: &[Line], currency: &str, tz: i64, style: DateStyle) -> Made {
+        xero_with_slice(lines, self.slice_for(currency), currency, tz, style)
+    }
+
+    /// Indexed equivalent of [`monthly`].
+    pub fn monthly(
+        &self,
+        lines: &[Line],
+        transfers: &[(i64, i64)],
+        currency: &str,
+        tz: i64,
+    ) -> String {
+        monthly_with_slice(lines, self.slice_for(currency), transfers, currency, tz)
+    }
+}
+
+fn index_currency(points: &[RatePoint], currency: &str) -> Vec<IndexedRate> {
+    let mut rates = Vec::new();
+    let mut needs_sort = false;
+    for (orig_idx, p) in points.iter().enumerate() {
+        if p.currency.eq_ignore_ascii_case(currency) {
+            if rates
+                .last()
+                .is_some_and(|prev: &IndexedRate| prev.at > p.at)
+            {
+                needs_sort = true;
+            }
+            rates.push(IndexedRate {
+                at: p.at,
+                cents_per_btc: p.cents_per_btc,
+                orig_idx,
+            });
+        }
+    }
+    if needs_sort {
+        rates.sort_by_key(|r| (r.at, r.orig_idx));
+    }
+    rates
+}
+
+/// Find the nearest usable rate point in a currency slice sorted ascending by
+/// `(at, orig_idx)`, returning `(secs_offset, rate_cents, value_cents)`.
+fn nearest_in_slice(slice: &[IndexedRate], target: i64, sats: i64) -> Option<(i64, i128, i128)> {
+    if slice.is_empty() {
+        return None;
+    }
+    let max_gap_limit = MAX_GAP_SECS as u64;
+    let idx = slice.partition_point(|p| p.at < target);
+
+    // Right side (`at >= target`): ascending by `(at, orig_idx)`, so the first
+    // usable point within `MAX_GAP_SECS` minimizes `(gap, orig_idx)`.
+    let mut right_best: Option<(u64, &IndexedRate, i128)> = None;
+    for p in &slice[idx..] {
+        let gap = p.at.abs_diff(target);
+        if gap > max_gap_limit {
+            break;
+        }
+        if let Some(cents) = sats_at(sats, p.cents_per_btc) {
+            right_best = Some((gap, p, cents));
+            break;
+        }
+    }
+
+    // An exact-timestamp hit (`gap == 0`) cannot be beaten by any `at < target`.
+    if let Some((0, rp, rc)) = right_best {
+        return Some((rp.at - target, rp.cents_per_btc, rc));
+    }
+
+    // Left side (`at < target`): scan backwards from `idx - 1` up to `max_left_gap`.
+    let max_left_gap = right_best.map_or(max_gap_limit, |(rg, _, _)| rg);
+    let mut left_best: Option<(u64, &IndexedRate, i128)> = None;
+    let mut i = idx;
+    while i > 0 {
+        i -= 1;
+        let p = &slice[i];
+        let gap = target.abs_diff(p.at);
+        if gap > max_left_gap {
+            break;
+        }
+        if let Some(cents) = sats_at(sats, p.cents_per_btc) {
+            let best_at = p.at;
+            let mut chosen = (gap, p, cents);
+            // Multiple points may share `best_at`; keep the earliest `orig_idx`
+            // that fits `sats_at` to match the linear scan's first-match tie-break.
+            while i > 0 && slice[i - 1].at == best_at {
+                i -= 1;
+                let earlier = &slice[i];
+                if let Some(c2) = sats_at(sats, earlier.cents_per_btc) {
+                    chosen = (gap, earlier, c2);
+                }
+            }
+            left_best = Some(chosen);
+            break;
+        }
+    }
+
+    let chosen = match (left_best, right_best) {
+        (Some(l), None) => l,
+        (None, Some(r)) => r,
+        (None, None) => return None,
+        (Some(l), Some(r)) => {
+            if l.0 < r.0 || (l.0 == r.0 && l.1.orig_idx < r.1.orig_idx) {
+                l
+            } else {
+                r
+            }
+        }
+    };
+    Some((chosen.1.at - target, chosen.1.cents_per_btc, chosen.2))
+}
+
+fn value_in_with_slice<'a>(
+    l: &'a Line,
+    slice: &[IndexedRate],
+    currency: &str,
+) -> Option<Valued<'a>> {
+    if let (Some(c), Some(v)) = (&l.currency, l.value_cents) {
+        if c.eq_ignore_ascii_case(currency) {
+            return Some(Valued {
+                line: l,
+                cents: v,
+                basis: Basis::Exact,
+                rate_cents: None,
+            });
+        }
+    }
+    if l.sats <= 0 {
+        return None;
+    }
+    if let Some((c, rate, _)) = &l.kept {
+        if c.eq_ignore_ascii_case(currency) {
+            // A kept price too big to use is skipped (the nearest usable price
+            // on record is tried instead).
+            if let Some(cents) = sats_at(l.sats, *rate) {
+                return Some(Valued {
+                    line: l,
+                    cents,
+                    basis: Basis::Kept,
+                    rate_cents: Some(*rate),
+                });
+            }
+        }
+    }
+    let (secs, rate_cents, cents) = nearest_in_slice(slice, l.at, l.sats)?;
+    Some(Valued {
+        line: l,
+        cents,
+        basis: Basis::Nearest { secs },
+        rate_cents: Some(rate_cents),
+    })
 }
 
 /// The value of one payment in `currency`: exact when it was priced in that
@@ -337,22 +660,24 @@ pub fn value_in<'a>(l: &'a Line, points: &[RatePoint], currency: &str) -> Option
             }
         }
     }
-    let mut best: Option<(i64, &RatePoint)> = None;
+    let max_gap = MAX_GAP_SECS as u64;
+    let mut best: Option<(u64, &RatePoint, i128)> = None;
     for p in points
         .iter()
         .filter(|p| p.currency.eq_ignore_ascii_case(currency))
-        // A price too big to use for this payment is not a candidate.
-        .filter(|p| sats_at(l.sats, p.cents_per_btc).is_some())
     {
-        let gap = (p.at - l.at).abs();
-        if gap <= MAX_GAP_SECS && best.is_none_or(|(g, _)| gap < g) {
-            best = Some((gap, p));
+        let gap = p.at.abs_diff(l.at);
+        if gap <= max_gap && best.is_none_or(|(g, _, _)| gap < g) {
+            // A price too big to use for this payment is not a candidate.
+            if let Some(cents) = sats_at(l.sats, p.cents_per_btc) {
+                best = Some((gap, p, cents));
+            }
         }
     }
-    let (_, p) = best?;
+    let (_, p, cents) = best?;
     Some(Valued {
         line: l,
-        cents: sats_at(l.sats, p.cents_per_btc)?,
+        cents,
         basis: Basis::Nearest { secs: p.at - l.at },
         rate_cents: Some(p.cents_per_btc),
     })
@@ -378,18 +703,30 @@ pub fn basis_words(b: Basis) -> String {
     }
 }
 
-/// How many payments have an estimated value in `currency`, and how many have no
-/// value at all (no price on record near them).
-pub fn estimate_counts(lines: &[Line], points: &[RatePoint], currency: &str) -> (usize, usize) {
+fn estimate_counts_with_slice(
+    lines: &[Line],
+    slice: &[IndexedRate],
+    currency: &str,
+) -> (usize, usize) {
     let (mut estimated, mut none) = (0, 0);
     for l in lines {
-        match value_in(l, points, currency) {
+        match value_in_with_slice(l, slice, currency) {
             Some(v) if v.basis != Basis::Exact => estimated += 1,
             Some(_) => {}
             None => none += 1,
         }
     }
     (estimated, none)
+}
+
+/// How many payments have an estimated value in `currency`, and how many have no
+/// value at all (no price on record near them).
+pub fn estimate_counts(lines: &[Line], points: &[RatePoint], currency: &str) -> (usize, usize) {
+    if lines.is_empty() {
+        return (0, 0);
+    }
+    let slice = index_currency(points, currency);
+    estimate_counts_with_slice(lines, &slice, currency)
 }
 
 /// What a bookkeeping file holds and what it had to leave out.
@@ -408,43 +745,15 @@ pub struct Made {
 /// What the file says about a payment that has no value.
 pub const NO_PRICE_TAG: &str = "value not found: please look up the price for this date";
 
-/// Every payment with its value in `currency`, or `None` when no price is on record
-/// near enough to value it. Counts what it finds in `made`.
-fn pick<'a>(
-    lines: &'a [Line],
-    points: &[RatePoint],
-    currency: &str,
-    made: &mut Made,
-) -> Vec<(&'a Line, Option<Valued<'a>>)> {
-    let mut v = Vec::new();
-    for l in lines {
-        let x = value_in(l, points, currency);
-        match &x {
-            Some(x) if x.basis != Basis::Exact => made.estimated += 1,
-            Some(_) => {}
-            None => made.without_price += 1,
-        }
-        v.push((l, x));
-    }
-    made.included = v.len();
-    v
-}
-
 /// The description with the label added where the value is a guess or is missing.
 /// An estimate says which price it used and how it was found, so it can be checked.
-fn labelled(l: &Line, x: Option<&Valued>, currency: &str) -> String {
+fn labelled(l: &Line, x: Option<&Valued>, currency_upper: &str) -> String {
     match x {
         Some(x) if x.basis == Basis::Exact => l.description.clone(),
         Some(x) => {
             let price = x
                 .rate_cents
-                .map(|r| {
-                    format!(
-                        ", {} {} per bitcoin",
-                        fmt_cents(r),
-                        currency.to_ascii_uppercase()
-                    )
-                })
+                .map(|r| format!(", {} {currency_upper} per bitcoin", fmt_cents(r)))
                 .unwrap_or_default();
             format!(
                 "{} ({ESTIMATE_TAG}; {}{price})",
@@ -456,9 +765,41 @@ fn labelled(l: &Line, x: Option<&Valued>, currency: &str) -> String {
     }
 }
 
-/// The amount cell: blank when there is no value.
-fn amount(x: Option<&Valued>) -> String {
-    x.map(|x| fmt_cents(x.cents)).unwrap_or_default()
+fn quickbooks_with_slice(
+    lines: &[Line],
+    slice: &[IndexedRate],
+    currency: &str,
+    tz: i64,
+    style: DateStyle,
+) -> Made {
+    let mut made = Made {
+        included: lines.len(),
+        ..Made::default()
+    };
+    let currency_upper = currency.to_ascii_uppercase();
+    let mut csv = String::with_capacity(24 + lines.len().saturating_mul(96));
+    csv.push_str("Date,Description,Amount\r\n");
+    for l in lines {
+        let x = value_in_with_slice(l, slice, currency);
+        match &x {
+            Some(v) if v.basis != Basis::Exact => made.estimated += 1,
+            Some(_) => {}
+            None => made.without_price += 1,
+        }
+        write_date(&mut csv, l.at, tz, style);
+        csv.push(',');
+        match &x {
+            Some(v) if v.basis == Basis::Exact => push_csv_cell(&mut csv, &l.description),
+            _ => push_csv_cell(&mut csv, &labelled(l, x.as_ref(), &currency_upper)),
+        }
+        csv.push(',');
+        if let Some(v) = &x {
+            write_cents(&mut csv, v.cents);
+        }
+        csv.push_str("\r\n");
+    }
+    made.csv = csv;
+    made
 }
 
 /// QuickBooks bank-statement file: Date, Description, Amount (money in is positive).
@@ -469,15 +810,46 @@ pub fn quickbooks(
     tz: i64,
     style: DateStyle,
 ) -> Made {
-    let mut made = Made::default();
-    let mut csv = String::from("Date,Description,Amount\r\n");
-    for (l, x) in pick(lines, points, currency, &mut made) {
-        csv.push_str(&format!(
-            "{},{},{}\r\n",
-            fmt_date(l.at, tz, style),
-            csv_cell(&labelled(l, x.as_ref(), currency)),
-            amount(x.as_ref())
-        ));
+    let slice = index_currency(points, currency);
+    quickbooks_with_slice(lines, &slice, currency, tz, style)
+}
+
+fn xero_with_slice(
+    lines: &[Line],
+    slice: &[IndexedRate],
+    currency: &str,
+    tz: i64,
+    style: DateStyle,
+) -> Made {
+    let mut made = Made {
+        included: lines.len(),
+        ..Made::default()
+    };
+    let currency_upper = currency.to_ascii_uppercase();
+    let mut csv = String::with_capacity(42 + lines.len().saturating_mul(128));
+    csv.push_str("Date,Amount,Payee,Description,Reference\r\n");
+    for l in lines {
+        let x = value_in_with_slice(l, slice, currency);
+        match &x {
+            Some(v) if v.basis != Basis::Exact => made.estimated += 1,
+            Some(_) => {}
+            None => made.without_price += 1,
+        }
+        write_date(&mut csv, l.at, tz, style);
+        csv.push(',');
+        if let Some(v) = &x {
+            write_cents(&mut csv, v.cents);
+        }
+        csv.push(',');
+        push_csv_cell(&mut csv, &l.payee);
+        csv.push(',');
+        match &x {
+            Some(v) if v.basis == Basis::Exact => push_csv_cell(&mut csv, &l.description),
+            _ => push_csv_cell(&mut csv, &labelled(l, x.as_ref(), &currency_upper)),
+        }
+        csv.push(',');
+        push_csv_cell(&mut csv, &l.reference);
+        csv.push_str("\r\n");
     }
     made.csv = csv;
     made
@@ -491,30 +863,13 @@ pub fn xero(
     tz: i64,
     style: DateStyle,
 ) -> Made {
-    let mut made = Made::default();
-    let mut csv = String::from("Date,Amount,Payee,Description,Reference\r\n");
-    for (l, x) in pick(lines, points, currency, &mut made) {
-        csv.push_str(&format!(
-            "{},{},{},{},{}\r\n",
-            fmt_date(l.at, tz, style),
-            amount(x.as_ref()),
-            csv_cell(&l.payee),
-            csv_cell(&labelled(l, x.as_ref(), currency)),
-            csv_cell(&l.reference)
-        ));
-    }
-    made.csv = csv;
-    made
+    let slice = index_currency(points, currency);
+    xero_with_slice(lines, &slice, currency, tz, style)
 }
 
-/// Monthly statement: per month, the payments and their value in `currency`, what
-/// could not be valued in it, and the transfers to the owner's own wallet
-/// (`transfers`: (time, sats) of transfers that went out). The first columns are as
-/// they always were (`value` counts only values from the price each payment was made
-/// at); the columns after `transfer_sats` add the estimates.
-pub fn monthly(
+fn monthly_with_slice(
     lines: &[Line],
-    points: &[RatePoint],
+    slice: &[IndexedRate],
     transfers: &[(i64, i64)],
     currency: &str,
     tz: i64,
@@ -534,9 +889,10 @@ pub fn monthly(
         not_valued: u64,
         not_valued_sats: i64,
     }
-    let mut months: BTreeMap<String, Month> = BTreeMap::new();
+    let mut months: HashMap<(i32, u32), Month> = HashMap::new();
     for l in lines {
-        let m = months.entry(month_key(l.at, tz)).or_default();
+        let (y, mo, _) = local_date(l.at, tz);
+        let m = months.entry((y, mo)).or_default();
         m.payments += 1;
         m.sats += l.sats;
         match (&l.currency, l.value_cents) {
@@ -547,7 +903,7 @@ pub fn monthly(
                 m.unpriced_sats += l.sats;
             }
         }
-        match value_in(l, points, currency) {
+        match value_in_with_slice(l, slice, currency) {
             Some(x) if x.basis != Basis::Exact => {
                 m.estimated += 1;
                 m.estimated_value += x.cents;
@@ -560,16 +916,24 @@ pub fn monthly(
         }
     }
     for (at, sats) in transfers {
-        let m = months.entry(month_key(*at, tz)).or_default();
+        let (y, mo, _) = local_date(*at, tz);
+        let m = months.entry((y, mo)).or_default();
         m.transfers += 1;
         m.transfer_sats += sats;
     }
+    let mut ordered: Vec<(String, Month)> = months
+        .into_iter()
+        .map(|((y, mo), m)| (format!("{y:04}-{mo:02}"), m))
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
     let cur = csv_cell(currency);
-    let mut csv = String::from(
+    let mut csv = String::with_capacity(256 + ordered.len().saturating_mul(96));
+    csv.push_str(
         "\u{feff}month,payments,received_sats,value,currency,payments_in_other_currencies,payments_without_price,sats_without_price,transfers_to_your_wallet,transfer_sats,estimated_payments,estimated_value,value_with_estimates,payments_not_valued,sats_not_valued\r\n",
     );
-    for (k, m) in months {
-        csv.push_str(&format!(
+    for (k, m) in ordered {
+        let _ = write!(
+            csv,
             "{k},{},{},{},{cur},{},{},{},{},{},{},{},{},{},{}\r\n",
             m.payments,
             m.sats,
@@ -584,9 +948,25 @@ pub fn monthly(
             fmt_cents(m.value + m.estimated_value),
             m.not_valued,
             m.not_valued_sats
-        ));
+        );
     }
     csv
+}
+
+/// Monthly statement: per month, the payments and their value in `currency`, what
+/// could not be valued in it, and the transfers to the owner's own wallet
+/// (`transfers`: (time, sats) of transfers that went out). The first columns are as
+/// they always were (`value` counts only values from the price each payment was made
+/// at); the columns after `transfer_sats` add the estimates.
+pub fn monthly(
+    lines: &[Line],
+    points: &[RatePoint],
+    transfers: &[(i64, i64)],
+    currency: &str,
+    tz: i64,
+) -> String {
+    let slice = index_currency(points, currency);
+    monthly_with_slice(lines, &slice, transfers, currency, tz)
 }
 
 /// The currencies the payments were priced in, most used first (for the menu).
@@ -1188,5 +1568,347 @@ mod tests {
         assert_eq!(group_digits(12_345), "12,345");
         assert_eq!(group_digits(1_234_567), "1,234,567");
         assert_eq!(group_digits(-1_234_567), "-1,234,567");
+    }
+
+    #[test]
+    fn rate_index_matches_linear_scan_on_ties_duplicates_overflows_and_window_edges() {
+        let base = 1_795_300_000i64;
+        let huge: i128 = 100_000_000_000_000_000_000_000;
+        let unsorted_pts = vec![
+            // Equidistant tie where later timestamp appears first in unsorted input.
+            RatePoint {
+                at: base + 100,
+                currency: "usd".into(),
+                cents_per_btc: 6_100_000,
+            },
+            RatePoint {
+                at: base - 100,
+                currency: "USD".into(),
+                cents_per_btc: 6_200_000,
+            },
+            // Duplicate timestamps on the left with an overflowing rate first.
+            RatePoint {
+                at: base - 50,
+                currency: "USD".into(),
+                cents_per_btc: huge,
+            },
+            RatePoint {
+                at: base - 50,
+                currency: "USD".into(),
+                cents_per_btc: 6_300_000,
+            },
+            RatePoint {
+                at: base - 50,
+                currency: "USD".into(),
+                cents_per_btc: 6_400_000,
+            },
+            // Duplicate timestamps on the right with an overflowing rate first.
+            RatePoint {
+                at: base + 50,
+                currency: "USD".into(),
+                cents_per_btc: huge,
+            },
+            RatePoint {
+                at: base + 50,
+                currency: "USD".into(),
+                cents_per_btc: 6_500_000,
+            },
+            // Exact timestamp with overflowing rate followed by two usable rates.
+            RatePoint {
+                at: base + 500,
+                currency: "USD".into(),
+                cents_per_btc: huge,
+            },
+            RatePoint {
+                at: base + 500,
+                currency: "USD".into(),
+                cents_per_btc: 6_600_000,
+            },
+            RatePoint {
+                at: base + 500,
+                currency: "USD".into(),
+                cents_per_btc: 6_700_000,
+            },
+            // Exact MAX_GAP_SECS boundary and 1 second beyond it.
+            RatePoint {
+                at: base + 10_000_000 + MAX_GAP_SECS,
+                currency: "USD".into(),
+                cents_per_btc: 6_800_000,
+            },
+            RatePoint {
+                at: base + 20_000_000 + MAX_GAP_SECS + 1,
+                currency: "USD".into(),
+                cents_per_btc: 6_900_000,
+            },
+            // Another currency interspersed.
+            RatePoint {
+                at: base,
+                currency: "EUR".into(),
+                cents_per_btc: 5_500_000,
+            },
+        ];
+
+        let line = |at: i64, sats: i64, kept: Option<(String, i128, i64)>| Line {
+            at,
+            sats,
+            currency: None,
+            value_cents: None,
+            kept,
+            description: format!("p-{at}-{sats}"),
+            payee: String::new(),
+            reference: format!("r-{at}"),
+        };
+        let test_lines = vec![
+            line(base, 1_000, None),
+            line(base, 2_100_000_000_000_000, None),
+            line(base + 500, 2_100_000_000_000_000, None),
+            line(base + 500, 1_000, None),
+            line(base - 75, 2_100_000_000_000_000, None),
+            line(base + 10_000_000, 10_000, None),
+            line(base + 20_000_000, 10_000, None),
+            line(base, 0, None),
+            line(
+                base,
+                2_100_000_000_000_000,
+                Some(("USD".into(), huge, base)),
+            ),
+        ];
+
+        // Unsorted points: tie-breaking preserves first-match order of `points`.
+        let idx_unsorted = RateIndex::from_points(&unsorted_pts);
+        for cur in ["USD", "usd", "EUR", "GBP"] {
+            for l in &test_lines {
+                assert_eq!(
+                    value_in(l, &unsorted_pts, cur),
+                    idx_unsorted.value_in(l, cur),
+                    "unsorted mismatch for {} in {cur}",
+                    l.description
+                );
+            }
+            assert_eq!(
+                estimate_counts(&test_lines, &unsorted_pts, cur),
+                idx_unsorted.estimate_counts(&test_lines, cur),
+            );
+            assert_eq!(
+                quickbooks(&test_lines, &unsorted_pts, cur, -480, DateStyle::Us),
+                idx_unsorted.quickbooks(&test_lines, cur, -480, DateStyle::Us),
+            );
+            assert_eq!(
+                xero(&test_lines, &unsorted_pts, cur, 60, DateStyle::Intl),
+                idx_unsorted.xero(&test_lines, cur, 60, DateStyle::Intl),
+            );
+            assert_eq!(
+                monthly(&test_lines, &unsorted_pts, &[(base, 5_000)], cur, 0),
+                idx_unsorted.monthly(&test_lines, &[(base, 5_000)], cur, 0),
+            );
+        }
+
+        // Sorted merged_points: earlier timestamp wins equidistant ties.
+        let sorted_pts = merged_points(&test_lines, &unsorted_pts);
+        let idx_sorted = RateIndex::from_points(&sorted_pts);
+        for cur in ["USD", "usd", "EUR", "GBP"] {
+            for l in &test_lines {
+                assert_eq!(
+                    value_in(l, &sorted_pts, cur),
+                    idx_sorted.value_in(l, cur),
+                    "sorted mismatch for {} in {cur}",
+                    l.description
+                );
+            }
+        }
+        // Explicitly verify equidistant tie on sorted points picks the earlier point.
+        let tie_pts = merged_points(
+            &[],
+            &[
+                RatePoint::from_text(base + 100, "USD", "61000.00").unwrap(),
+                RatePoint::from_text(base - 100, "USD", "62000.00").unwrap(),
+            ],
+        );
+        let tie_line = line(base, 10_000, None);
+        let v_linear = value_in(&tie_line, &tie_pts, "USD").unwrap();
+        let v_indexed = RateIndex::from_points(&tie_pts)
+            .value_in(&tie_line, "USD")
+            .unwrap();
+        assert_eq!(v_linear, v_indexed);
+        assert_eq!(v_indexed.basis, Basis::Nearest { secs: -100 });
+        assert_eq!(v_indexed.rate_cents, Some(6_200_000));
+    }
+
+    #[test]
+    fn fuzz_rate_index_matches_linear_scan_bit_for_bit() {
+        use crate::fuzz::{cases, Rng};
+
+        let base = 1_795_300_000i64;
+        let huge: i128 = 100_000_000_000_000_000_000_000;
+        let mut rng = Rng::for_case(0x10_10_10, 0);
+
+        let mut raw_rates = Vec::new();
+        let mut pts = Vec::new();
+        for _ in 0..250 {
+            let at = base + (rng.below(180) as i64) * 10;
+            let cur = ["USD", "eur", "GBP"][rng.below(3) as usize];
+            if rng.below(10) == 0 {
+                let rate_str = "1000000000000000000000.00";
+                raw_rates.push((at, cur.to_string(), rate_str.to_string()));
+                pts.push(RatePoint::from_text(at, cur, rate_str).unwrap());
+            } else {
+                let dollars = 50_000 + rng.below(30_000);
+                let c = rng.below(100);
+                let rate_str = format!("{dollars}.{c:02}");
+                raw_rates.push((at, cur.to_string(), rate_str.clone()));
+                pts.push(RatePoint::from_text(at, cur, &rate_str).unwrap());
+            }
+        }
+
+        let mut test_lines = Vec::new();
+        let n_cases = cases(600) as usize;
+        for i in 0..n_cases {
+            let at = base + (rng.below(200) as i64) * 10 - 100;
+            let sats = if rng.below(5) == 0 {
+                2_100_000_000_000_000
+            } else {
+                1_000 + (rng.below(100_000) as i64)
+            };
+            let kept = if rng.below(6) == 0 {
+                let c = ["USD", "EUR"][rng.below(2) as usize].to_string();
+                let rate = if rng.below(4) == 0 { huge } else { 6_000_000 };
+                Some((c, rate, at - 30))
+            } else {
+                None
+            };
+            test_lines.push(Line {
+                at,
+                sats,
+                currency: None,
+                value_cents: None,
+                kept,
+                description: format!("fuzz-{i}"),
+                payee: String::new(),
+                reference: format!("r-{i}"),
+            });
+        }
+
+        let idx_unsorted = RateIndex::from_points(&pts);
+        let merged = merged_points(&test_lines, &pts);
+        let idx_merged = RateIndex::from_points(&merged);
+        let idx_raw = RateIndex::from_raw_and_lines(&test_lines, &raw_rates);
+
+        for cur in ["USD", "EUR", "GBP", "CAD"] {
+            for l in &test_lines {
+                assert_eq!(value_in(l, &pts, cur), idx_unsorted.value_in(l, cur));
+                assert_eq!(value_in(l, &merged, cur), idx_merged.value_in(l, cur));
+                assert_eq!(value_in(l, &merged, cur), idx_raw.value_in(l, cur));
+            }
+            assert_eq!(
+                estimate_counts(&test_lines, &merged, cur),
+                idx_raw.estimate_counts(&test_lines, cur)
+            );
+            assert_eq!(
+                quickbooks(&test_lines, &merged, cur, 0, DateStyle::Iso),
+                idx_raw.quickbooks(&test_lines, cur, 0, DateStyle::Iso)
+            );
+            assert_eq!(
+                xero(&test_lines, &merged, cur, -300, DateStyle::Us),
+                idx_raw.xero(&test_lines, cur, -300, DateStyle::Us)
+            );
+            assert_eq!(
+                monthly(&test_lines, &merged, &[(base, 10_000)], cur, 60),
+                idx_raw.monthly(&test_lines, &[(base, 10_000)], cur, 60)
+            );
+        }
+    }
+
+    #[test]
+    fn lines_with_labels_matches_lines_with_label_map() {
+        let mut labels = HashMap::new();
+        labels.insert(
+            "m1".to_string(),
+            (Some("7".to_string()), Some("Sam, \"Plumbing\"".to_string())),
+        );
+        labels.insert("e1".to_string(), (None, Some("Eva".to_string())));
+        let invs = vec![
+            inv(
+                "w1",
+                25_000,
+                25_000,
+                Some(("USD", "16.75", "67000.00")),
+                1_795_000_000,
+            ),
+            inv(
+                "m1",
+                10_000,
+                10_000,
+                Some(("USD", "6.70", "67000.00")),
+                1_795_100_000,
+            ),
+            inv(
+                "e1",
+                30_000,
+                30_000,
+                Some(("EUR", "18.60", "62000.00")),
+                1_795_200_000,
+            ),
+            inv(
+                "z1",
+                5_000,
+                0,
+                Some(("USD", "3.35", "67000.00")),
+                1_795_400_000,
+            ),
+        ];
+        let rows: Vec<_> = invs
+            .iter()
+            .cloned()
+            .map(|i| {
+                let (n, c) = labels.get(&i.id).cloned().unwrap_or((None, None));
+                (i, n, c)
+            })
+            .collect();
+        assert_eq!(lines(&invs, &labels), lines_with_labels(&rows));
+    }
+
+    #[test]
+    fn rate_index_scales_to_large_histories_and_matches_free_functions() {
+        let base = 1_750_000_000i64;
+        let currencies = ["USD", "EUR", "GBP"];
+        let mut raw_rates = Vec::with_capacity(15_000);
+        let mut pts = Vec::with_capacity(15_000);
+        for i in 0..15_000i64 {
+            let at = base + i * 600;
+            let cur = currencies[(i as usize) % currencies.len()];
+            let rate = format!("{}.00", 60_000 + (i % 5_000));
+            pts.push(RatePoint::from_text(at, cur, &rate).unwrap());
+            raw_rates.push((at, cur.to_string(), rate));
+        }
+        let mut test_lines = Vec::with_capacity(2_000);
+        for i in 0..2_000i64 {
+            let at = base + i * 4_500 + 123;
+            test_lines.push(Line {
+                at,
+                sats: 10_000 + i,
+                currency: None,
+                value_cents: None,
+                kept: None,
+                description: format!("Bitcoin payment, order wc-{i} ({} sats)", 10_000 + i),
+                payee: String::new(),
+                reference: format!("wc-{i}"),
+            });
+        }
+        let merged = merged_points(&test_lines, &pts);
+        let idx = RateIndex::from_raw_and_lines(&test_lines, &raw_rates);
+        for cur in currencies {
+            let counts = idx.estimate_counts(&test_lines, cur);
+            assert_eq!(counts, (2_000, 0));
+            assert_eq!(counts, estimate_counts(&test_lines, &merged, cur));
+        }
+        // Spot-check first and last lines against linear scan `value_in`.
+        assert_eq!(
+            value_in(&test_lines[0], &merged, "USD"),
+            idx.value_in(&test_lines[0], "USD")
+        );
+        assert_eq!(
+            value_in(test_lines.last().unwrap(), &merged, "EUR"),
+            idx.value_in(test_lines.last().unwrap(), "EUR")
+        );
     }
 }

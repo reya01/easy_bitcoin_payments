@@ -94,8 +94,10 @@ pub async fn list(
                          ORDER BY d.created_at DESC, d.id
                          LIMIT ?3 OFFSET ?4",
                     )?;
-                    stmt.query_map(params![store_id, st, limit, offset], map_row)?
-                        .collect::<Result<Vec<_>, _>>()?
+                    let mapped = stmt
+                        .query_map(params![store_id, st, limit, offset], map_row)?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    mapped
                 }
                 None => {
                     let mut stmt = conn.prepare(
@@ -107,8 +109,10 @@ pub async fn list(
                          ORDER BY d.created_at DESC, d.id
                          LIMIT ?2 OFFSET ?3",
                     )?;
-                    stmt.query_map(params![store_id, limit, offset], map_row)?
-                        .collect::<Result<Vec<_>, _>>()?
+                    let mapped = stmt
+                        .query_map(params![store_id, limit, offset], map_row)?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    mapped
                 }
             };
             Ok(rows)

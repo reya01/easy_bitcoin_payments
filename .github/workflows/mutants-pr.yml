@@ -55,14 +55,16 @@ jobs:
         if: steps.changed.outputs.needed == 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.changed.outputs.needed == 'true'
-      - name: Install cargo-mutants (pinned)
+      - name: Install cargo-mutants and cargo-nextest (pinned)
         if: steps.changed.outputs.needed == 'true'
-        run: cargo install --locked cargo-mutants@26.2.0
+        run: |
+          cargo install --locked cargo-mutants@26.2.0
+          cargo install --locked cargo-nextest@0.9.154
       - name: Mutate the changed money lines
         if: steps.changed.outputs.needed == 'true'
         run: |
           set -u
-          cargo mutants --no-shuffle --in-diff pr.diff || code=$?
+          cargo mutants --test-tool=nextest --no-shuffle --in-diff pr.diff || code=$?
           code=${code:-0}
           {
             echo "### Mutation testing: changed money lines (report only)"

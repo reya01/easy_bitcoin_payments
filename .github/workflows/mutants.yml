@@ -22,21 +22,23 @@ permissions:
 
 jobs:
   mutants:
-    name: mutants shard ${{ matrix.shard }}/12
+    name: mutants shard ${{ matrix.shard }}/20
     runs-on: ubuntu-24.04
     timeout-minutes: 340
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Install cargo-mutants (pinned)
-        run: cargo install --locked cargo-mutants@26.2.0
+      - name: Install cargo-mutants and cargo-nextest (pinned)
+        run: |
+          cargo install --locked cargo-mutants@26.2.0
+          cargo install --locked cargo-nextest@0.9.154
       - name: Run
         env:
           FILES: ${{ inputs.files }}
@@ -60,7 +62,7 @@ jobs:
             args+=(--file "$f")
           done
           # Exit code 2 means "some mutants were missed": that is a result, not a failure.
-          cargo mutants --no-shuffle --shard "${{ matrix.shard }}/12" "${args[@]}" || code=$?
+          cargo mutants --test-tool=nextest --no-shuffle --shard "${{ matrix.shard }}/20" "${args[@]}" || code=$?
           code=${code:-0}
           echo "cargo mutants exit code: $code"
           { echo "### Shard ${{ matrix.shard }}"; echo; for k in caught missed timeout unviable; do

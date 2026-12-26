@@ -933,4 +933,65 @@ mod tests {
         .await
         .unwrap();
     }
+
+    #[tokio::test]
+    async fn escape_html_amount_label_and_overpaid_printable_html() {
+        assert_eq!(escape_html(r#"& < > " '"#), "&amp; &lt; &gt; &quot; &#39;");
+
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Shop & \"Co\"", None)?;
+            insert(conn, &new_invoice(&s.id, "inv_m"))?;
+            finish_new(
+                conn,
+                &s.id,
+                "inv_m",
+                Some("Logo & \"banner\""),
+                "7",
+                "Bob",
+            )?;
+            conn.execute(
+                "UPDATE invoices SET status = 'overpaid', paid_sats = 30000, paid_at = 1765000000, fiat_currency = 'EUR', fiat_amount = '2.00' WHERE id = 'inv_m'",
+                [],
+            )?;
+            let mut m = get(conn, &s.id, "inv_m")?.unwrap();
+
+            assert_eq!(amount_label(&m), "25,000 sats (EUR 2.00)");
+            m.invoice.fiat_currency = Some(String::new());
+            assert_eq!(amount_label(&m), "25,000 sats");
+            m.invoice.fiat_currency = Some("EUR".into());
+            m.invoice.fiat_amount = Some(String::new());
+            assert_eq!(amount_label(&m), "25,000 sats");
+
+            let overpaid = render_printable_html(
+                &m,
+                "Shop & \"Co\"",
+                "Dec 25",
+                "Dec 26",
+                Some("Dec 25 12:00"),
+                false,
+                None,
+                None,
+            );
+            assert!(overpaid.contains("Amount received"));
+            assert!(overpaid.contains("30,000 sats"));
+            assert!(overpaid.contains("Paid on"));
+            assert!(overpaid.contains("For"));
+            assert!(overpaid.contains("Shop &amp; &quot;Co&quot;"));
+            assert!(overpaid.contains("Logo &amp; &quot;banner&quot;"));
+
+            // Blank note, blank paid_label, and non-overpaid status omit those rows.
+            m.note = Some(String::new());
+            m.invoice.status = InvoiceStatus::Paid;
+            let plain =
+                render_printable_html(&m, "Shop", "Dec 25", "Dec 26", Some(""), false, None, None);
+            assert!(!plain.contains("<span>For</span>"));
+            assert!(!plain.contains("<span>Paid on</span>"));
+            assert!(plain.contains("Open until"));
+            assert!(!plain.contains("Amount received"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 }

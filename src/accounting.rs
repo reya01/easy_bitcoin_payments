@@ -1167,4 +1167,26 @@ mod tests {
             vec![("USD".to_string(), 2), ("EUR".to_string(), 1)]
         );
     }
+
+    #[test]
+    fn date_style_intl_local_date_tz_clamp_and_group_digits() {
+        assert_eq!(DateStyle::parse(Some("intl")), DateStyle::Intl);
+        assert_eq!(DateStyle::parse(Some("us")), DateStyle::Us);
+        assert_eq!(DateStyle::parse(None), DateStyle::Iso);
+
+        // 2026-11-28 23:30:00 UTC -> +60 min crosses into Nov 29; clamped at +14h max.
+        let ts = 1_795_908_600i64;
+        assert_eq!(local_date(ts, 0), (2026, 11, 28));
+        assert_eq!(local_date(ts, 60), (2026, 11, 29));
+        assert_eq!(local_date(ts, 14 * 60), local_date(ts, 24 * 60));
+        assert_eq!(local_date(ts, -14 * 60), local_date(ts, -24 * 60));
+        assert_eq!(fmt_date(ts, 0, DateStyle::Intl), "28/11/2026");
+
+        assert_eq!(group_digits(0), "0");
+        assert_eq!(group_digits(999), "999");
+        assert_eq!(group_digits(1_000), "1,000");
+        assert_eq!(group_digits(12_345), "12,345");
+        assert_eq!(group_digits(1_234_567), "1,234,567");
+        assert_eq!(group_digits(-1_234_567), "-1,234,567");
+    }
 }

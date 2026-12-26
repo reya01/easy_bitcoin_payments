@@ -276,5 +276,11 @@ mod tests {
         let mut bad_utf8 = vec![0, 0, 0, 2, 0xff, 0xfe];
         bad_utf8.extend_from_slice(b"x");
         assert!(split_check_body(&bad_utf8).is_err());
+
+        // Exact boundary: body.len() == 4 + n (valid password with empty trailing payload).
+        let exact = [0, 0, 0, 2, b'o', b'k'];
+        let (pw, rest) = split_check_body(&exact).unwrap();
+        assert_eq!(pw, "ok");
+        assert!(rest.is_empty());
     }
 }

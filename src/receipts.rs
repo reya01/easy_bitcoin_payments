@@ -669,4 +669,82 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn escape_html_amount_label_and_overpaid_receipt_html() {
+        assert_eq!(
+            escape_html(r#"A & B < C > D "E" 'F'"#),
+            "A &amp; B &lt; C &gt; D &quot;E&quot; &#39;F&#39;"
+        );
+
+        let mut view = BuyerReceiptView {
+            invoice_id: "inv_1".to_string(),
+            reference: "INV-42".to_string(),
+            store_name: "Tea & Co's".to_string(),
+            status: InvoiceStatus::Overpaid,
+            amount_sats: 1_000,
+            paid_sats: 1_500,
+            fiat_currency: Some("USD".to_string()),
+            fiat_amount: Some("1.00".to_string()),
+            paid_at: Some(1_764_000_000),
+            created_at: 1_764_000_000,
+            item_label: Some("Matcha".to_string()),
+        };
+        assert_eq!(amount_label(&view), "USD 1.00 (1,000 sats)");
+
+        // Empty currency or empty fiat amount falls back to plain sats.
+        view.fiat_currency = Some(String::new());
+        assert_eq!(amount_label(&view), "1,000 sats");
+        view.fiat_currency = Some("USD".to_string());
+        view.fiat_amount = Some(String::new());
+        assert_eq!(amount_label(&view), "1,000 sats");
+
+        let overpaid_html = render_receipt_html(&view, false, None);
+        assert!(overpaid_html.contains("✓ Paid (overpaid)"));
+        assert!(overpaid_html.contains("Invoice amount"));
+        assert!(overpaid_html.contains("Amount received"));
+        assert!(overpaid_html.contains("1,500 sats"));
+        assert!(overpaid_html.contains("Tea &amp; Co&#39;s"));
+
+        view.status = InvoiceStatus::Paid;
+        let paid_html = render_receipt_html(&view, false, None);
+        assert!(paid_html.contains("✓ Paid in full"));
+        assert!(paid_html.contains("Amount paid"));
+        assert!(!paid_html.contains("Amount received"));
+    }
+
+    #[tokio::test]
+    async fn lookup_by_token_uses_manual_invoice_number_and_ignores_blank_note_or_number() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Manual Shop", None)?;
+            let inv1 = sample_invoice(&s.id, "inv_man1", "{}");
+            insert(conn, &inv1)?;
+            conn.execute(
+                "UPDATE invoices SET source = 'manual', invoice_number = 'INV-99', note = 'Design work', status = 'paid', paid_sats = 25000, paid_at = 1764000000 WHERE id = 'inv_man1'",
+                [],
+            )?;
+            let inv2 = sample_invoice(&s.id, "inv_man2", "{}");
+            insert(conn, &inv2)?;
+            conn.execute(
+                "UPDATE invoices SET source = 'manual', invoice_number = '   ', note = '   ', status = 'paid', paid_sats = 25000, paid_at = 1764000000 WHERE id = 'inv_man2'",
+                [],
+            )?;
+
+            let i1 = crate::invoice::get(conn, &s.id, "inv_man1")?.unwrap();
+            let t1 = get_or_create_for_paid(conn, &i1)?.unwrap();
+            let v1 = lookup_by_token(conn, &t1)?.unwrap();
+            assert_eq!(v1.reference, "INV-99");
+            assert_eq!(v1.item_label.as_deref(), Some("Design work"));
+
+            let i2 = crate::invoice::get(conn, &s.id, "inv_man2")?.unwrap();
+            let t2 = get_or_create_for_paid(conn, &i2)?.unwrap();
+            let v2 = lookup_by_token(conn, &t2)?.unwrap();
+            assert!(v2.reference.starts_with("RCPT-"));
+            assert_eq!(v2.item_label, None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 }

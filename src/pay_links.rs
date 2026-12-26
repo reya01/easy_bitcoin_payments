@@ -2200,4 +2200,27 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn validate_return_url_rejects_relative_whitespace_backslash_and_bad_ports() {
+        for bad in [
+            "/thanks",
+            "https://example.com/a b",
+            r"https://example.com\thanks",
+            "example.com:",
+            "example.com:123456",
+            "example.com:80a",
+            "example.com:0",
+            "example.com:65536",
+        ] {
+            assert!(
+                validate_return_url(Some(bad)).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            validate_return_url(Some("example.com:8443/ok")).unwrap(),
+            Some("https://example.com:8443/ok".to_string())
+        );
+    }
 }

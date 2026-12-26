@@ -1550,4 +1550,47 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn password_length_boundaries_scratch_dir_drop_and_encode_entry_cap() {
+        // Exact MIN_PASSWORD_LEN and MAX_PASSWORD_LEN boundaries.
+        let short = "a1B!c2D@e3F#g4H"; // 15 chars (< 16)
+        assert_eq!(short.chars().count(), MIN_PASSWORD_LEN - 1);
+        assert!(validate_password(short).is_err());
+
+        let exact_min = "k9!mP2$xQ7#vL4@n"; // 16 chars (== MIN_PASSWORD_LEN)
+        assert_eq!(exact_min.chars().count(), MIN_PASSWORD_LEN);
+        assert!(validate_password(exact_min).is_ok());
+
+        let exact_max = format!("k9!mP2$x{}", "z".repeat(MAX_PASSWORD_LEN - 8));
+        assert_eq!(exact_max.chars().count(), MAX_PASSWORD_LEN);
+        assert!(validate_password(&exact_max).is_ok());
+
+        let too_long = format!("{exact_max}q");
+        assert_eq!(too_long.chars().count(), MAX_PASSWORD_LEN + 1);
+        assert!(validate_password(&too_long).is_err());
+
+        // ScratchDir deletes its temporary directory on drop.
+        let parent = std::env::temp_dir();
+        let created_path = {
+            let scratch = ScratchDir::new_in(&parent).unwrap();
+            let p = scratch.path().to_path_buf();
+            assert!(p.is_dir());
+            p
+        };
+        assert!(
+            !created_path.exists(),
+            "ScratchDir must remove its temp directory on drop"
+        );
+
+        // encode refuses > MAX_ENTRIES while accepting <= MAX_ENTRIES.
+        let too_many: Vec<Entry> = (0..=MAX_ENTRIES)
+            .map(|i| Entry {
+                name: format!("f{i}"),
+                data: Vec::new(),
+            })
+            .collect();
+        assert!(encode(&too_many).is_err());
+        assert!(encode(&too_many[..MAX_ENTRIES]).is_ok());
+    }
 }

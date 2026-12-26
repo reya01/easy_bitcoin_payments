@@ -48,3 +48,13 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Fast mutation-testing profile (used by .cargo/mutants.toml only; never affects
+# reproducible release builds): omits DWARF debug info to slash per-mutant link
+# time and optimizes dependencies (argon2, rusqlite, serde) once in rust-cache.
+[profile.mutants]
+inherits = "test"
+debug = "none"
+
+[profile.mutants.package."*"]
+opt-level = 2

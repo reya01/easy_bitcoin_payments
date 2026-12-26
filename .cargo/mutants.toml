@@ -3,6 +3,9 @@
 
 # Generous: a mutant that makes the code loop forever counts as caught once it times out.
 timeout_multiplier = 3.0
+# Use Cargo's [profile.mutants] (debug = "none", optimized dependencies) to slash
+# per-mutant compile/link and Argon2/SQLite test overhead.
+profile = "mutants"
 
 # Mutants we accept as not worth a test. Each entry needs a one-line reason. Keep this list
 # short: a "missed" mutant in money code is a missing test until someone explains otherwise.

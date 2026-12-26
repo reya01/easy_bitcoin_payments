@@ -55,16 +55,31 @@ jobs:
         if: steps.changed.outputs.needed == 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.changed.outputs.needed == 'true'
-      - name: Install cargo-mutants and cargo-nextest (pinned)
+      - name: Install mold linker
         if: steps.changed.outputs.needed == 'true'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold
+      - name: Cache cargo-mutants and cargo-nextest binaries
+        id: mutants-tools-cache
+        if: steps.changed.outputs.needed == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-mutants
+            ~/.cargo/bin/cargo-nextest
+          key: mutants-tools-${{ runner.os }}-${{ runner.arch }}-mutants-26.2.0-nextest-0.9.154
+      - name: Install cargo-mutants and cargo-nextest (pinned)
+        if: steps.changed.outputs.needed == 'true' && steps.mutants-tools-cache.outputs.cache-hit != 'true'
         run: |
           cargo install --locked cargo-mutants@26.2.0
           cargo install --locked cargo-nextest@0.9.154
       - name: Mutate the changed money lines
         if: steps.changed.outputs.needed == 'true'
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          EBP_FUZZ_CASES: "200"
         run: |
           set -u
-          cargo mutants --test-tool=nextest --no-shuffle --in-diff pr.diff || code=$?
+          cargo mutants --test-tool=nextest --no-shuffle --in-diff pr.diff -- -E 'not binary(repo_safety)' || code=$?
           code=${code:-0}
           {
             echo "### Mutation testing: changed money lines (report only)"

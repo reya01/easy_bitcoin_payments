@@ -936,20 +936,18 @@ async fn passkey_first_requires_2fa_and_passkey_and_turns_off_when_last_passkey_
 fn clear_purpose_drops_only_matching_purpose_and_keeps_others() {
     let store = Challenges::new();
     let now = 1_764_000_000;
-    let signin_b64 = b64url_encode(&store.issue(Purpose::SignIn, None, now));
-    let stepup_b64 = b64url_encode(&store.issue(Purpose::StepUp, Some("sess1"), now));
+    let signin_b64 = b64url_encode(&store.issue(Purpose::SignIn, "", now));
+    let stepup_b64 = b64url_encode(&store.issue(Purpose::StepUp, "sess1", now));
 
     store.clear_purpose(Purpose::SignIn);
 
     assert!(
-        store
-            .take(Purpose::SignIn, None, &signin_b64, now)
-            .is_none(),
+        store.take(&signin_b64, Purpose::SignIn, "", now).is_none(),
         "cleared purpose must be removed"
     );
     assert!(
         store
-            .take(Purpose::StepUp, Some("sess1"), &stepup_b64, now)
+            .take(&stepup_b64, Purpose::StepUp, "sess1", now)
             .is_some(),
         "unrelated purpose must remain intact"
     );

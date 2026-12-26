@@ -57,7 +57,7 @@ impl Drop for Entry {
 
 /// RAII private (`0700`) scratch directory for temporary unencrypted SQLite
 /// snapshots; deleted automatically on drop (including early error or panic).
-struct ScratchDir(PathBuf);
+pub(crate) struct ScratchDir(PathBuf);
 
 impl ScratchDir {
     fn new_in(parent: &Path) -> Result<Self, AppError> {

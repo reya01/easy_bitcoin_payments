@@ -1,13 +1,13 @@
 # syntax=docker/dockerfile:1
 #
 # barkd sidecar for Easy Bitcoin Payments, pinned to Second's PREBUILT
-# barkd 0.9.1 release binary (GitLab release assets). 0.9.1 is checked by CI
+# barkd 0.9.3 release binary (GitLab release assets). 0.9.3 is checked by CI
 # against our contract and provenance-verified against Second's Docker Hub
 # image (`barkd-provenance.yml`). Compiling Bark from source inside a small VPS
 # build is slow and memory-hungry; the release binary avoids that.
 #
 # The downloaded binary is checksum-pinned below (from Second's official
-# bark-0.9.1 SHA256SUMS on GitLab, cross-checked against secondark/bark:0.9.1
+# bark-0.9.3 SHA256SUMS on GitLab, cross-checked against secondark/bark:0.9.3
 # by barkd-provenance.yml). Before trusting this
 # image with mainnet funds: re-verify these hashes against the SHA256SUMS
 # published on the GitLab release page
@@ -21,11 +21,11 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
  && case "$TARGETARCH" in \
-      amd64) BARK_ARCH=x86_64; BARK_SHA=e3430865c1407214e9ec502631a5afbf0822a93b4df1b63ebb1c79026f767726 ;; \
-      arm64) BARK_ARCH=arm64; BARK_SHA=48ce525f0105a3577d907bbccab3812fa5dbba721eb254fbcc82be0f1b1c9241 ;; \
+      amd64) BARK_ARCH=x86_64; BARK_SHA=f9a7d2eebae3cfdd83c8b2d8bfafea7825c794ec322ca9406a91cf64af676102 ;; \
+      arm64) BARK_ARCH=arm64; BARK_SHA=2083303bccaf842b0e30695ae8a2bdada179d87d3178533a6d48117078bce766 ;; \
       *) echo "unsupported arch: $TARGETARCH" && exit 1 ;; \
     esac \
- && curl -fsSL "https://gitlab.com/api/v4/projects/ark-bitcoin%2Fbark/packages/generic/release-assets/bark-0.9.1/barkd-0.9.1-linux-${BARK_ARCH}" \
+ && curl -fsSL "https://gitlab.com/api/v4/projects/ark-bitcoin%2Fbark/packages/generic/release-assets/bark-0.9.3/barkd-0.9.3-linux-${BARK_ARCH}" \
       -o /usr/local/bin/barkd \
  && echo "${BARK_SHA}  /usr/local/bin/barkd" | sha256sum -c - \
  && chmod +x /usr/local/bin/barkd \

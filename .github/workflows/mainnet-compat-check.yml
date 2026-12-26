@@ -1,4 +1,4 @@
-# Does the barkd we ship (0.9.1, the checksum-pinned build from the Dockerfile) work
+# Does the barkd we ship (0.9.3, the checksum-pinned build from the Dockerfile) work
 # against Second's real MAINNET Ark server? Run by hand:
 # Actions -> mainnet-compat-check -> Run workflow.
 #
@@ -16,13 +16,13 @@ permissions:
 
 jobs:
   check:
-    name: barkd 0.9.1 against the mainnet Ark server
+    name: barkd 0.9.3 against the mainnet Ark server
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       ARK_SERVER: https://ark.second.tech
-      BARK_VERSION: "0.9.1"
-      BARK_SHA_X86_64: e3430865c1407214e9ec502631a5afbf0822a93b4df1b63ebb1c79026f767726
+      BARK_VERSION: "0.9.3"
+      BARK_SHA_X86_64: f9a7d2eebae3cfdd83c8b2d8bfafea7825c794ec322ca9406a91cf64af676102
     steps:
       - name: Download barkd (checksum-pinned, same build as the Dockerfile)
         run: |
@@ -60,5 +60,5 @@ jobs:
       - name: Show the result
         if: always()
         run: |
-          { echo '### barkd 0.9.1 against the mainnet Ark server'; echo; echo '```'; cat "$RUNNER_TEMP/result.txt" 2>/dev/null; echo '```'; echo; echo 'barkd log (last lines; contains no words):'; echo '```'; tail -n 25 "$RUNNER_TEMP/barkd.log" 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '### barkd 0.9.3 against the mainnet Ark server'; echo; echo '```'; cat "$RUNNER_TEMP/result.txt" 2>/dev/null; echo '```'; echo; echo 'barkd log (last lines; contains no words):'; echo '```'; tail -n 25 "$RUNNER_TEMP/barkd.log" 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           rm -rf "$RUNNER_TEMP/bark-mainnet-check"

@@ -3682,7 +3682,7 @@ mod tests {
             assert_eq!(ts, 12345);
 
             // Removing v2 marks only v2 gone; v1 stays untouched.
-            upsert_vtxo_expiry(conn, &[v1.clone()], 604_800)?;
+            upsert_vtxo_expiry(conn, std::slice::from_ref(&v1), 604_800)?;
             let (s1, u1): (String, i64) = conn.query_row(
                 "SELECT status, updated_at FROM vtxo_expiry WHERE id = 'v_batch_1'",
                 [],

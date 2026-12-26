@@ -57,4 +57,12 @@ exclude_re = [
     # Unreachable while ENABLED_ON_MAINNET is true (it returns None first). If that switch is
     # ever turned off, remove this line and test the lock.
     'in not_enabled_reason',
+    # QR mask penalty scoring is a visual heuristic; every mask produces a valid decodable QR code.
+    'in penalty$',
+    # Memory zeroization on Drop is not observable from safe Rust tests.
+    'replace <impl Drop for Entry>::drop with \(\)',
+    # Logging-only branch in credited_amount (info vs warn message does not change the returned amount).
+    'replace == with != in credited_amount$',
+    # Single-row INSERT OR IGNORE returns 0 or 1; falling through to load_row returns the exact same token.
+    'replace > with == in get_or_create_for_paid',
 ]

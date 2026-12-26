@@ -1045,4 +1045,60 @@ mod tests {
             .unwrap();
         });
     }
+
+    #[test]
+    fn validators_backoff_and_enqueue_key_guard() {
+        assert!(is_valid_ark("ark1qqqqqqqqqqqqqqqqqqqqqq"));
+        assert!(is_valid_ark("tark1qqqqqqqqqqqqqqqqqqqqq"));
+        assert!(!is_valid_ark("ark1short"));
+        assert!(!is_valid_ark("bc1qqqqqqqqqqqqqqqqqqqqqqq"));
+
+        assert!(is_valid_bolt11("lnbc100n1ptestinvoice11111"));
+        assert!(is_valid_bolt11("lntb100n1ptestinvoice11111"));
+        assert!(is_valid_bolt11("lnbcrt100n1ptestinvoice111"));
+        assert!(!is_valid_bolt11("lnbc1short"));
+        assert!(!is_valid_bolt11("ark1qqqqqqqqqqqqqqqqqqqqqq"));
+
+        assert_eq!(backoff_secs(0), 15);
+        assert_eq!(backoff_secs(1), 15);
+        assert_eq!(backoff_secs(2), 60);
+        assert_eq!(backoff_secs(3), 300);
+        assert_eq!(backoff_secs(4), 900);
+        assert_eq!(backoff_secs(5), 1800);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let db = Db::open(":memory:").unwrap();
+            db.call(|c| {
+                // Enabled without an API key must never enqueue.
+                crate::settings::set(c, KEY_ENABLED, "1")?;
+                let queued = enqueue_for_invoice(
+                    c,
+                    "inv_no_key",
+                    "shop",
+                    Some("ark1qqqqqqqqqqqqqqqqqqqqqq"),
+                    None,
+                    600,
+                    now_unix() + 600,
+                )?;
+                assert!(!queued, "enabled without key must not enqueue");
+
+                // Disabled with an API key must also not enqueue.
+                save_settings(c, false, Some("branta_test_key"), false, 500)?;
+                let queued_off = enqueue_for_invoice(
+                    c,
+                    "inv_disabled",
+                    "shop",
+                    Some("ark1qqqqqqqqqqqqqqqqqqqqqq"),
+                    None,
+                    600,
+                    now_unix() + 600,
+                )?;
+                assert!(!queued_off, "disabled with key must not enqueue");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        });
+    }
 }

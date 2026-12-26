@@ -113,6 +113,14 @@ pub trait WalletAdapter: Send + Sync {
     /// Wallet and ASP reachability for `GET /api/v1/health`.
     fn health(&self) -> WalletHealth;
 
+    /// Wallet and ASP reachability bounded to `timeout`. Implementations backed
+    /// by an async client cancel the underlying RPC when `timeout` expires
+    /// instead of leaving a zombie request in flight.
+    fn health_with_timeout(&self, timeout: std::time::Duration) -> WalletHealth {
+        let _ = timeout;
+        self.health()
+    }
+
     /// VTXOs currently held, each with its own expiry — the source of the
     /// dashboard's expiry queue. Wallets that do not track VTXOs return an
     /// empty list.
@@ -148,6 +156,20 @@ pub trait WalletAdapter: Send + Sync {
         Err(WalletError::Rejected(
             "this wallet cannot create lightning invoices".to_string(),
         ))
+    }
+
+    /// Best-effort Lightning invoice bounded to `timeout`. Implementations
+    /// backed by an async client cancel the underlying RPC when `timeout`
+    /// expires so checkout degrades cleanly to Ark-only.
+    fn lightning_invoice_with_timeout(
+        &self,
+        amount_sats: i64,
+        description: &str,
+        expiry_secs: i64,
+        timeout: std::time::Duration,
+    ) -> Result<LightningInvoice, WalletError> {
+        let _ = timeout;
+        self.lightning_invoice(amount_sats, description, expiry_secs)
     }
 }
 

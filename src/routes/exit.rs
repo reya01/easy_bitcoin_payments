@@ -84,6 +84,108 @@ async fn authorize(
     require_password_and_second_step(state, headers, password, code).await
 }
 
+/// Best-effort wall-clock cap for `POST /admin/exit/status` barkd RPCs.
+/// Every wallet figure on this page is best effort (it matters most when
+/// things are broken), so a hung daemon answers cleanly within a few seconds
+/// instead of stalling into the 60s request timeout.
+const EXIT_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn timed_exit_rpc<T, F>(
+    timeout: std::time::Duration,
+    fut: F,
+) -> Result<T, crate::wallet::WalletError>
+where
+    F: std::future::Future<Output = Result<T, crate::wallet::WalletError>>,
+{
+    tokio::time::timeout(timeout, fut)
+        .await
+        .unwrap_or_else(|_| {
+            Err(crate::wallet::WalletError::Unavailable(format!(
+                "barkd request timed out after {timeout:?}"
+            )))
+        })
+}
+
+struct ExitWalletSnapshot {
+    ark_sats: Option<i64>,
+    onchain: Option<Value>,
+    fee_answer: Result<Value, crate::wallet::WalletError>,
+    connected: Option<bool>,
+    live: Vec<ee::LiveExit>,
+    deadline: Option<i64>,
+    ark_network: Option<String>,
+}
+
+/// Fetch all best-effort wallet figures for `POST /admin/exit/status` in
+/// parallel, deduplicating `/wallet/ark-info` (used for both `vtxo_exit_delta`
+/// and `network`) and capping every RPC to `timeout`.
+async fn fetch_exit_wallet_status(
+    c: &BarkdClient,
+    claim_to: Option<&str>,
+    timeout: std::time::Duration,
+) -> ExitWalletSnapshot {
+    // A deposit only shows once the wallet has looked at the chain again, so
+    // `onchain_balance_raw` stays ordered after `onchain_sync`, while the pair
+    // runs concurrently with every other RPC. Cap `onchain_sync` to half the
+    // budget so a slow Esplora sync still leaves time to read the balance.
+    let onchain_fut = async {
+        let started = std::time::Instant::now();
+        let sync_cap = timeout / 2;
+        let _ = tokio::time::timeout(sync_cap, c.onchain_sync()).await;
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return None;
+        }
+        tokio::time::timeout(remaining, c.onchain_balance_raw())
+            .await
+            .ok()
+            .and_then(Result::ok)
+    };
+
+    let (balances, onchain, fee_answer, connected, live_raw, vtxos, tip, ark_info) = tokio::join!(
+        timed_exit_rpc(timeout, c.balances()),
+        onchain_fut,
+        timed_exit_rpc(timeout, c.exit_fee(claim_to)),
+        timed_exit_rpc(timeout, c.connected()),
+        timed_exit_rpc(timeout, c.exits_live()),
+        timed_exit_rpc(timeout, c.vtxos()),
+        timed_exit_rpc(timeout, c.bitcoin_tip()),
+        timed_exit_rpc(timeout, c.ark_info_raw()),
+    );
+
+    let ark_sats = balances.ok().map(|b| b.offchain_sats);
+    let connected = connected.ok().and_then(|x| x.connected);
+    let live = live_raw
+        .ok()
+        .map(|v| ee::parse_live(&v))
+        .unwrap_or_default();
+    let vtxos = vtxos.ok();
+    let tip = tip.ok();
+    let ark_info = ark_info.ok();
+    let delta = ark_info
+        .as_ref()
+        .and_then(crate::wallet::barkd::parse_exit_delta_blocks);
+    let ark_network = ark_info
+        .as_ref()
+        .and_then(crate::wallet::barkd::parse_ark_network);
+    let expiries: Vec<i64> = vtxos
+        .iter()
+        .flat_map(|s| s.spendable.iter().chain(s.pending.iter()))
+        .filter_map(|v| vtxo_expiry_unix(v, tip.as_ref()))
+        .collect();
+    let deadline = ee::start_deadline(&expiries, delta);
+
+    ExitWalletSnapshot {
+        ark_sats,
+        onchain,
+        fee_answer,
+        connected,
+        live,
+        deadline,
+        ark_network,
+    }
+}
+
 /// `POST /admin/exit/status` — everything the page shows before (and while)
 /// an emergency withdrawal runs. Read-only; every wallet figure is best
 /// effort, because this page matters most when things are broken.
@@ -93,58 +195,52 @@ pub async fn status(
 ) -> Result<Json<Value>, AppError> {
     require_session(&state, &headers).await?;
     let c = client(&state)?;
-    let (two_step_on, started_at, destination, opted_in) = state
+    let cfg_dest = state.config.settlement_destination.clone();
+    let mode = state.config.mode.clone();
+    let (two_step_on, started_at, destination, opted_in, payout, preparing_since) = state
         .db
-        .call(|conn| {
+        .call(move |conn| {
+            let payout = crate::payout::effective(conn, cfg_dest.as_deref(), &mode)
+                .ok()
+                .flatten()
+                .filter(|a| ee::check_destination(a, &mode).is_ok());
+            let preparing_since = crate::settings::get(conn, ee::EXIT_PREPARE_AT_KEY)
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|t| crate::util::now_unix() - t < ee::PREPARE_SHOWN_SECS);
             Ok((
                 crate::totp::is_enabled(conn)?,
                 crate::settings::get(conn, ee::EXIT_STARTED_AT_KEY)?
                     .and_then(|v| v.parse::<i64>().ok()),
                 crate::settings::get(conn, EXIT_DESTINATION_KEY)?,
                 ee::opted_in(conn)?,
+                payout,
+                preparing_since,
             ))
         })
         .await?;
-    let payout = onchain_payout(&state).await;
-    let claim_to = destination.clone().or_else(|| payout.clone());
+    let claim_to = destination.or(payout);
 
-    // A deposit only shows once the wallet has looked at the chain again.
-    let _ = c.onchain_sync().await;
-    let ark_sats = c.balances().await.ok().map(|b| b.offchain_sats);
-    let onchain = c.onchain_balance_raw().await.ok();
-    let confirmed = onchain.as_ref().and_then(ee::confirmed_onchain_sats);
-    let pending = onchain.as_ref().map(ee::pending_onchain_sats).unwrap_or(0);
-    let fee_answer = c.exit_fee(claim_to.as_deref()).await;
-    let fee_error = fee_answer.as_ref().err().map(|e| e.to_string());
-    let fee = fee_answer.ok().as_ref().and_then(ee::parse_fee);
+    let snap = fetch_exit_wallet_status(&c, claim_to.as_deref(), EXIT_STATUS_TIMEOUT).await;
+    let ark_sats = snap.ark_sats;
+    let confirmed = snap.onchain.as_ref().and_then(ee::confirmed_onchain_sats);
+    let pending = snap
+        .onchain
+        .as_ref()
+        .map(ee::pending_onchain_sats)
+        .unwrap_or(0);
+    let fee_error = snap.fee_answer.as_ref().err().map(|e| e.to_string());
+    let fee = snap.fee_answer.ok().as_ref().and_then(ee::parse_fee);
     let unpriceable = fee.is_none() && fee_error.as_deref().is_some_and(ee::fee_cannot_be_priced);
-    let preparing_since = state
-        .db
-        .call(|conn| crate::settings::get(conn, ee::EXIT_PREPARE_AT_KEY))
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse::<i64>().ok())
-        .filter(|t| crate::util::now_unix() - t < ee::PREPARE_SHOWN_SECS);
-    let connected = c.connected().await.ok().and_then(|x| x.connected);
-    let live = c
-        .exits_live()
-        .await
-        .ok()
-        .map(|v| ee::parse_live(&v))
-        .unwrap_or_default();
-    let deadline = {
-        let vtxos = c.vtxos().await.ok();
-        let tip = c.bitcoin_tip().await.ok();
-        let delta = c.exit_delta_blocks().await.ok().flatten();
-        let expiries: Vec<i64> = vtxos
-            .iter()
-            .flat_map(|s| s.spendable.iter().chain(s.pending.iter()))
-            .filter_map(|v| vtxo_expiry_unix(v, tip.as_ref()))
-            .collect();
-        ee::start_deadline(&expiries, delta)
+    let connected = snap.connected;
+    let live = snap.live;
+    let deadline = snap.deadline;
+    let off = if ee::ENABLED_ON_MAINNET {
+        None
+    } else {
+        ee::not_enabled_reason(&state.config.mode, snap.ark_network.as_deref())
     };
-    let off = switched_off(&state, &c, false).await;
     let reserve_target = ee::reserve_target(fee.as_ref());
     let refusal = match (off, ark_sats) {
         (Some(off), _) => Some(off.to_string()),
@@ -830,5 +926,145 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn exit_wallet_status_runs_concurrently_and_deduplicates_ark_info() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let ark_info_hits = Arc::new(AtomicUsize::new(0));
+        let sync_finished = Arc::new(AtomicBool::new(false));
+        let balance_saw_sync = Arc::new(AtomicBool::new(false));
+
+        let cur = Arc::clone(&in_flight);
+        let peak = Arc::clone(&max_in_flight);
+        let ark_hits = Arc::clone(&ark_info_hits);
+        let sync_done = Arc::clone(&sync_finished);
+        let saw_sync = Arc::clone(&balance_saw_sync);
+
+        let (base, _) = crate::wallet::barkd::mock::spawn(move |req| {
+            let now = cur.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(120));
+            let resp = match req.route() {
+                "/api/v1/onchain/sync" => {
+                    sync_done.store(true, Ordering::SeqCst);
+                    (200, "{}".to_string())
+                }
+                "/api/v1/onchain/balance" => {
+                    if sync_done.load(Ordering::SeqCst) {
+                        saw_sync.store(true, Ordering::SeqCst);
+                    }
+                    (
+                        200,
+                        r#"{"trusted_spendable_sat":10000,"confirmed_sat":10000,"total_sat":10000}"#
+                            .to_string(),
+                    )
+                }
+                "/api/v1/wallet/balance" => (200, r#"{"spendable_sat":25000}"#.to_string()),
+                "/api/v1/exits/fee" => (
+                    200,
+                    r#"{"exit_fee_sat":1500,"claim_fee_sat":500,"total_sat":2000,"fundable":true}"#
+                        .to_string(),
+                ),
+                "/api/v1/wallet/connected" => (200, r#"{"connected":true}"#.to_string()),
+                "/api/v1/exits/status/live" => (200, "[]".to_string()),
+                "/api/v1/wallet/vtxos" => (
+                    200,
+                    r#"[{"id":"v1","amount_sat":25000,"expiry_height":900500,"state":{"type":"spendable"}}]"#
+                        .to_string(),
+                ),
+                "/api/v1/bitcoin/tip" => (200, r#"{"tip_height":900000}"#.to_string()),
+                "/api/v1/wallet/ark-info" => {
+                    ark_hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        200,
+                        r#"{"network":"signet","vtxo_exit_delta":12}"#.to_string(),
+                    )
+                }
+                _ => (404, "{}".to_string()),
+            };
+            cur.fetch_sub(1, Ordering::SeqCst);
+            resp
+        });
+
+        let c = BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(base, "t")).unwrap();
+        let t0 = Instant::now();
+        let snap = fetch_exit_wallet_status(&c, Some(TYPED), Duration::from_secs(5)).await;
+        let elapsed = t0.elapsed();
+
+        assert_eq!(
+            ark_info_hits.load(Ordering::SeqCst),
+            1,
+            "/wallet/ark-info must be fetched once, not twice"
+        );
+        assert!(
+            balance_saw_sync.load(Ordering::SeqCst),
+            "onchain_balance_raw must run after onchain_sync"
+        );
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 4,
+            "independent RPCs must run concurrently, peak={}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        assert!(
+            elapsed < Duration::from_millis(850),
+            "concurrent exit::status should finish near 2 RTTs (<850ms), took {elapsed:?}"
+        );
+        assert_eq!(snap.ark_sats, Some(25_000));
+        assert_eq!(snap.connected, Some(true));
+        assert_eq!(snap.ark_network.as_deref(), Some("signet"));
+        assert!(snap.deadline.is_some());
+        assert_eq!(
+            snap.onchain.as_ref().and_then(ee::confirmed_onchain_sats),
+            Some(10_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn exit_wallet_status_returns_best_effort_cleanly_when_barkd_hangs() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 512];
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let c = BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(
+            format!("http://{addr}/api/v1"),
+            "t",
+        ))
+        .unwrap();
+        let t0 = Instant::now();
+        let snap = fetch_exit_wallet_status(&c, None, Duration::from_millis(200)).await;
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "hung barkd must return within bounded timeout, took {elapsed:?}"
+        );
+        assert!(snap.ark_sats.is_none());
+        assert!(snap.onchain.is_none());
+        assert!(snap.connected.is_none());
+        assert!(snap.live.is_empty());
+        assert!(snap.fee_answer.is_err());
     }
 }

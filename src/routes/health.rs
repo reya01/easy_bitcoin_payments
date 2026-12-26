@@ -75,11 +75,15 @@ async fn compute(state: &AppState) -> HealthResponse {
     // Wallet health blocks on HTTP for barkd; keep it off the async workers.
     let wallet_adapter = state.wallet.clone();
     // A hung barkd must not hang this public endpoint (the Docker healthcheck
-    // and store probes give up after a few seconds): answer "not reachable"
-    // instead. The blocking call finishes on its own at the adapter timeout.
+    // and store probes give up after a few seconds) or pile up zombie 30s RPCs:
+    // pass the timeout into the adapter so `BarkdWallet` cancels the in-flight
+    // HTTP future cleanly, with an outer timeout as defense in depth for custom
+    // adapters.
     let wallet = match tokio::time::timeout(
-        HEALTH_WALLET_TIMEOUT,
-        tokio::task::spawn_blocking(move || wallet_adapter.health()),
+        HEALTH_WALLET_TIMEOUT.saturating_add(Duration::from_millis(250)),
+        tokio::task::spawn_blocking(move || {
+            wallet_adapter.health_with_timeout(HEALTH_WALLET_TIMEOUT)
+        }),
     )
     .await
     {

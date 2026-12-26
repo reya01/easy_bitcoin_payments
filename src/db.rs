@@ -49,6 +49,10 @@ pub fn schema_version() -> i64 {
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
     file_path: Option<Arc<Path>>,
+    /// Per-DB monotonic latch for `setup_complete`: once observed `true` in
+    /// SQLite, the setup gate avoids `spawn_blocking` + SQLite on every
+    /// gated request while keeping each test's `Db` instance isolated.
+    setup_complete: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Create a directory (and parents) readable only by the server's user when
@@ -126,12 +130,33 @@ impl Db {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             file_path,
+            setup_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
     /// Path to the on-disk SQLite file, or `None` for `:memory:` databases.
     pub fn file_path(&self) -> Option<&Path> {
         self.file_path.as_deref()
+    }
+
+    /// Fast-path check for the setup gate: returns `true` once `setup_complete`
+    /// has been observed as `true` on this database handle.
+    pub fn is_setup_complete_cached(&self) -> bool {
+        self.setup_complete
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Latch the per-database `setup_complete` cache to `true`.
+    pub fn mark_setup_complete(&self) {
+        self.setup_complete
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Clear the per-database `setup_complete` cache (e.g. if a test resets
+    /// `setup_complete` back to `false`).
+    pub fn invalidate_setup_complete_cache(&self) {
+        self.setup_complete
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// Run a blocking database closure on the blocking thread pool.

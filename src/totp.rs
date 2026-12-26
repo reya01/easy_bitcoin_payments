@@ -6,7 +6,9 @@
 //!
 //! How (background detail): HMAC-SHA1 with 30-second steps and 6 digits, the
 //! settings every authenticator app supports. The shared secret is stored
-//! encrypted (`secrets`), recovery codes are stored hashed, a code cannot be used
+//! encrypted (`secrets`), newly issued recovery codes carry 160 bits of entropy
+//! and are stored as keyed PBKDF2-HMAC-SHA256 hashes (legacy 10-character
+//! SHA-256 recovery codes remain accepted on upgrade), a code cannot be used
 //! twice, and three wrong codes lock further tries (for ten minutes the first
 //! time, then an hour, then six hours if it keeps happening; a good code starts
 //! again at ten minutes). A code that has approved one protected action cannot
@@ -36,6 +38,18 @@ const LOCK_LEVEL_AT_KEY: &str = "twofa_lock_level_at";
 /// The newest 30-second step whose code has approved a protected action.
 const ACTION_STEP_KEY: &str = "twofa_action_step";
 pub const RECOVERY_CODES: usize = 10;
+/// Random bytes per newly issued recovery code (20 bytes = 160 bits = 32 exact
+/// RFC 4648 base32 characters, formatted as four 8-character groups).
+const RECOVERY_SECRET_LEN: usize = 20;
+const RECOVERY_NORM_LEN_V2: usize = 32;
+/// Legacy 10-character (50-bit, plain SHA-256) recovery codes remain accepted
+/// so existing servers never break on upgrade.
+const RECOVERY_NORM_LEN_LEGACY: usize = 10;
+const RECOVERY_HASH_PREFIX_V2: &str = "v2:";
+const RECOVERY_HASH_DOMAIN: &str = "ebp-totp-recovery-v2";
+/// Keyed PBKDF2-HMAC-SHA256 rounds for v2 recovery codes (~3-5 ms per verify on
+/// `ring`, ~30-50 ms once when issuing 10 codes at 2FA setup).
+const RECOVERY_PBKDF2_ITERS: u32 = 10_000;
 const AAD: &str = "admin_totp";
 const DECLINED_KEY: &str = "twofa_declined";
 
@@ -317,18 +331,27 @@ fn normalise_recovery(s: &str) -> String {
         .collect()
 }
 
+fn hash_recovery_code_v2(norm: &str) -> String {
+    let digest =
+        crate::secrets::get().keyed_pbkdf2_hex(RECOVERY_HASH_DOMAIN, norm, RECOVERY_PBKDF2_ITERS);
+    format!("{RECOVERY_HASH_PREFIX_V2}{digest}")
+}
+
 fn generate_recovery_codes(conn: &Connection) -> Result<Vec<String>, AppError> {
     conn.execute("DELETE FROM admin_recovery_codes", [])?;
     let mut codes = Vec::new();
     for _ in 0..RECOVERY_CODES {
-        let mut raw = [0u8; 7];
+        let mut raw = [0u8; RECOVERY_SECRET_LEN];
         rand::rngs::OsRng.fill_bytes(&mut raw);
-        let s = base32_encode(&raw).to_ascii_lowercase();
+        let mut s = base32_encode(&raw).to_ascii_lowercase();
         zeroize::Zeroize::zeroize(&mut raw);
-        let code = format!("{}-{}", &s[..5], &s[5..10]);
+        debug_assert_eq!(s.len(), RECOVERY_NORM_LEN_V2);
+        let code = format!("{}-{}-{}-{}", &s[..8], &s[8..16], &s[16..24], &s[24..32]);
+        let hash = hash_recovery_code_v2(&s);
+        zeroize::Zeroize::zeroize(&mut s);
         conn.execute(
             "INSERT OR IGNORE INTO admin_recovery_codes (code_hash, used_at) VALUES (?1, NULL)",
-            params![hash_secret(&normalise_recovery(&code))],
+            params![hash],
         )?;
         codes.push(code);
     }
@@ -388,12 +411,18 @@ pub fn verify(
         }
         return note_failure(conn, fails, now);
     }
-    // A recovery code: works once.
+    // A recovery code: works once. Accepts both new 32-char (160-bit, keyed
+    // PBKDF2 `v2:`) codes and legacy 10-char (50-bit, raw SHA-256) codes.
     let norm = normalise_recovery(typed);
-    if norm.len() == 10 {
+    let candidate_hash = match norm.len() {
+        RECOVERY_NORM_LEN_V2 => Some(hash_recovery_code_v2(&norm)),
+        RECOVERY_NORM_LEN_LEGACY => Some(hash_secret(&norm)),
+        _ => None,
+    };
+    if let Some(code_hash) = candidate_hash {
         let n = conn.execute(
             "UPDATE admin_recovery_codes SET used_at = ?1 WHERE code_hash = ?2 AND used_at IS NULL",
-            params![now, hash_secret(&norm)],
+            params![now, code_hash],
         )?;
         if n == 1 {
             conn.execute("UPDATE admin_totp SET fail_count = 0 WHERE id = 1", [])?;
@@ -805,5 +834,83 @@ mod tests {
         assert_eq!(wait_text(600), "10 minutes");
         assert_eq!(wait_text(3_600), "60 minutes");
         assert_eq!(wait_text(21_600), "about 6 hours");
+    }
+
+    #[tokio::test]
+    async fn new_recovery_codes_are_160_bit_and_stored_as_keyed_v2_hashes() {
+        let now = 1_700_000_000;
+        let db = Db::open(":memory:").unwrap();
+        let codes = db
+            .call(move |c| {
+                let b32 = begin_setup(c)?;
+                let key = base32_decode(&b32).unwrap();
+                let codes = confirm(c, &code_for_step(&key, now / STEP_SECS), now)?;
+                let mut stmt = c.prepare("SELECT code_hash FROM admin_recovery_codes")?;
+                let stored: Vec<String> = stmt
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(stored.len(), RECOVERY_CODES);
+                for hash in &stored {
+                    assert!(
+                        hash.starts_with(RECOVERY_HASH_PREFIX_V2),
+                        "new hashes must carry the v2 prefix: {hash}"
+                    );
+                    assert_eq!(hash.len(), RECOVERY_HASH_PREFIX_V2.len() + 64);
+                }
+                for code in &codes {
+                    let norm = normalise_recovery(code);
+                    let expected = hash_recovery_code_v2(&norm);
+                    assert!(
+                        stored.contains(&expected),
+                        "stored hashes must contain the keyed v2 hash for every issued code"
+                    );
+                    assert!(
+                        !stored.contains(&hash_secret(&norm)),
+                        "must not store plain unsalted SHA-256"
+                    );
+                }
+                Ok(codes)
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(codes.len(), RECOVERY_CODES);
+        let unique: std::collections::HashSet<&String> = codes.iter().collect();
+        assert_eq!(unique.len(), RECOVERY_CODES);
+        for code in &codes {
+            let parts: Vec<&str> = code.split('-').collect();
+            assert_eq!(parts.len(), 4, "expected 4 groups of 8: {code}");
+            assert!(parts.iter().all(|p| p.len() == 8), "{code}");
+            let norm = normalise_recovery(code);
+            assert_eq!(norm.len(), RECOVERY_NORM_LEN_V2);
+            assert!(base32_decode(&norm).is_some_and(|b| b.len() == RECOVERY_SECRET_LEN));
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_10_char_sha256_recovery_codes_still_verify_once() {
+        let now = 1_700_000_000;
+        let (db, _) = with_two_step(now).await;
+        db.call(move |c| {
+            // Simulate a pre-upgrade row hashed with plain SHA-256 of a 10-char code.
+            let legacy_code = "abcde-23456";
+            let legacy_hash = hash_secret(&normalise_recovery(legacy_code));
+            c.execute(
+                "INSERT INTO admin_recovery_codes (code_hash, used_at) VALUES (?1, NULL)",
+                params![legacy_hash],
+            )?;
+
+            // Wrong lengths are rejected without touching the legacy row.
+            assert_eq!(verify(c, "abcde-2345", now, false)?, Second::Wrong);
+            assert_eq!(verify(c, "abcde-234567", now, false)?, Second::Wrong);
+
+            // Legacy code works once (ignoring case/separators) and resets fail count.
+            assert_eq!(verify(c, "  ABCDE 23456 ", now, false)?, Second::Ok);
+            // Replay is refused.
+            assert_eq!(verify(c, legacy_code, now, false)?, Second::Wrong);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

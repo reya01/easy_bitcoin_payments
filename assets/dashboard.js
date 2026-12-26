@@ -3051,8 +3051,8 @@ var twofaBusy = false;
 function field(id, label, type, ph) {
   var w = el("div");
   var l = el("label", label); l.setAttribute("for", id); w.appendChild(l);
-  var i = document.createElement("input"); i.id = id; i.type = type || "text"; i.autocomplete = "off"; i.spellcheck = false;
-  if (type === "tel") { i.inputMode = "numeric"; i.autocomplete = "one-time-code"; }
+  var i = document.createElement("input"); i.id = id; i.type = type === "tel" ? "text" : (type || "text"); i.autocomplete = "off"; i.spellcheck = false;
+  if (type === "tel") { i.inputMode = "numeric"; i.autocomplete = "one-time-code"; i.autocapitalize = "none"; }
   if (ph) i.placeholder = ph;
   w.appendChild(i); return w;
 }

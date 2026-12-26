@@ -87,6 +87,38 @@ impl SecretBox {
             }
         }
     }
+
+    /// Derive a domain-separated 32-byte subkey via `ring::hmac` (HMAC-SHA256)
+    /// without exposing the master key bytes outside `SecretBox`.
+    fn subkey(&self, domain: &str) -> [u8; 32] {
+        let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.key);
+        let tag = ring::hmac::sign(&k, domain.as_bytes());
+        let mut out = [0u8; 32];
+        out.copy_from_slice(tag.as_ref());
+        out
+    }
+
+    /// Keyed, domain-separated PBKDF2-HMAC-SHA256 digest (`ring::pbkdf2`), hex
+    /// encoded. Uses a subkey derived from `self.key` + `domain` as the salt so
+    /// a leaked database file alone cannot be tested offline, while `iterations`
+    /// adds per-guess cost without losing deterministic O(1) lookup.
+    pub fn keyed_pbkdf2_hex(&self, domain: &str, value: &str, iterations: u32) -> String {
+        let mut salt = self.subkey(domain);
+        let iters =
+            std::num::NonZeroU32::new(iterations.max(1)).expect("max(1) is always non-zero");
+        let mut out = [0u8; 32];
+        ring::pbkdf2::derive(
+            ring::pbkdf2::PBKDF2_HMAC_SHA256,
+            iters,
+            &salt,
+            value.as_bytes(),
+            &mut out,
+        );
+        salt.zeroize();
+        let encoded = hex::encode(out);
+        out.zeroize();
+        encoded
+    }
 }
 
 /// Parse a 64-hex-character key.
@@ -244,5 +276,27 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keyed_pbkdf2_is_deterministic_domain_separated_and_key_bound() {
+        let b1 = SecretBox::from_key_bytes([7u8; 32]);
+        let b2 = SecretBox::from_key_bytes([8u8; 32]);
+
+        let h1 = b1.keyed_pbkdf2_hex("domain-a", "recovery-code", 10);
+        let h1_again = b1.keyed_pbkdf2_hex("domain-a", "recovery-code", 10);
+        assert_eq!(h1, h1_again);
+        assert_eq!(h1.len(), 64);
+        assert!(h1.chars().all(|c| c.is_ascii_hexdigit()));
+
+        // Different domain, key, value, or iteration count all produce distinct digests.
+        assert_ne!(h1, b1.keyed_pbkdf2_hex("domain-b", "recovery-code", 10));
+        assert_ne!(h1, b2.keyed_pbkdf2_hex("domain-a", "recovery-code", 10));
+        assert_ne!(h1, b1.keyed_pbkdf2_hex("domain-a", "other-code", 10));
+        assert_ne!(h1, b1.keyed_pbkdf2_hex("domain-a", "recovery-code", 11));
+        assert_eq!(
+            b1.keyed_pbkdf2_hex("domain-a", "recovery-code", 0),
+            b1.keyed_pbkdf2_hex("domain-a", "recovery-code", 1),
+        );
     }
 }

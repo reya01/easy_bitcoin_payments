@@ -1057,9 +1057,9 @@ pub(crate) fn push_csv_cell(out: &mut String, raw: &str) {
     }
 }
 
-/// One CSV cell. Quoted when needed, and a leading `=`, `+`, `-`, `@`, tab or
-/// carriage return is defused with a leading `'` so a spreadsheet never runs
-/// text that came from a shop as a formula.
+/// One CSV cell. Quoted when needed, and a leading `=`, `+`, `-`, `@`, tab,
+/// carriage return or newline is defused with a leading `'` so a spreadsheet
+/// never runs text that came from a shop as a formula.
 pub fn csv_cell(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     push_csv_cell(&mut out, raw);
@@ -1201,7 +1201,7 @@ mod csv_tests {
             csv_cell("=HYPERLINK(\"http://x\")"),
             "\"'=HYPERLINK(\"\"http://x\"\")\""
         );
-        for f in ["+1", "-1", "@SUM(A1)", "\tx", "\rx"] {
+        for f in ["+1", "-1", "@SUM(A1)", "\tx", "\rx", "\nx"] {
             assert!(csv_cell(f).trim_matches('"').starts_with('\''), "{f:?}");
         }
         assert_eq!(csv_cell(""), "");
@@ -1267,7 +1267,7 @@ mod csv_tests {
                 }
             };
             let out = csv_cell(&raw);
-            let expected = if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+            let expected = if raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) {
                 format!("'{raw}")
             } else {
                 raw.clone()

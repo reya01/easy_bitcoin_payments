@@ -40,7 +40,7 @@ fuzz_target!(|data: &[u8]| {
         .and_then(|t| t.strip_suffix('"'))
         .unwrap_or(&cell);
     assert!(
-        !unquoted.starts_with(['=', '+', '-', '@', '\t', '\r']),
+        !unquoted.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']),
         "formula prefix survived csv_cell({s:?}) -> {cell:?}"
     );
 

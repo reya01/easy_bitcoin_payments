@@ -62,6 +62,8 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold
       - name: Format
         run: cargo fmt --all -- --check
 
@@ -69,19 +71,25 @@ jobs:
         run: python3 scripts/check_sql_safety.py
 
       - name: Clippy
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Test
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: cargo test --all --all-features
 
-      - name: Build release binary
-        run: cargo build --release
+      - name: Build E2E binary (ci-e2e profile)
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: cargo build --profile ci-e2e --bin ebp
 
       - name: Share release binary with parallel end-to-end jobs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ebp-release-bin
-          path: target/release/ebp
+          path: target/ci-e2e/ebp
           if-no-files-found: error
           retention-days: 1
 

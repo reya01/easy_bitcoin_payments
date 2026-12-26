@@ -58,3 +58,17 @@ debug = "none"
 
 [profile.mutants.package."*"]
 opt-level = 2
+
+# Optimize Argon2id in dev/test builds so password-hash tests run ~20x faster
+# locally and in CI (does not affect [profile.release] or reproducible builds).
+[profile.dev.package.argon2]
+opt-level = 2
+
+# Fast optimized binary for CI E2E jobs (skips thin-LTO and single-CGU linking;
+# full [profile.release] is still built and verified by reproducible-build.yml
+# and the Docker job on every PR).
+[profile.ci-e2e]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false

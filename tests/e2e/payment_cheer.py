@@ -187,6 +187,37 @@ def main():
             p.click("#sound-toggle"); p.wait_for_timeout(100)
             if "Off" not in p.inner_text("#sound-toggle"): pr.append("a second tap turns it off")
         ok &= run(pw, "the ka-ching is off until turned on, then plays for each new payment", s_sound)
+
+        def s_backoff_and_inflight(p, pr, st, check, shown):
+            check()
+            p.evaluate("""(function () {
+                window.__ccCalls = 0;
+                window.__ccMode = 'fail';
+                var origFetch = window.fetch;
+                window.fetch = function (url) {
+                    if (typeof url === 'string' && url.indexOf('/api/v1/invoices?') === 0 && url.indexOf('status=') < 0) {
+                        window.__ccCalls++;
+                        if (window.__ccMode === 'hang') return new Promise(function () {});
+                        return Promise.reject(new TypeError('network down'));
+                    }
+                    return origFetch.apply(this, arguments);
+                };
+            })()""")
+            # 6 failing ticks: backs off exponentially instead of firing 6 times.
+            for _ in range(6):
+                check()
+            fail_calls = p.evaluate("window.__ccCalls")
+            if fail_calls >= 5:
+                pr.append(f"repeated failures must back off instead of polling every 15s (saw {fail_calls} calls)")
+            # Hanging fetch must not stack overlapping polls.
+            p.evaluate("window.__ccCalls = 0; window.__ccMode = 'hang'; window.dispatchEvent(new Event('online'));")
+            p.wait_for_timeout(100)
+            for _ in range(3):
+                check()
+            hang_calls = p.evaluate("window.__ccCalls")
+            if hang_calls != 1:
+                pr.append(f"an in-flight check must block overlapping polls (saw {hang_calls} calls)")
+        ok &= run(pw, "backs off on repeated network failures and never stacks overlapping polls", s_backoff_and_inflight)
     sys.exit(0 if ok else 1)
 
 

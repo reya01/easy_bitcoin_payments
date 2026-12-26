@@ -85,7 +85,16 @@ def run(b, name, steps, clock=False):
             state["next"] = "4"
             return route.fulfill(status=201, content_type="application/json", body=json.dumps(made))
         if path == "/api/v1/admin/invoices":
-            return route.fulfill(status=200, content_type="application/json", body=json.dumps(state["list"]))
+            qs = req.url.split("?", 1)[1] if "?" in req.url else ""
+            state.setdefault("list_queries", []).append(qs)
+            items = state["list"]
+            if qs:
+                from urllib.parse import parse_qs
+                params = parse_qs(qs)
+                off = int(params.get("offset", ["0"])[0])
+                lim = int(params.get("limit", [str(len(items) or 50)])[0])
+                items = items[max(0, off):max(0, off) + max(1, lim)]
+            return route.fulfill(status=200, content_type="application/json", body=json.dumps(items))
         if path.startswith("/api/v1/unmatched-payments/") and path.endswith("/resolve"):
             posts.append(("resolve", path.split("/")[4], req.headers.get("x-ebp-csrf")))
             return route.fulfill(status=200, content_type="application/json", body=json.dumps({"resolved": True}))
@@ -666,6 +675,64 @@ def main():
             if "Pay page deleted." not in p.inner_text("#pl-msg"):
                 pr.append("delete confirmation message must show even with the Website button panel open")
         ok &= run(pw, "Pay Page mutations refresh the list while a Website button panel is open", s_website_button_mutations)
+
+        def s_pagination_and_abort_long_poll(p, pr, st, posts):
+            st["enabled"] = True
+            # 12 invoices (newest 12 .. oldest 1): tests 5-per-page server-side paging with limit=6&offset=...
+            st["list"] = [inv(12 - i) for i in range(12)]
+            p.add_init_script("""
+                window.__waitMax = 0;
+                window.__waitCur = 0;
+                window.__waitAborts = 0;
+                var origFetch = window.fetch;
+                window.fetch = function(url, opts) {
+                    if (typeof url === 'string' && url.indexOf('?wait=15') >= 0) {
+                        window.__waitCur++;
+                        if (window.__waitCur > window.__waitMax) window.__waitMax = window.__waitCur;
+                        var sig = opts && opts.signal;
+                        return new Promise(function(resolve, reject) {
+                            var done = false;
+                            if (sig) {
+                                sig.addEventListener('abort', function() {
+                                    if (done) return;
+                                    done = true;
+                                    window.__waitCur--;
+                                    window.__waitAborts++;
+                                    var e = new Error('Aborted'); e.name = 'AbortError';
+                                    reject(e);
+                                });
+                            }
+                        });
+                    }
+                    return origFetch.apply(this, arguments);
+                };
+            """)
+            p.reload(); p.wait_for_timeout(600)
+            open_tab(p)
+            queries = st.get("list_queries", [])
+            if not queries or "limit=6&offset=0" not in queries[-1]:
+                pr.append(f"page 1 must request limit=6&offset=0, saw {queries[-1:]!r}")
+            rows = p.locator("#inv-list .inv-row")
+            if rows.count() != 5 or "Invoice 12" not in rows.nth(0).inner_text():
+                pr.append(f"page 1 must render 5 rows starting at Invoice 12, saw count={rows.count()}")
+            # Click 3 open invoices rapidly, then switch page, then leave tab: at most 1 long-poll at a time and 0 left after leaving.
+            for i in range(3):
+                rows.nth(i).click(); p.wait_for_timeout(80)
+            p.locator("#inv-list .pager button", has_text="Older").click(); p.wait_for_timeout(300)
+            if "limit=6&offset=5" not in st.get("list_queries", [""])[-1]:
+                pr.append(f"page 2 must request limit=6&offset=5, saw {st.get('list_queries', [])[-1:]!r}")
+            if "Invoice 7" not in p.locator("#inv-list .inv-row").nth(0).inner_text():
+                pr.append("page 2 must start at Invoice 7")
+            p.locator("#inv-list .pager button", has_text="Older").click(); p.wait_for_timeout(300)
+            if "limit=6&offset=10" not in st.get("list_queries", [""])[-1]:
+                pr.append(f"page 3 must request limit=6&offset=10, saw {st.get('list_queries', [])[-1:]!r}")
+            if p.locator("#inv-list .inv-row").count() != 2:
+                pr.append("page 3 must show the final 2 invoices")
+            p.click('#tabs button[data-v="home"]'); p.wait_for_timeout(150)
+            ws = p.evaluate("({max: window.__waitMax, cur: window.__waitCur, aborts: window.__waitAborts})")
+            if ws["max"] != 1 or ws["cur"] != 0 or ws["aborts"] < 3:
+                pr.append(f"long-poll must abort previous request and leave 0 in-flight on leave: {ws}")
+        ok &= run(pw, "invoice list uses server-side offset pagination and aborts stale ?wait=15 long-polls", s_pagination_and_abort_long_poll)
     sys.exit(0 if ok else 1)
 
 

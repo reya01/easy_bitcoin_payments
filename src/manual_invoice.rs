@@ -323,17 +323,23 @@ pub fn list(
     store_id: &str,
     query: Option<&str>,
     limit: i64,
+    offset: i64,
 ) -> Result<Vec<ManualInvoice>, AppError> {
     let q = query.map(str::trim).filter(|q| !q.is_empty());
     let sql = manual_select!(
         "WHERE store_id = ?1 AND source = 'manual'
            AND (?2 IS NULL OR invoice_number LIKE ?2 ESCAPE '\\'
                 OR customer_name LIKE ?2 ESCAPE '\\')
-         ORDER BY created_at DESC, rowid DESC LIMIT ?3"
+         ORDER BY created_at DESC, rowid DESC LIMIT ?3 OFFSET ?4"
     );
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map(
-        params![store_id, q.map(like_pattern), limit.clamp(1, 500)],
+        params![
+            store_id,
+            q.map(like_pattern),
+            limit.clamp(1, 500),
+            offset.max(0),
+        ],
         row_to_manual,
     )?;
     let mut out = Vec::new();
@@ -783,7 +789,7 @@ mod tests {
             assert!(crate::invoice::get(conn, &s.id, "m3")?.is_none());
 
             assert!(is_manual(conn, "m1")? && !is_manual(conn, "shop1")?);
-            let all = list(conn, &s.id, None, 50)?;
+            let all = list(conn, &s.id, None, 50, 0)?;
             assert_eq!(all.len(), 2, "shop orders are not on the Invoices tab");
             let m1 = get(conn, &s.id, "m1")?.unwrap();
             assert_eq!(m1.note.as_deref(), Some("Tap repair"));
@@ -791,10 +797,10 @@ mod tests {
             assert!(get(conn, &s.id, "shop1")?.is_none());
 
             // Search by number or name; % and _ are plain characters.
-            assert_eq!(list(conn, &s.id, Some("rivera"), 50)?.len(), 1);
-            assert_eq!(list(conn, &s.id, Some("_7%"), 50)?.len(), 1);
-            assert_eq!(list(conn, &s.id, Some("%"), 50)?.len(), 1);
-            assert_eq!(list(conn, &s.id, Some("nobody"), 50)?.len(), 0);
+            assert_eq!(list(conn, &s.id, Some("rivera"), 50, 0)?.len(), 1);
+            assert_eq!(list(conn, &s.id, Some("_7%"), 50, 0)?.len(), 1);
+            assert_eq!(list(conn, &s.id, Some("%"), 50, 0)?.len(), 1);
+            assert_eq!(list(conn, &s.id, Some("nobody"), 50, 0)?.len(), 0);
             assert_eq!(export_all(conn, &s.id)?.len(), 2);
             Ok(())
         })
@@ -841,7 +847,7 @@ mod tests {
                 "UPDATE unmatched_payments SET resolved_at = 300 WHERE id = 'u1'",
                 [],
             )?;
-            let listed = list(conn, &s.id, None, 50)?;
+            let listed = list(conn, &s.id, None, 50, 0)?;
             let m1 = listed.iter().find(|m| m.invoice.id == "m1").unwrap();
             assert!(m1.payments[1].handled);
             let m2 = listed.iter().find(|m| m.invoice.id == "m2").unwrap();
@@ -1079,6 +1085,77 @@ mod tests {
             let last = map.get("m_last").expect("m_last payments in second chunk");
             assert_eq!(last.len(), 1);
             assert!(last[0].counted && last[0].amount_sats == 25_000);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_invoice_list_supports_offset_pagination_beyond_100_rows() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Big Shop", None)?;
+            // Insert two shop orders to verify pagination only sees manual invoices.
+            for id in ["shop_a", "shop_b"] {
+                insert(conn, &new_invoice(&s.id, id))?;
+            }
+            // Insert 110 manual invoices in chronological order (1 oldest .. 110 newest).
+            for i in 1..=110_i64 {
+                let id = format!("m_{i:03}");
+                insert(conn, &new_invoice(&s.id, &id))?;
+                let customer = if i % 2 == 0 {
+                    format!("Alpha {i}")
+                } else {
+                    format!("Beta {i}")
+                };
+                finish_new(conn, &s.id, &id, None, &i.to_string(), &customer)?;
+                conn.execute(
+                    "UPDATE invoices SET created_at = ?2 WHERE id = ?1",
+                    params![id, 1_760_000_000 + i],
+                )?;
+            }
+            // Attach a counted payment to the oldest invoice (beyond row 100) to verify scoped attachment.
+            conn.execute(
+                "INSERT INTO payments (id, invoice_id, rail, amount_sats, detected_at)
+                 VALUES ('p_old', 'm_001', 'lightning', 25000, 1760000500)",
+                [],
+            )?;
+
+            let nums = |rows: &[ManualInvoice]| -> Vec<String> {
+                rows.iter()
+                    .map(|m| m.invoice_number.clone().unwrap_or_default())
+                    .collect()
+            };
+
+            // Page 1 (default offset 0, limit 6 = 5 shown + 1 probe row).
+            let p1 = list(conn, &s.id, None, 6, 0)?;
+            assert_eq!(nums(&p1), vec!["110", "109", "108", "107", "106", "105"]);
+
+            // Page 2 (offset 5, limit 6).
+            let p2 = list(conn, &s.id, None, 6, 5)?;
+            assert_eq!(nums(&p2), vec!["105", "104", "103", "102", "101", "100"]);
+
+            // Reach beyond the old 100-row cap (offset 105 -> oldest 5 invoices).
+            let tail = list(conn, &s.id, None, 6, 105)?;
+            assert_eq!(nums(&tail), vec!["5", "4", "3", "2", "1"]);
+            assert_eq!(
+                tail.last().unwrap().payments.len(),
+                1,
+                "scoped payment lookup attaches payments on deep pages"
+            );
+
+            // Past end and huge offset return empty cleanly.
+            assert!(list(conn, &s.id, None, 6, 110)?.is_empty());
+            assert!(list(conn, &s.id, None, 6, 1_000_000)?.is_empty());
+
+            // Negative offset clamps to 0.
+            let neg = list(conn, &s.id, None, 6, -42)?;
+            assert_eq!(nums(&neg), nums(&p1));
+
+            // Search combined with offset pages only matching rows (even numbers: 110, 108, 106, ...).
+            let alpha_p2 = list(conn, &s.id, Some("alpha"), 3, 2)?;
+            assert_eq!(nums(&alpha_p2), vec!["106", "104", "102"]);
             Ok(())
         })
         .await

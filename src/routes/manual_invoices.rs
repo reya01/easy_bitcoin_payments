@@ -242,6 +242,8 @@ pub async fn set_enabled(
 pub struct ListQuery {
     pub q: Option<String>,
     pub limit: Option<i64>,
+    /// Rows to skip (newest first), for paging.
+    pub offset: Option<i64>,
 }
 
 /// `GET /api/v1/admin/invoices` — newest first; `q` searches the number and
@@ -253,9 +255,10 @@ pub async fn list(
 ) -> Result<Json<Vec<ManualInvoiceResponse>>, AppError> {
     let store_id = auth.store.id.clone();
     let limit = query.limit.unwrap_or(50);
+    let offset = query.offset.unwrap_or(0);
     let rows = state
         .db
-        .call(move |conn| manual_invoice::list(conn, &store_id, query.q.as_deref(), limit))
+        .call(move |conn| manual_invoice::list(conn, &store_id, query.q.as_deref(), limit, offset))
         .await?;
     let now = now_unix();
     Ok(Json(
@@ -905,5 +908,19 @@ mod tests {
             !can_refresh(&paid, ran_out + grace, true),
             "never on a paid invoice"
         );
+    }
+
+    #[test]
+    fn list_query_offset_is_optional_and_parsed() {
+        let omitted: ListQuery = serde_json::from_str(r#"{"limit": 6}"#).unwrap();
+        assert_eq!(omitted.limit, Some(6));
+        assert_eq!(omitted.offset, None);
+        assert_eq!(omitted.offset.unwrap_or(0), 0);
+
+        let paged: ListQuery =
+            serde_json::from_str(r#"{"q": "sam", "limit": 6, "offset": 120}"#).unwrap();
+        assert_eq!(paged.q.as_deref(), Some("sam"));
+        assert_eq!(paged.limit, Some(6));
+        assert_eq!(paged.offset, Some(120));
     }
 }

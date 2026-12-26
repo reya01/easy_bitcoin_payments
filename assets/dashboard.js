@@ -136,16 +136,18 @@ function pagerFor(box, key, count, reload) {
   box.appendChild(bar);
 }
 
-function api(method, path, body) {
+function api(method, path, body, opts) {
   var spends = body !== undefined && body !== null && Object.prototype.hasOwnProperty.call(body, "code");
-  return apiCall(method, path, body).then(function (j) { if (spends) resetPkInputs(); return j; }, function (e) { if (spends) resetPkInputs(); throw e; });
+  return apiCall(method, path, body, opts).then(function (j) { if (spends) resetPkInputs(); return j; }, function (e) { if (spends) resetPkInputs(); throw e; });
 }
-function apiCall(method, path, body) {
+function apiCall(method, path, body, opts) {
   var h = { "accept": "application/json" };
   if (body !== undefined) h["content-type"] = "application/json";
   if (method !== "GET") h["x-ebp-csrf"] = csrf;
-  return fetch(path, { method: method, headers: h, credentials: "same-origin", body: body === undefined ? undefined : JSON.stringify(body) })
-    .catch(function () { var err = new Error("Can't reach your server right now. Check your internet connection and that the server is running, then try again."); err.network = true; throw err; })
+  var fetchOpts = { method: method, headers: h, credentials: "same-origin", body: body === undefined ? undefined : JSON.stringify(body) };
+  if (opts && opts.signal) fetchOpts.signal = opts.signal;
+  return fetch(path, fetchOpts)
+    .catch(function (e) { if (e && e.name === "AbortError") throw e; var err = new Error("Can't reach your server right now. Check your internet connection and that the server is running, then try again."); err.network = true; throw err; })
     .then(function (r) {
       return r.text().then(function (t) {
         var j = null; try { j = t ? JSON.parse(t) : null; } catch (e) {}
@@ -201,7 +203,7 @@ function clearOneTimeSecrets(opts) {
     if ($("twofa-card")) clear($("twofa-card"));
   }
 }
-window.addEventListener("pagehide", function () { clearOneTimeSecrets({ keepRecoveryCodes: true }); });
+window.addEventListener("pagehide", function () { if (typeof invStopWatch === "function") invStopWatch(); clearOneTimeSecrets({ keepRecoveryCodes: true }); });
 window.addEventListener("pageshow", function (e) {
   if (e && e.persisted) {
     clearOneTimeSecrets({ keepRecoveryCodes: true });
@@ -503,7 +505,7 @@ function show(name) {
     if (active) tabs[i].setAttribute("aria-current", "page");
     else tabs[i].removeAttribute("aria-current");
   }
-  if (name === "home") { PAGE.sweeps = 0; PAGE.upkeep = 0; loadHome(); cheerCheck(); } else { if ($("fold-upkeep")) $("fold-upkeep").open = false; if ($("health-details") && !$("health-details").dataset.hasWarn) $("health-details").open = false; }
+  if (name === "home") { PAGE.sweeps = 0; PAGE.upkeep = 0; loadHome(); cheerCheck(true); } else { if ($("fold-upkeep")) $("fold-upkeep").open = false; if ($("health-details") && !$("health-details").dataset.hasWarn) $("health-details").open = false; }
   if (name === "help") helpOnShow();
   if (name === "orders") { PAGE.orders = 0; loadOrders(); }
   if (name === "inv") { PAGE.inv = 0; staleLoad("invSettings", loadInvSettings); staleLoad("payLinks", loadPayLinks); loadInvList(); } else { PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.msg = ""; PL.msgErr = false; invStopWatch(); if (INV.enabled && PL.enabled) { if ($("fold-manual-inv")) $("fold-manual-inv").open = false; if ($("fold-inv-links")) $("fold-inv-links").open = false; } }
@@ -569,6 +571,8 @@ function signedOut() {
   var n = $("login-note");
   if (pwChanged) { n.textContent = "Password changed. Sign in with your new password."; n.classList.remove("hidden"); pwChanged = false; } else { n.classList.add("hidden"); }
   csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null;
+  if (typeof CHEER !== "undefined") { CHEER.busy = false; CHEER.fails = 0; CHEER.nextAt = 0; }
+  if (typeof decoratePasskeyInputs === "function") decoratePasskeyInputs();
   INV.enabled = false; PL.enabled = false; PL.links = []; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false;
   $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden");
   applyLoginPasskeyFirst(); show("login");
@@ -1145,14 +1149,29 @@ function renderPriceSources(msg) {
 }
 // "€0.38" for an amount in sats, in the owner's currency at the given (or Home's) price; "" when
 // no price is known. Below the smallest coin it says "<€0.01" ("<¥1" for yen).
+var FIAT_FMT = {};
+var FIAT_FMT_KEYS = 0;
+function fiatFmt(code) {
+  if (Object.prototype.hasOwnProperty.call(FIAT_FMT, code)) return FIAT_FMT[code];
+  if (FIAT_FMT_KEYS >= 64) { FIAT_FMT = {}; FIAT_FMT_KEYS = 0; }
+  FIAT_FMT_KEYS++;
+  try {
+    var f = new Intl.NumberFormat("en-US", { style: "currency", currency: code });
+    var dp = f.resolvedOptions().maximumFractionDigits;
+    var least = Math.pow(10, -dp);
+    return (FIAT_FMT[code] = { f: f, least: least, minText: "<" + f.format(least) });
+  } catch (e) {
+    return (FIAT_FMT[code] = null);
+  }
+}
 function fiatOf(n, code, rate) {
   code = code || (FIAT && FIAT.code); rate = rate || (FIAT && FIAT.rate);
   n = Math.abs(Number(n));
   if (!code || !(rate > 0) || !isFinite(n)) return "";
-  var f;
-  try { f = new Intl.NumberFormat("en-US", { style: "currency", currency: code }); } catch (e) { return ""; }
-  var dp = f.resolvedOptions().maximumFractionDigits, v = n / 1e8 * rate, least = Math.pow(10, -dp);
-  return v > 0 && v < least ? "<" + f.format(least) : f.format(v);
+  var entry = fiatFmt(code);
+  if (!entry) return "";
+  var v = n / 1e8 * rate;
+  return v > 0 && v < entry.least ? entry.minText : entry.f.format(v);
 }
 // "1,000 sats ($0.40)". Same wording rules as the checkout page and the server's messages.
 function fmtSats(n) {
@@ -1484,11 +1503,21 @@ function loadTestPrompt() {
 // Payment cheer: a little weightlifter on Home when a payment arrives. Pure fun, never part of
 // the money path: it only reads the payments list the Payments tab already reads, runs at most
 // once a minute, and any failure (network, picture, odd answer) is swallowed on purpose.
-var CHEER = { seen: null, last: 0, hide: null };
-function cheerCheck() {
+var CHEER = { seen: null, last: 0, hide: null, busy: false, fails: 0, nextAt: 0 };
+var CHEER_BASE_MS = 15000;
+function cheerCheck(force) {
   try {
     if (document.hidden || $("v-home").classList.contains("hidden")) return;
-    api("GET", "/api/v1/invoices?limit=50").then(function (list) {
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    if (CHEER.busy) return;
+    var now0 = Date.now();
+    if (force) { CHEER.fails = 0; CHEER.nextAt = 0; }
+    else if (CHEER.nextAt && now0 < CHEER.nextAt) return;
+    CHEER.busy = true;
+    api("GET", "/api/v1/invoices?limit=10").then(function (list) {
+      CHEER.busy = false;
+      CHEER.fails = 0;
+      CHEER.nextAt = 0;
       try {
         var now = Date.now(), fresh = [], ids = {};
         (list || []).forEach(function (i) {
@@ -1504,8 +1533,16 @@ function cheerCheck() {
         CHEER.last = now;
         cheer(fresh);
       } catch (e) { /* the cheer is optional */ }
-    }).catch(function () { /* optional */ });
-  } catch (e) { /* optional */ }
+    }).catch(function () {
+      CHEER.busy = false;
+      CHEER.fails++;
+      // Retry on the very next 15s tick after a single transient blip, then back off exponentially (30s..240s).
+      if (CHEER.fails >= 2) {
+        var delay = CHEER_BASE_MS * Math.pow(2, Math.min(CHEER.fails - 1, 4));
+        CHEER.nextAt = Date.now() + delay;
+      }
+    });
+  } catch (e) { CHEER.busy = false; /* optional */ }
 }
 function cheer(fresh) {
   var box = $("cheer"); if (!box) return;
@@ -1536,7 +1573,8 @@ function cheer(fresh) {
   clearTimeout(CHEER.hide);
   CHEER.hide = setTimeout(function () { box.classList.add("hidden"); }, 9000);
 }
-setInterval(cheerCheck, 15000);
+setInterval(function () { cheerCheck(false); }, CHEER_BASE_MS);
+window.addEventListener("online", function () { cheerCheck(true); });
 
 // The optional "ka-ching" for a new payment: off until the owner turns it on in this browser
 // (Home, under the balance). Made on the spot with the browser's own sound engine, so there is no
@@ -3208,15 +3246,28 @@ $("login-pk-btn").addEventListener("click", function () {
 // tucked behind a quiet fallback toggle — except encrypted backup download and password change,
 // which always keep their password box visible).
 function pkSpecialInputs() { return document.querySelectorAll('input[id$="-code"]:not(#tf-code), input[id^="resume-code-"]'); }
+function isPkSpecialInput(node) {
+  if (!node || node.nodeType !== 1 || node.tagName !== "INPUT" || !node.id || node.id === "tf-code") return false;
+  var id = node.id;
+  return id.slice(-5) === "-code" || id.indexOf("resume-code-") === 0;
+}
 function pairedPasswordForCode(inp) {
   if (!inp || !inp.id || inp.id === "bk-code" || inp.id === "pw-code") return null;
   if (inp.id.slice(-5) !== "-code") return null;
   return $(inp.id.slice(0, -5) + "-pw");
 }
+function labelForInput(inp) {
+  if (!inp || !inp.id) return null;
+  var cached = inp._pkLbl;
+  if (cached && (cached.isConnected || (cached.isConnected === undefined && cached.parentNode))) return cached;
+  var lbl = document.querySelector('label[for="' + inp.id + '"]');
+  if (lbl) inp._pkLbl = lbl;
+  return lbl;
+}
 function setFieldHidden(inp, hide) {
   if (!inp) return;
   inp.classList.toggle("pkf-hide", !!hide);
-  var lbl = inp.id ? document.querySelector('label[for="' + inp.id + '"]') : null;
+  var lbl = labelForInput(inp);
   if (lbl) lbl.classList.toggle("pkf-hide", !!hide);
 }
 function syncPkFieldMode(inp) {
@@ -3277,6 +3328,24 @@ function resetPkInputs() {
   var notes = document.querySelectorAll(".pkuse .pknote");
   for (var j = 0; j < notes.length; j++) { notes[j].textContent = ""; notes[j].classList.add("hidden"); }
 }
+function decoratePasskeyInput(inp) {
+  if (!inp) return;
+  if (!(inp.nextElementSibling && inp.nextElementSibling.classList.contains("pkuse"))) {
+    var wrap = el("div", "", "pkuse"), note = el("p", "", "muted pknote hidden");
+    var back = button("Use an app code instead", (function (box) { return function () {
+      var pw = pairedPasswordForCode(box);
+      pkShowCodeBox(box, true, true);
+      try { (pw && passkeyFirstOn ? pw : box).focus(); } catch (e) {}
+    }; })(inp), "small pkswitch hidden");
+    wrap.appendChild(button("Use a passkey instead", pkApprove(inp, note, back), "small pkbtn"));
+    wrap.appendChild(back);
+    wrap.appendChild(note);
+    wrap.appendChild(el("p", "Passkey not working? Type the 6-digit code from your authenticator app (or a backup code) in the box above instead.", "muted pkhint"));
+    inp.insertAdjacentElement("afterend", wrap);
+    inp.addEventListener("input", function (e) { if (e.isTrusted && e.target.dataset.pk) pkShowCodeBox(e.target, false, false); });
+  }
+  syncPkFieldMode(inp);
+}
 function decoratePasskeyInputs() {
   var inputs = pkSpecialInputs();
   if (!passkeysOn || !passkeysCanSignIn()) {
@@ -3288,24 +3357,7 @@ function decoratePasskeyInputs() {
     }
     return;
   }
-  for (var i = 0; i < inputs.length; i++) {
-    var inp = inputs[i];
-    if (!(inp.nextElementSibling && inp.nextElementSibling.classList.contains("pkuse"))) {
-      var wrap = el("div", "", "pkuse"), note = el("p", "", "muted pknote hidden");
-      var back = button("Use an app code instead", (function (box) { return function () {
-        var pw = pairedPasswordForCode(box);
-        pkShowCodeBox(box, true, true);
-        try { (pw && passkeyFirstOn ? pw : box).focus(); } catch (e) {}
-      }; })(inp), "small pkswitch hidden");
-      wrap.appendChild(button("Use a passkey instead", pkApprove(inp, note, back), "small pkbtn"));
-      wrap.appendChild(back);
-      wrap.appendChild(note);
-      wrap.appendChild(el("p", "Passkey not working? Type the 6-digit code from your authenticator app (or a backup code) in the box above instead.", "muted pkhint"));
-      inp.insertAdjacentElement("afterend", wrap);
-      inp.addEventListener("input", function (e) { if (e.isTrusted && e.target.dataset.pk) pkShowCodeBox(e.target, false, false); });
-    }
-    syncPkFieldMode(inp);
-  }
+  for (var i = 0; i < inputs.length; i++) decoratePasskeyInput(inputs[i]);
 }
 function pkApprove(inp, note, back) {
   return function (btn) {
@@ -3330,7 +3382,34 @@ function pkApprove(inp, note, back) {
       .then(function () { btn.disabled = false; });
   };
 }
-try { new MutationObserver(function () { decoratePasskeyInputs(); }).observe(document.body, { childList: true, subtree: true }); } catch (e) {}
+try {
+  new MutationObserver(function (mutations) {
+    if (!passkeysOn || !passkeysCanSignIn()) return;
+    var found = null;
+    for (var m = 0; m < mutations.length; m++) {
+      var added = mutations[m].addedNodes;
+      for (var a = 0; a < added.length; a++) {
+        var node = added[a];
+        if (!node || node.nodeType !== 1) continue;
+        if (node.classList && node.classList.contains("pkuse")) continue;
+        if (isPkSpecialInput(node)) {
+          if (!found) found = [];
+          if (found.indexOf(node) === -1) found.push(node);
+        } else if (node.firstElementChild) {
+          var inps = node.getElementsByTagName("input");
+          for (var k = 0; k < inps.length; k++) {
+            if (isPkSpecialInput(inps[k])) {
+              if (!found) found = [];
+              if (found.indexOf(inps[k]) === -1) found.push(inps[k]);
+            }
+          }
+        }
+      }
+    }
+    if (!found) return;
+    for (var i = 0; i < found.length; i++) decoratePasskeyInput(found[i]);
+  }).observe(document.body, { childList: true, subtree: true });
+} catch (e) {}
 function b64uToBuf(s) {
   s = String(s).replace(/-/g, "+").replace(/_/g, "/");
   while (s.length % 4) s += "=";
@@ -4852,7 +4931,12 @@ function invShare(text, cv, name, msgId, title) {
 // While an open invoice is on screen, ask the server for it every 15 seconds, so the
 // owner can leave it up and watch it turn Paid. Stops when it closes or the tab changes.
 var INV_POLL_MS = 15000;
-function invStopWatch() { if (INV.watch) { clearInterval(INV.watch); INV.watch = null; } INV.waitTok = null; }
+function invStopWatch() {
+  if (INV.watch) { clearInterval(INV.watch); INV.watch = null; }
+  if (INV.waitTimer) { clearTimeout(INV.waitTimer); INV.waitTimer = null; }
+  if (INV.waitAbort) { try { INV.waitAbort.abort(); } catch (e) {} INV.waitAbort = null; }
+  INV.waitTok = null;
+}
 function invSig(r) {
   return JSON.stringify([r.status, r.paid_sats, r.lightning_invoice, r.can_refresh_lightning,
     (r.payments || []).map(function (p) { return [p.amount_sats, p.counted, p.handled]; })]);
@@ -4868,7 +4952,7 @@ function invFetch(id) { return api("GET", "/api/v1/admin/invoices/" + encodeURIC
 function invWatch(r) {
   invStopWatch();
   if (!invOpen(r)) return;
-  var sig = invSig(r), tok = {};
+  var sig = invSig(r), tok = {}, errs = 0;
   INV.waitTok = tok;
   // The "time left" line ticks on its own; it asks the server for nothing.
   INV.watch = setInterval(function () {
@@ -4879,20 +4963,31 @@ function invWatch(r) {
   // seconds, so a payment shows up at once. Answered at once by an older server: then wait a few
   // seconds before asking again, as the old timer did.
   var ask = function () {
+    INV.waitTimer = null;
     if (INV.waitTok !== tok) return;
     if (!INV.cur || INV.cur.id !== r.id || $("v-inv").classList.contains("hidden")) { invStopWatch(); return; }
-    if (document.hidden) { setTimeout(ask, 3000); return; }
+    if (document.hidden) { INV.waitTimer = setTimeout(ask, 3000); return; }
     var t0 = Date.now();
-    api("GET", "/api/v1/admin/invoices/" + encodeURIComponent(r.id) + "?wait=15&seen=" + encodeURIComponent(r.status) + "&got=" + (Number(r.paid_sats) || 0)).then(function (x) {
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    INV.waitAbort = ctrl;
+    api("GET", "/api/v1/admin/invoices/" + encodeURIComponent(r.id) + "?wait=15&seen=" + encodeURIComponent(r.status) + "&got=" + (Number(r.paid_sats) || 0), undefined, ctrl ? { signal: ctrl.signal } : undefined).then(function (x) {
+      if (INV.waitAbort === ctrl) INV.waitAbort = null;
       if (INV.waitTok !== tok) return;
+      errs = 0;
       if (invSig(x) !== sig) {
         var nowPaid = x.status === "paid" || x.status === "overpaid";
         renderInvoice(x); loadInvList();
         if (nowPaid) say("inv-out-msg", "Paid. The money is in your wallet.");
         return;
       }
-      setTimeout(ask, Date.now() - t0 < 1000 ? INV_POLL_MS / 5 : 0);
-    }).catch(function () { setTimeout(ask, INV_POLL_MS / 3); });
+      INV.waitTimer = setTimeout(ask, Date.now() - t0 < 1000 ? INV_POLL_MS / 5 : 0);
+    }).catch(function (e) {
+      if (INV.waitAbort === ctrl) INV.waitAbort = null;
+      if (INV.waitTok !== tok || (e && e.name === "AbortError")) return;
+      errs++;
+      var delay = Math.min(30000, (INV_POLL_MS / 3) * Math.pow(2, Math.min(errs - 1, 3)));
+      INV.waitTimer = setTimeout(ask, delay);
+    });
   };
   ask();
 }
@@ -5094,11 +5189,11 @@ function renderInvoice(r) {
 function loadInvList() {
   var g = ++GEN.invList;
   var q = $("inv-q").value.trim();
-  api("GET", "/api/v1/admin/invoices?limit=100" + (q ? "&q=" + encodeURIComponent(q) : "")).then(function (list) {
+  api("GET", "/api/v1/admin/invoices?" + pageQuery("inv") + (q ? "&q=" + encodeURIComponent(q) : "")).then(function (list) {
     if (g !== GEN.invList) return;
-    var start = PAGE.inv * PAGE_SIZE.inv;
-    if (start >= list.length && PAGE.inv > 0) { PAGE.inv = 0; start = 0; }
-    var slice = list.slice(start, start + PAGE_SIZE.inv);
+    list = list || [];
+    if (pageGone("inv", list.length, loadInvList)) return;
+    var slice = list.slice(0, PAGE_SIZE.inv);
     var box = $("inv-list"); clear(box);
     slice.forEach(function (r) {
       var wrap = el("div", "", "inv-item");
@@ -5120,7 +5215,7 @@ function loadInvList() {
       box.appendChild(wrap);
     });
     if (!list.length) box.appendChild(el("span", q ? "No invoice matches that search." : "No invoices yet. Make your first one above.", "muted"));
-    else pagerFor(box, "inv", list.length - start, loadInvList);
+    else pagerFor(box, "inv", list.length, loadInvList);
   }).catch(function (e) { if (g === GEN.invList) $("inv-list").textContent = e.message; });
 }
 

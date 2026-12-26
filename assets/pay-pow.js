@@ -41,34 +41,102 @@
     return remBits === 0 || (bytes[fullBytes] >> (8 - remBits)) === 0;
   }
 
-  var BATCH = 64;
+  var MIN_BATCH = 128;
+  var MAX_BATCH = 2048;
+  var TARGET_SLICE_MS = 10;
+  var batch = 512;
   var MAX_NONCE = 0x10000000;
   var nonce = 0;
 
+  var prefixBytes = enc.encode(prefix);
+  var prefixLen = prefixBytes.length;
+  var stride = prefixLen + 12;
+  var slabCap = 0;
+  var slab = null;
+  function ensureSlab(n) {
+    if (n <= slabCap) return;
+    slab = new Uint8Array(n * stride);
+    for (var i = 0; i < n; i++) {
+      slab.set(prefixBytes, i * stride);
+    }
+    slabCap = n;
+  }
+
+  var nowMs = (typeof performance !== "undefined" && performance.now)
+    ? function () { return performance.now(); }
+    : function () { return Date.now(); };
+
+  var mc = null;
+  var scheduleNext;
+  if (typeof MessageChannel !== "undefined") {
+    mc = new MessageChannel();
+    mc.port1.onmessage = function () { runBatch(); };
+    scheduleNext = function () { mc.port2.postMessage(null); };
+  } else {
+    scheduleNext = function () { setTimeout(runBatch, 0); };
+  }
+  function cleanup() {
+    if (mc) {
+      try { mc.port1.close(); } catch (e) {}
+      try { mc.port2.close(); } catch (e) {}
+      mc = null;
+    }
+  }
+
   function runBatch() {
-    var jobs = new Array(BATCH);
+    var rem = MAX_NONCE - nonce;
+    var count = rem < batch ? rem : batch;
+    ensureSlab(count);
+    var jobs = new Array(count);
     var base = nonce;
-    for (var i = 0; i < BATCH; i++) {
-      jobs[i] = subtle.digest("SHA-256", enc.encode(prefix + String(base + i)));
+    var t0 = nowMs();
+    for (var i = 0; i < count; i++) {
+      var off = i * stride;
+      var p = off + prefixLen;
+      var v = base + i;
+      if (v === 0) {
+        slab[p++] = 48;
+      } else {
+        var dStart = p;
+        while (v > 0) {
+          slab[p++] = 48 + (v % 10);
+          v = (v / 10) | 0;
+        }
+        for (var l = dStart, r = p - 1; l < r; l++, r--) {
+          var tmp = slab[l];
+          slab[l] = slab[r];
+          slab[r] = tmp;
+        }
+      }
+      jobs[i] = subtle.digest("SHA-256", slab.subarray(off, p));
     }
     Promise.all(jobs)
       .then(function (digests) {
         for (var i = 0; i < digests.length; i++) {
           if (meetsDifficulty(digests[i])) {
+            cleanup();
             nonceInput.value = String(base + i);
             setBusy(false);
             if (status) status.textContent = "Quick check done.";
             return;
           }
         }
-        nonce = base + BATCH;
+        nonce = base + count;
         if (nonce >= MAX_NONCE) {
+          cleanup();
           if (status) status.textContent = "Quick check failed; please reload.";
           return;
         }
-        setTimeout(runBatch, 0);
+        var dt = nowMs() - t0;
+        if (dt < TARGET_SLICE_MS * 0.5 && batch < MAX_BATCH) {
+          batch = Math.min(MAX_BATCH, batch * 2);
+        } else if (dt > TARGET_SLICE_MS * 1.6 && batch > MIN_BATCH) {
+          batch = Math.max(MIN_BATCH, batch >> 1);
+        }
+        scheduleNext();
       })
       .catch(function () {
+        cleanup();
         if (status) status.textContent = "Quick check could not run; please reload.";
       });
   }

@@ -58,7 +58,7 @@ fn sign(slug: &str, payload_hex: &str) -> String {
 }
 
 fn issue_at(slug: &str, now: i64, difficulty: u32) -> PowChallenge {
-    let expiry = (now + CHALLENGE_LIFETIME_SECS).max(0) as u64;
+    let expiry = now.saturating_add(CHALLENGE_LIFETIME_SECS).max(0) as u64;
     let mut payload = Vec::with_capacity(24);
     payload.extend_from_slice(&expiry.to_be_bytes());
     payload.extend_from_slice(&(difficulty as u16).to_be_bytes());
@@ -167,7 +167,7 @@ impl PowTracker {
     fn recent_attempts(&self, ip: &str, now: i64) -> u32 {
         let map = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
         map.get(ip)
-            .filter(|(start, _)| now - *start < ATTEMPT_WINDOW_SECS)
+            .filter(|(start, _)| now.saturating_sub(*start) < ATTEMPT_WINDOW_SECS)
             .map(|(_, count)| *count)
             .unwrap_or(0)
     }
@@ -176,10 +176,10 @@ impl PowTracker {
     pub fn note_attempt(&self, ip: &str, now: i64) {
         let mut map = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() > MAX_TRACKED_CLIENTS {
-            map.retain(|_, (start, _)| now - *start < ATTEMPT_WINDOW_SECS);
+            map.retain(|_, (start, _)| now.saturating_sub(*start) < ATTEMPT_WINDOW_SECS);
         }
         let entry = map.entry(ip.to_string()).or_insert((now, 0));
-        if now - entry.0 >= ATTEMPT_WINDOW_SECS {
+        if now.saturating_sub(entry.0) >= ATTEMPT_WINDOW_SECS {
             *entry = (now, 0);
         }
         entry.1 = entry.1.saturating_add(1);
@@ -292,5 +292,18 @@ mod tests {
                 assert!(!ok, "case {case}: non-digit nonce accepted: {nonce:?}");
             }
         }
+    }
+
+    #[test]
+    fn extreme_timestamps_never_overflow_issue_or_tracker() {
+        for ts in [i64::MIN, -1, 0, i64::MAX - 1, i64::MAX] {
+            let ch = issue("coffee", ts);
+            assert!(ch.token.contains('.'));
+        }
+        let tracker = PowTracker::new();
+        tracker.note_attempt("ip", i64::MIN);
+        let _ = tracker.needs_challenge("ip", 0, i64::MAX);
+        tracker.note_attempt("ip", i64::MAX);
+        let _ = tracker.needs_challenge("ip", 0, i64::MIN);
     }
 }

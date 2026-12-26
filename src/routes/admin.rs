@@ -707,6 +707,7 @@ where
 
 /// Read all best-effort wallet figures from `barkd` concurrently so Home and
 /// Doctor load in one round trip instead of 6–7 sequential HTTP calls.
+#[cfg(test)]
 async fn fetch_wallet_status(client: &BarkdClient, renewals_waiting: bool) -> Value {
     fetch_wallet_status_with_timeout(client, renewals_waiting, WALLET_STATUS_TIMEOUT).await
 }

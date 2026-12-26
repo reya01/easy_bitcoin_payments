@@ -66,6 +66,46 @@ pub struct SettlementsQuery {
     pub offset: Option<i64>,
 }
 
+/// Newest timestamp of any completed transfer (`sweep*` with status broadcast,
+/// done, or confirmed). A `waiting` transfer is `sent_later` iff a completed
+/// transfer exists with a strictly newer `created_at` — equivalent to
+/// `created_at < latest_completed_sweep_at`, computed once via
+/// `idx_settlements_created` instead of a per-row correlated `EXISTS` scan.
+fn latest_completed_sweep_at(conn: &rusqlite::Connection) -> Result<Option<i64>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT created_at FROM settlements
+         WHERE kind LIKE 'sweep%'
+           AND status IN ('broadcast', 'done', 'confirmed')
+         ORDER BY created_at DESC LIMIT 1",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+}
+
+/// Map a row from the `settlements` list queries into its admin JSON object.
+fn map_settlement_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let kind = row.get::<_, String>(0)?;
+    let destination = row.get::<_, Option<String>>(2)?;
+    let detail = row.get::<_, Option<String>>(4)?;
+    let txid = offboard_txid(detail.as_deref());
+    let mempool_url = txid
+        .as_deref()
+        .and_then(|t| crate::display::mempool_tx_url(destination.as_deref(), t));
+    Ok(json!({
+        "kind": kind,
+        "kind_label": kind_label(&kind),
+        "amount_sats": row.get::<_, i64>(1)?,
+        "destination": destination,
+        "status": row.get::<_, String>(3)?,
+        "txid": txid,
+        "mempool_url": mempool_url,
+        "detail": detail,
+        "created_at": to_rfc3339(row.get::<_, i64>(5)?),
+        "sent_later": row.get::<_, i64>(6)? != 0,
+    }))
+}
+
 /// `GET /api/v1/admin/settlements?group=&limit=&offset=` — one page of the
 /// wallet's transfers or upkeep, newest first.
 pub async fn settlements(
@@ -88,45 +128,29 @@ pub async fn settlements(
             // small to send) whose money went out with a later transfer. Each transfer
             // sends everything that is free, so once a later one went out, the held
             // amount went with it; the line is shown as sent instead of waiting forever.
-            let sql = if upkeep {
-                "SELECT kind, amount_sats, destination, status, detail, created_at, 0
-                 FROM settlements WHERE kind IN ('renew', 'consolidate')
-                 ORDER BY created_at DESC, id LIMIT ?1 OFFSET ?2"
+            if upkeep {
+                let mut stmt = conn.prepare(
+                    "SELECT kind, amount_sats, destination, status, detail, created_at, 0
+                     FROM settlements WHERE kind IN ('renew', 'consolidate')
+                     ORDER BY created_at DESC, id LIMIT ?1 OFFSET ?2",
+                )?;
+                let rows = stmt
+                    .query_map(params![limit, offset], map_settlement_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
             } else {
-                "SELECT s.kind, s.amount_sats, s.destination, s.status, s.detail, s.created_at,
-                        (s.status = 'waiting' AND s.kind LIKE 'sweep%' AND EXISTS (
-                            SELECT 1 FROM settlements later
-                            WHERE later.kind LIKE 'sweep%'
-                              AND later.status IN ('broadcast', 'done', 'confirmed')
-                              AND later.created_at > s.created_at))
-                 FROM settlements s WHERE s.kind NOT IN ('renew', 'consolidate')
-                 ORDER BY s.created_at DESC, s.id LIMIT ?1 OFFSET ?2"
-            };
-            let mut stmt = conn.prepare(sql)?;
-            let rows = stmt
-                .query_map(params![limit, offset], |row| {
-                    let kind = row.get::<_, String>(0)?;
-                    let destination = row.get::<_, Option<String>>(2)?;
-                    let detail = row.get::<_, Option<String>>(4)?;
-                    let txid = offboard_txid(detail.as_deref());
-                    let mempool_url = txid
-                        .as_deref()
-                        .and_then(|t| crate::display::mempool_tx_url(destination.as_deref(), t));
-                    Ok(json!({
-                        "kind": kind,
-                        "kind_label": kind_label(&kind),
-                        "amount_sats": row.get::<_, i64>(1)?,
-                        "destination": destination,
-                        "status": row.get::<_, String>(3)?,
-                        "txid": txid,
-                        "mempool_url": mempool_url,
-                        "detail": detail,
-                        "created_at": to_rfc3339(row.get::<_, i64>(5)?),
-                        "sent_later": row.get::<_, i64>(6)? != 0,
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
+                let latest_sent = latest_completed_sweep_at(conn)?;
+                let mut stmt = conn.prepare(
+                    "SELECT kind, amount_sats, destination, status, detail, created_at,
+                            (status = 'waiting' AND kind LIKE 'sweep%' AND ?3 IS NOT NULL AND created_at < ?3)
+                     FROM settlements WHERE kind NOT IN ('renew', 'consolidate')
+                     ORDER BY created_at DESC, id LIMIT ?1 OFFSET ?2",
+                )?;
+                let rows = stmt
+                    .query_map(params![limit, offset, latest_sent], map_settlement_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            }
         })
         .await?;
     Ok(Json(rows))
@@ -175,18 +199,15 @@ pub async fn settlements_csv(
     let rows = state
         .db
         .call(|conn| {
+            let latest_sent = latest_completed_sweep_at(conn)?;
             let mut stmt = conn.prepare(
-                "SELECT s.created_at, s.kind, s.amount_sats, s.status, s.destination, s.detail,
-                        s.fiat_currency, s.fiat_amount, s.rate, s.rate_source,
-                        (s.status = 'waiting' AND s.kind LIKE 'sweep%' AND EXISTS (
-                            SELECT 1 FROM settlements later
-                            WHERE later.kind LIKE 'sweep%'
-                              AND later.status IN ('broadcast', 'done', 'confirmed')
-                              AND later.created_at > s.created_at))
-                 FROM settlements s ORDER BY s.created_at ASC, s.id LIMIT ?1",
+                "SELECT created_at, kind, amount_sats, status, destination, detail,
+                        fiat_currency, fiat_amount, rate, rate_source,
+                        (status = 'waiting' AND kind LIKE 'sweep%' AND ?2 IS NOT NULL AND created_at < ?2)
+                 FROM settlements ORDER BY created_at ASC, id LIMIT ?1",
             )?;
             let rows = stmt
-                .query_map(params![TRANSFERS_CSV_MAX_ROWS], |r| {
+                .query_map(params![TRANSFERS_CSV_MAX_ROWS, latest_sent], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
@@ -361,17 +382,14 @@ fn read_status_snapshot(
         "milestone_label": milestone_label,
     });
     // `sent_later`: the same rule as the transfers list (see `settlements`).
+    let latest_sent = latest_completed_sweep_at(conn)?;
     let mut stmt = conn.prepare(
-        "SELECT s.kind, s.amount_sats, s.destination, s.status, s.detail, s.created_at,
-                (s.status = 'waiting' AND s.kind LIKE 'sweep%' AND EXISTS (
-                    SELECT 1 FROM settlements later
-                    WHERE later.kind LIKE 'sweep%'
-                      AND later.status IN ('broadcast', 'done', 'confirmed')
-                      AND later.created_at > s.created_at))
-         FROM settlements s ORDER BY s.created_at DESC LIMIT 40",
+        "SELECT kind, amount_sats, destination, status, detail, created_at,
+                (status = 'waiting' AND kind LIKE 'sweep%' AND ?1 IS NOT NULL AND created_at < ?1)
+         FROM settlements ORDER BY created_at DESC LIMIT 40",
     )?;
     let recent_settlements = stmt
-        .query_map(params![], |row| {
+        .query_map(params![latest_sent], |row| {
             Ok(json!({
                 "kind": row.get::<_, String>(0)?,
                 "amount_sats": row.get::<_, i64>(1)?,
@@ -1165,5 +1183,107 @@ mod status_snapshot_tests {
         assert_eq!(w2["asp_connected"], true);
         assert_eq!(w2["network"], "bitcoin");
         assert!(w2.get("onchain_sats").is_none());
+    }
+
+    #[tokio::test]
+    async fn latest_completed_sweep_at_matches_sent_later_edges_and_uses_index() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            // Empty table -> None.
+            assert_eq!(latest_completed_sweep_at(conn)?, None);
+
+            // Non-completed sweeps and upkeep rows must not count.
+            for (id, kind, status, at) in [
+                ("w1", "sweep_ark", "waiting", 100_i64),
+                ("f1", "sweep_onchain", "failed", 200),
+                ("r1", "renew", "broadcast", 300),
+                ("c1", "consolidate", "confirmed", 400),
+                ("e1", "exit_claim", "done", 500),
+            ] {
+                conn.execute(
+                    "INSERT INTO settlements (id, kind, amount_sats, destination, status, created_at)
+                     VALUES (?1, ?2, 1000, 'ark1testdestination', ?3, ?4)",
+                    params![id, kind, status, at],
+                )?;
+            }
+            assert_eq!(latest_completed_sweep_at(conn)?, None);
+
+            // Completed sweeps (broadcast, done, confirmed) advance the watermark,
+            // including edge cases at the exact same timestamp and newer waiting rows.
+            for (id, kind, status, at) in [
+                ("s_done", "sweep", "done", 150_i64),
+                ("s_bcast", "sweep_ark", "broadcast", 250),
+                ("s_conf", "sweep_onchain", "confirmed", 350),
+                ("w_same", "sweep_ark", "waiting", 350),
+                ("w_after", "sweep_ark", "waiting", 351),
+                ("r_wait", "renew", "waiting", 100),
+            ] {
+                conn.execute(
+                    "INSERT INTO settlements (id, kind, amount_sats, destination, status, created_at)
+                     VALUES (?1, ?2, 1000, 'ark1testdestination', ?3, ?4)",
+                    params![id, kind, status, at],
+                )?;
+            }
+            assert_eq!(latest_completed_sweep_at(conn)?, Some(350));
+
+            // Verify exact row-by-row equivalence with the previous correlated EXISTS.
+            let latest_sent = latest_completed_sweep_at(conn)?;
+            let mut stmt = conn.prepare(
+                "SELECT id,
+                        (status = 'waiting' AND kind LIKE 'sweep%' AND ?1 IS NOT NULL AND created_at < ?1),
+                        (status = 'waiting' AND kind LIKE 'sweep%' AND EXISTS (
+                            SELECT 1 FROM settlements later
+                            WHERE later.kind LIKE 'sweep%'
+                              AND later.status IN ('broadcast', 'done', 'confirmed')
+                              AND later.created_at > settlements.created_at))
+                 FROM settlements ORDER BY id",
+            )?;
+            let pairs: Vec<(String, i64, i64)> = stmt
+                .query_map(params![latest_sent], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert!(!pairs.is_empty());
+            for (id, fast, legacy) in &pairs {
+                assert_eq!(fast, legacy, "mismatch on row {id}");
+            }
+            // Spot-check the tricky boundaries explicitly.
+            let flag = |id: &str| pairs.iter().find(|p| p.0 == id).unwrap().1 != 0;
+            assert!(flag("w1"), "waiting sweep before latest completed sweep");
+            assert!(
+                !flag("w_same"),
+                "same-second waiting sweep is not sent_later"
+            );
+            assert!(
+                !flag("w_after"),
+                "waiting sweep after latest completed sweep"
+            );
+            assert!(!flag("r_wait"), "waiting renew is not a sweep");
+            assert!(!flag("s_conf"), "completed sweep itself is not sent_later");
+
+            // Confirm SQLite walks idx_settlements_created with no correlated subquery.
+            let plan: String = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT created_at FROM settlements
+                     WHERE kind LIKE 'sweep%'
+                       AND status IN ('broadcast', 'done', 'confirmed')
+                     ORDER BY created_at DESC LIMIT 1",
+                )?
+                .query_map([], |r| r.get::<_, String>(3))?
+                .collect::<Result<Vec<_>, _>>()?
+                .join("\n");
+            assert!(
+                plan.contains("idx_settlements_created"),
+                "expected idx_settlements_created in plan: {plan}"
+            );
+            assert!(
+                !plan.contains("CORRELATED"),
+                "unexpected correlated subquery in plan: {plan}"
+            );
+            Ok::<(), AppError>(())
+        })
+        .await
+        .unwrap();
     }
 }

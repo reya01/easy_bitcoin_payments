@@ -23,6 +23,13 @@ Both kinds run in CI:
 | `qr_encode` | text for a QR code | never crashes; valid matrix dimensions and finder patterns; no script markup |
 | `pay_links_url` | Pay Links return URLs, slugs and amounts | never crashes; only http(s), no control characters or credentials in the authority |
 | `payout_pool_csv` | uploaded CSV on-chain payout address lists | never crashes; every accepted entry is a unique valid on-chain address for the right network |
+| `backup_container` | `.ebpbackup` container framing and entry names | never crashes; safe relative names only inside `MAX_ENTRIES`; `open` and `inspect` agree |
+| `passkey_webauthn` | WebAuthn CBOR, base64url, RP URLs and assertions | never crashes; CBOR never reads past end; no bare IP or non-localhost HTTP RPs; random assertions fail |
+| `webhook_url_ssrf` | shop and custom webhook URLs and endpoint inputs | never crashes; custom public webhooks require `https://` and stay strictly inside the base SSRF guard |
+| `pow_challenge` | public Pay Page proof-of-work challenges | never crashes; untrusted unsigned tokens never verify |
+| `own_domain` | custom domain and Caddy host validators | never crashes; accepted hostnames are clean lowercase ASCII and idempotent |
+| `accounting_csv` | accounting decimals, dates, CSV cells and receipt HTML | never crashes; valid calendar ranges; spreadsheet formulas defused; no raw `<script` |
+| `price_feeds` | all five Bitcoin price source JSON parsers and source lists | never crashes; only finite positive rates for known currencies; at least `MIN_SOURCES` unique sources |
 
 The WooCommerce plugin is PHP and is not covered here; its checks are tested end to end in CI.
 
@@ -31,5 +38,5 @@ every week and on demand. Each target is its own job; crash inputs and the corpu
 the `libfuzzer-<target>` artifact. A crash also prints the input (`Base64:` in the log).
 
 **On your own computer** (needs rustup): `cargo install cargo-fuzz`, then from this folder
-`cargo fuzz run payout_address -- -max_total_time=60`. To replay a failing input from CI, save it
-(`echo '<base64>' | base64 -d > crash`) and run `cargo fuzz run <target> crash`.
+`cargo fuzz run --fuzz-dir . payout_address -- -max_total_time=60`. To replay a failing input from CI, save it
+(`echo '<base64>' | base64 -d > crash`) and run `cargo fuzz run --fuzz-dir . <target> crash`.

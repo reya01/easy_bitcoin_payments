@@ -58,7 +58,7 @@ fn sign(slug: &str, payload_hex: &str) -> String {
 }
 
 fn issue_at(slug: &str, now: i64, difficulty: u32) -> PowChallenge {
-    let expiry = (now + CHALLENGE_LIFETIME_SECS).max(0) as u64;
+    let expiry = now.saturating_add(CHALLENGE_LIFETIME_SECS).max(0) as u64;
     let mut payload = Vec::with_capacity(24);
     payload.extend_from_slice(&expiry.to_be_bytes());
     payload.extend_from_slice(&(difficulty as u16).to_be_bytes());
@@ -167,7 +167,7 @@ impl PowTracker {
     fn recent_attempts(&self, ip: &str, now: i64) -> u32 {
         let map = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
         map.get(ip)
-            .filter(|(start, _)| now - *start < ATTEMPT_WINDOW_SECS)
+            .filter(|(start, _)| now.saturating_sub(*start) < ATTEMPT_WINDOW_SECS)
             .map(|(_, count)| *count)
             .unwrap_or(0)
     }
@@ -176,10 +176,10 @@ impl PowTracker {
     pub fn note_attempt(&self, ip: &str, now: i64) {
         let mut map = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() > MAX_TRACKED_CLIENTS {
-            map.retain(|_, (start, _)| now - *start < ATTEMPT_WINDOW_SECS);
+            map.retain(|_, (start, _)| now.saturating_sub(*start) < ATTEMPT_WINDOW_SECS);
         }
         let entry = map.entry(ip.to_string()).or_insert((now, 0));
-        if now - entry.0 >= ATTEMPT_WINDOW_SECS {
+        if now.saturating_sub(entry.0) >= ATTEMPT_WINDOW_SECS {
             *entry = (now, 0);
         }
         entry.1 = entry.1.saturating_add(1);
@@ -250,5 +250,60 @@ mod tests {
         assert!(tracker.needs_challenge("b", 0, now));
         assert!(!tracker.needs_challenge("other", 0, now));
         assert!(!tracker.needs_challenge("b", 0, now + ATTEMPT_WINDOW_SECS));
+    }
+
+    #[test]
+    fn fuzz_pow_verify_never_panics_and_rejects_tampered_inputs() {
+        use crate::fuzz::{cases, Rng};
+
+        let now = 1_764_000_000i64;
+        let sample = issue_at("coffee", now, 8);
+        let sample_nonce = solve(&sample, 0);
+        for case in 0..cases(5_000) {
+            let mut rng = Rng::for_case(0x9047_0001, case);
+            let slug = String::from_utf8_lossy(&rng.bytes(24)).into_owned();
+            let token = if case % 3 == 0 {
+                String::from_utf8_lossy(&rng.mutate(sample.token.as_bytes())).into_owned()
+            } else {
+                String::from_utf8_lossy(&rng.bytes(120)).into_owned()
+            };
+            let nonce = if case % 3 == 0 {
+                sample_nonce.clone()
+            } else {
+                String::from_utf8_lossy(&rng.bytes(24)).into_owned()
+            };
+            let ts = match rng.below(5) {
+                0 => i64::MIN,
+                1 => i64::MAX,
+                2 => 0,
+                3 => -1,
+                _ => now.saturating_add((rng.next() % 1_000) as i64 - 500),
+            };
+            let ok = verify(&slug, &token, &nonce, ts);
+            // Any random or mutated token/slug combination other than the exact valid
+            // sample within its lifetime must never verify.
+            if slug != "coffee" || token != sample.token {
+                assert!(
+                    !ok,
+                    "case {case}: unexpected verify accept for slug={slug:?} token={token:?}"
+                );
+            }
+            if !nonce.bytes().all(|b| b.is_ascii_digit()) || nonce.is_empty() || nonce.len() > 20 {
+                assert!(!ok, "case {case}: non-digit nonce accepted: {nonce:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_timestamps_never_overflow_issue_or_tracker() {
+        for ts in [i64::MIN, -1, 0, i64::MAX - 1, i64::MAX] {
+            let ch = issue("coffee", ts);
+            assert!(ch.token.contains('.'));
+        }
+        let tracker = PowTracker::new();
+        tracker.note_attempt("ip", i64::MIN);
+        let _ = tracker.needs_challenge("ip", 0, i64::MAX);
+        tracker.note_attempt("ip", i64::MAX);
+        let _ = tracker.needs_challenge("ip", 0, i64::MIN);
     }
 }

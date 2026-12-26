@@ -98,6 +98,8 @@ def ebp_answer(path, site, headers=None):
         ext = os.path.splitext(fn)[1]
         if ext in (".js", ".css") and os.path.isfile(fn):
             return 200, TYPES[ext], open(fn, "rb").read(), h
+    if path.endswith("/qr/ln.svg") or path.endswith("/qr/ark.svg"):
+        return 200, "image/svg+xml; charset=utf-8", b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1"/></svg>', h
     if path.endswith("/json"):
         return 200, "application/json", json.dumps(invoice(site.shop_origin)).encode(), h
     if path.endswith("/status"):

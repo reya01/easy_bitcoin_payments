@@ -113,6 +113,7 @@ async fn serve() -> (String, AppState, String, String) {
         wallet: Arc::new(LnWallet),
         webhooks: Arc::new(WebhookEmitter::new(5)),
         pow: easy_bitcoin_payments::pow::PowTracker::new(),
+        logo_cache: easy_bitcoin_payments::routes::brand::LogoCache::new(),
     };
     let app = router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

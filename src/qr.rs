@@ -52,60 +52,75 @@ const LEVEL_L: [(usize, usize, usize, usize, usize); 40] = [
     (30, 19, 118, 6, 119),
 ];
 
+/// Largest EC codeword count per block across all 40 versions at EC level L.
+const MAX_EC_LEN: usize = 30;
+/// Largest QR code module dimension (version 40 = 40 * 4 + 17).
+const MAX_QR_SIZE: usize = 177;
+
 struct GfTables {
     exp: [u8; 512],
     log: [u8; 256],
 }
 
-fn gf_tables() -> GfTables {
+const GF: GfTables = {
     let mut exp = [0u8; 512];
     let mut log = [0u8; 256];
     let mut x: u16 = 1;
-    for (i, slot) in exp.iter_mut().enumerate().take(255) {
-        *slot = x as u8;
+    let mut i = 0usize;
+    while i < 255 {
+        exp[i] = x as u8;
         log[x as usize] = i as u8;
         x <<= 1;
         if x & 0x100 != 0 {
             x ^= 0x11d;
         }
+        i += 1;
     }
-    exp.copy_within(0..255, 255);
+    let mut j = 0usize;
+    while j < 255 {
+        exp[j + 255] = exp[j];
+        j += 1;
+    }
     exp[510] = exp[0];
     exp[511] = exp[1];
     GfTables { exp, log }
-}
+};
 
-fn gmul(gf: &GfTables, a: u8, b: u8) -> u8 {
+#[inline(always)]
+fn gmul(a: u8, b: u8) -> u8 {
     if a == 0 || b == 0 {
         0
     } else {
-        gf.exp[gf.log[a as usize] as usize + gf.log[b as usize] as usize]
+        GF.exp[GF.log[a as usize] as usize + GF.log[b as usize] as usize]
     }
 }
 
-fn rs_gen(gf: &GfTables, n: usize) -> Vec<u8> {
-    let mut g = vec![1u8];
-    for &exp_i in &gf.exp[..n] {
-        let mut ng = vec![0u8; g.len() + 1];
-        for (j, &gj) in g.iter().enumerate() {
-            ng[j] ^= gj;
-            ng[j + 1] ^= gmul(gf, gj, exp_i);
+fn rs_gen(n: usize) -> [u8; MAX_EC_LEN + 1] {
+    debug_assert!(n <= MAX_EC_LEN);
+    let mut g = [0u8; MAX_EC_LEN + 1];
+    g[0] = 1;
+    for (step, &exp_i) in GF.exp[..n].iter().enumerate() {
+        for j in (0..=step).rev() {
+            g[j + 1] ^= gmul(g[j], exp_i);
         }
-        g = ng;
     }
     g
 }
 
-fn rs_rem(gf: &GfTables, data: &[u8], n: usize) -> Vec<u8> {
-    let g = rs_gen(gf, n);
-    let mut r = vec![0u8; n];
+fn rs_rem(data: &[u8], poly: &[u8], n: usize) -> [u8; MAX_EC_LEN] {
+    debug_assert!(n <= MAX_EC_LEN);
+    let mut r = [0u8; MAX_EC_LEN];
+    let coeffs = &poly[1..=n];
     for &byte in data {
         let f = byte ^ r[0];
-        r.rotate_left(1);
+        r.copy_within(1..n, 0);
         r[n - 1] = 0;
         if f != 0 {
-            for (slot, &coeff) in r.iter_mut().zip(&g[1..=n]) {
-                *slot ^= gmul(gf, coeff, f);
+            let log_f = GF.log[f as usize] as usize;
+            for (slot, &coeff) in r[..n].iter_mut().zip(coeffs) {
+                if coeff != 0 {
+                    *slot ^= GF.exp[GF.log[coeff as usize] as usize + log_f];
+                }
             }
         }
     }
@@ -152,15 +167,16 @@ fn encode_data(bytes: &[u8], version: usize) -> Vec<u8> {
     out
 }
 
-fn interleave(gf: &GfTables, data: &[u8], version: usize) -> Vec<u8> {
+fn interleave(data: &[u8], version: usize) -> Vec<u8> {
     let (ec_len, g1_b, g1_d, g2_b, g2_d) = LEVEL_L[version - 1];
-    let mut blocks: Vec<(&[u8], Vec<u8>)> = Vec::with_capacity(g1_b + g2_b);
+    let poly = rs_gen(ec_len);
+    let mut blocks: Vec<(&[u8], [u8; MAX_EC_LEN])> = Vec::with_capacity(g1_b + g2_b);
     let mut pos = 0usize;
     for i in 0..(g1_b + g2_b) {
         let n = if i < g1_b { g1_d } else { g2_d };
         let d = &data[pos..pos + n];
         pos += n;
-        let e = rs_rem(gf, d, ec_len);
+        let e = rs_rem(d, &poly, ec_len);
         blocks.push((d, e));
     }
     let max_d = if g2_b > 0 { g2_d } else { g1_d };
@@ -256,56 +272,70 @@ fn mask_bit(k: u32, x: usize, y: usize) -> bool {
     }
 }
 
+/// Single-pass row-major ISO/IEC 18004 mask penalty scorer using an 11-bit
+/// rolling window for finder-like patterns (`10111010000` / `00001011101`).
 fn penalty(m: &[bool], size: usize) -> usize {
+    debug_assert!(size <= MAX_QR_SIZE);
     let mut p = 0usize;
-    let score_lines = |p: &mut usize, transpose: bool| {
-        for a in 0..size {
-            let get = |b: usize| {
-                if transpose {
-                    m[b * size + a]
-                } else {
-                    m[a * size + b]
-                }
-            };
-            let mut run = 1usize;
-            for b in 1..size {
-                if get(b) == get(b - 1) {
-                    run += 1;
-                    if run == 5 {
-                        *p += 3;
-                    } else if run > 5 {
-                        *p += 1;
+    let mut dark = 0usize;
+    let mut col_run = [1u8; MAX_QR_SIZE];
+    let mut col_bits = [0u16; MAX_QR_SIZE];
+
+    for y in 0..size {
+        let row = &m[y * size..(y + 1) * size];
+        let mut row_run = 1usize;
+        let mut row_bits = 0u16;
+        let mut prev_bit = false;
+
+        for (x, &bit) in row.iter().enumerate() {
+            dark += usize::from(bit);
+            row_bits = ((row_bits << 1) | u16::from(bit)) & 0x7FF;
+            if x > 0 {
+                if bit == prev_bit {
+                    row_run += 1;
+                    if row_run == 5 {
+                        p += 3;
+                    } else if row_run > 5 {
+                        p += 1;
                     }
                 } else {
-                    run = 1;
+                    row_run = 1;
                 }
             }
-            for b in 0..size.saturating_sub(10) {
-                let mut bits = 0u16;
-                for k in 0..11 {
-                    bits = (bits << 1) | u16::from(get(b + k));
-                }
-                // 10111010000 (0x5d0) or 00001011101 (0x05d)
-                if bits == 0b10111010000 || bits == 0b00001011101 {
-                    *p += 40;
-                }
+            prev_bit = bit;
+            if x >= 10 && (row_bits == 0b10111010000 || row_bits == 0b00001011101) {
+                p += 40;
+            }
+
+            let cb = ((col_bits[x] << 1) | u16::from(bit)) & 0x7FF;
+            col_bits[x] = cb;
+            if y >= 10 && (cb == 0b10111010000 || cb == 0b00001011101) {
+                p += 40;
             }
         }
-    };
-    score_lines(&mut p, false);
-    score_lines(&mut p, true);
-    for y in 0..size - 1 {
-        for x in 0..size - 1 {
-            let c = m[y * size + x];
-            if c == m[y * size + x + 1]
-                && c == m[(y + 1) * size + x]
-                && c == m[(y + 1) * size + x + 1]
-            {
-                p += 3;
+
+        if y > 0 {
+            let prev_row = &m[(y - 1) * size..y * size];
+            for x in 0..size {
+                let cur = row[x];
+                let up = prev_row[x];
+                if cur == up {
+                    col_run[x] += 1;
+                    if col_run[x] == 5 {
+                        p += 3;
+                    } else if col_run[x] > 5 {
+                        p += 1;
+                    }
+                } else {
+                    col_run[x] = 1;
+                }
+                if x > 0 && cur == row[x - 1] && cur == up && cur == prev_row[x - 1] {
+                    p += 3;
+                }
             }
         }
     }
-    let dark = m.iter().filter(|&&b| b).count();
+
     let total = size * size;
     let diff = (dark * 20).abs_diff(total * 10);
     p += (diff / total) * 10;
@@ -334,8 +364,7 @@ pub fn encode(text: &str) -> Result<QrMatrix, &'static str> {
         })
         .ok_or("text too long for a QR code")?;
 
-    let gf = gf_tables();
-    let codewords = interleave(&gf, &encode_data(bytes, version), version);
+    let codewords = interleave(&encode_data(bytes, version), version);
 
     let size = version * 4 + 17;
     let mut base = vec![false; size * size];
@@ -440,13 +469,14 @@ pub fn encode(text: &str) -> Result<QrMatrix, &'static str> {
     }
 
     // Pick lowest-penalty mask among 0..8
-    let mut best = Vec::new();
+    let mut best = vec![false; size * size];
     let mut best_p = usize::MAX;
     let mut candidate = vec![false; size * size];
     for k in 0..8u32 {
         for y in 0..size {
+            let row_off = y * size;
             for x in 0..size {
-                let off = y * size + x;
+                let off = row_off + x;
                 candidate[off] = if fn_mask[off] {
                     base[off]
                 } else {
@@ -458,7 +488,7 @@ pub fn encode(text: &str) -> Result<QrMatrix, &'static str> {
         let pen = penalty(&candidate, size);
         if pen < best_p {
             best_p = pen;
-            best = candidate.clone();
+            std::mem::swap(&mut best, &mut candidate);
         }
     }
 
@@ -470,20 +500,32 @@ pub fn encode(text: &str) -> Result<QrMatrix, &'static str> {
 }
 
 /// Render an ISO/IEC 18004 QR code as a crisp self-contained SVG string.
+/// Consecutive horizontal dark modules are merged into single rectangle runs
+/// (`M{x} {y}h{run}v1h-{run}z`), cutting raw SVG size roughly in half while
+/// rendering pixel-identically.
 pub fn svg(text: &str) -> Result<String, &'static str> {
     let q = encode(text)?;
     let mg = 4usize;
     let n = q.size + mg * 2;
-    let mut out = String::with_capacity(q.size * q.size * 6 + 180);
+    let mut out = String::with_capacity(q.size * q.size * 3 + 180);
     let _ = write!(
         out,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {n} {n}\" shape-rendering=\"crispEdges\" role=\"img\" aria-label=\"QR code\"><rect width=\"100%\" height=\"100%\" fill=\"#fff\"/><path fill=\"#000\" d=\""
     );
     for y in 0..q.size {
-        for x in 0..q.size {
-            if q.modules[y * q.size + x] {
-                let _ = write!(out, "M{} {}h1v1h-1z", x + mg, y + mg);
+        let row = &q.modules[y * q.size..(y + 1) * q.size];
+        let mut x = 0usize;
+        while x < q.size {
+            if !row[x] {
+                x += 1;
+                continue;
             }
+            let start = x;
+            while x < q.size && row[x] {
+                x += 1;
+            }
+            let run = x - start;
+            let _ = write!(out, "M{} {}h{run}v1h-{run}z", start + mg, y + mg);
         }
     }
     out.push_str("\"/></svg>");
@@ -592,6 +634,135 @@ mod tests {
             assert!(out.ends_with("\"/></svg>"));
             assert!(!out.contains("<script"));
             assert!(!out.contains("javascript:"));
+        }
+    }
+
+    #[test]
+    fn svg_horizontal_runs_render_identical_matrix_and_shrink_payload() {
+        let bolt11 = format!("lnbc15u1p{}", "q".repeat(278));
+        let ark = "ark1pu6h30ws3zgf3g9gkzuvpjxsmrsw3u8eqyy3zxfp9ycnjs2f29vkz6t30xqcnyve5x5mrwwpe8ganc0f78aqyzsjrg3z5v36gf99yknzdfe84q52j2d2924srr43da";
+        for text in ["", "hello", ark, &bolt11] {
+            let m = encode(text).unwrap();
+            let out = svg(text).unwrap();
+            let d_start = out.find(" d=\"").unwrap() + 4;
+            let d_end = out[d_start..].find('"').unwrap() + d_start;
+            let path = &out[d_start..d_end];
+
+            // Rasterize every `M{x} {y}h{run}v1h-{run}z` command back into a boolean grid.
+            let mg = 4usize;
+            let mut rendered = vec![false; m.size * m.size];
+            for cmd in path.split('z').filter(|s| !s.is_empty()) {
+                let rest = cmd.strip_prefix('M').expect("expected M command");
+                let (xy, hv) = rest.split_once('h').expect("expected h command");
+                let (xs, ys) = xy.split_once(' ').expect("expected x y");
+                let (run_s, tail) = hv.split_once("v1h-").expect("expected v1h-");
+                let x: usize = xs.parse().unwrap();
+                let y: usize = ys.parse().unwrap();
+                let run: usize = run_s.parse().unwrap();
+                let back: usize = tail.parse().unwrap();
+                assert_eq!(run, back, "horizontal return must match run width");
+                assert!(run >= 1);
+                let gx = x.checked_sub(mg).unwrap();
+                let gy = y.checked_sub(mg).unwrap();
+                assert!(gx + run <= m.size && gy < m.size);
+                for dx in 0..run {
+                    let off = gy * m.size + (gx + dx);
+                    assert!(
+                        !rendered[off],
+                        "overlapping SVG runs at ({}, {gy})",
+                        gx + dx
+                    );
+                    rendered[off] = true;
+                }
+            }
+            assert_eq!(rendered, m.modules, "SVG pixels must match QR matrix");
+
+            // Compare against naive 1-module-per-rect SVG size.
+            if text.len() >= 100 {
+                let mut naive = String::new();
+                for y in 0..m.size {
+                    for x in 0..m.size {
+                        if m.modules[y * m.size + x] {
+                            let _ = write!(naive, "M{} {}h1v1h-1z", x + mg, y + mg);
+                        }
+                    }
+                }
+                assert!(
+                    path.len() * 10 < naive.len() * 6,
+                    "expected >40% SVG path reduction: merged={} naive={}",
+                    path.len(),
+                    naive.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_pass_penalty_matches_reference_implementation() {
+        fn ref_penalty(m: &[bool], size: usize) -> usize {
+            let mut p = 0usize;
+            let score = |p: &mut usize, transpose: bool| {
+                for a in 0..size {
+                    let get = |b: usize| {
+                        if transpose {
+                            m[b * size + a]
+                        } else {
+                            m[a * size + b]
+                        }
+                    };
+                    let mut run = 1usize;
+                    for b in 1..size {
+                        if get(b) == get(b - 1) {
+                            run += 1;
+                            if run == 5 {
+                                *p += 3;
+                            } else if run > 5 {
+                                *p += 1;
+                            }
+                        } else {
+                            run = 1;
+                        }
+                    }
+                    for b in 0..size.saturating_sub(10) {
+                        let mut bits = 0u16;
+                        for k in 0..11 {
+                            bits = (bits << 1) | u16::from(get(b + k));
+                        }
+                        if bits == 0b10111010000 || bits == 0b00001011101 {
+                            *p += 40;
+                        }
+                    }
+                }
+            };
+            score(&mut p, false);
+            score(&mut p, true);
+            for y in 0..size - 1 {
+                for x in 0..size - 1 {
+                    let c = m[y * size + x];
+                    if c == m[y * size + x + 1]
+                        && c == m[(y + 1) * size + x]
+                        && c == m[(y + 1) * size + x + 1]
+                    {
+                        p += 3;
+                    }
+                }
+            }
+            let dark = m.iter().filter(|&&b| b).count();
+            let total = size * size;
+            let diff = (dark * 20).abs_diff(total * 10);
+            p += (diff / total) * 10;
+            p
+        }
+
+        for len in [1usize, 18, 40, 80, 130, 200, 287, 420, 650, 850] {
+            let text = "a".repeat(len);
+            let m = encode(&text).unwrap();
+            assert_eq!(
+                penalty(&m.modules, m.size),
+                ref_penalty(&m.modules, m.size),
+                "penalty mismatch for len={len} (v={})",
+                m.version
+            );
         }
     }
 }

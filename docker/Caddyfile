@@ -25,7 +25,7 @@
 }
 
 {$EBP_SITE_NAMES} {
-	encode gzip
+	encode zstd gzip
 	# Tell browsers to use https only for this address (about six months), so
 	# nobody can be tricked into the plain http version of the admin page.
 	# Not sent for the local test name, where it would only get in the way.

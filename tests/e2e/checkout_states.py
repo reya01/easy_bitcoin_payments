@@ -57,6 +57,12 @@ def run_case(b, name, json_resp, statuses, checks, width=360, json_delay_ms=0, i
             if "v=missing" in route.request.url:
                 return route.fulfill(status=404, body="")
             return route.fulfill(status=200, content_type="image/png", body=open(os.path.join(ROOT, "assets", "mascot", "lifter.png"), "rb").read())
+        if path.endswith("/qr/ln.svg") or path.endswith("/qr/ark.svg"):
+            return route.fulfill(
+                status=200,
+                content_type="image/svg+xml; charset=utf-8",
+                body='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1"/></svg>',
+            )
         if path.endswith("/json"):
             if json_resp == "abort":
                 return route.abort()

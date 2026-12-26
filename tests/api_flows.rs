@@ -86,6 +86,7 @@ async fn serve_with_rates(
         wallet: Arc::new(StubWallet::new()),
         webhooks: Arc::new(WebhookEmitter::new(5)),
         pow: easy_bitcoin_payments::pow::PowTracker::new(),
+        logo_cache: easy_bitcoin_payments::routes::brand::LogoCache::new(),
     };
     let app = router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5617,6 +5618,7 @@ async fn serve_fresh_setup(barkd_url: String, tried_before: bool) -> (String, Ap
         wallet: Arc::new(StubWallet::new()),
         webhooks: Arc::new(WebhookEmitter::new(5)),
         pow: easy_bitcoin_payments::pow::PowTracker::new(),
+        logo_cache: easy_bitcoin_payments::routes::brand::LogoCache::new(),
     };
     let app = router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5733,6 +5735,7 @@ async fn fresh_setup_defaults_to_mainnet_and_requires_confirmation() {
         wallet: Arc::new(StubWallet::new()),
         webhooks: Arc::new(WebhookEmitter::new(5)),
         pow: easy_bitcoin_payments::pow::PowTracker::new(),
+        logo_cache: easy_bitcoin_payments::routes::brand::LogoCache::new(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let test_base = format!("http://{}", listener.local_addr().unwrap());
@@ -6925,7 +6928,24 @@ async fn the_checkout_shows_the_shops_logo_and_colour_and_takes_only_real_pictur
         .unwrap();
     assert_eq!(served.status(), 200);
     assert_eq!(served.headers()["content-type"], "image/png");
+    assert_eq!(
+        served.headers()["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
     assert_eq!(served.bytes().await.unwrap().to_vec(), png);
+
+    // Unversioned `/brand/logo` keeps the conservative fallback Cache-Control.
+    let unversioned = client
+        .get(format!("{base}/brand/logo"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unversioned.status(), 200);
+    assert_eq!(
+        unversioned.headers()["cache-control"],
+        "public, max-age=86400"
+    );
 
     // A colour code only.
     assert_eq!(
@@ -6984,7 +7004,7 @@ async fn the_checkout_shows_the_shops_logo_and_colour_and_takes_only_real_pictur
     assert_eq!(d["brand"]["accent"], "#1a3f8f");
     assert_eq!(d["brand"]["logo"], logo);
 
-    // Removing goes back to the standard look.
+    // Removing goes back to the standard look and invalidates the logo cache.
     let v: serde_json::Value = post("/admin/brand/logo/remove", serde_json::json!({}))
         .await
         .unwrap()
@@ -6992,6 +7012,13 @@ async fn the_checkout_shows_the_shops_logo_and_colour_and_takes_only_real_pictur
         .await
         .unwrap();
     assert!(v["logo"].is_null());
+    let removed = client
+        .get(format!("{base}/brand/logo"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), 404);
     let v: serde_json::Value = post("/admin/brand/accent", serde_json::json!({"accent": null}))
         .await
         .unwrap()
@@ -7496,7 +7523,7 @@ async fn checkout_server_renders_html_and_rust_qr_svg() {
         .unwrap();
     assert_eq!(bad.status(), 404);
 
-    // JSON payload also includes pure-Rust ark_qr_svg.
+    // JSON payload also includes pure-Rust ark_qr_svg by default, and omits it with ?qr=0.
     let j: serde_json::Value = client
         .get(format!("{base}/i/{id}/json"))
         .header("host", "localhost")
@@ -7507,6 +7534,44 @@ async fn checkout_server_renders_html_and_rust_qr_svg() {
         .await
         .unwrap();
     assert!(j["ark_qr_svg"].as_str().unwrap().starts_with("<svg "));
+
+    let j_no_qr: serde_json::Value = client
+        .get(format!("{base}/i/{id}/json?qr=0"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(j_no_qr["ark_qr_svg"].is_null());
+    assert_eq!(j_no_qr["ark_address"], j["ark_address"]);
+
+    // Versioned static asset (?v=<etag>) serves immutable 1-year Cache-Control.
+    let js_plain = client
+        .get(format!("{base}/assets/checkout.js"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(js_plain.status(), 200);
+    assert_eq!(js_plain.headers()["cache-control"], "no-cache");
+    let js_etag = js_plain.headers()["etag"]
+        .to_str()
+        .unwrap()
+        .trim_matches('"')
+        .to_string();
+    let js_imm = client
+        .get(format!("{base}/assets/checkout.js?v={js_etag}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(js_imm.status(), 200);
+    assert_eq!(
+        js_imm.headers()["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
 
     // Terminal invoices must NOT server-render a scannable QR code, must hide
     // #pay-card, must 404 on /qr/, and must redact payable fields from /json.

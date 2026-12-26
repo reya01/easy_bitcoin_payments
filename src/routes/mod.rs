@@ -54,6 +54,8 @@ pub struct AppState {
     pub webhooks: Arc<WebhookEmitter>,
     /// Per-server progressive PoW attempt tracking for public Pay Pages.
     pub pow: crate::pow::PowTracker,
+    /// Per-server in-memory cache for `GET /brand/logo` (invalidated on logo upload/removal).
+    pub logo_cache: crate::routes::brand::LogoCache,
 }
 
 impl AppState {

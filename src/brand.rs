@@ -67,15 +67,30 @@ pub fn sanitize_logo(bytes: &[u8]) -> Result<Vec<u8>, AppError> {
     })
 }
 
+/// Compile-time IEEE 802.3 CRC-32 lookup table (polynomial `0xEDB8_8320`).
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 /// Standard IEEE 802.3 CRC-32 used by PNG chunks (ISO/IEC 15948).
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
     !crc
 }
@@ -439,11 +454,20 @@ fn strip_webp_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
 
 const LOGO_VERSION_KEY: &str = "brand_logo_version";
 
+pub(crate) fn store_sanitized_logo_hex(
+    conn: &Connection,
+    hex_body: &str,
+    version: &str,
+) -> Result<(), AppError> {
+    settings::set(conn, LOGO_KEY, hex_body)?;
+    settings::set(conn, LOGO_VERSION_KEY, version)
+}
+
 pub fn set_logo(conn: &Connection, bytes: &[u8]) -> Result<(), AppError> {
     let cleaned = sanitize_logo(bytes)?;
     let ver = logo_version(&cleaned);
-    settings::set(conn, LOGO_KEY, &hex::encode(&cleaned))?;
-    settings::set(conn, LOGO_VERSION_KEY, &ver)
+    let hex_body = hex::encode(&cleaned);
+    store_sanitized_logo_hex(conn, &hex_body, &ver)
 }
 
 pub fn clear_logo(conn: &Connection) -> Result<(), AppError> {
@@ -1132,5 +1156,45 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn crc32_table_matches_ieee_vectors_and_bitwise_reference() {
+        fn bitwise_crc32(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        // Standard IEEE 802.3 / ISO 3309 test vectors.
+        assert_eq!(crc32(b""), 0x0000_0000);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        // PNG IEND chunk type has fixed well-known CRC 0xAE426082.
+        assert_eq!(crc32(b"IEND"), 0xAE42_6082);
+
+        // Exhaustive check of all single-byte values.
+        for b in 0u8..=255 {
+            assert_eq!(crc32(&[b]), bitwise_crc32(&[b]), "single byte {b:#04x}");
+        }
+
+        // Deterministic pseudo-random buffers of various lengths.
+        let mut x: u64 = 0x0123_4567_89ab_cdef;
+        for len in [1usize, 7, 16, 63, 64, 255, 1024, 4096] {
+            let buf: Vec<u8> = (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x & 0xff) as u8
+                })
+                .collect();
+            assert_eq!(crc32(&buf), bitwise_crc32(&buf), "len={len}");
+        }
     }
 }

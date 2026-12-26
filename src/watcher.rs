@@ -2934,4 +2934,109 @@ mod tests {
             "pending invoices keep the short poll interval"
         );
     }
+
+    #[test]
+    fn credited_amount_for_sats_enforces_odd_half_floor_and_positive_bounds() {
+        // Odd invoice amount (101 sats): min_downside = 50 + 1 = 51.
+        // With a generous quoted fee margin (60 sats), 51 credits 101 while 50 must not.
+        assert_eq!(credited_amount_for_sats(51, true, 101, 60), 101);
+        assert_eq!(credited_amount_for_sats(50, true, 101, 60), 50);
+
+        // Non-positive received or invoice amounts never snap to invoice_amount_sats.
+        assert_eq!(credited_amount_for_sats(0, true, 10, 5), 0);
+        assert_eq!(credited_amount_for_sats(-5, true, 10, 5), -5);
+        assert_eq!(credited_amount_for_sats(5, true, 0, 5), 5);
+        assert_eq!(credited_amount_for_sats(5, false, 10, 5), 5);
+    }
+
+    #[tokio::test]
+    async fn emit_invoice_event_uses_status_specific_timestamps_for_custom_webhooks() {
+        let db = Db::open(":memory:").unwrap();
+        let watcher = PollingWatcher::new(
+            Arc::new(FakeWallet {
+                payments: vec![],
+                vtxos: vec![],
+            }),
+            db.clone(),
+            Arc::new(WebhookEmitter::new(1)),
+            Duration::from_secs(1),
+            604_800,
+        );
+
+        let (store_id, paid_inv, exp_inv, under_inv) = db
+            .call(|conn| {
+                let (store, _, _) = crate::store::create(conn, "Hook Shop", None)?;
+                let events: Vec<String> = vec![
+                    "invoice.paid".into(),
+                    "invoice.expired".into(),
+                    "invoice.underpaid".into(),
+                ];
+                // Endpoint created at t=1500: AFTER created_at (1000), BEFORE paid_at/expires_at/detected_at (2000).
+                crate::webhook_endpoints::create(
+                    conn,
+                    &store.id,
+                    "After Create",
+                    "https://hooks.example.com/ebp",
+                    Some(&events),
+                    false,
+                    1_500,
+                )?;
+                for (id, status, paid_sats, paid_at, expires_at) in [
+                    ("inv_ts_paid", "paid", 1_000, Some(2_000i64), 3_000i64),
+                    ("inv_ts_exp", "expired", 0, None, 2_000i64),
+                    ("inv_ts_under", "underpaid", 400, None, 3_000i64),
+                ] {
+                    conn.execute(
+                        "INSERT INTO invoices (id, store_id, status, amount_sats, paid_sats, ark_address, onchain_address, expires_at, created_at, paid_at)
+                         VALUES (?1, ?2, ?3, 1000, ?4, ?5, 'tb1x', ?6, 1000, ?7)",
+                        rusqlite::params![id, store.id, status, paid_sats, format!("tark1{id}"), expires_at, paid_at],
+                    )?;
+                }
+                conn.execute(
+                    "INSERT INTO payments (id, invoice_id, amount_sats, rail, detected_at)
+                     VALUES ('pay_u1', 'inv_ts_under', 400, 'ark', 2000)",
+                    [],
+                )?;
+                Ok((
+                    store.id.clone(),
+                    crate::invoice::get(conn, &store.id, "inv_ts_paid")?.unwrap(),
+                    crate::invoice::get(conn, &store.id, "inv_ts_exp")?.unwrap(),
+                    crate::invoice::get(conn, &store.id, "inv_ts_under")?.unwrap(),
+                ))
+            })
+            .await
+            .unwrap();
+
+        watcher
+            .emit_invoice_event(&store_id, &paid_inv, InvoiceStatus::Paid, false)
+            .await;
+        watcher
+            .emit_invoice_event(&store_id, &exp_inv, InvoiceStatus::Expired, false)
+            .await;
+        watcher
+            .emit_invoice_event(&store_id, &under_inv, InvoiceStatus::Underpaid, false)
+            .await;
+
+        let events: Vec<String> = db
+            .call(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT event FROM webhook_outbox WHERE endpoint_id IS NOT NULL ORDER BY event ASC",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                "invoice.expired".to_string(),
+                "invoice.paid".to_string(),
+                "invoice.underpaid".to_string(),
+            ],
+            "each event must evaluate custom-endpoint eligibility at its own status timestamp, not created_at"
+        );
+    }
 }

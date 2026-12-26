@@ -886,3 +886,17 @@ fn ln_bolt11(conn: &rusqlite::Connection, invoice_id: &str) -> Result<Option<Str
         .optional()?;
     Ok(raw.filter(|b| crate::manual_invoice::bolt11_expires_at(b).is_none_or(|exp| exp > now)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_html_encodes_all_five_special_characters() {
+        assert_eq!(
+            escape_html(r#"<script>alert("a&b's")</script>"#),
+            "&lt;script&gt;alert(&quot;a&amp;b&#39;s&quot;)&lt;/script&gt;"
+        );
+        assert_eq!(escape_html("plain text 123"), "plain text 123");
+    }
+}

@@ -931,3 +931,49 @@ async fn passkey_first_requires_2fa_and_passkey_and_turns_off_when_last_passkey_
     .await
     .unwrap();
 }
+
+#[test]
+fn clear_purpose_drops_only_matching_purpose_and_keeps_others() {
+    let store = Challenges::new();
+    let now = 1_764_000_000;
+    let signin_b64 = b64url_encode(&store.issue(Purpose::SignIn, None, now));
+    let stepup_b64 = b64url_encode(&store.issue(Purpose::StepUp, Some("sess1"), now));
+
+    store.clear_purpose(Purpose::SignIn);
+
+    assert!(
+        store
+            .take(Purpose::SignIn, None, &signin_b64, now)
+            .is_none(),
+        "cleared purpose must be removed"
+    );
+    assert!(
+        store
+            .take(Purpose::StepUp, Some("sess1"), &stepup_b64, now)
+            .is_some(),
+        "unrelated purpose must remain intact"
+    );
+}
+
+#[tokio::test]
+async fn remove_missing_passkey_id_does_not_turn_off_passkey_first() {
+    let db = db();
+    db.call(|c| {
+        let secret = crate::totp::begin_setup(c)?;
+        let key = crate::totp::base32_decode(&secret).unwrap();
+        let code = crate::totp::code_for_step(&key, 1000 / 30);
+        crate::totp::confirm(c, &code, 1000)?;
+
+        let saved = add(c, &new_cred(1), "Phone", 1_764_000_000)?;
+        set_passkey_first(c, true)?;
+
+        assert!(!remove(c, saved.id + 999)?);
+        assert!(
+            is_passkey_first(c)?,
+            "failed delete must not disable passkey-first mode while a passkey exists"
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

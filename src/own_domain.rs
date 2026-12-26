@@ -1683,9 +1683,11 @@ mod tests {
         // precheck classifies a resolved private IP that differs from expected as Elsewhere.
         let expected = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7));
         let finding = precheck("127.0.0.1", "cl256", Some(expected)).await;
-        assert!(
-            matches!(finding, Finding::Elsewhere { ref found } if found.iter().any(|ip| ip == "127.0.0.1")),
-            "unexpected finding: {finding:?}"
+        assert_eq!(
+            finding,
+            Finding::Elsewhere {
+                found: vec!["a private network address".to_string()]
+            }
         );
     }
 }

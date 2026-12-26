@@ -1338,13 +1338,107 @@ mod cross_site_tests {
             &spoof,
             "192.168.1.10"
         ));
-        for hdr in ["x-forwarded-host", "x-real-ip"] {
+        for hdr in [
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-real-ip",
+            "forwarded",
+            "x-forwarded-proto",
+        ] {
             let mut h = spoof.clone();
             h.insert(
                 axum::http::header::HeaderName::from_static(hdr),
                 HeaderValue::from_static("pay.example.com"),
             );
-            assert!(!super::is_plain_http_lan(&lan_cfg, &h, "192.168.1.10"));
+            assert!(
+                !super::is_plain_http_lan(&lan_cfg, &h, "192.168.1.10"),
+                "proxy header {hdr} must disable plain-HTTP LAN bypass"
+            );
         }
+
+        let https_cfg = crate::config::Config {
+            public_base_url: "https://localhost:8080".into(),
+            ..Default::default()
+        };
+        assert!(!super::is_plain_http_lan(
+            &https_cfg,
+            &spoof,
+            "192.168.1.10"
+        ));
+    }
+
+    #[test]
+    fn lan_ip_and_hostname_helpers_enforce_exact_private_ranges() {
+        for priv_ip in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "169.254.1.1",
+            "fc00::1",
+            "fd00::1",
+            "fdff::1",
+            "fe80::1",
+            "fe81::1",
+            "febf::1",
+            "[fe80::1]/64",
+        ] {
+            assert!(
+                super::is_private_lan_ip(priv_ip),
+                "{priv_ip} should be private LAN IP"
+            );
+        }
+        for pub_ip in [
+            "172.15.255.255",
+            "172.32.0.1",
+            "127.0.0.1",
+            "8.8.8.8",
+            "fbff::1",
+            "fe00::1",
+            "fec0::1",
+            "2001:db8::1",
+            "::1",
+            "not-an-ip",
+        ] {
+            assert!(
+                !super::is_private_lan_ip(pub_ip),
+                "{pub_ip} must not be private LAN IP"
+            );
+        }
+
+        for ok_host in [
+            "my-shop.local",
+            "my-box",
+            "pay-1.lan",
+            "fe80::1",
+            "[fc00::1]",
+        ] {
+            assert!(
+                super::is_lan_hostname(ok_host),
+                "{ok_host} should be LAN hostname"
+            );
+        }
+        for bad_host in [
+            "",
+            "localhost",
+            "127.0.0.1",
+            "[::1]",
+            "pay.example.com",
+            "my_box",
+            "shop/1",
+        ] {
+            assert!(
+                !super::is_lan_hostname(bad_host),
+                "{bad_host} must not be LAN hostname"
+            );
+        }
+    }
+
+    #[test]
+    fn create_link_request_defaults_currency_to_sats_and_allow_custom_to_true() {
+        let req: super::CreateLinkRequest =
+            serde_json::from_str(r#"{"slug":"coffee","title":"Coffee"}"#).unwrap();
+        assert_eq!(req.currency, "SATS");
+        assert!(req.allow_custom);
     }
 }

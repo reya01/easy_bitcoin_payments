@@ -1012,4 +1012,44 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn read_regular_no_symlink_enforces_exact_size_and_file_type_checks() {
+        let dir = temp_dir("read-reg");
+        let max_bytes = 16usize;
+
+        // Exact max_bytes regular file succeeds.
+        let exact_p = dir.join("exact.txt");
+        let payload = vec![b'x'; max_bytes];
+        fs::write(&exact_p, &payload).unwrap();
+        assert_eq!(
+            read_regular_no_symlink(&exact_p, max_bytes).unwrap(),
+            payload
+        );
+
+        // max_bytes + 1 and max_bytes + 2 fail with the pre-open size check.
+        for extra in [1usize, 2] {
+            let over_p = dir.join(format!("over_{extra}.txt"));
+            fs::write(&over_p, vec![b'x'; max_bytes + extra]).unwrap();
+            let err = read_regular_no_symlink(&over_p, max_bytes).unwrap_err();
+            assert!(err.contains("too large"), "extra={extra}: {err}");
+        }
+
+        // Directory is rejected at the symlink/regular-file check.
+        let sub_dir = dir.join("subdir");
+        fs::create_dir(&sub_dir).unwrap();
+        let dir_err = read_regular_no_symlink(&sub_dir, max_bytes).unwrap_err();
+        assert!(dir_err.contains("regular file"), "{dir_err}");
+
+        // Symlink to a valid regular file is rejected.
+        #[cfg(unix)]
+        {
+            let link_p = dir.join("link.txt");
+            std::os::unix::fs::symlink(&exact_p, &link_p).unwrap();
+            let link_err = read_regular_no_symlink(&link_p, max_bytes).unwrap_err();
+            assert!(link_err.contains("not a symlink"), "{link_err}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

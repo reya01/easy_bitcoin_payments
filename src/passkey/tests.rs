@@ -975,3 +975,43 @@ async fn remove_missing_passkey_id_does_not_turn_off_passkey_first() {
     .await
     .unwrap();
 }
+
+#[test]
+fn cbor_two_byte_headers_and_high_bit_base64url_round_trip() {
+    // Array of 24 one-byte uints: header is 2 bytes (`pos = 2`), `d.len() = 26`.
+    // Remaining length is `26 - 2 = 24`, whereas `26 / 2 = 13 < 24`.
+    let mut arr = vec![0x98u8, 24];
+    arr.extend(std::iter::repeat_n(0x01u8, 24));
+    let (item, used) = read_item(&arr, 0).unwrap();
+    assert_eq!(used, arr.len());
+    assert!(matches!(item, Cbor::Array(v) if v.len() == 24));
+
+    // Map of 24 one-byte key/value pairs: header is 2 bytes (`pos = 2`), `d.len() = 50`.
+    // Remaining length is `50 - 2 = 48`, whereas `50 / 2 = 25 < 48`.
+    let mut map = vec![0xB8u8, 24];
+    map.extend(std::iter::repeat_n(0x01u8, 48));
+    let (item, used) = read_item(&map, 0).unwrap();
+    assert_eq!(used, map.len());
+    assert!(matches!(item, Cbor::Map(v) if v.len() == 24));
+
+    // Truncated by 1 byte must be rejected for both array and map.
+    assert!(read_item(&arr[..arr.len() - 1], 0).is_none());
+    assert!(read_item(&map[..map.len() - 1], 0).is_none());
+
+    // Non-multiple-of-3 high-bit base64url round-trips.
+    for sample in [
+        &[0xffu8][..],
+        &[0x80, 0xff][..],
+        &[0xff, 0xfe, 0xfd][..],
+        &[0x80, 0x81, 0xfe, 0xff][..],
+        &[0xff, 0x00, 0xff, 0x80, 0x7f][..],
+    ] {
+        let enc = b64url_encode(sample);
+        assert_eq!(b64url_decode(&enc).unwrap(), sample);
+    }
+
+    // Relying party handles default HTTP localhost port and subdomains cleanly.
+    let sub = rp_from_base_url("http://shop.localhost:80").unwrap();
+    assert_eq!(sub.id, "shop.localhost");
+    assert_eq!(sub.origin, "http://shop.localhost");
+}

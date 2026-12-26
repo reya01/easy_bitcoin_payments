@@ -399,6 +399,50 @@ mod lightning_fee_tests {
     }
 
     #[test]
+    fn fee_estimate_enforces_float_and_negative_percent_boundaries() {
+        assert_eq!(
+            parse_lightning_fee_estimate(&serde_json::json!({"fee_sat": 0.0}), 50_000),
+            Some(0)
+        );
+        assert_eq!(
+            parse_lightning_fee_estimate(&serde_json::json!({"fee_sat": 12.5}), 50_000),
+            Some(12)
+        );
+        assert_eq!(
+            parse_lightning_fee_estimate(
+                &serde_json::json!({"fee_sat": MAX_LIGHTNING_FEE_ESTIMATE_SAT as f64}),
+                50_000
+            ),
+            Some(MAX_LIGHTNING_FEE_ESTIMATE_SAT)
+        );
+        // Negative or above-cap floats must return None (not clamp to 0 or truncate into range).
+        assert_eq!(
+            parse_lightning_fee_estimate(&serde_json::json!({"fee_sat": -1.5}), 50_000),
+            None
+        );
+        assert_eq!(
+            parse_lightning_fee_estimate(
+                &serde_json::json!({"fee_sat": (MAX_LIGHTNING_FEE_ESTIMATE_SAT as f64) + 0.5}),
+                50_000
+            ),
+            None
+        );
+        assert_eq!(
+            parse_lightning_fee_estimate(&serde_json::json!({"fee_sat": 1e20}), 50_000),
+            None
+        );
+        // Negative percent must be rejected even when amount_sats is 0 or negative.
+        assert_eq!(
+            parse_lightning_fee_estimate(&serde_json::json!({"fee_percent": -1.0}), 0),
+            None
+        );
+        assert_eq!(
+            parse_lightning_fee_estimate(&serde_json::json!({"fee_percent": -1.0}), -1_000),
+            None
+        );
+    }
+
+    #[test]
     fn fee_estimate_is_fetched_from_mock_barkd_over_http() {
         // Mock barkd: one GET, one canned fee table, then done.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1560,5 +1604,97 @@ mod lightning_timeout_tests {
             .filter(|r| r.route() == "/api/v1/lightning/receives/invoice")
             .count();
         assert_eq!(ln_hits, 1, "must not retry Unavailable LN errors");
+    }
+
+    struct FastArkWallet;
+
+    impl WalletAdapter for FastArkWallet {
+        fn receive_addresses(&self, invoice_id: &str) -> Result<ReceiveAddresses, WalletError> {
+            Ok(ReceiveAddresses {
+                ark_address: format!("tark1qfast{invoice_id}"),
+            })
+        }
+
+        fn balance_sats(&self) -> Result<i64, WalletError> {
+            Ok(0)
+        }
+
+        fn poll_payments(&self, _since: i64) -> Result<Vec<WalletPayment>, WalletError> {
+            Ok(Vec::new())
+        }
+
+        fn health(&self) -> WalletHealth {
+            WalletHealth {
+                reachable: true,
+                balance_sats: Some(0),
+                asp: AspStatus::Ok,
+                detail: "ok".to_string(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn create_enforces_exact_expiry_minutes_boundaries() {
+        let db = Db::open(":memory:").unwrap();
+        let (store, _, _) = db
+            .call(|conn| crate::store::create(conn, "Expiry Shop", None))
+            .await
+            .unwrap();
+        let max_expiry = 60i64;
+        let config = Arc::new(Config {
+            max_expiry_minutes: max_expiry,
+            invoice_rate_limit_per_min: 1_000,
+            lightning_receive_enabled: false,
+            ..Config::default()
+        });
+        let state = AppState {
+            db,
+            config,
+            rates: Arc::new(RateService::new()),
+            wallet: Arc::new(FastArkWallet),
+            webhooks: Arc::new(WebhookEmitter::new(5)),
+            pow: crate::pow::PowTracker::new(),
+            logo_cache: crate::routes::brand::LogoCache::new(),
+        };
+
+        let call = |order_id: &str, expiry_minutes: i64| {
+            let st = state.clone();
+            let store = store.clone();
+            let order_id = order_id.to_string();
+            async move {
+                create(
+                    State(st),
+                    StoreAuth {
+                        store,
+                        is_owner: false,
+                    },
+                    Json(CreateInvoiceRequest {
+                        order_id: Some(order_id),
+                        fiat: None,
+                        sats: Some(5_000),
+                        expiry_minutes: Some(expiry_minutes),
+                        return_url: None,
+                        metadata: None,
+                    }),
+                )
+                .await
+            }
+        };
+
+        for (i, bad) in [-5, 0, max_expiry + 1, max_expiry + 2]
+            .into_iter()
+            .enumerate()
+        {
+            let err = call(&format!("bad-{i}"), bad).await.unwrap_err();
+            assert!(
+                matches!(err, crate::error::AppError::BadRequest(_)),
+                "expiry_minutes={bad} should be BadRequest, got {err:?}"
+            );
+        }
+
+        for (i, ok) in [1, max_expiry].into_iter().enumerate() {
+            let (status, _) = call(&format!("ok-{i}"), ok).await.unwrap();
+            assert_eq!(status, StatusCode::CREATED, "expiry_minutes={ok}");
+        }
     }
 }

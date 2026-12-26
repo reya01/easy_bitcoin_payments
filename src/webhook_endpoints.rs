@@ -570,4 +570,56 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn list_set_active_and_matching_for_event_filter_accurately() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Filter Shop", None)?;
+            let (ep, _) = create(
+                conn,
+                &s.id,
+                "Paid Only",
+                "https://hooks.example.com/paid",
+                Some(&["pay_link.paid".to_string()]),
+                false,
+                100,
+            )?;
+
+            // list() reports active = true initially and active = false after pause.
+            let initial = list(conn, &s.id)?;
+            assert_eq!(initial.len(), 1);
+            assert!(initial[0].active);
+
+            // matching_for_event matches only subscribed events, never unsubscribed ones.
+            assert_eq!(
+                matching_for_event(conn, &s.id, "pay_link.paid", 100)?,
+                vec![ep.id.clone()]
+            );
+            assert!(matching_for_event(conn, &s.id, "invoice.paid", 100)?.is_empty());
+
+            // set_active on a nonexistent endpoint returns false and writes no audit entry.
+            let audits_before: i64 =
+                conn.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))?;
+            assert!(!set_active(conn, &s.id, "wh_missing", false, 101)?);
+            let audits_after_missing: i64 =
+                conn.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))?;
+            assert_eq!(audits_after_missing, audits_before);
+
+            // set_active on the real endpoint returns true, writes an audit entry, and flips list().
+            assert!(set_active(conn, &s.id, &ep.id, false, 102)?);
+            let audits_after_pause: i64 =
+                conn.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))?;
+            assert_eq!(audits_after_pause, audits_before + 1);
+            let paused = list(conn, &s.id)?;
+            assert_eq!(paused.len(), 1);
+            assert!(!paused[0].active);
+
+            assert!(set_active(conn, &s.id, &ep.id, true, 103)?);
+            assert!(list(conn, &s.id)?[0].active);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 }

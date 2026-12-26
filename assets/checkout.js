@@ -33,19 +33,53 @@ function setStatusRich(head, body, note, k) {
   if (note) { var n = document.createElement("em"); n.textContent = note; els.st.appendChild(n); }
   els.st.className = "status" + (k ? " " + k : "");
 }
-// Prefer the server-rendered pure-Rust QR SVG; fall back to qr.js only when absent.
-// Rendered as an <img> data URI: no innerHTML. On failure fall back to text.
-function drawQr(text, serverSvg) {
+// Prefer the server-rendered pure-Rust QR endpoint (/i/{id}/qr/{rail}.svg) so
+// /json?qr=0 stays tiny and checkout needs no client-side qr.js. Still accepts
+// an inline serverSvg if provided, and falls back to window.ebpQrSvg if present.
+// Rendered as an <img> only: no innerHTML. On failure fall back to text.
+function drawQr(text, serverSvg, rail) {
   var box = $("qr");
   try {
-    var svg = (typeof serverSvg === "string" && serverSvg.indexOf("<svg ") === 0)
-      ? serverSvg
-      : (text && window.ebpQrSvg ? window.ebpQrSvg(text) : "");
+    if (!text) throw 0;
+    if (typeof serverSvg === "string" && serverSvg.indexOf("<svg ") === 0) {
+      var dataSrc = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(serverSvg);
+      var cur = box.querySelector("img");
+      if (cur && cur.getAttribute("src") === dataSrc) { box.classList.add("on"); return; }
+      var img = document.createElement("img");
+      img.alt = "QR code for this payment";
+      img.src = dataSrc;
+      box.replaceChildren(img); box.classList.add("on");
+      return;
+    }
+    if (id && (rail === "ln" || rail === "ark")) {
+      var qrSrc = "/i/" + encodeURIComponent(id) + "/qr/" + (rail === "ln" ? "ln.svg" : "ark.svg");
+      var existing = box.querySelector("img");
+      if (existing && existing.getAttribute("src") === qrSrc) { box.classList.add("on"); return; }
+      var qimg = document.createElement("img");
+      qimg.alt = "QR code for this payment";
+      qimg.onerror = function () {
+        if (window.ebpQrSvg) {
+          try {
+            var fb = window.ebpQrSvg(text);
+            if (fb) {
+              qimg.onerror = null;
+              qimg.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(fb);
+              return;
+            }
+          } catch (e) {}
+        }
+        box.textContent = "Use the button below to pay."; box.classList.remove("on");
+      };
+      qimg.src = qrSrc;
+      box.replaceChildren(qimg); box.classList.add("on");
+      return;
+    }
+    var svg = window.ebpQrSvg ? window.ebpQrSvg(text) : "";
     if (!svg) throw 0;
-    var img = document.createElement("img");
-    img.alt = "QR code for this payment";
-    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
-    box.replaceChildren(img); box.classList.add("on");
+    var fimg = document.createElement("img");
+    fimg.alt = "QR code for this payment";
+    fimg.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+    box.replaceChildren(fimg); box.classList.add("on");
   } catch (e) {
     box.textContent = "Use the button below to pay."; box.classList.remove("on");
   }
@@ -73,7 +107,7 @@ function render() {
   var link = walletLink(shown);
   // What is scanned, copied and shown is the same thing.
   s.copyValue = shown;
-  drawQr(s.copyValue, s.data ? svgs[s.tab] : null);
+  drawQr(s.copyValue, s.data ? svgs[s.tab] : null, s.tab);
   if (!els.copy.classList.contains("copied")) els.copy.textContent = copyLabel();
   // The two choices (Lightning on top, Ark below) are offered only while there is a
   // Lightning invoice, and not during a top-up (a top-up can only be paid over Ark).
@@ -272,7 +306,7 @@ function applyBrand(b) {
   } catch (e) { /* the standard look stays */ }
 }
 function loadInvoice() {
-  fetch("/i/" + encodeURIComponent(id) + "/json", { headers: { "accept": "application/json" } })
+  fetch("/i/" + encodeURIComponent(id) + "/json?qr=0", { headers: { "accept": "application/json" } })
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (d) {
       if (!d) {

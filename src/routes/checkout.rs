@@ -3,7 +3,7 @@
 //! Bitcoin payments and shows no combined "one code" link.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -18,7 +18,10 @@ use crate::{
     error::AppError,
     invoice,
     routes::{
-        page_assets::{etag_header, if_none_match, StaticAsset},
+        page_assets::{
+            checkout_css_etag_hex, checkout_js_etag_hex, etag_header, if_none_match, StaticAsset,
+            VersionQuery,
+        },
         AppState,
     },
 };
@@ -174,15 +177,19 @@ checkout_asset!(
 
 /// The vendored QR generator (`assets/qr.js`), served same-origin so the
 /// page CSP (`script-src 'self'`) holds without a CDN. Public, cacheable.
-pub async fn qr_js(headers: HeaderMap) -> Response {
-    QR_JS.respond(&headers)
+pub async fn qr_js(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Response {
+    QR_JS.respond_versioned(&headers, q.v.as_deref())
 }
 
 /// The success-screen and task-celebration mascot art (`assets/mascot/*.{png,webp}`). The pictures
 /// are compiled into the program and served from this fixed list only: there is deliberately no
 /// way to add, replace or upload an image while the server runs, and any other name is a plain
 /// 404. GET only (the router answers every other method with 405). Public, cacheable.
-pub async fn mascot(Path(name): Path<String>, headers: HeaderMap) -> Result<Response, AppError> {
+pub async fn mascot(
+    Path(name): Path<String>,
+    Query(q): Query<VersionQuery>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
     let asset: &'static StaticAsset = match name.as_str() {
         "sir-body.png" => &MASCOT_SIR_BODY,
         "sir-arm.png" => &MASCOT_SIR_ARM,
@@ -206,7 +213,7 @@ pub async fn mascot(Path(name): Path<String>, headers: HeaderMap) -> Result<Resp
         "satoshi.webp" => &MASCOT_SATOSHI,
         _ => return Err(AppError::NotFound),
     };
-    Ok(asset.respond(&headers))
+    Ok(asset.respond_versioned(&headers, q.v.as_deref()))
 }
 
 fn escape_html(s: &str) -> String {
@@ -306,6 +313,19 @@ pub async fn page(
     };
 
     let mut html = include_str!("../../assets/checkout.html").to_string();
+    html = html.replacen(
+        "href=\"/assets/checkout.css\"",
+        &format!(
+            "href=\"/assets/checkout.css?v={}\"",
+            checkout_css_etag_hex()
+        ),
+        1,
+    );
+    html = html.replacen(
+        "src=\"/assets/checkout.js\"",
+        &format!("src=\"/assets/checkout.js?v={}\"", checkout_js_etag_hex()),
+        1,
+    );
     let banner_html = if app.config.mode == "test" {
         "<div class=\"test-banner\" id=\"test-banner\" role=\"note\" title=\"Signet is a practice version of Bitcoin whose coins have no value.\">TEST MODE: play money (signet). Nothing here is real.</div>"
     } else {
@@ -455,31 +475,52 @@ pub async fn page(
 }
 
 /// Bounded cache of generated QR SVGs keyed by the exact payload string.
-/// Repeated page loads and `/json` fetches reuse the SVG while a refreshed
-/// Lightning invoice (new BOLT11 on the same invoice id) immediately misses
-/// and renders a fresh QR.
+/// Stores `Arc<str>` + precomputed `ETag` so cache hits neither clone SVG
+/// strings nor re-hash them, and cache misses generate off the async worker
+/// pool via `spawn_blocking`.
+struct CachedQr {
+    at: Instant,
+    svg: Arc<str>,
+    etag: HeaderValue,
+}
+
 const QR_CACHE_MAX: usize = 512;
 const QR_CACHE_TTL: Duration = Duration::from_secs(300);
-static QR_CACHE: LazyLock<Mutex<HashMap<String, (Instant, String)>>> =
+static QR_CACHE: LazyLock<Mutex<HashMap<String, CachedQr>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn qr_svg_cached(payload: &str) -> Result<String, AppError> {
+async fn qr_svg_cached(payload: String) -> Result<(Arc<str>, HeaderValue), AppError> {
     {
         let cache = QR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, svg)) = cache.get(payload) {
-            if at.elapsed() < QR_CACHE_TTL {
-                return Ok(svg.clone());
+        if let Some(entry) = cache.get(payload.as_str()) {
+            if entry.at.elapsed() < QR_CACHE_TTL {
+                return Ok((Arc::clone(&entry.svg), entry.etag.clone()));
             }
         }
     }
-    let svg = crate::qr::svg(payload).map_err(|e| AppError::Internal(e.into()))?;
+    let payload_for_task = payload.clone();
+    let (svg, etag) = tokio::task::spawn_blocking(move || {
+        let svg = crate::qr::svg(&payload_for_task)?;
+        let etag = etag_header(svg.as_bytes());
+        Ok::<_, &'static str>((Arc::<str>::from(svg), etag))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("qr task failed: {e}")))?
+    .map_err(|e| AppError::Internal(e.into()))?;
     let mut cache = QR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.retain(|_, (at, _)| at.elapsed() < QR_CACHE_TTL);
+    cache.retain(|_, entry| entry.at.elapsed() < QR_CACHE_TTL);
     if cache.len() >= QR_CACHE_MAX {
         cache.clear();
     }
-    cache.insert(payload.to_string(), (Instant::now(), svg.clone()));
-    Ok(svg)
+    cache.insert(
+        payload,
+        CachedQr {
+            at: Instant::now(),
+            svg: Arc::clone(&svg),
+            etag: etag.clone(),
+        },
+    );
+    Ok((svg, etag))
 }
 
 /// Pure-Rust SVG QR endpoint (`GET /i/{id}/qr/ln.svg` or `/i/{id}/qr/ark.svg`).
@@ -490,6 +531,10 @@ pub async fn qr_svg(
     State(app): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
     let lookup_id = id.clone();
     let rail_for_db = rail.clone();
     let now = crate::util::now_unix();
@@ -536,18 +581,48 @@ pub async fn qr_svg(
     if payload.is_empty() {
         return Err(AppError::NotFound);
     }
-    let svg = qr_svg_cached(&payload)?;
-    Ok(respond_dynamic(
-        &headers,
-        "image/svg+xml; charset=utf-8",
-        "private, no-store",
-        svg.into_bytes(),
-    ))
+    let (svg, etag) = qr_svg_cached(payload).await?;
+    let etag_str = etag.to_str().unwrap_or("");
+    if if_none_match(&headers, etag_str) {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
+                (ETAG, etag),
+            ],
+            (),
+        )
+            .into_response());
+    }
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+            ),
+            (CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
+            (ETAG, etag),
+        ],
+        svg.as_bytes().to_vec(),
+    )
+        .into_response())
+}
+
+/// Optional query parameters for `GET /i/{id}/json`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct InvoiceJsonQuery {
+    /// When `qr=0`, omit the inline SVG strings (`ark_qr_svg` and
+    /// `lightning.qr_svg`) because the checkout page renders
+    /// `/i/{id}/qr/{rail}.svg` directly. Absent or any other value keeps the
+    /// full backwards-compatible payload.
+    qr: Option<String>,
 }
 
 /// One payload for everything the page renders once.
 pub async fn invoice_json(
     Path(id): Path<String>,
+    Query(q): Query<InvoiceJsonQuery>,
     State(app): State<AppState>,
 ) -> Result<Response, AppError> {
     use axum::http::header::CACHE_CONTROL;
@@ -600,14 +675,31 @@ pub async fn invoice_json(
     } else {
         ""
     };
-    let ark_qr_svg = (payable && !inv.ark_address.is_empty())
-        .then(|| qr_svg_cached(&inv.ark_address).ok())
-        .flatten();
+    let include_qr = q.qr.as_deref() != Some("0");
+    let ark_qr_svg = if include_qr && payable && !inv.ark_address.is_empty() {
+        qr_svg_cached(inv.ark_address.clone())
+            .await
+            .ok()
+            .map(|(svg, _)| svg)
+    } else {
+        None
+    };
     let lightning = if payable && !is_underpaid {
-        bolt11.map(|b| {
-            let qr_svg = qr_svg_cached(&b).ok();
-            serde_json::json!({ "bolt11": b, "fee_estimate_sat": fee, "qr_svg": qr_svg })
-        })
+        match bolt11 {
+            Some(b) => {
+                let qr_svg = if include_qr {
+                    qr_svg_cached(b.clone()).await.ok().map(|(svg, _)| svg)
+                } else {
+                    None
+                };
+                Some(serde_json::json!({
+                    "bolt11": b,
+                    "fee_estimate_sat": fee,
+                    "qr_svg": qr_svg.as_deref(),
+                }))
+            }
+            None => None,
+        }
     } else {
         None
     };
@@ -619,7 +711,7 @@ pub async fn invoice_json(
             "store_name": store_name, "status": inv.status.as_str(), "amount_sats": inv.amount_sats,
             "fiat_currency": inv.fiat_currency, "fiat_amount": inv.fiat_amount,
             "ark_address": ark_address,
-            "ark_qr_svg": ark_qr_svg,
+            "ark_qr_svg": ark_qr_svg.as_deref(),
             "expires_at_unix": inv.expires_at,
             "lightning": lightning,
             "test_mode": app.config.mode == "test",
@@ -890,6 +982,11 @@ fn ln_bolt11(conn: &rusqlite::Connection, invoice_id: &str) -> Result<Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+    use crate::db::Db;
+    use crate::rates::RateService;
+    use crate::wallet::StubWallet;
+    use crate::webhook::WebhookEmitter;
 
     #[test]
     fn escape_html_encodes_all_five_special_characters() {
@@ -898,5 +995,128 @@ mod tests {
             "&lt;script&gt;alert(&quot;a&amp;b&#39;s&quot;)&lt;/script&gt;"
         );
         assert_eq!(escape_html("plain text 123"), "plain text 123");
+    }
+
+    #[tokio::test]
+    async fn qr_svg_cached_reuses_arc_str_and_etag_on_hit() {
+        let payload = "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqcachetest".to_string();
+        let (svg1, etag1) = qr_svg_cached(payload.clone()).await.unwrap();
+        let (svg2, etag2) = qr_svg_cached(payload).await.unwrap();
+        assert!(
+            Arc::ptr_eq(&svg1, &svg2),
+            "cache hit must share the Arc<str> without cloning the SVG buffer"
+        );
+        assert_eq!(etag1, etag2);
+        assert!(svg1.starts_with("<svg "));
+    }
+
+    #[tokio::test]
+    async fn invoice_json_omits_inline_qr_svg_only_when_qr_zero() {
+        let db = Db::open(":memory:").unwrap();
+        let inv_id = db
+            .call(|c| {
+                let (s, _, _) = crate::store::create(c, "QR Test Shop", None)?;
+                let now = crate::util::now_unix();
+                invoice::insert(
+                    c,
+                    &invoice::NewInvoice {
+                        id: "inv_qr_optout".into(),
+                        store_id: s.id,
+                        order_id: Some("ord-qr".into()),
+                        amount_sats: 2_500,
+                        fiat_currency: None,
+                        fiat_amount: None,
+                        rate: None,
+                        rate_source: None,
+                        rate_locked_at: None,
+                        ark_address: "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq".into(),
+                        expires_at: now + 600,
+                        confs_required: 1,
+                        metadata_json: "{}".into(),
+                    },
+                )?;
+                invoice::set_lightning_invoice(
+                    c,
+                    "inv_qr_optout",
+                    "lntbs2500n1pqrtestinvoiceqrtestinvoice",
+                    None,
+                )?;
+                Ok("inv_qr_optout".to_string())
+            })
+            .await
+            .unwrap();
+
+        let state = AppState {
+            db,
+            config: Arc::new(Config::default()),
+            rates: Arc::new(RateService::new()),
+            wallet: Arc::new(StubWallet::new()),
+            webhooks: Arc::new(WebhookEmitter::new(5)),
+            pow: crate::pow::PowTracker::new(),
+            logo_cache: crate::routes::brand::LogoCache::new(),
+        };
+
+        let parse_json = |resp: Response| async move {
+            let bytes = axum::body::to_bytes(resp.into_body(), 256 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+
+        // Default (no `?qr=`): exact legacy payload with both inline SVGs.
+        let default_resp = invoice_json(
+            Path(inv_id.clone()),
+            Query(InvoiceJsonQuery::default()),
+            State(state.clone()),
+        )
+        .await
+        .unwrap();
+        let default_body = parse_json(default_resp).await;
+        assert!(default_body["ark_qr_svg"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("<svg ")));
+        assert!(default_body["lightning"]["qr_svg"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("<svg ")));
+
+        // `?qr=1`: also includes both inline SVGs.
+        let explicit_one = invoice_json(
+            Path(inv_id.clone()),
+            Query(InvoiceJsonQuery {
+                qr: Some("1".into()),
+            }),
+            State(state.clone()),
+        )
+        .await
+        .unwrap();
+        let one_body = parse_json(explicit_one).await;
+        assert!(one_body["ark_qr_svg"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("<svg ")));
+        assert!(one_body["lightning"]["qr_svg"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("<svg ")));
+
+        // `?qr=0`: omits inline SVG strings while preserving addresses & BOLT11.
+        let optout_resp = invoice_json(
+            Path(inv_id),
+            Query(InvoiceJsonQuery {
+                qr: Some("0".into()),
+            }),
+            State(state),
+        )
+        .await
+        .unwrap();
+        let optout_body = parse_json(optout_resp).await;
+        assert!(optout_body["ark_qr_svg"].is_null());
+        assert!(optout_body["lightning"]["qr_svg"].is_null());
+        assert_eq!(
+            optout_body["ark_address"],
+            "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+        );
+        assert_eq!(
+            optout_body["lightning"]["bolt11"],
+            "lntbs2500n1pqrtestinvoiceqrtestinvoice"
+        );
     }
 }

@@ -13,14 +13,35 @@
 
 use std::sync::LazyLock;
 
+use axum::extract::Query;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 const JS: &str = "application/javascript; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const NO_CACHE: &str = "no-cache";
+pub(crate) const IMMUTABLE_CACHE: &str = "public, max-age=31536000, immutable";
+
+/// Optional cache-busting query string (`?v=<etag>`). When the value matches
+/// the asset's current content fingerprint, the response is served with
+/// `public, max-age=31536000, immutable`; otherwise it falls back to the
+/// asset's default `Cache-Control` (e.g. `no-cache`).
+#[derive(Debug, Default, Deserialize)]
+pub struct VersionQuery {
+    pub v: Option<String>,
+}
+
+/// True when `version` matches `etag` (either bare hex or quoted strong ETag).
+pub(crate) fn etag_matches_version(etag: &str, version: Option<&str>) -> bool {
+    let Some(v) = version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let bare = etag.trim_matches('"');
+    v == bare || v == etag
+}
 
 /// A compiled-in static file served with a content-derived strong `ETag`
 /// (computed once on first request) and `304 Not Modified` support.
@@ -46,14 +67,34 @@ impl StaticAsset {
         }
     }
 
+    pub(crate) fn etag_hex(&'static self) -> &'static str {
+        self.etag
+            .to_str()
+            .expect("hex etag is ASCII")
+            .trim_matches('"')
+    }
+
     pub(crate) fn respond(&'static self, headers: &HeaderMap) -> Response {
+        self.respond_versioned(headers, None)
+    }
+
+    pub(crate) fn respond_versioned(
+        &'static self,
+        headers: &HeaderMap,
+        version: Option<&str>,
+    ) -> Response {
         let etag: &HeaderValue = &self.etag;
         let etag_str = etag.to_str().expect("hex etag is ASCII");
+        let cache_control = if etag_matches_version(etag_str, version) {
+            IMMUTABLE_CACHE
+        } else {
+            self.cache_control
+        };
         if if_none_match(headers, etag_str) {
             return (
                 StatusCode::NOT_MODIFIED,
                 [
-                    (CACHE_CONTROL, HeaderValue::from_static(self.cache_control)),
+                    (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
                     (ETAG, etag.clone()),
                 ],
                 (),
@@ -64,7 +105,7 @@ impl StaticAsset {
             StatusCode::OK,
             [
                 (CONTENT_TYPE, HeaderValue::from_static(self.content_type)),
-                (CACHE_CONTROL, HeaderValue::from_static(self.cache_control)),
+                (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
                 (ETAG, etag.clone()),
             ],
             self.body,
@@ -163,48 +204,56 @@ static_asset!(
     include_bytes!("../../assets/embed.js")
 );
 
-pub async fn checkout_js(headers: HeaderMap) -> Response {
-    CHECKOUT_JS.respond(&headers)
+pub(crate) fn checkout_js_etag_hex() -> &'static str {
+    CHECKOUT_JS.etag_hex()
 }
 
-pub async fn checkout_css(headers: HeaderMap) -> Response {
-    CHECKOUT_CSS.respond(&headers)
+pub(crate) fn checkout_css_etag_hex() -> &'static str {
+    CHECKOUT_CSS.etag_hex()
 }
 
-pub async fn dashboard_js(headers: HeaderMap) -> Response {
-    DASHBOARD_JS.respond(&headers)
+pub async fn checkout_js(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Response {
+    CHECKOUT_JS.respond_versioned(&headers, q.v.as_deref())
 }
 
-pub async fn dashboard_css(headers: HeaderMap) -> Response {
-    DASHBOARD_CSS.respond(&headers)
+pub async fn checkout_css(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Response {
+    CHECKOUT_CSS.respond_versioned(&headers, q.v.as_deref())
 }
 
-pub async fn setup_js(headers: HeaderMap) -> Response {
-    SETUP_JS.respond(&headers)
+pub async fn dashboard_js(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Response {
+    DASHBOARD_JS.respond_versioned(&headers, q.v.as_deref())
 }
 
-pub async fn setup_css(headers: HeaderMap) -> Response {
-    SETUP_CSS.respond(&headers)
+pub async fn dashboard_css(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Response {
+    DASHBOARD_CSS.respond_versioned(&headers, q.v.as_deref())
 }
 
-pub async fn invoice_print_css(headers: HeaderMap) -> Response {
-    INVOICE_PRINT_CSS.respond(&headers)
+pub async fn setup_js(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Response {
+    SETUP_JS.respond_versioned(&headers, q.v.as_deref())
 }
 
-pub async fn pay_css(headers: HeaderMap) -> Response {
-    PAY_CSS.respond(&headers)
+pub async fn setup_css(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Response {
+    SETUP_CSS.respond_versioned(&headers, q.v.as_deref())
 }
 
-pub async fn pay_pow_js(headers: HeaderMap) -> Response {
-    PAY_POW_JS.respond(&headers)
+pub async fn invoice_print_css(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Response {
+    INVOICE_PRINT_CSS.respond_versioned(&headers, q.v.as_deref())
+}
+
+pub async fn pay_css(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Response {
+    PAY_CSS.respond_versioned(&headers, q.v.as_deref())
+}
+
+pub async fn pay_pow_js(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Response {
+    PAY_POW_JS.respond_versioned(&headers, q.v.as_deref())
 }
 
 /// Optional self-hosted Pay Page button embed script (`/assets/embed.js`).
 /// Explicitly allows cross-origin `<script>` inclusion (`Cross-Origin-Resource-Policy:
 /// cross-origin`) so merchants can embed it on their own website while every other
 /// EBP asset stays `same-origin` and every EBP page keeps `frame-ancestors 'none'`.
-pub async fn embed_js(headers: HeaderMap) -> Response {
-    let mut resp = EMBED_JS.respond(&headers);
+pub async fn embed_js(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Response {
+    let mut resp = EMBED_JS.respond_versioned(&headers, q.v.as_deref());
     resp.headers_mut().insert(
         axum::http::HeaderName::from_static("cross-origin-resource-policy"),
         HeaderValue::from_static("cross-origin"),
@@ -270,9 +319,41 @@ mod tests {
         assert_eq!(upgraded.headers()[ETAG], etag);
     }
 
+    #[test]
+    fn static_asset_uses_immutable_cache_only_when_version_matches_etag() {
+        let hex = SAMPLE.etag_hex();
+        let quoted = format!("\"{hex}\"");
+
+        // Matching bare hex ETag -> immutable on both 200 and 304.
+        let hit = SAMPLE.respond_versioned(&HeaderMap::new(), Some(hex));
+        assert_eq!(hit.status(), StatusCode::OK);
+        assert_eq!(hit.headers()[CACHE_CONTROL], IMMUTABLE_CACHE);
+
+        let mut cond = HeaderMap::new();
+        cond.insert(IF_NONE_MATCH, HeaderValue::from_str(&quoted).unwrap());
+        let hit_304 = SAMPLE.respond_versioned(&cond, Some(hex));
+        assert_eq!(hit_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(hit_304.headers()[CACHE_CONTROL], IMMUTABLE_CACHE);
+
+        // Matching quoted ETag -> immutable.
+        let hit_quoted = SAMPLE.respond_versioned(&HeaderMap::new(), Some(&quoted));
+        assert_eq!(hit_quoted.headers()[CACHE_CONTROL], IMMUTABLE_CACHE);
+
+        // Missing, empty, or mismatched `?v=` -> safe `no-cache` fallback.
+        for v in [None, Some(""), Some("   "), Some("stale-etag")] {
+            let resp = SAMPLE.respond_versioned(&HeaderMap::new(), v);
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()[CACHE_CONTROL],
+                NO_CACHE,
+                "unexpected Cache-Control for v={v:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn embed_js_allows_cross_origin_script_inclusion_only() {
-        let embed = embed_js(HeaderMap::new()).await;
+        let embed = embed_js(Query(VersionQuery::default()), HeaderMap::new()).await;
         assert_eq!(embed.status(), StatusCode::OK);
         assert_eq!(embed.headers()[CONTENT_TYPE], JS);
         assert_eq!(
@@ -283,7 +364,7 @@ mod tests {
             Some("cross-origin")
         );
 
-        let checkout = checkout_js(HeaderMap::new()).await;
+        let checkout = checkout_js(Query(VersionQuery::default()), HeaderMap::new()).await;
         assert!(
             checkout
                 .headers()
@@ -291,5 +372,16 @@ mod tests {
                 .is_none(),
             "checkout_js must defer to security_headers same-origin default"
         );
+        assert_eq!(checkout.headers()[CACHE_CONTROL], NO_CACHE);
+
+        let immutable = checkout_js(
+            Query(VersionQuery {
+                v: Some(checkout_js_etag_hex().to_string()),
+            }),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(immutable.status(), StatusCode::OK);
+        assert_eq!(immutable.headers()[CACHE_CONTROL], IMMUTABLE_CACHE);
     }
 }

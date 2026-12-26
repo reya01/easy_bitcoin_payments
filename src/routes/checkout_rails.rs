@@ -152,6 +152,7 @@ mod tests {
             wallet: Arc::new(StubWallet),
             webhooks: Arc::new(WebhookEmitter::new(5)),
             pow: crate::pow::PowTracker::new(),
+            logo_cache: crate::routes::brand::LogoCache::new(),
         };
 
         let (open_hdrs, Json(open_res)) =

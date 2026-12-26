@@ -1036,21 +1036,23 @@ fn gap_fill_recent_events(conn: &Connection, window_secs: i64, limit: i64) -> Re
              FROM webhook_endpoints
              ORDER BY created_at ASC, id ASC",
         )?;
-        stmt.query_map([], |r| {
-            let raw_events: String = r.get(2)?;
-            let events = serde_json::from_str::<Vec<String>>(&raw_events)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|e| crate::webhook_endpoints::ALLOWED_EVENTS.contains(&e.as_str()))
-                .collect();
-            Ok(CachedEndpoint {
-                id: r.get(0)?,
-                store_id: r.get(1)?,
-                events,
-                created_at: r.get(3)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?
+        let out = stmt
+            .query_map([], |r| {
+                let raw_events: String = r.get(2)?;
+                let events = serde_json::from_str::<Vec<String>>(&raw_events)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|e| crate::webhook_endpoints::ALLOWED_EVENTS.contains(&e.as_str()))
+                    .collect();
+                Ok(CachedEndpoint {
+                    id: r.get(0)?,
+                    store_id: r.get(1)?,
+                    events,
+                    created_at: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        out
     };
 
     // Fast path (no custom webhook endpoints configured): push the entire
@@ -1076,8 +1078,10 @@ fn gap_fill_recent_events(conn: &Connection, window_secs: i64, limit: i64) -> Re
                        WHERE wd.idempotency_key = i.id || ':invoice.' || i.status || ':' || i.paid_sats
                    )",
             )?;
-            stmt.query_map(params![since, limit], invoice::row_to_invoice)?
-                .collect::<Result<Vec<_>, _>>()?
+            let out = stmt
+                .query_map(params![since, limit], invoice::row_to_invoice)?
+                .collect::<Result<Vec<_>, _>>()?;
+            out
         };
         for inv in missing {
             let Some(event) = invoice_event_name(inv.status) else {
@@ -1115,15 +1119,17 @@ fn gap_fill_recent_events(conn: &Connection, window_secs: i64, limit: i64) -> Re
              ) i
              JOIN stores s ON s.id = i.store_id",
         )?;
-        stmt.query_map(params![since, limit], |r| {
-            Ok((
-                invoice::row_to_invoice(r)?,
-                r.get::<_, String>("source")?,
-                r.get::<_, Option<String>>("note")?,
-                r.get::<_, i64>("has_shop_webhook")? != 0,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?
+        let out = stmt
+            .query_map(params![since, limit], |r| {
+                Ok((
+                    invoice::row_to_invoice(r)?,
+                    r.get::<_, String>("source")?,
+                    r.get::<_, Option<String>>("note")?,
+                    r.get::<_, i64>("has_shop_webhook")? != 0,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        out
     };
 
     let mut has_key_stmt =
@@ -3574,8 +3580,10 @@ mod tests {
                     let mut st = conn.prepare(
                         "SELECT idempotency_key FROM webhook_deliveries ORDER BY idempotency_key",
                     )?;
-                    st.query_map([], |r| r.get(0))?
-                        .collect::<Result<Vec<_>, _>>()?
+                    let out = st
+                        .query_map([], |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    out
                 };
                 assert_eq!(
                     shop_keys,
@@ -3612,8 +3620,10 @@ mod tests {
                         "SELECT idempotency_key FROM webhook_deliveries
                          WHERE endpoint_id = ?1 ORDER BY idempotency_key",
                     )?;
-                    st.query_map(params![ep.id], |r| r.get(0))?
-                        .collect::<Result<Vec<_>, _>>()?
+                    let out = st
+                        .query_map(params![ep.id], |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    out
                 };
                 assert_eq!(
                     custom_keys,

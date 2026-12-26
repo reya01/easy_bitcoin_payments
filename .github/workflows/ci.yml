@@ -338,7 +338,7 @@ jobs:
 
       - name: Re-running keeps the saved address
         run: |
-          sudo EBP_SKIP_SYSTEM=1 EBP_CURL_OPTS=-k EBP_INFO_FILE=/tmp/ebp-info2.txt \
+          sudo DOCKER_CONFIG="$HOME/.docker" EBP_SKIP_SYSTEM=1 EBP_CURL_OPTS=-k EBP_INFO_FILE=/tmp/ebp-info2.txt \
             EBP_ISSUE_FILE=/tmp/issue2 EBP_MOTD_FILE=/tmp/motd2 EBP_LOG_FILE=/tmp/ebp-start2.log \
             /opt/ebp/scripts/vps-setup.sh
           sudo grep -q '^EBP_DOMAIN=localhost' .env

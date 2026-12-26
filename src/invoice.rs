@@ -746,12 +746,22 @@ pub fn record_unmatched(conn: &Connection, input: &UnmatchedInput) -> Result<boo
 
     let found: Option<(String, String)> = conn
         .query_row(
-            "SELECT id, status FROM invoices
-             WHERE ark_address = ?1
-                -- Old invoices kept the on-chain address they were given before
-                -- EBP stopped taking on-chain payments; newer ones hold ''.
-                OR (onchain_address != '' AND onchain_address = ?1)
-                OR id = (SELECT invoice_id FROM ln_invoice_history WHERE bolt11 = ?1 LIMIT 1)
+            "SELECT id, status FROM (
+                 SELECT id, status, created_at FROM invoices
+                  WHERE ark_address = ?1
+                 UNION ALL
+                 -- Old invoices kept the on-chain address they were given before
+                 -- EBP stopped taking on-chain payments; newer ones hold ''.
+                 -- Hits the partial index `idx_invoices_onchain_address_nonempty`
+                 -- so an empty address never scans modern rows.
+                 SELECT id, status, created_at FROM invoices
+                  WHERE onchain_address != '' AND onchain_address = ?1
+                 UNION ALL
+                 SELECT i.id, i.status, i.created_at
+                   FROM ln_invoice_history h
+                   JOIN invoices i ON i.id = h.invoice_id
+                  WHERE h.bolt11 = ?1
+             )
              ORDER BY created_at DESC LIMIT 1",
             params![address],
             |row| Ok((row.get(0)?, row.get(1)?)),

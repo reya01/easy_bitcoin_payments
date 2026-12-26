@@ -1020,3 +1020,137 @@ async fn blank_dedupe_ids_are_ignored_so_later_real_payments_still_credit() {
         .unwrap();
     assert_eq!(paid, 10_000);
 }
+
+#[tokio::test]
+async fn record_unmatched_matches_ark_legacy_onchain_bolt11_newest_first_and_ignores_empty_onchain()
+{
+    let (db, store_id) = setup().await;
+    let sid = store_id.clone();
+    let now = now_unix();
+    db.call(move |conn| {
+        // Older and newer closed invoices sharing an Ark address: newest created_at must win.
+        let mut older = new_invoice(&sid, "inv_ark_old", 10_000);
+        older.ark_address = "ark1qshared_addr".into();
+        insert(conn, &older)?;
+        conn.execute(
+            "UPDATE invoices SET status = 'cancelled', created_at = ?1 WHERE id = 'inv_ark_old'",
+            params![now - 200],
+        )?;
+
+        let mut newer = new_invoice(&sid, "inv_ark_new", 10_000);
+        newer.ark_address = "ark1qshared_addr".into();
+        insert(conn, &newer)?;
+        conn.execute(
+            "UPDATE invoices SET status = 'expired', created_at = ?1 WHERE id = 'inv_ark_new'",
+            params![now - 100],
+        )?;
+
+        // Legacy invoice with a non-empty on-chain address.
+        let mut legacy = new_invoice(&sid, "inv_legacy_oc", 10_000);
+        legacy.ark_address = "ark1qlegacy_oc".into();
+        insert(conn, &legacy)?;
+        conn.execute(
+            "UPDATE invoices SET status = 'expired', onchain_address = 'bc1qlegacyaddr', created_at = ?1 WHERE id = 'inv_legacy_oc'",
+            params![now - 150],
+        )?;
+
+        // Invoice with a replaced BOLT11 stored in ln_invoice_history.
+        let mut ln_inv = new_invoice(&sid, "inv_ln_hist", 10_000);
+        ln_inv.ark_address = "ark1qln_hist".into();
+        insert(conn, &ln_inv)?;
+        set_lightning_invoice(conn, "inv_ln_hist", "lntbs1oldbolt11", None)?;
+        set_lightning_invoice(conn, "inv_ln_hist", "lntbs1newbolt11", None)?;
+        conn.execute(
+            "UPDATE invoices SET status = 'cancelled', created_at = ?1 WHERE id = 'inv_ln_hist'",
+            params![now - 50],
+        )?;
+
+        // 1. Shared Ark address picks the newest invoice ('inv_ark_new', expired -> invoice_expired).
+        assert!(record_unmatched(
+            conn,
+            &UnmatchedInput {
+                address: "ark1qshared_addr",
+                rail: "ark",
+                amount_sats: 1_000,
+                vtxo_id: Some("v_shared"),
+                txid: None,
+                detected_at: now,
+                reason_override: None,
+            }
+        )?);
+        let (inv_id, reason): (Option<String>, String) = conn.query_row(
+            "SELECT invoice_id, reason FROM unmatched_payments WHERE vtxo_id = 'v_shared'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(inv_id.as_deref(), Some("inv_ark_new"));
+        assert_eq!(reason, "invoice_expired");
+
+        // 2. Legacy non-empty on-chain address matches 'inv_legacy_oc'.
+        assert!(record_unmatched(
+            conn,
+            &UnmatchedInput {
+                address: "bc1qlegacyaddr",
+                rail: "onchain",
+                amount_sats: 2_000,
+                vtxo_id: None,
+                txid: Some("tx_legacy"),
+                detected_at: now,
+                reason_override: Some("onchain_rail_disabled"),
+            }
+        )?);
+        let (inv_id, reason): (Option<String>, String) = conn.query_row(
+            "SELECT invoice_id, reason FROM unmatched_payments WHERE txid = 'tx_legacy'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(inv_id.as_deref(), Some("inv_legacy_oc"));
+        assert_eq!(reason, "onchain_rail_disabled");
+
+        // 3. Replaced BOLT11 in ln_invoice_history matches 'inv_ln_hist'.
+        assert!(record_unmatched(
+            conn,
+            &UnmatchedInput {
+                address: "lntbs1oldbolt11",
+                rail: "lightning",
+                amount_sats: 3_000,
+                vtxo_id: Some("v_old_ln"),
+                txid: None,
+                detected_at: now,
+                reason_override: None,
+            }
+        )?);
+        let (inv_id, reason): (Option<String>, String) = conn.query_row(
+            "SELECT invoice_id, reason FROM unmatched_payments WHERE vtxo_id = 'v_old_ln'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(inv_id.as_deref(), Some("inv_ln_hist"));
+        assert_eq!(reason, "invoice_closed");
+
+        // 4. Empty address must NOT match modern invoices with onchain_address = ''.
+        assert!(record_unmatched(
+            conn,
+            &UnmatchedInput {
+                address: "",
+                rail: "ark",
+                amount_sats: 4_000,
+                vtxo_id: Some("v_empty"),
+                txid: None,
+                detected_at: now,
+                reason_override: None,
+            }
+        )?);
+        let (inv_id, reason): (Option<String>, String) = conn.query_row(
+            "SELECT invoice_id, reason FROM unmatched_payments WHERE vtxo_id = 'v_empty'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(inv_id, None);
+        assert_eq!(reason, "unknown_address");
+
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

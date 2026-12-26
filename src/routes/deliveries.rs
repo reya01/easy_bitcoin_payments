@@ -62,38 +62,55 @@ pub async fn list(
     let rows = state
         .db
         .call(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT d.id, d.invoice_id, d.event, d.status, d.attempts, d.next_attempt_at,
-                        d.last_error, d.created_at, d.delivered_at, d.endpoint_id, e.label, e.active
-                 FROM webhook_deliveries d
-                 LEFT JOIN webhook_endpoints e ON e.id = d.endpoint_id
-                 WHERE d.store_id = ?1 AND (?2 IS NULL OR d.status = ?2)
-                 ORDER BY d.created_at DESC, d.id
-                 LIMIT ?3 OFFSET ?4",
-            )?;
-            let rows = stmt
-                .query_map(params![store_id, status, limit, offset], |r| {
-                    let pending: String = r.get(3)?;
-                    Ok(DeliveryView {
-                        id: r.get(0)?,
-                        invoice_id: r.get(1)?,
-                        event: r.get(2)?,
-                        attempts: r.get(4)?,
-                        next_attempt_at: if pending == "pending" {
-                            Some(to_rfc3339(r.get::<_, i64>(5)?))
-                        } else {
-                            None
-                        },
-                        status: pending,
-                        last_error: r.get(6)?,
-                        created_at: to_rfc3339(r.get::<_, i64>(7)?),
-                        delivered_at: r.get::<_, Option<i64>>(8)?.map(to_rfc3339),
-                        endpoint_id: r.get(9)?,
-                        endpoint_label: r.get(10)?,
-                        endpoint_active: r.get::<_, Option<i64>>(11)?.map(|v| v != 0),
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<DeliveryView> {
+                let pending: String = r.get(3)?;
+                Ok(DeliveryView {
+                    id: r.get(0)?,
+                    invoice_id: r.get(1)?,
+                    event: r.get(2)?,
+                    attempts: r.get(4)?,
+                    next_attempt_at: if pending == "pending" {
+                        Some(to_rfc3339(r.get::<_, i64>(5)?))
+                    } else {
+                        None
+                    },
+                    status: pending,
+                    last_error: r.get(6)?,
+                    created_at: to_rfc3339(r.get::<_, i64>(7)?),
+                    delivered_at: r.get::<_, Option<i64>>(8)?.map(to_rfc3339),
+                    endpoint_id: r.get(9)?,
+                    endpoint_label: r.get(10)?,
+                    endpoint_active: r.get::<_, Option<i64>>(11)?.map(|v| v != 0),
+                })
+            };
+            let rows = match status {
+                Some(st) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT d.id, d.invoice_id, d.event, d.status, d.attempts, d.next_attempt_at,
+                                d.last_error, d.created_at, d.delivered_at, d.endpoint_id, e.label, e.active
+                         FROM webhook_deliveries d
+                         LEFT JOIN webhook_endpoints e ON e.id = d.endpoint_id
+                         WHERE d.store_id = ?1 AND d.status = ?2
+                         ORDER BY d.created_at DESC, d.id
+                         LIMIT ?3 OFFSET ?4",
+                    )?;
+                    stmt.query_map(params![store_id, st, limit, offset], map_row)?
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+                None => {
+                    let mut stmt = conn.prepare(
+                        "SELECT d.id, d.invoice_id, d.event, d.status, d.attempts, d.next_attempt_at,
+                                d.last_error, d.created_at, d.delivered_at, d.endpoint_id, e.label, e.active
+                         FROM webhook_deliveries d
+                         LEFT JOIN webhook_endpoints e ON e.id = d.endpoint_id
+                         WHERE d.store_id = ?1
+                         ORDER BY d.created_at DESC, d.id
+                         LIMIT ?2 OFFSET ?3",
+                    )?;
+                    stmt.query_map(params![store_id, limit, offset], map_row)?
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+            };
             Ok(rows)
         })
         .await?;

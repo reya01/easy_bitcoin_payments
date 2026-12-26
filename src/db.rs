@@ -30,6 +30,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0021_payout_address_pool.sql"),
     include_str!("../migrations/0022_buyer_receipts.sql"),
     include_str!("../migrations/0023_webhook_endpoints.sql"),
+    include_str!("../migrations/0024_perf_indexes.sql"),
 ];
 
 /// The newest schema version this build understands (what `PRAGMA user_version`
@@ -110,10 +111,12 @@ impl Db {
              PRAGMA synchronous = NORMAL;
              PRAGMA cache_size = -4000;
              PRAGMA mmap_size = 0;
+             PRAGMA temp_store = MEMORY;
              PRAGMA wal_autocheckpoint = 1000;
              PRAGMA journal_size_limit = 16777216;",
         )?;
         migrate(&mut conn)?;
+        crate::settings::ensure_table(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -421,5 +424,56 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn migration_0024_creates_perf_indexes_and_memory_temp_store() {
+        let db = memory_db();
+        let (temp_store, indexes): (i64, Vec<String>) = db
+            .call(|conn| {
+                let ts: i64 = conn.query_row("PRAGMA temp_store", [], |r| r.get(0))?;
+                let mut stmt = conn
+                    .prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name")?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((ts, rows))
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(temp_store, 2, "PRAGMA temp_store must be MEMORY (2)");
+        for expected in [
+            "idx_invoices_status_expires",
+            "idx_invoices_onchain_address_nonempty",
+            "idx_invoices_store_created",
+            "idx_invoices_store_status_created",
+            "idx_invoices_store_source_created",
+            "idx_invoices_created",
+            "idx_invoices_paid_at",
+            "idx_invoices_store_order",
+            "idx_invoices_store_customer_name",
+            "idx_payments_txid_lookup",
+            "idx_unmatched_invoice",
+            "idx_unmatched_unresolved",
+            "idx_unmatched_list_order",
+            "idx_unmatched_address",
+            "idx_webhook_deliveries_store_created",
+            "idx_webhook_deliveries_store_status_created",
+            "idx_webhook_deliveries_status_created",
+            "idx_webhook_deliveries_failed_endpoint",
+            "idx_audit_log_action_created",
+            "idx_audit_log_created",
+            "idx_audit_log_store_created_id",
+            "idx_settlements_kind_status_created",
+            "idx_settlements_unsettled",
+            "idx_branta_outbox_status_updated",
+            "idx_branta_outbox_status_expires",
+        ] {
+            assert!(
+                indexes.iter().any(|name| name == expected),
+                "missing index {expected}"
+            );
+        }
     }
 }

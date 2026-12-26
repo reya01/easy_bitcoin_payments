@@ -87,3 +87,52 @@ path = "fuzz_targets/payout_pool_csv.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "backup_container"
+path = "fuzz_targets/backup_container.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "passkey_webauthn"
+path = "fuzz_targets/passkey_webauthn.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webhook_url_ssrf"
+path = "fuzz_targets/webhook_url_ssrf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pow_challenge"
+path = "fuzz_targets/pow_challenge.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "own_domain"
+path = "fuzz_targets/own_domain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "accounting_csv"
+path = "fuzz_targets/accounting_csv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "price_feeds"
+path = "fuzz_targets/price_feeds.rs"
+test = false
+doc = false
+bench = false

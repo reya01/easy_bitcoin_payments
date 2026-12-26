@@ -735,7 +735,7 @@ impl SourceKind {
     }
 
     /// Pull every usable fiat-per-BTC price out of one source's JSON answer.
-    fn parse(self, body: &Value) -> HashMap<String, f64> {
+    pub fn parse(self, body: &Value) -> HashMap<String, f64> {
         if self == Self::BullBitcoin {
             return parse_bull_bitcoin(body);
         }
@@ -1953,6 +1953,44 @@ mod tests {
                     rate.is_finite() && rate > 0.0,
                     "case {case}: non-positive or non-finite rate {rate} from {value}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_broken_all_price_sources_never_crash_and_only_yield_positive_known_currencies() {
+        let seeds: [Vec<u8>; 5] = [
+            serde_json::to_vec(&json!({"time": 1_700_000_000, "USD": 65432.1, "EUR": 60111.0}))
+                .unwrap(),
+            serde_json::to_vec(&json!({"USD": {"last": 65432.1}, "EUR": {"last": 60111.0}}))
+                .unwrap(),
+            serde_json::to_vec(&json!({"error": [], "result": {"XXBTZUSD": {"c": ["65432.1", "0.01"]}}}))
+                .unwrap(),
+            serde_json::to_vec(&json!({"data": {"currency": "BTC", "rates": {"USD": "65432.1", "JPY": "9900000"}}}))
+                .unwrap(),
+            serde_json::to_vec(&bull_answer("USD", 4_380_587, 4_497_114)).unwrap(),
+        ];
+        for case in 0..crate::fuzz::cases(5_000) {
+            let mut rng = crate::fuzz::Rng::for_case(0x9A7E_5005, case);
+            let value = if case % 3 == 0 {
+                let seed = &seeds[rng.below(seeds.len() as u64) as usize];
+                let mutated = rng.mutate(seed);
+                serde_json::from_slice(&mutated).unwrap_or(Value::Null)
+            } else {
+                random_bull_json(&mut rng, 4)
+            };
+            for kind in SourceKind::ALL {
+                let parsed = kind.parse(&value);
+                for (currency, rate) in parsed {
+                    assert!(
+                        CURRENCIES.contains(&currency.as_str()),
+                        "case {case} ({kind:?}): unexpected currency {currency:?}"
+                    );
+                    assert!(
+                        rate.is_finite() && rate > 0.0,
+                        "case {case} ({kind:?}): invalid rate {rate}"
+                    );
+                }
             }
         }
     }

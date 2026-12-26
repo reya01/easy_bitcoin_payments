@@ -199,6 +199,12 @@ fn map_get<'a>(entries: &'a [(Cbor, Cbor)], key: &Cbor) -> Option<&'a Cbor> {
     entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
+/// Parse one CBOR item from `data` and return the byte count consumed, if valid.
+/// Exposed for fuzzing the hand-written WebAuthn CBOR reader.
+pub fn check_cbor_bytes(data: &[u8]) -> Option<usize> {
+    read_item(data, 0).map(|(_, used)| used)
+}
+
 // ---------------------------------------------------------------------------
 // This server's address as WebAuthn sees it
 // ---------------------------------------------------------------------------

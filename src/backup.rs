@@ -41,7 +41,7 @@ pub const MAX_PASSWORD_LEN: usize = 200;
 /// Refuse to build or open anything bigger than this (the bundle is held in
 /// memory; a wallet database is megabytes at most).
 pub const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
-const MAX_ENTRIES: usize = 10_000;
+pub const MAX_ENTRIES: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -173,6 +173,12 @@ fn decode(mut buf: &[u8]) -> Result<Vec<Entry>, AppError> {
         return Err(corrupt());
     }
     Ok(out)
+}
+
+/// Decode the decrypted binary entry stream without running key derivation.
+/// Exposed for fuzzing the container framing and entry-name safety checks.
+pub fn decode_entries(buf: &[u8]) -> Result<Vec<Entry>, AppError> {
+    decode(buf)
 }
 
 fn derive_key(password: &str, salt: &[u8], iterations: u32) -> [u8; 32] {

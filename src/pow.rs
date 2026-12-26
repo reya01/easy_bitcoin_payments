@@ -251,4 +251,46 @@ mod tests {
         assert!(!tracker.needs_challenge("other", 0, now));
         assert!(!tracker.needs_challenge("b", 0, now + ATTEMPT_WINDOW_SECS));
     }
+
+    #[test]
+    fn fuzz_pow_verify_never_panics_and_rejects_tampered_inputs() {
+        use crate::fuzz::{cases, Rng};
+
+        let now = 1_764_000_000i64;
+        let sample = issue_at("coffee", now, 8);
+        let sample_nonce = solve(&sample, 0);
+        for case in 0..cases(5_000) {
+            let mut rng = Rng::for_case(0x9047_0001, case);
+            let slug = String::from_utf8_lossy(&rng.bytes(24)).into_owned();
+            let token = if case % 3 == 0 {
+                String::from_utf8_lossy(&rng.mutate(sample.token.as_bytes())).into_owned()
+            } else {
+                String::from_utf8_lossy(&rng.bytes(120)).into_owned()
+            };
+            let nonce = if case % 3 == 0 {
+                sample_nonce.clone()
+            } else {
+                String::from_utf8_lossy(&rng.bytes(24)).into_owned()
+            };
+            let ts = match rng.below(5) {
+                0 => i64::MIN,
+                1 => i64::MAX,
+                2 => 0,
+                3 => -1,
+                _ => now.saturating_add((rng.next() % 1_000) as i64 - 500),
+            };
+            let ok = verify(&slug, &token, &nonce, ts);
+            // Any random or mutated token/slug combination other than the exact valid
+            // sample within its lifetime must never verify.
+            if slug != "coffee" || token != sample.token {
+                assert!(
+                    !ok,
+                    "case {case}: unexpected verify accept for slug={slug:?} token={token:?}"
+                );
+            }
+            if !nonce.bytes().all(|b| b.is_ascii_digit()) || nonce.is_empty() || nonce.len() > 20 {
+                assert!(!ok, "case {case}: non-digit nonce accepted: {nonce:?}");
+            }
+        }
+    }
 }

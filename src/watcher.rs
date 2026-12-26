@@ -3020,7 +3020,7 @@ mod tests {
         let events: Vec<String> = db
             .call(|conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT event FROM webhook_outbox WHERE endpoint_id IS NOT NULL ORDER BY event ASC",
+                    "SELECT event FROM webhook_deliveries WHERE endpoint_id IS NOT NULL ORDER BY event ASC",
                 )?;
                 let rows = stmt
                     .query_map([], |r| r.get(0))?

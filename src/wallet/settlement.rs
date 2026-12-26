@@ -352,7 +352,8 @@ pub fn unsettled_send_older_than(
     let row = conn
         .query_row(
             "SELECT id, kind, amount_sats, destination, created_at, detail FROM settlements
-             WHERE (status = 'unknown' OR (status = 'sending' AND created_at <= ?1))
+             WHERE status IN ('unknown', 'sending')
+               AND (status = 'unknown' OR created_at <= ?1)
              ORDER BY created_at ASC, rowid ASC LIMIT 1",
             params![now_unix() - sending_min_age_secs],
             |r| {

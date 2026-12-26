@@ -153,55 +153,81 @@ pub struct InvoicePayment {
     pub unmatched_id: Option<String>,
 }
 
-/// Payments of every manual invoice of `store_id`, counted and late alike,
-/// keyed by invoice id, each list oldest first.
+/// Maximum invoice ids bound per `IN (...)` batch in [`payments_by_invoice`],
+/// staying well below SQLite's bind-parameter limit even on full CSV exports.
+const PAYMENT_LOOKUP_BATCH: usize = 500;
+
+/// Payments of the requested manual `invoice_ids`, counted and late alike,
+/// keyed by invoice id, each list oldest first (counted before late on a tie).
+///
+/// Scoped strictly to `invoice_ids` (using `idx_payments_invoice` and
+/// `idx_unmatched_invoice`) so `get()` and paginated `list()` never scan all
+/// payments across the store's history.
 fn payments_by_invoice(
     conn: &Connection,
-    store_id: &str,
+    invoice_ids: &[&str],
 ) -> Result<std::collections::HashMap<String, Vec<InvoicePayment>>, AppError> {
-    let mut stmt = conn.prepare(
-        "SELECT p.invoice_id, p.rail, p.amount_sats, p.detected_at, 1 AS counted,
-                NULL AS reason, 0 AS handled, NULL AS unmatched_id
-           FROM payments p JOIN invoices i ON i.id = p.invoice_id
-          WHERE i.store_id = ?1 AND i.source = 'manual'
-         UNION ALL
-         SELECT u.invoice_id, u.rail, u.amount_sats, u.detected_at, 0,
-                u.reason, u.resolved_at IS NOT NULL, u.id
-           FROM unmatched_payments u JOIN invoices i ON i.id = u.invoice_id
-          WHERE i.store_id = ?1 AND i.source = 'manual'
-         ORDER BY 4, 5 DESC",
-    )?;
-    let rows = stmt.query_map(params![store_id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            InvoicePayment {
-                rail: r.get(1)?,
-                amount_sats: r.get(2)?,
-                detected_at: r.get(3)?,
-                counted: r.get::<_, i64>(4)? == 1,
-                reason: r.get(5)?,
-                handled: r.get::<_, i64>(6)? == 1,
-                unmatched_id: r.get(7)?,
-            },
-        ))
-    })?;
     let mut out: std::collections::HashMap<String, Vec<InvoicePayment>> = Default::default();
-    for row in rows {
-        let (id, p) = row?;
-        out.entry(id).or_default().push(p);
+    for chunk in invoice_ids.chunks(PAYMENT_LOOKUP_BATCH) {
+        let mut placeholders = String::with_capacity(chunk.len() * 4);
+        for idx in 1..=chunk.len() {
+            if idx > 1 {
+                placeholders.push(',');
+            }
+            placeholders.push('?');
+            placeholders.push_str(&idx.to_string());
+        }
+        let mut sql = String::with_capacity(280 + placeholders.len() * 2);
+        sql.push_str(
+            "SELECT invoice_id, rail, amount_sats, detected_at, 1 AS counted, \
+                    NULL AS reason, 0 AS handled, NULL AS unmatched_id \
+               FROM payments \
+              WHERE invoice_id IN (",
+        );
+        sql.push_str(&placeholders);
+        sql.push_str(
+            ") UNION ALL \
+             SELECT invoice_id, rail, amount_sats, detected_at, 0, \
+                    reason, resolved_at IS NOT NULL, id \
+               FROM unmatched_payments \
+              WHERE invoice_id IN (",
+        );
+        sql.push_str(&placeholders);
+        sql.push_str(") ORDER BY 4, 5 DESC");
+
+        let mut stmt = conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(params.as_slice(), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                InvoicePayment {
+                    rail: r.get(1)?,
+                    amount_sats: r.get(2)?,
+                    detected_at: r.get(3)?,
+                    counted: r.get::<_, i64>(4)? == 1,
+                    reason: r.get(5)?,
+                    handled: r.get::<_, i64>(6)? == 1,
+                    unmatched_id: r.get(7)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (id, p) = row?;
+            out.entry(id).or_default().push(p);
+        }
     }
     Ok(out)
 }
 
-fn attach_payments(
-    conn: &Connection,
-    store_id: &str,
-    invoices: &mut [ManualInvoice],
-) -> Result<(), AppError> {
+fn attach_payments(conn: &Connection, invoices: &mut [ManualInvoice]) -> Result<(), AppError> {
     if invoices.is_empty() {
         return Ok(());
     }
-    let mut all = payments_by_invoice(conn, store_id)?;
+    let mut all = {
+        let ids: Vec<&str> = invoices.iter().map(|m| m.invoice.id.as_str()).collect();
+        payments_by_invoice(conn, &ids)?
+    };
     for m in invoices.iter_mut() {
         m.payments = all.remove(&m.invoice.id).unwrap_or_default();
     }
@@ -263,7 +289,7 @@ pub fn get(
         .query_row(sql, params![invoice_id, store_id], row_to_manual)
         .optional()?;
     let mut found: Vec<ManualInvoice> = found.into_iter().collect();
-    attach_payments(conn, store_id, &mut found)?;
+    attach_payments(conn, &mut found)?;
     Ok(found.pop())
 }
 
@@ -314,7 +340,7 @@ pub fn list(
     for row in rows {
         out.push(row?);
     }
-    attach_payments(conn, store_id, &mut out)?;
+    attach_payments(conn, &mut out)?;
     Ok(out)
 }
 
@@ -333,7 +359,7 @@ pub fn export_all(conn: &Connection, store_id: &str) -> Result<Vec<ManualInvoice
     for row in rows {
         out.push(row?);
     }
-    attach_payments(conn, store_id, &mut out)?;
+    attach_payments(conn, &mut out)?;
     Ok(out)
 }
 
@@ -989,6 +1015,70 @@ mod tests {
             assert!(!plain.contains("<span>Paid on</span>"));
             assert!(plain.contains("Open until"));
             assert!(!plain.contains("Amount received"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn payments_by_invoice_scopes_to_requested_ids_and_chunks_large_batches() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Batch Shop", None)?;
+            assert!(payments_by_invoice(conn, &[])?.is_empty());
+
+            // Create two manual invoices (m_first and m_last) plus an unrequested one (m_other).
+            for id in ["m_first", "m_last", "m_other"] {
+                insert(conn, &new_invoice(&s.id, id))?;
+            }
+            finish_new(conn, &s.id, "m_first", None, "1", "Alice")?;
+            finish_new(conn, &s.id, "m_last", None, "2", "Bob")?;
+            finish_new(conn, &s.id, "m_other", None, "3", "Carol")?;
+
+            // Same detected_at timestamp on m_first: counted payment must precede late payment.
+            conn.execute(
+                "INSERT INTO payments (id, invoice_id, rail, amount_sats, detected_at)
+                 VALUES ('p_first', 'm_first', 'lightning', 10000, 500)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO unmatched_payments
+                   (id, address, invoice_id, rail, amount_sats, reason, detected_at, created_at)
+                 VALUES ('u_first', 'addr', 'm_first', 'ark', 2000, 'paid_after_expiry', 500, 500)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO payments (id, invoice_id, rail, amount_sats, detected_at)
+                 VALUES ('p_last', 'm_last', 'ark', 25000, 600)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO payments (id, invoice_id, rail, amount_sats, detected_at)
+                 VALUES ('p_other', 'm_other', 'ark', 9999, 100)",
+                [],
+            )?;
+
+            // Build an ID list exceeding PAYMENT_LOOKUP_BATCH so both chunks are exercised.
+            let mut owned: Vec<String> = Vec::with_capacity(PAYMENT_LOOKUP_BATCH + 2);
+            owned.push("m_first".to_string());
+            for i in 0..PAYMENT_LOOKUP_BATCH {
+                owned.push(format!("missing_{i}"));
+            }
+            owned.push("m_last".to_string());
+            let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+            let map = payments_by_invoice(conn, &refs)?;
+            assert!(!map.contains_key("m_other"), "unrequested invoice excluded");
+
+            let first = map.get("m_first").expect("m_first payments");
+            assert_eq!(first.len(), 2);
+            assert!(first[0].counted && first[0].amount_sats == 10_000);
+            assert!(!first[1].counted && first[1].amount_sats == 2_000);
+
+            let last = map.get("m_last").expect("m_last payments in second chunk");
+            assert_eq!(last.len(), 1);
+            assert!(last[0].counted && last[0].amount_sats == 25_000);
             Ok(())
         })
         .await

@@ -1859,12 +1859,23 @@ async fn restore_backup_inner(
         .map_err(|_| {
             AppError::BadRequest("that backup file is too large or the upload was cut off".into())
         })?;
-    crate::routes::backup::split_check_body(&body)?;
+    let (pw_preview, _) = crate::routes::backup::split_check_body(&body)?;
+    let file_offset = 4 + pw_preview.len();
+    let password = zeroize::Zeroizing::new(pw_preview.to_string());
     let data_dir = crate::backup::data_dir_of(&state.config.database_path);
-    let staged = crate::admin_auth::run_slow(move || {
-        let (password, file) = crate::routes::backup::split_check_body(&body)?;
-        let entries = crate::backup::open(file, password)?;
-        crate::backup::stage_restore(&entries, &data_dir)
+    let staged = crate::admin_auth::run_slow(move || match body.try_into_mut() {
+        Ok(mut mutable) => {
+            let slice: &mut [u8] = &mut mutable;
+            crate::backup::open_and_stage_restore_in_place(
+                &mut slice[file_offset..],
+                password.as_str(),
+                &data_dir,
+            )
+        }
+        Err(shared) => {
+            let entries = crate::backup::open(&shared[file_offset..], password.as_str())?;
+            crate::backup::stage_restore(&entries, &data_dir)
+        }
     })
     .await??;
 

@@ -116,15 +116,42 @@ pub fn valid_name(name: &str) -> bool {
         .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
-fn encode(entries: &[Entry]) -> Result<Vec<u8>, AppError> {
-    let total: usize = entries.iter().map(|e| e.data.len()).sum();
-    if total > MAX_TOTAL_BYTES || entries.len() > MAX_ENTRIES {
+fn encoded_len_from_sizes<'a>(
+    count: usize,
+    items: impl Iterator<Item = (&'a str, usize)>,
+) -> Result<usize, AppError> {
+    if count > MAX_ENTRIES {
         return Err(AppError::BadRequest(
             "the data is too large to back up this way; snapshot the whole server volume instead"
                 .into(),
         ));
     }
-    let mut out = Vec::with_capacity(total + 64 * entries.len() + 4);
+    let mut total_data = 0usize;
+    let mut plain_len = 4usize;
+    for (name, data_len) in items {
+        total_data = total_data.saturating_add(data_len);
+        if total_data > MAX_TOTAL_BYTES {
+            return Err(AppError::BadRequest(
+                "the data is too large to back up this way; snapshot the whole server volume instead"
+                    .into(),
+            ));
+        }
+        let name_len = u16::try_from(name.len())
+            .map_err(|_| AppError::BadRequest("a file name in the backup is too long".into()))?;
+        plain_len = plain_len
+            .checked_add(2 + usize::from(name_len) + 8)
+            .and_then(|n| n.checked_add(data_len))
+            .ok_or_else(|| {
+                AppError::BadRequest(
+                    "the data is too large to back up this way; snapshot the whole server volume instead"
+                        .into(),
+                )
+            })?;
+    }
+    Ok(plain_len)
+}
+
+fn write_entries_into(entries: &[Entry], out: &mut Vec<u8>) {
     out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
     for e in entries {
         out.extend_from_slice(&(e.name.len() as u16).to_be_bytes());
@@ -132,6 +159,16 @@ fn encode(entries: &[Entry]) -> Result<Vec<u8>, AppError> {
         out.extend_from_slice(&(e.data.len() as u64).to_be_bytes());
         out.extend_from_slice(&e.data);
     }
+}
+
+#[cfg(test)]
+fn encode(entries: &[Entry]) -> Result<Vec<u8>, AppError> {
+    let plain_len = encoded_len_from_sizes(
+        entries.len(),
+        entries.iter().map(|e| (e.name.as_str(), e.data.len())),
+    )?;
+    let mut out = Vec::with_capacity(plain_len);
+    write_entries_into(entries, &mut out);
     Ok(out)
 }
 
@@ -148,29 +185,39 @@ fn corrupt() -> AppError {
     AppError::BadRequest("this backup file is damaged or incomplete".into())
 }
 
-fn decode(mut buf: &[u8]) -> Result<Vec<Entry>, AppError> {
+fn decode_refs(mut buf: &[u8]) -> Result<Vec<(&str, &[u8])>, AppError> {
     let count = u32::from_be_bytes(take(&mut buf, 4)?.try_into().unwrap()) as usize;
     if count > MAX_ENTRIES {
         return Err(corrupt());
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(count.min(buf.len() / 10));
     for _ in 0..count {
         let nl = u16::from_be_bytes(take(&mut buf, 2)?.try_into().unwrap()) as usize;
-        let name = std::str::from_utf8(take(&mut buf, nl)?)
-            .map_err(|_| corrupt())?
-            .to_string();
-        if !valid_name(&name) {
+        let name = std::str::from_utf8(take(&mut buf, nl)?).map_err(|_| corrupt())?;
+        if !valid_name(name) {
             return Err(AppError::BadRequest(
                 "this backup contains an unsafe file name and was not opened".into(),
             ));
         }
         let dl = u64::from_be_bytes(take(&mut buf, 8)?.try_into().unwrap());
         let dl = usize::try_from(dl).map_err(|_| corrupt())?;
-        let data = take(&mut buf, dl)?.to_vec();
-        out.push(Entry { name, data });
+        let data = take(&mut buf, dl)?;
+        out.push((name, data));
     }
     if !buf.is_empty() {
         return Err(corrupt());
+    }
+    Ok(out)
+}
+
+fn decode(buf: &[u8]) -> Result<Vec<Entry>, AppError> {
+    let refs = decode_refs(buf)?;
+    let mut out = Vec::with_capacity(refs.len());
+    for (name, data) in refs {
+        out.push(Entry {
+            name: name.to_string(),
+            data: data.to_vec(),
+        });
     }
     Ok(out)
 }
@@ -191,21 +238,171 @@ pub fn seal(entries: &[Entry], password: &str) -> Result<Vec<u8>, AppError> {
 }
 
 pub fn seal_with(entries: &[Entry], password: &str, iterations: u32) -> Result<Vec<u8>, AppError> {
-    let mut plain = encode(entries)?;
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut salt);
     rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let mut out = Vec::with_capacity(HEADER_LEN + plain.len() + 16);
+    seal_with_params(entries, password, iterations, salt, nonce)
+}
+
+fn seal_with_params(
+    entries: &[Entry],
+    password: &str,
+    iterations: u32,
+    salt: [u8; 16],
+    nonce: [u8; 12],
+) -> Result<Vec<u8>, AppError> {
+    let plain_len = encoded_len_from_sizes(
+        entries.len(),
+        entries.iter().map(|e| (e.name.as_str(), e.data.len())),
+    )?;
+    let mut out = Vec::with_capacity(HEADER_LEN + plain_len + crate::aead::TAG_LEN);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&iterations.to_be_bytes());
     out.extend_from_slice(&salt);
     out.extend_from_slice(&nonce);
+    write_entries_into(entries, &mut out);
     let mut key = derive_key(password, &salt, iterations);
-    let ct = crate::aead::seal(&key, &nonce, &out[..HEADER_LEN], &plain);
+    crate::aead::seal_in_place_after_prefix(&key, &nonce, HEADER_LEN, &mut out);
     key.zeroize();
-    plain.zeroize();
-    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Backing storage for a backup item so large on-disk SQLite snapshots can be
+/// streamed directly into the single in-place AEAD output buffer (~1x peak RAM)
+/// instead of being copied into memory multiple times.
+pub(crate) enum BackupSource {
+    Bytes(Vec<u8>),
+    File {
+        path: PathBuf,
+        len: usize,
+        _scratch: Option<ScratchDir>,
+    },
+}
+
+impl Drop for BackupSource {
+    fn drop(&mut self) {
+        if let BackupSource::Bytes(data) = self {
+            data.zeroize();
+        }
+    }
+}
+
+pub(crate) struct BackupItem {
+    pub name: String,
+    pub source: BackupSource,
+}
+
+impl BackupItem {
+    pub fn from_entry(mut entry: Entry) -> Self {
+        let data = std::mem::take(&mut entry.data);
+        let name = std::mem::take(&mut entry.name);
+        Self {
+            name,
+            source: BackupSource::Bytes(data),
+        }
+    }
+
+    pub fn from_scrubbed_db(snap: ScrubbedDbSnapshot) -> Result<Self, AppError> {
+        let meta = std::fs::metadata(&snap.path)
+            .map_err(|e| AppError::Internal(format!("backup read failed: {e}")))?;
+        let len = usize::try_from(meta.len()).map_err(|_| {
+            AppError::BadRequest(
+                "the data is too large to back up this way; snapshot the whole server volume instead"
+                    .into(),
+            )
+        })?;
+        Ok(Self {
+            name: "ebp.sqlite3".into(),
+            source: BackupSource::File {
+                path: snap.path,
+                len,
+                _scratch: Some(snap._scratch),
+            },
+        })
+    }
+
+    fn data_len(&self) -> usize {
+        match &self.source {
+            BackupSource::Bytes(b) => b.len(),
+            BackupSource::File { len, .. } => *len,
+        }
+    }
+
+    fn into_entry(mut self) -> Result<Entry, AppError> {
+        let data = match &mut self.source {
+            BackupSource::Bytes(b) => std::mem::take(b),
+            BackupSource::File { path, .. } => std::fs::read(path)
+                .map_err(|e| AppError::Internal(format!("backup read failed: {e}")))?,
+        };
+        let name = std::mem::take(&mut self.name);
+        Ok(Entry { name, data })
+    }
+}
+
+/// Stream disk- and memory-backed items into one pre-sized buffer and encrypt
+/// in place with `ring`'s ChaCha20-Poly1305 (exact same wire format as [`seal`]).
+pub(crate) fn seal_items(items: Vec<BackupItem>, password: &str) -> Result<Vec<u8>, AppError> {
+    seal_items_with(items, password, DEFAULT_ITERATIONS)
+}
+
+pub(crate) fn seal_items_with(
+    items: Vec<BackupItem>,
+    password: &str,
+    iterations: u32,
+) -> Result<Vec<u8>, AppError> {
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    seal_items_with_params(items, password, iterations, salt, nonce)
+}
+
+fn seal_items_with_params(
+    items: Vec<BackupItem>,
+    password: &str,
+    iterations: u32,
+    salt: [u8; 16],
+    nonce: [u8; 12],
+) -> Result<Vec<u8>, AppError> {
+    let plain_len = encoded_len_from_sizes(
+        items.len(),
+        items.iter().map(|i| (i.name.as_str(), i.data_len())),
+    )?;
+    let mut out = Vec::with_capacity(HEADER_LEN + plain_len + crate::aead::TAG_LEN);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&iterations.to_be_bytes());
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&(items.len() as u32).to_be_bytes());
+    let write_res: Result<(), AppError> = (|| {
+        for item in items {
+            let data_len = item.data_len();
+            out.extend_from_slice(&(item.name.len() as u16).to_be_bytes());
+            out.extend_from_slice(item.name.as_bytes());
+            out.extend_from_slice(&(data_len as u64).to_be_bytes());
+            match &item.source {
+                BackupSource::Bytes(data) => out.extend_from_slice(data),
+                BackupSource::File { path, len, .. } => {
+                    let start = out.len();
+                    out.resize(start + *len, 0);
+                    let mut f = std::fs::File::open(path)
+                        .map_err(|e| AppError::Internal(format!("backup read failed: {e}")))?;
+                    std::io::Read::read_exact(&mut f, &mut out[start..start + *len])
+                        .map_err(|e| AppError::Internal(format!("backup read failed: {e}")))?;
+                }
+            }
+            // `item` drops immediately here, releasing its buffer or scratch dir.
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        out.zeroize();
+        return Err(err);
+    }
+    let mut key = derive_key(password, &salt, iterations);
+    crate::aead::seal_in_place_after_prefix(&key, &nonce, HEADER_LEN, &mut out);
+    key.zeroize();
     Ok(out)
 }
 
@@ -218,9 +415,42 @@ pub fn open(bytes: &[u8], password: &str) -> Result<Vec<Entry>, AppError> {
     parsed
 }
 
+/// Decrypt a bundle in place (avoiding a full ciphertext copy) and parse its entries.
+pub fn open_in_place(bytes: &mut [u8], password: &str) -> Result<Vec<Entry>, AppError> {
+    let plain = decrypt_in_place(bytes, password)?;
+    let parsed = decode(plain);
+    plain.zeroize();
+    parsed
+}
+
+/// Check the header and decrypt in place; returns the plaintext subslice.
+fn decrypt_in_place<'a>(bytes: &'a mut [u8], password: &str) -> Result<&'a mut [u8], AppError> {
+    if bytes.len() < HEADER_LEN + crate::aead::TAG_LEN || &bytes[..8] != MAGIC {
+        return Err(AppError::BadRequest(
+            "this is not an Easy Bitcoin Payments backup file".into(),
+        ));
+    }
+    let iterations = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+    if !(MIN_ITERATIONS..=MAX_ITERATIONS).contains(&iterations) {
+        return Err(corrupt());
+    }
+    let mut header = [0u8; HEADER_LEN];
+    header.copy_from_slice(&bytes[..HEADER_LEN]);
+    let salt = &header[12..28];
+    let nonce: [u8; 12] = header[28..40].try_into().map_err(|_| corrupt())?;
+    let mut key = derive_key(password, salt, iterations);
+    let opened = crate::aead::open_in_place(&key, &nonce, &header, &mut bytes[HEADER_LEN..]);
+    key.zeroize();
+    opened.ok_or_else(|| {
+        AppError::BadRequest(
+            "could not open the backup: wrong backup password, or the file is damaged".into(),
+        )
+    })
+}
+
 /// Check the header and decrypt; the plaintext is the encoded entry list.
 fn decrypt(bytes: &[u8], password: &str) -> Result<Vec<u8>, AppError> {
-    if bytes.len() < HEADER_LEN + 16 || &bytes[..8] != MAGIC {
+    if bytes.len() < HEADER_LEN + crate::aead::TAG_LEN || &bytes[..8] != MAGIC {
         return Err(AppError::BadRequest(
             "this is not an Easy Bitcoin Payments backup file".into(),
         ));
@@ -243,37 +473,31 @@ fn decrypt(bytes: &[u8], password: &str) -> Result<Vec<u8>, AppError> {
     Ok(plain)
 }
 
+fn inspect_plain(buf: &[u8]) -> Result<Vec<(String, usize)>, AppError> {
+    let refs = decode_refs(buf)?;
+    Ok(refs
+        .into_iter()
+        .map(|(name, data)| (name.to_string(), data.len()))
+        .collect())
+}
+
 /// Open a bundle and list what it holds (names and sizes) without copying
 /// the files out: for the admin page's "Check a backup".
 pub fn inspect(bytes: &[u8], password: &str) -> Result<Vec<(String, usize)>, AppError> {
     let mut plain = decrypt(bytes, password)?;
-    let result = (|| {
-        let mut buf: &[u8] = &plain;
-        let count = u32::from_be_bytes(take(&mut buf, 4)?.try_into().unwrap()) as usize;
-        if count > MAX_ENTRIES {
-            return Err(corrupt());
-        }
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            let nl = u16::from_be_bytes(take(&mut buf, 2)?.try_into().unwrap()) as usize;
-            let name = std::str::from_utf8(take(&mut buf, nl)?)
-                .map_err(|_| corrupt())?
-                .to_string();
-            if !valid_name(&name) {
-                return Err(AppError::BadRequest(
-                    "this backup contains an unsafe file name and was not opened".into(),
-                ));
-            }
-            let dl = u64::from_be_bytes(take(&mut buf, 8)?.try_into().unwrap());
-            let dl = usize::try_from(dl).map_err(|_| corrupt())?;
-            take(&mut buf, dl)?;
-            out.push((name, dl));
-        }
-        if !buf.is_empty() {
-            return Err(corrupt());
-        }
-        Ok(out)
-    })();
+    let result = inspect_plain(&plain);
+    plain.zeroize();
+    result
+}
+
+/// Like [`inspect`], decrypting `bytes` in place so checking a large backup
+/// allocates zero extra ciphertext/plaintext buffers.
+pub fn inspect_in_place(
+    bytes: &mut [u8],
+    password: &str,
+) -> Result<Vec<(String, usize)>, AppError> {
+    let plain = decrypt_in_place(bytes, password)?;
+    let result = inspect_plain(plain);
     plain.zeroize();
     result
 }
@@ -297,15 +521,49 @@ fn is_sqlite_sidecar(n: &str) -> bool {
 /// Consistent copy of a SQLite file (`VACUUM INTO` reads a snapshot inside a
 /// private `0700` scratch directory so unencrypted wallet bytes are never
 /// created with world-readable permissions and are always removed on drop).
-fn sqlite_snapshot(src: &Path, tmp_dir: &Path) -> Result<Vec<u8>, AppError> {
+fn sqlite_snapshot_to_file(
+    src: &Path,
+    tmp_dir: &Path,
+) -> Result<(ScratchDir, PathBuf, usize), AppError> {
     let scratch = ScratchDir::new_in(tmp_dir)?;
     let tmp = scratch.path().join("snapshot.sqlite3");
     let conn = rusqlite::Connection::open_with_flags(
         src,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -4000;
+         PRAGMA mmap_size = 0;",
+    )?;
     conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])?;
-    std::fs::read(&tmp).map_err(|e| AppError::Internal(format!("backup read failed: {e}")))
+    let meta = std::fs::metadata(&tmp)
+        .map_err(|e| AppError::Internal(format!("backup read failed: {e}")))?;
+    let len = usize::try_from(meta.len()).map_err(|_| {
+        AppError::BadRequest(
+            "the wallet folder is too large for this backup; snapshot the whole server volume instead"
+                .into(),
+        )
+    })?;
+    Ok((scratch, tmp, len))
+}
+
+/// Scrubbed database snapshot kept on disk in its private `0700` scratch dir
+/// until streamed directly into the encrypted bundle.
+pub struct ScrubbedDbSnapshot {
+    _scratch: ScratchDir,
+    path: PathBuf,
+    scrubbed_vacuum_ran: bool,
+}
+
+impl ScrubbedDbSnapshot {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn scrubbed_vacuum_ran(&self) -> bool {
+        self.scrubbed_vacuum_ran
+    }
 }
 
 /// Take only the initial consistent `VACUUM INTO` snapshot while holding the
@@ -332,28 +590,92 @@ pub fn snapshot_raw_database(conn: &rusqlite::Connection) -> Result<RawDbSnapsho
     Ok(RawDbSnapshot { scratch, raw_path })
 }
 
-/// Scrub sessions, 2FA/passkeys, and transient test webhooks from a raw
-/// snapshot, re-vacuum into a clean file (clearing free pages), and read bytes.
-pub fn scrub_database_snapshot(snap: RawDbSnapshot) -> Result<Entry, AppError> {
-    let clean = snap.scratch.path().join("clean.sqlite3");
+/// Take a consistent `VACUUM INTO` snapshot using a separate read-only WAL
+/// connection so the live SQLite mutex is never blocked during backup.
+pub fn snapshot_raw_database_from_path(src: &Path) -> Result<RawDbSnapshot, AppError> {
+    let dir: PathBuf = src
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let scratch = ScratchDir::new_in(&dir)?;
+    let raw_path = scratch.path().join("raw.sqlite3");
+    let conn = rusqlite::Connection::open_with_flags(
+        src,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -4000;
+         PRAGMA mmap_size = 0;",
+    )?;
+    conn.execute("VACUUM INTO ?1", [raw_path.to_string_lossy().as_ref()])?;
+    Ok(RawDbSnapshot { scratch, raw_path })
+}
+
+/// Snapshot the live database off the global SQLite mutex via a separate
+/// read-only WAL connection when backed by an on-disk file, falling back
+/// gracefully to the main connection for `:memory:` databases (tests) or if
+/// read-only opening fails.
+pub async fn snapshot_raw_database_for_db(db: &crate::db::Db) -> Result<RawDbSnapshot, AppError> {
+    if let Some(path) = db
+        .file_path()
+        .filter(|p| p.is_file())
+        .map(Path::to_path_buf)
     {
+        let res = tokio::task::spawn_blocking(move || snapshot_raw_database_from_path(&path))
+            .await
+            .map_err(|_| AppError::Internal("backup task failed".into()))?;
+        match res {
+            Ok(snap) => return Ok(snap),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "read-only WAL backup snapshot failed; falling back to live connection"
+                );
+            }
+        }
+    }
+    db.call(|c| snapshot_raw_database(c)).await
+}
+
+/// Scrub sessions, 2FA/passkeys, and transient test webhooks from a raw
+/// snapshot, re-vacuuming into a clean file only when at least one row was
+/// actually deleted (since `raw.sqlite3` was just created by `VACUUM INTO` and
+/// already has zero free pages), and keep the scrubbed file on disk so callers
+/// can stream it directly into the AEAD buffer.
+pub fn scrub_database_snapshot_to_file(
+    snap: RawDbSnapshot,
+) -> Result<ScrubbedDbSnapshot, AppError> {
+    let clean = snap.scratch.path().join("clean.sqlite3");
+    let deleted = {
         let copy = rusqlite::Connection::open(&snap.raw_path)?;
         // Overwrite deleted cells immediately AND re-vacuum into a brand-new
-        // snapshot so deleted 2FA/passkey/session bytes cannot linger in
-        // SQLite free pages alongside `ebp.key` in the backup bundle.
-        copy.execute_batch("PRAGMA secure_delete = ON;")?;
+        // snapshot whenever any sensitive row was deleted so deleted
+        // 2FA/passkey/session bytes cannot linger in SQLite free pages
+        // alongside `ebp.key` in the backup bundle. The scratch copy is
+        // disposable, so disable temp fsync/rollback-journal overhead.
+        copy.execute_batch(
+            "PRAGMA secure_delete = ON;
+             PRAGMA synchronous = OFF;
+             PRAGMA journal_mode = MEMORY;
+             PRAGMA cache_size = -4000;
+             PRAGMA mmap_size = 0;",
+        )?;
+        let mut deleted = 0usize;
         // A restored copy must not carry live logins.
-        copy.execute("DELETE FROM admin_sessions", [])?;
+        deleted += copy.execute("DELETE FROM admin_sessions", [])?;
         // Two-step sign-in stays out of backups: the file also holds the
         // key that unlocks its secret, and the password alone opens the
         // file, so keeping it would let the password undo the second step.
         // A restored server starts with two-step sign-in off and offers
         // to turn it on again.
-        copy.execute("DELETE FROM admin_totp", [])?;
-        copy.execute("DELETE FROM admin_recovery_codes", [])?;
+        deleted += copy.execute("DELETE FROM admin_totp", [])?;
+        deleted += copy.execute("DELETE FROM admin_recovery_codes", [])?;
         // Passkeys are the same kind of second step, and are tied to this
         // server's web address, which a restored server may not share.
-        copy.execute("DELETE FROM admin_passkeys", [])?;
+        deleted += copy.execute("DELETE FROM admin_passkeys", [])?;
         let has_table = |name: &str| -> Result<bool, rusqlite::Error> {
             let n: i64 = copy.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -363,18 +685,38 @@ pub fn scrub_database_snapshot(snap: RawDbSnapshot) -> Result<Entry, AppError> {
             Ok(n > 0)
         };
         if has_table("settings")? {
-            copy.execute("DELETE FROM settings WHERE key = 'passkey_first'", [])?;
+            deleted += copy.execute("DELETE FROM settings WHERE key = 'passkey_first'", [])?;
         }
         // Never replay transient in-flight test pings if this backup is restored later.
         if has_table("webhook_deliveries")? {
-            copy.execute(
+            deleted += copy.execute(
                 "DELETE FROM webhook_deliveries WHERE status = 'pending' AND event = 'webhook.test'",
                 [],
             )?;
         }
-        copy.execute("VACUUM INTO ?1", [clean.to_string_lossy().as_ref()])?;
-    }
-    let data = std::fs::read(&clean)
+        if deleted > 0 {
+            copy.execute("VACUUM INTO ?1", [clean.to_string_lossy().as_ref()])?;
+        }
+        deleted
+    };
+    let (path, scrubbed_vacuum_ran) = if deleted > 0 {
+        (clean, true)
+    } else {
+        (snap.raw_path, false)
+    };
+    Ok(ScrubbedDbSnapshot {
+        _scratch: snap.scratch,
+        path,
+        scrubbed_vacuum_ran,
+    })
+}
+
+/// Scrub sessions, 2FA/passkeys, and transient test webhooks from a raw
+/// snapshot, re-vacuum into a clean file when needed (clearing free pages),
+/// and read bytes.
+pub fn scrub_database_snapshot(snap: RawDbSnapshot) -> Result<Entry, AppError> {
+    let scrubbed = scrub_database_snapshot_to_file(snap)?;
+    let data = std::fs::read(&scrubbed.path)
         .map_err(|e| AppError::Internal(format!("backup read failed: {e}")))?;
     Ok(Entry {
         name: "ebp.sqlite3".into(),
@@ -401,6 +743,16 @@ pub fn key_entry() -> Entry {
 /// files are copied as consistent snapshots; other regular files as-is;
 /// symlinks and special files are skipped.
 pub fn wallet_entries(datadir: &Path) -> Result<Vec<Entry>, AppError> {
+    wallet_items(datadir)?
+        .into_iter()
+        .map(BackupItem::into_entry)
+        .collect()
+}
+
+/// Like [`wallet_entries`], but keeps snapshotted SQLite files on disk in
+/// private scratch directories until [`seal_items`] streams them directly into
+/// the single in-place AEAD output buffer.
+pub(crate) fn wallet_items(datadir: &Path) -> Result<Vec<BackupItem>, AppError> {
     let mut out = Vec::new();
     let mut total = 0usize;
     // Temporary snapshots go beside (not inside) the wallet folder: it is the
@@ -418,7 +770,7 @@ fn walk(
     root: &Path,
     dir: &Path,
     tmp_dir: &Path,
-    out: &mut Vec<Entry>,
+    out: &mut Vec<BackupItem>,
     total: &mut usize,
     depth: usize,
 ) -> Result<(), AppError> {
@@ -452,27 +804,35 @@ fn walk(
                 "the wallet folder has a file name the backup cannot store safely: {rel}"
             )));
         }
-        let data = if is_sqlite_name(&fname) {
-            sqlite_snapshot(&path, tmp_dir)?
+        let (source, len) = if is_sqlite_name(&fname) {
+            let (scratch, snap_path, len) = sqlite_snapshot_to_file(&path, tmp_dir)?;
+            (
+                BackupSource::File {
+                    path: snap_path,
+                    len,
+                    _scratch: Some(scratch),
+                },
+                len,
+            )
         } else {
-            std::fs::read(&path)
-                .map_err(|e| AppError::Internal(format!("could not read {rel}: {e}")))?
+            let data = std::fs::read(&path)
+                .map_err(|e| AppError::Internal(format!("could not read {rel}: {e}")))?;
+            let len = data.len();
+            (BackupSource::Bytes(data), len)
         };
-        *total += data.len();
+        *total = total.saturating_add(len);
         if *total > MAX_TOTAL_BYTES {
             return Err(AppError::BadRequest(
                 "the wallet folder is too large for this backup; snapshot the whole server volume instead"
                     .into(),
             ));
         }
-        out.push(Entry { name, data });
+        out.push(BackupItem { name, source });
     }
     Ok(())
 }
 
-/// Write `entries` into `dest`, which must not exist or be an empty folder.
-/// Never overwrites anything. Files are owner-only.
-pub fn restore_to(entries: &[Entry], dest: &Path) -> Result<(), AppError> {
+fn restore_to_refs(entries: &[(&str, &[u8])], dest: &Path) -> Result<(), AppError> {
     if dest.exists() {
         let empty = dest.is_dir()
             && std::fs::read_dir(dest)
@@ -487,17 +847,45 @@ pub fn restore_to(entries: &[Entry], dest: &Path) -> Result<(), AppError> {
     }
     let io = |e: std::io::Error| AppError::Internal(format!("restore failed: {e}"));
     crate::db::create_private_dir(dest).map_err(io)?;
-    for e in entries {
-        if !valid_name(&e.name) {
+    for &(name, data) in entries {
+        if !valid_name(name) {
             return Err(AppError::BadRequest("unsafe file name in backup".into()));
         }
-        let target = dest.join(&e.name);
+        let target = dest.join(name);
         if let Some(parent) = target.parent() {
             crate::db::create_private_dir(parent).map_err(io)?;
         }
-        write_private(&target, &e.data).map_err(io)?;
+        write_private(&target, data).map_err(io)?;
     }
     Ok(())
+}
+
+/// Write `entries` into `dest`, which must not exist or be an empty folder.
+/// Never overwrites anything. Files are owner-only.
+pub fn restore_to(entries: &[Entry], dest: &Path) -> Result<(), AppError> {
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.data.as_slice()))
+        .collect();
+    restore_to_refs(&refs, dest)
+}
+
+/// Decrypt a backup bundle in place and write its files directly into `dest`
+/// without allocating per-entry copies, returning the number of restored files.
+pub fn open_and_restore_to_in_place(
+    bytes: &mut [u8],
+    password: &str,
+    dest: &Path,
+) -> Result<usize, AppError> {
+    let plain = decrypt_in_place(bytes, password)?;
+    let res = (|| {
+        let refs = decode_refs(plain)?;
+        let count = refs.len();
+        restore_to_refs(&refs, dest)?;
+        Ok(count)
+    })();
+    plain.zeroize();
+    res
 }
 
 // ---------------------------------------------------------------------------
@@ -600,22 +988,20 @@ fn check_database(bytes: &[u8], scratch_dir: &Path) -> Result<Staged, AppError> 
     result
 }
 
-/// Check a backup's database and key and leave them in the staging folder
-/// beside the database for the next start. Never touches the live database,
-/// key or wallet. Any wallet files in the bundle are ignored on purpose.
-pub fn stage_restore(entries: &[Entry], data_dir: &Path) -> Result<Staged, AppError> {
-    let find = |name: &str| entries.iter().find(|e| e.name == name);
-    let Some(db) = find("ebp.sqlite3") else {
+fn stage_restore_refs(entries: &[(&str, &[u8])], data_dir: &Path) -> Result<Staged, AppError> {
+    let find = |name: &str| entries.iter().find(|(n, _)| *n == name).map(|(_, d)| *d);
+    let Some(db_bytes) = find("ebp.sqlite3") else {
         return Err(AppError::BadRequest(
             "that backup has no order history and settings inside it; nothing was changed".into(),
         ));
     };
-    let Some(key) = find("ebp.key") else {
+    let Some(key_bytes) = find("ebp.key") else {
         return Err(AppError::BadRequest(
             "that backup has no encryption key inside it, so your stored secrets could not be read back; nothing was changed".into(),
         ));
     };
-    let key_text = String::from_utf8(key.data.clone()).unwrap_or_default();
+    let key_text =
+        zeroize::Zeroizing::new(String::from_utf8(key_bytes.to_vec()).unwrap_or_default());
     crate::secrets::parse_key_hex(&key_text).map_err(|_| {
         AppError::BadRequest(
             "the encryption key inside that backup is damaged; nothing was changed".into(),
@@ -623,18 +1009,45 @@ pub fn stage_restore(entries: &[Entry], data_dir: &Path) -> Result<Staged, AppEr
     })?;
     let io = |e: std::io::Error| AppError::Internal(format!("could not stage the restore: {e}"));
     crate::db::create_private_dir(data_dir).map_err(io)?;
-    let staged = check_database(&db.data, data_dir)?;
+    let staged = check_database(db_bytes, data_dir)?;
 
     let pending = data_dir.join(PENDING_DIR);
     if pending.exists() {
         std::fs::remove_dir_all(&pending).map_err(io)?;
     }
     crate::db::create_private_dir(&pending).map_err(io)?;
-    write_private(&pending.join("ebp.sqlite3"), &db.data).map_err(io)?;
+    write_private(&pending.join("ebp.sqlite3"), db_bytes).map_err(io)?;
     write_private(&pending.join("ebp.key"), key_text.trim().as_bytes()).map_err(io)?;
     // Written last: a half-staged folder is never applied.
     write_private(&pending.join(READY_MARKER), b"ok").map_err(io)?;
     Ok(staged)
+}
+
+/// Check a backup's database and key and leave them in the staging folder
+/// beside the database for the next start. Never touches the live database,
+/// key or wallet. Any wallet files in the bundle are ignored on purpose.
+pub fn stage_restore(entries: &[Entry], data_dir: &Path) -> Result<Staged, AppError> {
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.data.as_slice()))
+        .collect();
+    stage_restore_refs(&refs, data_dir)
+}
+
+/// Decrypt an uploaded backup bundle in place and stage its database and key
+/// without allocating extra ciphertext or per-entry copies (~1x peak RAM).
+pub fn open_and_stage_restore_in_place(
+    bytes: &mut [u8],
+    password: &str,
+    data_dir: &Path,
+) -> Result<Staged, AppError> {
+    let plain = decrypt_in_place(bytes, password)?;
+    let res = (|| {
+        let refs = decode_refs(plain)?;
+        stage_restore_refs(&refs, data_dir)
+    })();
+    plain.zeroize();
+    res
 }
 
 fn unix_now() -> u64 {
@@ -1592,5 +2005,213 @@ mod tests {
             .collect();
         assert!(encode(&too_many).is_err());
         assert!(encode(&too_many[..MAX_ENTRIES]).is_ok());
+    }
+
+    #[test]
+    fn in_place_seal_and_streaming_items_match_legacy_wire_format_bit_for_bit() {
+        let entries = sample();
+        let salt = [0x11u8; 16];
+        let nonce = [0x22u8; 12];
+        let iterations = MIN_ITERATIONS;
+
+        // Legacy wire format: header || aead::seal(key, nonce, header, encode(entries)).
+        let plain = encode(&entries).unwrap();
+        let mut legacy = Vec::with_capacity(HEADER_LEN + plain.len() + crate::aead::TAG_LEN);
+        legacy.extend_from_slice(MAGIC);
+        legacy.extend_from_slice(&iterations.to_be_bytes());
+        legacy.extend_from_slice(&salt);
+        legacy.extend_from_slice(&nonce);
+        let key = derive_key(PW, &salt, iterations);
+        let ct = crate::aead::seal(&key, &nonce, &legacy[..HEADER_LEN], &plain);
+        legacy.extend_from_slice(&ct);
+
+        // New in-place seal_with_params must produce identical bytes bit-for-bit.
+        let in_place = seal_with_params(&entries, PW, iterations, salt, nonce).unwrap();
+        assert_eq!(in_place, legacy);
+
+        // Disk-backed streaming seal_items_with_params must also match bit-for-bit.
+        let dir = tmpdir("wire-compat");
+        let db_file = dir.join("ebp.sqlite3");
+        std::fs::write(&db_file, &entries[0].data).unwrap();
+        let items = vec![
+            BackupItem {
+                name: entries[0].name.clone(),
+                source: BackupSource::File {
+                    path: db_file,
+                    len: entries[0].data.len(),
+                    _scratch: None,
+                },
+            },
+            BackupItem::from_entry(entries[1].clone()),
+        ];
+        let streamed = seal_items_with_params(items, PW, iterations, salt, nonce).unwrap();
+        assert_eq!(streamed, legacy);
+
+        // Both standard and in-place open/inspect must decode identically.
+        assert_eq!(open(&streamed, PW).unwrap(), entries);
+        let mut open_buf = streamed.clone();
+        assert_eq!(open_in_place(&mut open_buf, PW).unwrap(), entries);
+        let expected_list = vec![
+            (entries[0].name.clone(), entries[0].data.len()),
+            (entries[1].name.clone(), entries[1].data.len()),
+        ];
+        assert_eq!(inspect(&streamed, PW).unwrap(), expected_list);
+        let mut inspect_buf = streamed.clone();
+        assert_eq!(
+            inspect_in_place(&mut inspect_buf, PW).unwrap(),
+            expected_list
+        );
+
+        // Tampering any header, ciphertext, or tag byte must fail in-place open and inspect.
+        for i in [0usize, 9, 20, 35, HEADER_LEN + 2, streamed.len() - 1] {
+            let mut bad_open = streamed.clone();
+            bad_open[i] ^= 1;
+            assert!(open_in_place(&mut bad_open, PW).is_err(), "open byte {i}");
+            let mut bad_inspect = streamed.clone();
+            bad_inspect[i] ^= 1;
+            assert!(
+                inspect_in_place(&mut bad_inspect, PW).is_err(),
+                "inspect byte {i}"
+            );
+        }
+
+        // In-place CLI restore writes identical files and respects safety checks.
+        let dest = dir.join("restored");
+        let mut restore_buf = streamed;
+        let count = open_and_restore_to_in_place(&mut restore_buf, PW, &dest).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            std::fs::read(dest.join("ebp.sqlite3")).unwrap(),
+            entries[0].data
+        );
+        assert_eq!(
+            std::fs::read(dest.join("barkd/wallet/state.db")).unwrap(),
+            entries[1].data
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn in_place_stage_restore_matches_standard_stage_restore() {
+        let dir = tmpdir("stage-in-place");
+        let entries = old_server_backup("stage-in-place-src");
+        let mut sealed = seal_with(&entries, PW, MIN_ITERATIONS).unwrap();
+        let staged = open_and_stage_restore_in_place(&mut sealed, PW, &dir).unwrap();
+        assert_eq!(
+            staged,
+            Staged {
+                orders: 3,
+                stores: 1
+            }
+        );
+        assert!(dir.join(PENDING_DIR).join("ebp.sqlite3").is_file());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(PENDING_DIR).join("ebp.key")).unwrap(),
+            KEY_A
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn read_only_wal_snapshot_sees_uncheckpointed_writes_and_falls_back_on_memory_db() {
+        // File-backed WAL database: snapshot runs off the live mutex and sees latest WAL writes.
+        let dir = tmpdir("ro-wal-snap");
+        let path = dir.join("ebp.sqlite3");
+        let db = crate::db::Db::open(path.to_str().unwrap()).unwrap();
+        assert!(db.file_path().is_some());
+        db.call(|c| {
+            crate::settings::set(c, "wal_snap_marker", "fresh-in-wal")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let raw = snapshot_raw_database_for_db(&db).await.unwrap();
+        let entry = scrub_database_snapshot(raw).unwrap();
+        let check_path = dir.join("check.sqlite3");
+        std::fs::write(&check_path, &entry.data).unwrap();
+        let check = rusqlite::Connection::open(&check_path).unwrap();
+        let integrity: String = check
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        assert_eq!(
+            crate::settings::get(&check, "wal_snap_marker")
+                .unwrap()
+                .as_deref(),
+            Some("fresh-in-wal")
+        );
+        drop(check);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // In-memory database: file_path() is None and snapshot_raw_database_for_db falls back cleanly.
+        let mem = crate::db::Db::open(":memory:").unwrap();
+        assert!(mem.file_path().is_none());
+        mem.call(|c| {
+            crate::settings::set(c, "mem_marker", "ok")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let mem_raw = snapshot_raw_database_for_db(&mem).await.unwrap();
+        let mem_entry = scrub_database_snapshot(mem_raw).unwrap();
+        assert!(!mem_entry.data.is_empty());
+    }
+
+    #[test]
+    fn scrub_database_snapshot_skips_second_vacuum_when_nothing_deleted_and_runs_when_rows_deleted()
+    {
+        let dir = tmpdir("scrub-skip");
+        let path = dir.join("ebp.sqlite3");
+        let _db = crate::db::Db::open(path.to_str().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        crate::settings::set(&conn, "keep_me", "yes").unwrap();
+
+        // Case 1: 0 sensitive rows -> second VACUUM INTO is skipped, snapshot stays clean & valid.
+        let raw_clean = snapshot_raw_database(&conn).unwrap();
+        let scrubbed_clean = scrub_database_snapshot_to_file(raw_clean).unwrap();
+        assert!(
+            !scrubbed_clean.scrubbed_vacuum_ran(),
+            "second VACUUM INTO should be skipped when 0 rows were deleted"
+        );
+        {
+            let check = rusqlite::Connection::open(scrubbed_clean.path()).unwrap();
+            let integrity: String = check
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
+            let freelist: i64 = check
+                .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(freelist, 0);
+            assert_eq!(
+                crate::settings::get(&check, "keep_me").unwrap().as_deref(),
+                Some("yes")
+            );
+        }
+
+        // Case 2: >=1 sensitive row -> second VACUUM INTO runs and scrubs raw bytes.
+        let session_marker = "sess_skip_test_marker_0123456789abcdef";
+        conn.execute(
+            "INSERT INTO admin_sessions (token_hash, csrf, created_at, expires_at, last_seen)
+             VALUES (?1, 'csrf', 1000, 9999, 1000)",
+            [session_marker],
+        )
+        .unwrap();
+        let raw_dirty = snapshot_raw_database(&conn).unwrap();
+        let scrubbed_dirty = scrub_database_snapshot_to_file(raw_dirty).unwrap();
+        assert!(
+            scrubbed_dirty.scrubbed_vacuum_ran(),
+            "second VACUUM INTO must run when sensitive rows were deleted"
+        );
+        let raw_bytes = std::fs::read(scrubbed_dirty.path()).unwrap();
+        assert!(
+            !raw_bytes
+                .windows(session_marker.len())
+                .any(|w| w == session_marker.as_bytes()),
+            "deleted session bytes must not linger after scrub"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

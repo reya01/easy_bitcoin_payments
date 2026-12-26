@@ -48,6 +48,7 @@ pub fn schema_version() -> i64 {
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    file_path: Option<Arc<Path>>,
 }
 
 /// Create a directory (and parents) readable only by the server's user when
@@ -117,9 +118,19 @@ impl Db {
         )?;
         migrate(&mut conn)?;
         crate::settings::ensure_table(&conn)?;
+        let file_path = conn
+            .path()
+            .filter(|p| !p.is_empty() && *p != ":memory:")
+            .map(|p| Arc::<Path>::from(Path::new(p)));
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            file_path,
         })
+    }
+
+    /// Path to the on-disk SQLite file, or `None` for `:memory:` databases.
+    pub fn file_path(&self) -> Option<&Path> {
+        self.file_path.as_deref()
     }
 
     /// Run a blocking database closure on the blocking thread pool.

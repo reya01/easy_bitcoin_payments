@@ -38,6 +38,10 @@ pub fn install(m: ManagedBarkd) -> Arc<ManagedBarkd> {
     a
 }
 
+const WAIT_READY_TIMEOUT: Duration = Duration::from_secs(30);
+const WAIT_READY_INITIAL_POLL: Duration = Duration::from_millis(15);
+const WAIT_READY_MAX_POLL: Duration = Duration::from_millis(250);
+
 pub struct ManagedBarkd {
     bin: String,
     datadir: PathBuf,
@@ -45,6 +49,7 @@ pub struct ManagedBarkd {
     child: Mutex<Option<Child>>,
     ceremony_lock: tokio::sync::Mutex<()>,
     mnemonic_opened_at: std::sync::atomic::AtomicI64,
+    ping_client: OnceLock<reqwest::Client>,
 }
 
 impl ManagedBarkd {
@@ -64,6 +69,7 @@ impl ManagedBarkd {
             child: Mutex::new(None),
             ceremony_lock: tokio::sync::Mutex::new(()),
             mnemonic_opened_at: std::sync::atomic::AtomicI64::new(0),
+            ping_client: OnceLock::new(),
         }
     }
 
@@ -151,22 +157,42 @@ impl ManagedBarkd {
         self.wait_ready().await
     }
 
-    async fn wait_ready(&self) -> Result<(), String> {
-        let client = reqwest::Client::builder()
+    fn ping_client(&self) -> Result<&reqwest::Client, String> {
+        if let Some(client) = self.ping_client.get() {
+            return Ok(client);
+        }
+        let built = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(2))
             .build()
             .map_err(|e| e.to_string())?;
+        let _ = self.ping_client.set(built);
+        Ok(self.ping_client.get().expect("ping_client initialized"))
+    }
+
+    async fn wait_ready(&self) -> Result<(), String> {
+        self.wait_ready_within(WAIT_READY_TIMEOUT).await
+    }
+
+    async fn wait_ready_within(&self, timeout: Duration) -> Result<(), String> {
+        let client = self.ping_client()?;
         let url = format!("http://127.0.0.1:{}/ping", self.port);
-        for _ in 0..60 {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut delay = WAIT_READY_INITIAL_POLL;
+        loop {
             if let Ok(r) = client.get(&url).send().await {
                 if r.status().is_success() {
                     return Ok(());
                 }
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err("barkd did not become ready in 30 seconds".to_string());
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(delay.min(remaining)).await;
+            delay = delay.saturating_mul(2).min(WAIT_READY_MAX_POLL);
         }
-        Err("barkd did not become ready in 30 seconds".to_string())
     }
 
     /// barkd's bearer token (`barkd secret show`). Never logged.
@@ -274,5 +300,55 @@ mod tests {
             .map(|(k, _)| k.to_string_lossy().to_string())
             .collect();
         assert!(envs.iter().all(|k| k == "PATH" || k == "HOME"), "{envs:?}");
+    }
+
+    #[tokio::test]
+    async fn wait_ready_detects_fast_startup_with_exponential_backoff_and_reuses_client() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ready_at = std::time::Instant::now() + Duration::from_millis(40);
+        let srv = std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                if std::time::Instant::now() >= ready_at {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                    break;
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nwait",
+                );
+            }
+        });
+
+        let mut m = ManagedBarkd::new("/data/ebp.sqlite3");
+        m.port = addr.port();
+        let started = tokio::time::Instant::now();
+        m.wait_ready_within(Duration::from_secs(5)).await.unwrap();
+        let elapsed = started.elapsed();
+        let _ = srv.join();
+
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "exponential backoff should detect a 40ms startup well under the old 500ms sleep (took {elapsed:?})"
+        );
+        let first_client = m.ping_client.get().expect("ping_client cached") as *const _;
+        let second_client = m.ping_client().unwrap() as *const _;
+        assert_eq!(first_client, second_client);
+
+        // Timeout path fails cleanly when nothing answers.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        m.port = closed_port;
+        let err = m
+            .wait_ready_within(Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert!(err.contains("did not become ready"), "{err}");
     }
 }

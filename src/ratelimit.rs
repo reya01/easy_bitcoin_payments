@@ -34,6 +34,9 @@ use crate::util::now_unix;
 const WINDOW_SECS: i64 = 60;
 /// Prune stale windows when the table grows past this many clients.
 const PRUNE_ABOVE: usize = 10_000;
+/// Minimum seconds between full-table expiration sweeps when above `PRUNE_ABOVE`,
+/// preventing unique-IP floods from turning every request into an O(N) scan.
+const PRUNE_INTERVAL_SECS: i64 = 10;
 /// Number of keyed-hash overflow shards used once more than `PRUNE_ABOVE` live
 /// clients are active at once. Keeps memory strictly bounded without collapsing
 /// every legitimate visitor and the owner into one shared bucket.
@@ -79,6 +82,7 @@ pub struct RateLimiter {
     /// Per-process OS-seeded hash state so an attacker cannot predict which
     /// overflow shard a legitimate visitor or the shop owner maps to.
     hash_state: RandomState,
+    last_prune: std::sync::atomic::AtomicI64,
     hits: Mutex<HashMap<String, (i64, u32)>>,
 }
 
@@ -90,6 +94,7 @@ impl RateLimiter {
             trust_proxy_headers,
             global: false,
             hash_state: RandomState::new(),
+            last_prune: std::sync::atomic::AtomicI64::new(i64::MIN),
             hits: Mutex::new(HashMap::new()),
         }
     }
@@ -127,7 +132,13 @@ impl RateLimiter {
         }
         let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
         if hits.len() > PRUNE_ABOVE {
-            hits.retain(|_, (start, _)| now - *start < self.window_secs);
+            use std::sync::atomic::Ordering;
+            let prev = self.last_prune.load(Ordering::Relaxed);
+            let interval = self.window_secs.clamp(1, PRUNE_INTERVAL_SECS);
+            if prev == i64::MIN || now < prev || now.saturating_sub(prev) >= interval {
+                self.last_prune.store(now, Ordering::Relaxed);
+                hits.retain(|_, (start, _)| now.saturating_sub(*start) < self.window_secs);
+            }
         }
         // Still too many live keys (e.g. a botnet rotating many source IPs):
         // route unknown keys across `OVERFLOW_SHARDS` keyed-hash buckets rather
@@ -138,10 +149,10 @@ impl RateLimiter {
             key.to_string()
         };
         let entry = hits.entry(bucket.clone()).or_insert((now, 0));
-        if now - entry.0 >= self.window_secs {
+        if now.saturating_sub(entry.0) >= self.window_secs {
             *entry = (now, 0);
         }
-        entry.1 += 1;
+        entry.1 = entry.1.saturating_add(1);
         (entry.1 <= self.per_minute, bucket, entry.0)
     }
 
@@ -411,9 +422,11 @@ pub async fn limit_smooth_html(
 /// requests (a stolen key cannot flood the server). Like the other limiters it
 /// is per process and resets on restart.
 pub fn allow_keyed(limit: u32, key: &str, now: i64) -> bool {
+    use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::OnceLock;
     static HITS: OnceLock<Mutex<HashMap<String, (i64, u32)>>> = OnceLock::new();
     static HASH_STATE: OnceLock<RandomState> = OnceLock::new();
+    static LAST_PRUNE: AtomicI64 = AtomicI64::new(i64::MIN);
     if limit == 0 {
         return true;
     }
@@ -422,7 +435,11 @@ pub fn allow_keyed(limit: u32, key: &str, now: i64) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if hits.len() > PRUNE_ABOVE {
-        hits.retain(|_, (start, _)| now - *start < WINDOW_SECS);
+        let prev = LAST_PRUNE.load(Ordering::Relaxed);
+        if prev == i64::MIN || now < prev || now.saturating_sub(prev) >= PRUNE_INTERVAL_SECS {
+            LAST_PRUNE.store(now, Ordering::Relaxed);
+            hits.retain(|_, (start, _)| now.saturating_sub(*start) < WINDOW_SECS);
+        }
     }
     let bucket = if hits.len() > PRUNE_ABOVE && !hits.contains_key(key) {
         overflow_shard_key(HASH_STATE.get_or_init(RandomState::new), key)
@@ -430,10 +447,10 @@ pub fn allow_keyed(limit: u32, key: &str, now: i64) -> bool {
         key.to_string()
     };
     let entry = hits.entry(bucket).or_insert((now, 0));
-    if now - entry.0 >= WINDOW_SECS {
+    if now.saturating_sub(entry.0) >= WINDOW_SECS {
         *entry = (now, 0);
     }
-    entry.1 += 1;
+    entry.1 = entry.1.saturating_add(1);
     entry.1 <= limit
 }
 
@@ -940,5 +957,40 @@ mod tests {
             allowed_2,
             "refunded overflow slot should allow the owner's next request"
         );
+    }
+
+    #[test]
+    fn flood_of_20k_unique_ips_is_amortized_o1_and_recovers_after_window() {
+        let l = RateLimiter::new(5, false);
+        let now = 30_000i64;
+
+        // Pre-existing legitimate client keeps exact per-IP counting under a flood.
+        assert!(l.allow("legit_shop_ip", now));
+
+        let started = std::time::Instant::now();
+        for i in 0..20_000 {
+            let _ = l.allow(&format!("203.0.{}.{}", (i / 256) % 256, i % 256), now);
+        }
+        let elapsed = started.elapsed();
+
+        let table_len = l.hits.lock().unwrap().len();
+        assert!(
+            table_len <= PRUNE_ABOVE + 1 + OVERFLOW_SHARDS,
+            "RateLimiter table grew past strict bound: {table_len}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "20k unique flood IPs should complete in amortized O(1), took {elapsed:?}"
+        );
+
+        // Pre-existing client still gets its remaining 4 requests, then 6th is refused.
+        for _ in 0..4 {
+            assert!(l.allow("legit_shop_ip", now));
+        }
+        assert!(!l.allow("legit_shop_ip", now));
+
+        // After the window expires, the next request triggers a single prune and clears the flood.
+        assert!(l.allow("after_flood", now + WINDOW_SECS));
+        assert_eq!(l.hits.lock().unwrap().len(), 1);
     }
 }

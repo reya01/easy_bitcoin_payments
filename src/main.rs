@@ -587,23 +587,27 @@ fn backup_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         (Some(s), Some(f)) => (s.as_str(), f),
         _ => usage(),
     };
-    let bytes = std::fs::read(file).map_err(|e| format!("could not read {file}: {e}"))?;
+    let mut bytes = std::fs::read(file).map_err(|e| format!("could not read {file}: {e}"))?;
     let password = zeroize::Zeroizing::new(read_secret_line("Backup password: ")?);
-    let entries = backup::open(&bytes, &password)?;
     match sub {
         "verify" => {
+            let entries = backup::inspect_in_place(&mut bytes, &password)?;
             println!("Backup opened. It contains {} file(s):", entries.len());
-            for e in &entries {
-                println!("  {}  ({} bytes)", e.name, e.data.len());
+            for (name, len) in &entries {
+                println!("  {name}  ({len} bytes)");
             }
-            if !entries.iter().any(|e| e.name.starts_with("barkd/")) {
+            if !entries.iter().any(|(name, _)| name.starts_with("barkd/")) {
                 println!("No wallet files are inside (barkd runs outside EBP). Your recovery words are the wallet backup.");
             }
             Ok(())
         }
         "restore" => {
             let Some(dest) = args.get(2) else { usage() };
-            backup::restore_to(&entries, std::path::Path::new(dest))?;
+            let count = backup::open_and_restore_to_in_place(
+                &mut bytes,
+                &password,
+                std::path::Path::new(dest),
+            )?;
             // Prove the restored database is sound before anyone relies on it.
             let db = std::path::Path::new(dest).join("ebp.sqlite3");
             if db.exists() {
@@ -619,7 +623,7 @@ fn backup_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     .into());
                 }
             }
-            println!("Restored {} file(s) into {dest}.", entries.len());
+            println!("Restored {count} file(s) into {dest}.");
             println!("Stop the server, put these files into its data folder, and start it again.");
             println!("The webhook secrets inside still need the SAME key-encryption key (EBP_KEY_ENCRYPTION_KEY or ebp.key) as before.");
             Ok(())

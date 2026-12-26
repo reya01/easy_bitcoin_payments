@@ -76,17 +76,17 @@ pub async fn check(
     body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_session(&state, &headers).await?;
-    split_check_body(&body)?; // a bad upload is refused before any slow work
-                              // The upload is used in place (no copies) and only names and sizes are
-                              // read back out, so checking a large backup does not need several
-                              // copies of it in memory.
-    let entries = aa::run_slow(move || {
-        let (password, file) = split_check_body(&body)?;
-        let password = zeroize::Zeroizing::new(password.as_bytes().to_vec());
-        let password = std::str::from_utf8(&password).map_err(|_| {
-            AppError::BadRequest("that upload was not understood; try again".into())
-        })?;
-        crate::backup::inspect(file, password)
+    let (pw_preview, _) = split_check_body(&body)?; // a bad upload is refused before any slow work
+    let file_offset = 4 + pw_preview.len();
+    let password = zeroize::Zeroizing::new(pw_preview.to_string());
+    // Decrypt in place when uniquely owned (zero extra copies of the upload)
+    // and only return names and sizes.
+    let entries = aa::run_slow(move || match body.try_into_mut() {
+        Ok(mut mutable) => {
+            let slice: &mut [u8] = &mut mutable;
+            crate::backup::inspect_in_place(&mut slice[file_offset..], password.as_str())
+        }
+        Err(shared) => crate::backup::inspect(&shared[file_offset..], password.as_str()),
     })
     .await??;
     let files: Vec<serde_json::Value> = entries
@@ -146,32 +146,34 @@ pub async fn download(
     crate::routes::admin_session::check_second_step(&state, &headers, code).await?;
 
     // Consistent database snapshot, plus the wallet folder in managed mode.
-    // Release the SQLite mutex right after the first VACUUM INTO so scrubbing,
-    // re-vacuuming, and disk reads never stall checkout or watcher DB calls.
-    let raw_db = state
-        .db
-        .call(|c| crate::backup::snapshot_raw_database(c))
-        .await?;
-    let db_entry =
-        tokio::task::spawn_blocking(move || crate::backup::scrub_database_snapshot(raw_db))
+    // On file-backed WAL databases the initial VACUUM INTO runs on a separate
+    // read-only connection so live checkout and watcher DB calls never stall,
+    // and large snapshots stay on disk until streamed straight into the single
+    // in-place AEAD output buffer (~1x peak RAM instead of ~4–5x).
+    let raw_db = crate::backup::snapshot_raw_database_for_db(&state.db).await?;
+    let scrubbed_db =
+        tokio::task::spawn_blocking(move || crate::backup::scrub_database_snapshot_to_file(raw_db))
             .await
             .map_err(|_| AppError::Internal("backup task failed".into()))??;
-    let mut entries = vec![db_entry, crate::backup::key_entry()];
+    let mut items = vec![
+        crate::backup::BackupItem::from_scrubbed_db(scrubbed_db)?,
+        crate::backup::BackupItem::from_entry(crate::backup::key_entry()),
+    ];
     let wallet_included = match crate::managed_barkd::get() {
         Some(m) => {
             let dir = m.datadir().to_path_buf();
-            let wallet = tokio::task::spawn_blocking(move || crate::backup::wallet_entries(&dir))
+            let wallet = tokio::task::spawn_blocking(move || crate::backup::wallet_items(&dir))
                 .await
                 .map_err(|_| AppError::Internal("backup task failed".into()))??;
-            entries.extend(wallet);
+            items.extend(wallet);
             true
         }
         None => false,
     };
-    let count = entries.len();
+    let count = items.len();
 
     let pw = admin_password;
-    let sealed = tokio::task::spawn_blocking(move || crate::backup::seal(&entries, &pw))
+    let sealed = tokio::task::spawn_blocking(move || crate::backup::seal_items(items, &pw))
         .await
         .map_err(|_| AppError::Internal("backup task failed".into()))??;
 

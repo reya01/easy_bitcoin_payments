@@ -6,7 +6,9 @@
 //! small browser WebCrypto SHA-256 solver. The server verifies the returned
 //! nonce with one SHA-256 hash; challenges are single-use and short-lived.
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rand::RngCore;
@@ -31,6 +33,18 @@ pub const PER_LINK_OPEN_THRESHOLD: i64 = 6;
 pub const IP_ATTEMPTS_BEFORE_POW: u32 = 3;
 const ATTEMPT_WINDOW_SECS: i64 = 900;
 const MAX_TRACKED_CLIENTS: usize = 10_000;
+/// Minimum seconds between full-map expiration sweeps so a flood of unique IPs
+/// cannot turn every request into an O(N) scan.
+const PRUNE_INTERVAL_SECS: i64 = 10;
+/// Keyed-hash overflow shards used once `MAX_TRACKED_CLIENTS` live clients are
+/// active at once, strictly bounding memory without collapsing every visitor
+/// into a single bucket.
+const OVERFLOW_SHARDS: usize = 1_024;
+
+fn overflow_shard_key(state: &RandomState, ip: &str) -> String {
+    let shard = (state.hash_one(ip) as usize) % OVERFLOW_SHARDS;
+    format!("overflow:{shard}")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PowChallenge {
@@ -78,9 +92,15 @@ pub fn issue(slug: &str, now: i64) -> PowChallenge {
     issue_at(slug, now, DIFFICULTY_BITS)
 }
 
-fn used_challenges() -> &'static Mutex<HashMap<String, u64>> {
-    static USED: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
-    USED.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct UsedChallenges {
+    map: HashMap<String, u64>,
+    last_prune: Option<u64>,
+}
+
+fn used_challenges() -> &'static Mutex<UsedChallenges> {
+    static USED: OnceLock<Mutex<UsedChallenges>> = OnceLock::new();
+    USED.get_or_init(|| Mutex::new(UsedChallenges::default()))
 }
 
 /// Check a submitted challenge + nonce and consume the challenge once.
@@ -130,14 +150,21 @@ pub fn verify(slug: &str, token: &str, nonce: &str, now: i64) -> bool {
     }
 
     let mut used = used_challenges().lock().unwrap_or_else(|e| e.into_inner());
-    used.retain(|_, exp| *exp > now_u64);
-    if used.contains_key(&payload_hex.to_string()) {
+    let prune_due = used.map.len() >= MAX_USED_CHALLENGES
+        || used.last_prune.is_none_or(|prev| {
+            now_u64 < prev || now_u64.saturating_sub(prev) >= PRUNE_INTERVAL_SECS as u64
+        });
+    if prune_due {
+        used.last_prune = Some(now_u64);
+        used.map.retain(|_, exp| *exp > now_u64);
+    }
+    if used.map.contains_key(payload_hex) {
         return false;
     }
-    if used.len() >= MAX_USED_CHALLENGES {
+    if used.map.len() >= MAX_USED_CHALLENGES {
         return false;
     }
-    used.insert(payload_hex.to_string(), expiry);
+    used.map.insert(payload_hex.to_string(), expiry);
     true
 }
 
@@ -153,10 +180,26 @@ fn leading_zero_bits_ok(hash: &[u8], bits: u32) -> bool {
     rem == 0 || (hash[full] >> (8 - rem)) == 0
 }
 
+#[derive(Default)]
+struct AttemptState {
+    map: HashMap<String, (i64, u32)>,
+    last_prune: Option<i64>,
+}
+
 /// Per-server attempt counter for the progressive Pay Page PoW policy.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct PowTracker {
-    attempts: Arc<Mutex<HashMap<String, (i64, u32)>>>,
+    hash_state: Arc<RandomState>,
+    attempts: Arc<Mutex<AttemptState>>,
+}
+
+impl Default for PowTracker {
+    fn default() -> Self {
+        Self {
+            hash_state: Arc::new(RandomState::new()),
+            attempts: Arc::new(Mutex::new(AttemptState::default())),
+        }
+    }
 }
 
 impl PowTracker {
@@ -165,20 +208,53 @@ impl PowTracker {
     }
 
     fn recent_attempts(&self, ip: &str, now: i64) -> u32 {
-        let map = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(ip)
-            .filter(|(start, _)| now.saturating_sub(*start) < ATTEMPT_WINDOW_SECS)
-            .map(|(_, count)| *count)
-            .unwrap_or(0)
+        let state = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((start, count)) = state.map.get(ip) {
+            return if now.saturating_sub(*start) < ATTEMPT_WINDOW_SECS {
+                *count
+            } else {
+                0
+            };
+        }
+        if state.map.len() >= MAX_TRACKED_CLIENTS {
+            let shard = overflow_shard_key(&self.hash_state, ip);
+            if let Some((start, count)) = state.map.get(&shard) {
+                return if now.saturating_sub(*start) < ATTEMPT_WINDOW_SECS {
+                    *count
+                } else {
+                    0
+                };
+            }
+        }
+        0
     }
 
     /// Count one Pay Page POST attempt for this client.
     pub fn note_attempt(&self, ip: &str, now: i64) {
-        let mut map = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() > MAX_TRACKED_CLIENTS {
-            map.retain(|_, (start, _)| now.saturating_sub(*start) < ATTEMPT_WINDOW_SECS);
+        let mut state = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        if state.map.len() >= MAX_TRACKED_CLIENTS
+            && state
+                .last_prune
+                .is_none_or(|prev| now < prev || now.saturating_sub(prev) >= PRUNE_INTERVAL_SECS)
+        {
+            state.last_prune = Some(now);
+            state
+                .map
+                .retain(|_, (start, _)| now.saturating_sub(*start) < ATTEMPT_WINDOW_SECS);
         }
-        let entry = map.entry(ip.to_string()).or_insert((now, 0));
+        if let Some(entry) = state.map.get_mut(ip) {
+            if now.saturating_sub(entry.0) >= ATTEMPT_WINDOW_SECS {
+                *entry = (now, 0);
+            }
+            entry.1 = entry.1.saturating_add(1);
+            return;
+        }
+        let bucket = if state.map.len() >= MAX_TRACKED_CLIENTS {
+            overflow_shard_key(&self.hash_state, ip)
+        } else {
+            ip.to_string()
+        };
+        let entry = state.map.entry(bucket).or_insert((now, 0));
         if now.saturating_sub(entry.0) >= ATTEMPT_WINDOW_SECS {
             *entry = (now, 0);
         }
@@ -305,5 +381,59 @@ mod tests {
         let _ = tracker.needs_challenge("ip", 0, i64::MAX);
         tracker.note_attempt("ip", i64::MAX);
         let _ = tracker.needs_challenge("ip", 0, i64::MIN);
+    }
+
+    #[test]
+    fn flood_of_20k_unique_ips_stays_bounded_fast_and_preserves_pow_policy() {
+        let tracker = PowTracker::new();
+        let now = 1_700_000_000i64;
+
+        // An existing visitor keeps its own dedicated slot even during a flood.
+        tracker.note_attempt("early_visitor", now);
+        assert!(!tracker.needs_challenge("early_visitor", 0, now));
+
+        let started = std::time::Instant::now();
+        for i in 0..20_000 {
+            tracker.note_attempt(&format!("198.51.{}.{}", (i / 256) % 256, i % 256), now);
+        }
+        let elapsed = started.elapsed();
+
+        let table_len = tracker.attempts.lock().unwrap().map.len();
+        assert!(
+            table_len <= MAX_TRACKED_CLIENTS + OVERFLOW_SHARDS,
+            "PowTracker table grew past hard cap: {table_len}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "20k unique flood IPs should complete in amortized O(1), took {elapsed:?}"
+        );
+
+        // Existing visitor is still tracked accurately and triggers PoW at threshold.
+        assert!(!tracker.needs_challenge("early_visitor", 0, now));
+        for _ in 1..IP_ATTEMPTS_BEFORE_POW {
+            tracker.note_attempt("early_visitor", now);
+        }
+        assert!(tracker.needs_challenge("early_visitor", 0, now));
+
+        // Once the attempt window passes, a single prune sweep clears expired flood entries.
+        tracker.note_attempt("after_window", now + ATTEMPT_WINDOW_SECS);
+        assert_eq!(tracker.attempts.lock().unwrap().map.len(), 1);
+
+        // Overflow sharding isolates one overflowing attacker from fresh visitors.
+        let sharded = PowTracker::new();
+        for i in 0..MAX_TRACKED_CLIENTS {
+            sharded.note_attempt(&format!("seed_{i}"), now);
+        }
+        for _ in 0..IP_ATTEMPTS_BEFORE_POW {
+            sharded.note_attempt("overflow_attacker", now);
+        }
+        assert!(sharded.needs_challenge("overflow_attacker", 0, now));
+        let unchallenged = (0..32)
+            .filter(|i| !sharded.needs_challenge(&format!("fresh_visitor_{i}"), 0, now))
+            .count();
+        assert!(
+            unchallenged >= 28,
+            "expected almost all fresh visitors to avoid the attacker's overflow shard, got {unchallenged}/32"
+        );
     }
 }

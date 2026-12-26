@@ -349,7 +349,7 @@ fn classify_webhook_error(err: WebhookError, is_custom: bool) -> DeliveryFailure
 
 enum DeliverOutcome {
     Delivered,
-    Failed { transport: bool },
+    Failed { throttle: bool },
     SkippedPaused,
 }
 
@@ -421,7 +421,7 @@ async fn deliver_one(
         }
     };
 
-    let (outcome, transport_failure): (Result<(), DeliveryFailure>, bool) = match target {
+    let (outcome, throttle_target): (Result<(), DeliveryFailure>, bool) = match target {
         Err(err) => (Err(err), false),
         Ok((url, secret)) => {
             let url_check = if is_custom {
@@ -465,8 +465,13 @@ async fn deliver_one(
                     match res {
                         Ok(()) => (Ok(()), false),
                         Err(err) => {
-                            let is_transport = matches!(err, WebhookError::Transport(_));
-                            (Err(classify_webhook_error(err, is_custom)), is_transport)
+                            let should_throttle = matches!(
+                                err,
+                                WebhookError::Transport(_)
+                                    | WebhookError::RetryAfter { .. }
+                                    | WebhookError::Status(429 | 503)
+                            );
+                            (Err(classify_webhook_error(err, is_custom)), should_throttle)
                         }
                     }
                 }
@@ -487,7 +492,7 @@ async fn deliver_one(
         DeliverOutcome::Delivered
     } else {
         DeliverOutcome::Failed {
-            transport: transport_failure,
+            throttle: throttle_target,
         }
     })
 }
@@ -528,11 +533,12 @@ fn fill_in_flight(
     }
     while join_set.len() < MAX_IN_FLIGHT {
         let mut spawned_any = false;
+        let start = *next_group % n;
         for step in 0..n {
             if join_set.len() >= MAX_IN_FLIGHT {
                 break;
             }
-            let idx = (*next_group + step) % n;
+            let idx = (start + step) % n;
             let (ref target, ref mut queue) = groups[idx];
             if queue.is_empty() || throttled_targets.contains(target) {
                 continue;
@@ -606,34 +612,55 @@ async fn dispatch_due_batch(
         &mut join_set,
     );
 
+    let mut first_err: Option<AppError> = None;
+    let mut stop_spawning = false;
+
     while let Some(joined) = join_set.join_next().await {
-        let res = joined.map_err(|e| AppError::Internal(format!("webhook task failed: {e}")))?;
-        if let Some(count) = in_flight_per_target.get_mut(&res.target) {
-            *count = count.saturating_sub(1);
-        }
-        match res.outcome? {
-            DeliverOutcome::Delivered => {
-                delivered += 1;
-                progressed += 1;
-            }
-            DeliverOutcome::Failed { transport } => {
-                progressed += 1;
-                if transport {
-                    throttled_targets.insert(res.target);
+        match joined {
+            Ok(res) => {
+                if let Some(count) = in_flight_per_target.get_mut(&res.target) {
+                    *count = count.saturating_sub(1);
+                }
+                match res.outcome {
+                    Ok(DeliverOutcome::Delivered) => {
+                        delivered += 1;
+                        progressed += 1;
+                    }
+                    Ok(DeliverOutcome::Failed { throttle }) => {
+                        progressed += 1;
+                        if throttle {
+                            throttled_targets.insert(res.target);
+                        }
+                    }
+                    Ok(DeliverOutcome::SkippedPaused) => {}
+                    Err(err) => {
+                        first_err.get_or_insert(err);
+                        stop_spawning = true;
+                    }
                 }
             }
-            DeliverOutcome::SkippedPaused => {}
+            Err(e) => {
+                first_err
+                    .get_or_insert_with(|| AppError::Internal(format!("webhook task failed: {e}")));
+                stop_spawning = true;
+            }
         }
-        fill_in_flight(
-            db,
-            emitter,
-            allow_private_targets,
-            &mut groups,
-            &mut next_group,
-            &mut in_flight_per_target,
-            &throttled_targets,
-            &mut join_set,
-        );
+        if !stop_spawning {
+            fill_in_flight(
+                db,
+                emitter,
+                allow_private_targets,
+                &mut groups,
+                &mut next_group,
+                &mut in_flight_per_target,
+                &throttled_targets,
+                &mut join_set,
+            );
+        }
+    }
+
+    if let Some(err) = first_err {
+        return Err(err);
     }
 
     let deferred: usize = groups.iter().map(|(_, q)| q.len()).sum();
@@ -1404,5 +1431,98 @@ mod tests {
             stats.deferred > 0,
             "remaining hung-endpoint rows must be deferred for this pass"
         );
+    }
+
+    #[tokio::test]
+    async fn fill_in_flight_allocates_fairly_across_six_and_two_targets() {
+        let make_due = |id: &str, ep: Option<&str>| Due {
+            id: id.to_string(),
+            store_id: "s".to_string(),
+            endpoint_id: ep.map(str::to_string),
+            event: "invoice.paid".to_string(),
+            idempotency_key: id.to_string(),
+            payload_json: "{}".to_string(),
+            attempts: 0,
+            next_attempt_at: 0,
+        };
+
+        let db = Db::open(":memory:").unwrap();
+        let emitter = WebhookEmitter::new(1);
+        let throttled: HashSet<Option<String>> = HashSet::new();
+
+        // 6 targets, each with 3 queued deliveries: all 6 must receive at least
+        // 1 initial slot (first 2 get 2, remaining 4 get 1; total MAX_IN_FLIGHT = 8).
+        let mut groups6: Vec<(Option<String>, VecDeque<Due>)> = (0..6)
+            .map(|g| {
+                let key = if g == 0 {
+                    None
+                } else {
+                    Some(format!("ep_{g}"))
+                };
+                let q: VecDeque<Due> = (0..3)
+                    .map(|j| make_due(&format!("g{g}_{j}"), key.as_deref()))
+                    .collect();
+                (key, q)
+            })
+            .collect();
+        let mut next6 = 0usize;
+        let mut in_flight6: HashMap<Option<String>, usize> = HashMap::new();
+        let mut join_set6: tokio::task::JoinSet<InFlightResult> = tokio::task::JoinSet::new();
+        fill_in_flight(
+            &db,
+            &emitter,
+            true,
+            &mut groups6,
+            &mut next6,
+            &mut in_flight6,
+            &throttled,
+            &mut join_set6,
+        );
+        assert_eq!(join_set6.len(), MAX_IN_FLIGHT);
+        for (idx, (key, _)) in groups6.iter().enumerate() {
+            let count = in_flight6.get(key).copied().unwrap_or(0);
+            let expected = if idx < MAX_IN_FLIGHT - 6 { 2 } else { 1 };
+            assert_eq!(
+                count, expected,
+                "target {idx} should receive {expected} slot(s), got {count}"
+            );
+        }
+        assert_eq!(next6, 2);
+        join_set6.abort_all();
+
+        // 2 targets, each with 4 queued deliveries: both get MAX_IN_FLIGHT_PER_TARGET (2).
+        let mut groups2: Vec<(Option<String>, VecDeque<Due>)> = [None, Some("ep_1".to_string())]
+            .into_iter()
+            .enumerate()
+            .map(|(g, key)| {
+                let q: VecDeque<Due> = (0..4)
+                    .map(|j| make_due(&format!("t{g}_{j}"), key.as_deref()))
+                    .collect();
+                (key, q)
+            })
+            .collect();
+        let mut next2 = 0usize;
+        let mut in_flight2: HashMap<Option<String>, usize> = HashMap::new();
+        let mut join_set2: tokio::task::JoinSet<InFlightResult> = tokio::task::JoinSet::new();
+        fill_in_flight(
+            &db,
+            &emitter,
+            true,
+            &mut groups2,
+            &mut next2,
+            &mut in_flight2,
+            &throttled,
+            &mut join_set2,
+        );
+        assert_eq!(join_set2.len(), 2 * MAX_IN_FLIGHT_PER_TARGET);
+        for (idx, (key, _)) in groups2.iter().enumerate() {
+            assert_eq!(
+                in_flight2.get(key).copied().unwrap_or(0),
+                MAX_IN_FLIGHT_PER_TARGET,
+                "target {idx} must get full per-target share"
+            );
+        }
+        assert_eq!(next2, 0);
+        join_set2.abort_all();
     }
 }

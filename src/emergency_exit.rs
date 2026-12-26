@@ -353,10 +353,12 @@ pub fn state_words(state: &str) -> &'static str {
 
 /// The emergency withdrawal must start before the earliest coin expires,
 /// minus the exit delta. `expiries` are unix times; `exit_delta_blocks`
-/// from the server's terms (`vtxo_exit_delta`).
+/// from the server's terms (`vtxo_exit_delta`). Fails closed (`None`) when
+/// the exit delta is unknown so the deadline is never overstated.
 pub fn start_deadline(expiries: &[i64], exit_delta_blocks: Option<i64>) -> Option<i64> {
     let earliest = *expiries.iter().min()?;
-    let delta_secs = exit_delta_blocks.unwrap_or(0).max(0).saturating_mul(600);
+    let delta = exit_delta_blocks?;
+    let delta_secs = delta.max(0).saturating_mul(600);
     Some(earliest.saturating_sub(delta_secs))
 }
 
@@ -642,7 +644,9 @@ mod tests {
             Some(1_000_000 - 86_400)
         );
         assert_eq!(start_deadline(&[], Some(144)), None);
-        assert_eq!(start_deadline(&[500], None), Some(500));
+        // Fail closed when the exit delta cannot be read from ark-info so the
+        // unilateral exit deadline is never overstated by ~24 hours.
+        assert_eq!(start_deadline(&[500], None), None);
     }
 
     #[test]

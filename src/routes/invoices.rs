@@ -764,12 +764,6 @@ pub async fn create(
         if state.config.mode == "test" {
             fields.insert("test".to_string(), serde_json::Value::Bool(true));
         }
-        if let Some(fee) = lightning_fee_estimate_sat {
-            fields.insert(
-                "lightning_fee_estimate_sat".to_string(),
-                serde_json::Value::from(fee),
-            );
-        }
     }
     let metadata_json = metadata.to_string();
 
@@ -826,7 +820,7 @@ pub async fn create(
         }
         tracing::warn!("the wallet repeated a payment address that is still in use; asking again");
     }
-    let invoice = inserted.ok_or_else(|| {
+    let mut invoice = inserted.ok_or_else(|| {
         AppError::Unavailable(
             "The wallet could not give a new payment address just now. Please try again in a moment."
                 .into(),
@@ -872,19 +866,42 @@ pub async fn create(
                 let bolt11 = ln.bolt11.clone();
                 let identifier = ln.identifier.clone();
                 let invoice_id = invoice.id.clone();
+                let fee_sat = lightning_fee_estimate_sat;
                 let stored = state
                     .db
                     .call(move |conn| {
+                        let tx = conn.transaction()?;
                         invoice::set_lightning_invoice(
-                            conn,
+                            &tx,
                             &invoice_id,
                             &bolt11,
                             identifier.as_deref(),
-                        )
+                        )?;
+                        if let Some(fee) = fee_sat {
+                            tx.execute(
+                                "UPDATE invoices
+                                 SET metadata_json = json_set(metadata_json, '$.lightning_fee_estimate_sat', ?2)
+                                 WHERE id = ?1 AND status = 'pending' AND json_valid(metadata_json)",
+                                rusqlite::params![invoice_id, fee],
+                            )?;
+                        }
+                        tx.commit()?;
+                        Ok(())
                     })
                     .await;
                 match stored {
-                    Ok(()) => Some(ln.bolt11),
+                    Ok(()) => {
+                        if let Some(fee) = lightning_fee_estimate_sat {
+                            if let Some(fields) = metadata.as_object_mut() {
+                                fields.insert(
+                                    "lightning_fee_estimate_sat".to_string(),
+                                    serde_json::Value::from(fee),
+                                );
+                                invoice.metadata_json = metadata.to_string();
+                            }
+                        }
+                        Some(ln.bolt11)
+                    }
                     Err(err) => {
                         // If the BOLT11 is not persisted, the watcher cannot
                         // attribute an LN payment back to this invoice. Do not
@@ -1014,7 +1031,7 @@ pub async fn list(
 /// Append one CSV cell directly to `out`, matching [`csv_cell`] byte-for-byte
 /// without allocating a temporary `String`.
 pub(crate) fn push_csv_cell(out: &mut String, raw: &str) {
-    let formula = raw.starts_with(['=', '+', '-', '@', '\t', '\r']);
+    let formula = raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']);
     let needs_quote = raw.contains([',', '"', '\n', '\r']);
     if needs_quote {
         out.push('"');

@@ -321,13 +321,18 @@ fn looks_like_html_document(body: &[u8]) -> bool {
 /// keep-alive connections return cleanly to `reqwest`'s pool without ever
 /// allocating unbounded memory or lingering on a huge/hostile response body.
 const MAX_DRAIN_BODY_BYTES: usize = 8 * 1024;
+/// Maximum time spent draining a `2xx` response body for keep-alive reuse so a
+/// slow-body receiver drops connection reuse promptly instead of pinning a
+/// webhook dispatcher worker slot for the full client timeout.
+const MAX_DRAIN_DURATION: Duration = Duration::from_millis(100);
 
-/// Drain up to [`MAX_DRAIN_BODY_BYTES`] of a successful response body so
-/// HTTP/1.1 keep-alive connections return cleanly to `reqwest`'s pool.
+/// Drain up to [`MAX_DRAIN_BODY_BYTES`] of a successful response body within
+/// [`MAX_DRAIN_DURATION`] so HTTP/1.1 keep-alive connections return cleanly to
+/// `reqwest`'s pool.
 ///
 /// Drops immediately when `Content-Length` already exceeds the cap, discards
-/// each chunk without buffering, and ignores drain I/O errors because the
-/// receiver already acknowledged delivery with a `2xx` status.
+/// each chunk without buffering, and ignores drain I/O errors or drain
+/// timeouts because the receiver already acknowledged delivery with a `2xx`.
 async fn drain_for_keepalive(response: &mut reqwest::Response, already_read: usize) {
     if response
         .content_length()
@@ -335,15 +340,18 @@ async fn drain_for_keepalive(response: &mut reqwest::Response, already_read: usi
     {
         return;
     }
-    let mut drained = already_read;
-    while drained <= MAX_DRAIN_BODY_BYTES {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                drained = drained.saturating_add(chunk.len().max(1));
+    let _ = tokio::time::timeout(MAX_DRAIN_DURATION, async {
+        let mut drained = already_read;
+        while drained <= MAX_DRAIN_BODY_BYTES {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    drained = drained.saturating_add(chunk.len().max(1));
+                }
+                Ok(None) | Err(_) => break,
             }
-            Ok(None) | Err(_) => break,
         }
-    }
+    })
+    .await;
 }
 
 /// Delivers signed webhook events to a store.

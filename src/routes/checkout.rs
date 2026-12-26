@@ -404,7 +404,11 @@ pub async fn page(
             );
         }
         if !shown_code.is_empty() {
-            let qr_src = format!("/i/{}/qr/{rail_file}", escape_html(&inv.id));
+            let qr_src = format!(
+                "/i/{}/qr/{rail_file}?v={}",
+                escape_html(&inv.id),
+                qr_content_version(shown_code)
+            );
             html = html.replacen(
                 "<div class=\"qr\" id=\"qr\">Use the button below to pay.</div>",
                 &format!(
@@ -521,6 +525,18 @@ async fn qr_svg_cached(payload: String) -> Result<(Arc<str>, HeaderValue), AppEr
         },
     );
     Ok((svg, etag))
+}
+
+/// Short deterministic cache-busting fingerprint (FNV-1a 32-bit, 8 hex chars)
+/// for a payment string so refreshed BOLT11 invoices get a distinct
+/// `/i/{id}/qr/{rail}.svg?v=<hash>` URL and SSR matches `assets/checkout.js`.
+fn qr_content_version(payload: &str) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in payload.as_bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    format!("{h:08x}")
 }
 
 /// Pure-Rust SVG QR endpoint (`GET /i/{id}/qr/ln.svg` or `/i/{id}/qr/ark.svg`).
@@ -1117,6 +1133,19 @@ mod tests {
         assert_eq!(
             optout_body["lightning"]["bolt11"],
             "lntbs2500n1pqrtestinvoiceqrtestinvoice"
+        );
+    }
+
+    #[test]
+    fn qr_content_version_matches_checkout_js_fnv1a() {
+        assert_eq!(qr_content_version(""), "811c9dc5");
+        assert_eq!(
+            qr_content_version("lntbs2500n1pqrtestinvoiceqrtestinvoice"),
+            "5825079e"
+        );
+        assert_ne!(
+            qr_content_version("lntbs2500n1pqrtestinvoiceqrtestinvoice"),
+            qr_content_version("lntbs2500n1pqrtestinvoiceqrtestinvoicf")
         );
     }
 }

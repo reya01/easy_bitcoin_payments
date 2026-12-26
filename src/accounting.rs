@@ -109,7 +109,7 @@ pub fn cents(s: &str) -> Option<i128> {
 
 fn write_cents(out: &mut String, c: i128) {
     let sign = if c < 0 { "-" } else { "" };
-    let a = c.abs();
+    let a = c.unsigned_abs();
     let _ = write!(out, "{sign}{}.{:02}", a / 100, a % 100);
 }
 
@@ -153,23 +153,35 @@ pub struct Line {
     pub reference: String,
 }
 
-/// The market price kept in an invoice's `metadata_json` when it was made in sats
-/// (`est_price`: currency, rate and time), if any.
-fn kept_price(inv: &Invoice) -> Option<(String, i128, i64)> {
-    if !inv.metadata_json.contains("est_price") && !inv.metadata_json.contains("\\u") {
+/// Extract `(at, currency, rate_text)` from an invoice's `est_price` metadata
+/// without building a full [`Line`], for bounded export rate queries.
+pub(crate) fn kept_price_raw(
+    metadata_json: &str,
+    created_at: i64,
+) -> Option<(i64, String, String)> {
+    if !metadata_json.contains("est_price") && !metadata_json.contains("\\u") {
         return None;
     }
-    let v: serde_json::Value = serde_json::from_str(&inv.metadata_json).ok()?;
+    let v: serde_json::Value = serde_json::from_str(metadata_json).ok()?;
     let e = v.get("est_price")?;
     let currency = e.get("currency")?.as_str()?.trim().to_ascii_uppercase();
     if currency.len() != 3 {
         return None;
     }
-    let rate = cents(e.get("rate")?.as_str()?).filter(|r| *r > 0)?;
+    let rate_str = e.get("rate")?.as_str()?;
+    cents(rate_str).filter(|r| *r > 0)?;
     let at = e
         .get("at")
         .and_then(serde_json::Value::as_i64)
-        .unwrap_or(inv.created_at);
+        .unwrap_or(created_at);
+    Some((at, currency, rate_str.to_string()))
+}
+
+/// The market price kept in an invoice's `metadata_json` when it was made in sats
+/// (`est_price`: currency, rate and time), if any.
+fn kept_price(inv: &Invoice) -> Option<(String, i128, i64)> {
+    let (at, currency, rate_str) = kept_price_raw(&inv.metadata_json, inv.created_at)?;
+    let rate = cents(&rate_str).filter(|r| *r > 0)?;
     Some((currency, rate, at))
 }
 
@@ -444,6 +456,7 @@ impl RateIndex {
         }
         for rates in by_currency.values_mut() {
             rates.sort_by_key(|r| (r.at, r.cents_per_btc));
+            rates.dedup_by(|a, b| a.at == b.at && a.cents_per_btc == b.cents_per_btc);
             for (i, r) in rates.iter_mut().enumerate() {
                 r.orig_idx = i;
             }

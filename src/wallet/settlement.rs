@@ -1260,6 +1260,7 @@ impl SettlementEngine {
                     })
                     .await?;
                 report.swept_sats = Some(amount);
+                crate::routes::admin::invalidate_wallet_status_cache();
                 tracing::info!(kind, amount_sats = amount, "settlement sweep sent");
             }
             Err(err) => {
@@ -1277,6 +1278,7 @@ impl SettlementEngine {
                     self.db
                         .call(move |conn| mark_unknown(conn, &send_id, &note))
                         .await?;
+                    crate::routes::admin::invalidate_wallet_status_cache();
                     report.sweep_refused = Some(TRANSFER_UNKNOWN_NOTE.to_string());
                     self.alert_transfer_unknown().await?;
                     return Ok(report);

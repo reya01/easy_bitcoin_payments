@@ -163,6 +163,7 @@ impl ManagedBarkd {
         }
         let built = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(2))
             .build()
             .map_err(|e| e.to_string())?;
@@ -180,14 +181,23 @@ impl ManagedBarkd {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut delay = WAIT_READY_INITIAL_POLL;
         loop {
-            if let Ok(r) = client.get(&url).send().await {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(format!("barkd did not become ready in {timeout:?}"));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let probe_timeout = remaining.min(Duration::from_secs(2));
+            if let Ok(Ok(r)) =
+                tokio::time::timeout_at(deadline, client.get(&url).timeout(probe_timeout).send())
+                    .await
+            {
                 if r.status().is_success() {
                     return Ok(());
                 }
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return Err("barkd did not become ready in 30 seconds".to_string());
+                return Err(format!("barkd did not become ready in {timeout:?}"));
             }
             let remaining = deadline.saturating_duration_since(now);
             tokio::time::sleep(delay.min(remaining)).await;

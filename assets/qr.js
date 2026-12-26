@@ -305,10 +305,15 @@
     }
     return { modules: modules, size: size, version: q.version };
   }
+  var HEX_COLOR = /^#[0-9a-f]{3,8}$/i;
   window.ebpQrSvg = function (text, opts) {
     opts = opts || {};
     var q = encodeFlat(text), data = q.data, sz = q.size;
-    var mg = opts.margin == null ? 4 : opts.margin, n = sz + mg * 2, d = [];
+    var rawMg = opts.margin == null ? 4 : Number(opts.margin);
+    var mg = (isFinite(rawMg) && Math.floor(rawMg) === rawMg && rawMg >= 0 && rawMg <= 32) ? rawMg : 4;
+    var light = (typeof opts.light === "string" && HEX_COLOR.test(opts.light)) ? opts.light : "#fff";
+    var dark = (typeof opts.dark === "string" && HEX_COLOR.test(opts.dark)) ? opts.dark : "#000";
+    var n = sz + mg * 2, d = [];
     for (var y = 0; y < sz; y++) {
       var row = y * sz, ym = y + mg, x = 0;
       while (x < sz) {
@@ -321,7 +326,7 @@
     }
     return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + n + " " + n +
       '" shape-rendering="crispEdges" role="img" aria-label="QR code"><rect width="100%" height="100%" fill="' +
-      (opts.light || "#fff") + '"/><path fill="' + (opts.dark || "#000") + '" d="' + d.join("") + '"/></svg>';
+      light + '"/><path fill="' + dark + '" d="' + d.join("") + '"/></svg>';
   };
   window.ebpQrEncode = encode; // exposed for tests
 })();

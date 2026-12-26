@@ -5,6 +5,7 @@
 //! RFC 8439 test vector below pins that.
 
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use zeroize::Zeroize;
 
 pub const NONCE_LEN: usize = 12;
 pub const TAG_LEN: usize = 16;
@@ -39,12 +40,21 @@ pub fn seal_in_place_append_tag(
 /// associated data, then appends the 16-byte Poly1305 tag to `in_out`.
 /// Callers that reserve `prefix_len + plaintext_len + TAG_LEN` up front pay
 /// zero extra payload copies or reallocations.
+///
+/// # Panics
+///
+/// Panics if `prefix_len > in_out.len()`.
 pub fn seal_in_place_after_prefix(
     k: &[u8; 32],
     nonce: &[u8; NONCE_LEN],
     prefix_len: usize,
     in_out: &mut Vec<u8>,
 ) {
+    assert!(
+        prefix_len <= in_out.len(),
+        "prefix_len ({prefix_len}) exceeds buffer length ({})",
+        in_out.len()
+    );
     let (aad, payload) = in_out.split_at_mut(prefix_len);
     let tag = key(k)
         .seal_in_place_separate_tag(
@@ -58,16 +68,24 @@ pub fn seal_in_place_after_prefix(
 
 /// Decrypts `in_out` (ciphertext || tag) in place and returns the authenticated
 /// plaintext slice, or `None` for a wrong key, wrong AAD, or any tampering
-/// (indistinguishable).
+/// (indistinguishable). On authentication failure, `in_out` is zeroized so
+/// unauthenticated decrypted bytes cannot linger in memory.
 pub fn open_in_place<'a>(
     k: &[u8; 32],
     nonce: &[u8; NONCE_LEN],
     aad: &[u8],
     in_out: &'a mut [u8],
 ) -> Option<&'a mut [u8]> {
-    key(k)
+    let opened_len = key(k)
         .open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::from(aad), in_out)
-        .ok()
+        .map(|plain| plain.len());
+    match opened_len {
+        Ok(n) => Some(&mut in_out[..n]),
+        Err(_) => {
+            in_out.zeroize();
+            None
+        }
+    }
 }
 
 /// `None` for a wrong key, wrong AAD, or any tampering (indistinguishable).
@@ -112,6 +130,23 @@ mod tests {
         assert!(open(&k, &n, b"row-2", &ct).is_none());
         ct[0] ^= 1;
         assert!(open(&k, &n, b"row-1", &ct).is_none());
+    }
+
+    #[test]
+    fn open_in_place_wipes_buffer_on_tag_mismatch() {
+        let k = [7u8; 32];
+        let n = [1u8; 12];
+        let pt = b"sensitive backup plaintext that must never linger";
+        let mut buf = seal(&k, &n, b"aad", pt);
+        // Flip a bit in the authentication tag so ChaCha20 decrypts in place
+        // before Poly1305 rejects the tag.
+        let last = buf.len() - 1;
+        buf[last] ^= 0x01;
+        assert!(open_in_place(&k, &n, b"aad", &mut buf).is_none());
+        assert!(
+            buf.iter().all(|&b| b == 0),
+            "open_in_place must zeroize the entire buffer on tag mismatch"
+        );
     }
 
     #[test]

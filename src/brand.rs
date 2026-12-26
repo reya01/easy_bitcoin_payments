@@ -459,8 +459,11 @@ pub(crate) fn store_sanitized_logo_hex(
     hex_body: &str,
     version: &str,
 ) -> Result<(), AppError> {
-    settings::set(conn, LOGO_KEY, hex_body)?;
-    settings::set(conn, LOGO_VERSION_KEY, version)
+    let tx = conn.unchecked_transaction()?;
+    settings::set(&tx, LOGO_KEY, hex_body)?;
+    settings::set(&tx, LOGO_VERSION_KEY, version)?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn set_logo(conn: &Connection, bytes: &[u8]) -> Result<(), AppError> {
@@ -471,8 +474,11 @@ pub fn set_logo(conn: &Connection, bytes: &[u8]) -> Result<(), AppError> {
 }
 
 pub fn clear_logo(conn: &Connection) -> Result<(), AppError> {
-    settings::set(conn, LOGO_KEY, "")?;
-    settings::set(conn, LOGO_VERSION_KEY, "")
+    let tx = conn.unchecked_transaction()?;
+    settings::set(&tx, LOGO_KEY, "")?;
+    settings::set(&tx, LOGO_VERSION_KEY, "")?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// The stored logo and its type, if there is one (checked again on the way out).

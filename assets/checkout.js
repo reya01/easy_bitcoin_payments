@@ -33,6 +33,22 @@ function setStatusRich(head, body, note, k) {
   if (note) { var n = document.createElement("em"); n.textContent = note; els.st.appendChild(n); }
   els.st.className = "status" + (k ? " " + k : "");
 }
+function qrHash(str) {
+  var h = 0x811c9dc5;
+  var bytes = typeof TextEncoder !== "undefined" ? new TextEncoder().encode(str) : null;
+  if (bytes) {
+    for (var i = 0; i < bytes.length; i++) {
+      h ^= bytes[i];
+      h = Math.imul(h, 0x01000193);
+    }
+  } else {
+    for (var j = 0; j < str.length; j++) {
+      h ^= str.charCodeAt(j) & 0xff;
+      h = Math.imul(h, 0x01000193);
+    }
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
 // Prefer the server-rendered pure-Rust QR endpoint (/i/{id}/qr/{rail}.svg) so
 // /json?qr=0 stays tiny and checkout needs no client-side qr.js. Still accepts
 // an inline serverSvg if provided, and falls back to window.ebpQrSvg if present.
@@ -52,24 +68,31 @@ function drawQr(text, serverSvg, rail) {
       return;
     }
     if (id && (rail === "ln" || rail === "ark")) {
-      var qrSrc = "/i/" + encodeURIComponent(id) + "/qr/" + (rail === "ln" ? "ln.svg" : "ark.svg");
+      var qrSrc = "/i/" + encodeURIComponent(id) + "/qr/" + (rail === "ln" ? "ln.svg" : "ark.svg") + "?v=" + qrHash(text);
+      var onQrError = function (target) {
+        return function () {
+          if (window.ebpQrSvg) {
+            try {
+              var fb = window.ebpQrSvg(text);
+              if (fb) {
+                target.onerror = null;
+                target.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(fb);
+                return;
+              }
+            } catch (e) {}
+          }
+          box.textContent = "Use the button below to pay."; box.classList.remove("on");
+        };
+      };
       var existing = box.querySelector("img");
-      if (existing && existing.getAttribute("src") === qrSrc) { box.classList.add("on"); return; }
+      if (existing && existing.getAttribute("src") === qrSrc && !(existing.complete && existing.naturalWidth === 0)) {
+        if (!existing.complete) existing.onerror = onQrError(existing);
+        box.classList.add("on");
+        return;
+      }
       var qimg = document.createElement("img");
       qimg.alt = "QR code for this payment";
-      qimg.onerror = function () {
-        if (window.ebpQrSvg) {
-          try {
-            var fb = window.ebpQrSvg(text);
-            if (fb) {
-              qimg.onerror = null;
-              qimg.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(fb);
-              return;
-            }
-          } catch (e) {}
-        }
-        box.textContent = "Use the button below to pay."; box.classList.remove("on");
-      };
+      qimg.onerror = onQrError(qimg);
       qimg.src = qrSrc;
       box.replaceChildren(qimg); box.classList.add("on");
       return;

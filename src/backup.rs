@@ -55,6 +55,68 @@ impl Drop for Entry {
     }
 }
 
+/// RAII guard that zeroizes an in-place decrypted plaintext slice on drop,
+/// including early error returns and unwinds.
+struct ZeroizeOnDrop<'a>(&'a mut [u8]);
+
+impl Drop for ZeroizeOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Open a regular file without following symlinks on Unix, returning the open
+/// handle and its size from `fstat` (`File::metadata`) so callers read from the
+/// exact file they sized.
+fn open_regular_file_nofollow(path: &Path) -> Result<(std::fs::File, usize), AppError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux asm-generic/fcntl.h: O_NOFOLLOW = 0o400000 (0x20000).
+        opts.custom_flags(0o400000);
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux arch/{arm64,arm}/include/uapi/asm/fcntl.h: O_NOFOLLOW = 0o100000 (0x8000).
+        opts.custom_flags(0o100000);
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // BSD / macOS sys/fcntl.h: O_NOFOLLOW = 0x0100.
+        opts.custom_flags(0x0100);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| AppError::Internal(format!("backup read failed: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| AppError::Internal(format!("backup read failed: {e}")))?;
+    if !meta.is_file() {
+        return Err(AppError::Internal(
+            "backup read failed: snapshot is not a regular file".into(),
+        ));
+    }
+    let len = usize::try_from(meta.len()).map_err(|_| {
+        AppError::BadRequest(
+            "the data is too large to back up this way; snapshot the whole server volume instead"
+                .into(),
+        )
+    })?;
+    Ok((file, len))
+}
+
 /// RAII private (`0700`) scratch directory for temporary unencrypted SQLite
 /// snapshots; deleted automatically on drop (including early error or panic).
 pub(crate) struct ScratchDir(PathBuf);
@@ -62,7 +124,15 @@ pub(crate) struct ScratchDir(PathBuf);
 impl ScratchDir {
     fn new_in(parent: &Path) -> Result<Self, AppError> {
         let dir = parent.join(format!(".ebp-backup-{}", crate::util::random_hex(8)));
-        crate::db::create_private_dir(&dir)
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&dir)
             .map_err(|e| AppError::Internal(format!("backup scratch dir failed: {e}")))?;
         Ok(Self(dir))
     }
@@ -262,9 +332,8 @@ fn seal_with_params(
     out.extend_from_slice(&salt);
     out.extend_from_slice(&nonce);
     write_entries_into(entries, &mut out);
-    let mut key = derive_key(password, &salt, iterations);
+    let key = zeroize::Zeroizing::new(derive_key(password, &salt, iterations));
     crate::aead::seal_in_place_after_prefix(&key, &nonce, HEADER_LEN, &mut out);
-    key.zeroize();
     Ok(out)
 }
 
@@ -274,7 +343,7 @@ fn seal_with_params(
 pub(crate) enum BackupSource {
     Bytes(Vec<u8>),
     File {
-        path: PathBuf,
+        file: std::fs::File,
         len: usize,
         _scratch: Option<ScratchDir>,
     },
@@ -304,18 +373,11 @@ impl BackupItem {
     }
 
     pub fn from_scrubbed_db(snap: ScrubbedDbSnapshot) -> Result<Self, AppError> {
-        let meta = std::fs::metadata(&snap.path)
-            .map_err(|e| AppError::Internal(format!("backup read failed: {e}")))?;
-        let len = usize::try_from(meta.len()).map_err(|_| {
-            AppError::BadRequest(
-                "the data is too large to back up this way; snapshot the whole server volume instead"
-                    .into(),
-            )
-        })?;
+        let (file, len) = open_regular_file_nofollow(&snap.path)?;
         Ok(Self {
             name: "ebp.sqlite3".into(),
             source: BackupSource::File {
-                path: snap.path,
+                file,
                 len,
                 _scratch: Some(snap._scratch),
             },
@@ -332,8 +394,21 @@ impl BackupItem {
     fn into_entry(mut self) -> Result<Entry, AppError> {
         let data = match &mut self.source {
             BackupSource::Bytes(b) => std::mem::take(b),
-            BackupSource::File { path, .. } => std::fs::read(path)
-                .map_err(|e| AppError::Internal(format!("backup read failed: {e}")))?,
+            BackupSource::File { file, len, .. } => {
+                let mut buf = vec![0u8; *len];
+                std::io::Read::read_exact(file, &mut buf)
+                    .map_err(|e| AppError::Internal(format!("backup read failed: {e}")))?;
+                let mut extra = [0u8; 1];
+                let n = std::io::Read::read(file, &mut extra)
+                    .map_err(|e| AppError::Internal(format!("backup read failed: {e}")))?;
+                if n != 0 {
+                    buf.zeroize();
+                    return Err(AppError::Internal(
+                        "backup read failed: snapshot grew while reading".into(),
+                    ));
+                }
+                buf
+            }
         };
         let name = std::mem::take(&mut self.name);
         Ok(Entry { name, data })
@@ -376,20 +451,26 @@ fn seal_items_with_params(
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&(items.len() as u32).to_be_bytes());
     let write_res: Result<(), AppError> = (|| {
-        for item in items {
+        for mut item in items {
             let data_len = item.data_len();
             out.extend_from_slice(&(item.name.len() as u16).to_be_bytes());
             out.extend_from_slice(item.name.as_bytes());
             out.extend_from_slice(&(data_len as u64).to_be_bytes());
-            match &item.source {
+            match &mut item.source {
                 BackupSource::Bytes(data) => out.extend_from_slice(data),
-                BackupSource::File { path, len, .. } => {
+                BackupSource::File { file, len, .. } => {
                     let start = out.len();
                     out.resize(start + *len, 0);
-                    let mut f = std::fs::File::open(path)
+                    std::io::Read::read_exact(file, &mut out[start..start + *len])
                         .map_err(|e| AppError::Internal(format!("backup read failed: {e}")))?;
-                    std::io::Read::read_exact(&mut f, &mut out[start..start + *len])
+                    let mut extra = [0u8; 1];
+                    let n = std::io::Read::read(file, &mut extra)
                         .map_err(|e| AppError::Internal(format!("backup read failed: {e}")))?;
+                    if n != 0 {
+                        return Err(AppError::Internal(
+                            "backup read failed: snapshot grew while reading".into(),
+                        ));
+                    }
                 }
             }
             // `item` drops immediately here, releasing its buffer or scratch dir.
@@ -400,27 +481,22 @@ fn seal_items_with_params(
         out.zeroize();
         return Err(err);
     }
-    let mut key = derive_key(password, &salt, iterations);
+    let key = zeroize::Zeroizing::new(derive_key(password, &salt, iterations));
     crate::aead::seal_in_place_after_prefix(&key, &nonce, HEADER_LEN, &mut out);
-    key.zeroize();
     Ok(out)
 }
 
 /// Decrypt and parse a bundle. A wrong password and a damaged file look the
 /// same on purpose (the cipher cannot tell them apart).
 pub fn open(bytes: &[u8], password: &str) -> Result<Vec<Entry>, AppError> {
-    let mut plain = decrypt(bytes, password)?;
-    let parsed = decode(&plain);
-    plain.zeroize();
-    parsed
+    let plain = zeroize::Zeroizing::new(decrypt(bytes, password)?);
+    decode(&plain)
 }
 
 /// Decrypt a bundle in place (avoiding a full ciphertext copy) and parse its entries.
 pub fn open_in_place(bytes: &mut [u8], password: &str) -> Result<Vec<Entry>, AppError> {
-    let plain = decrypt_in_place(bytes, password)?;
-    let parsed = decode(plain);
-    plain.zeroize();
-    parsed
+    let plain = ZeroizeOnDrop(decrypt_in_place(bytes, password)?);
+    decode(plain.0)
 }
 
 /// Check the header and decrypt in place; returns the plaintext subslice.
@@ -438,9 +514,8 @@ fn decrypt_in_place<'a>(bytes: &'a mut [u8], password: &str) -> Result<&'a mut [
     header.copy_from_slice(&bytes[..HEADER_LEN]);
     let salt = &header[12..28];
     let nonce: [u8; 12] = header[28..40].try_into().map_err(|_| corrupt())?;
-    let mut key = derive_key(password, salt, iterations);
+    let key = zeroize::Zeroizing::new(derive_key(password, salt, iterations));
     let opened = crate::aead::open_in_place(&key, &nonce, &header, &mut bytes[HEADER_LEN..]);
-    key.zeroize();
     opened.ok_or_else(|| {
         AppError::BadRequest(
             "could not open the backup: wrong backup password, or the file is damaged".into(),
@@ -462,9 +537,8 @@ fn decrypt(bytes: &[u8], password: &str) -> Result<Vec<u8>, AppError> {
     let salt = &bytes[12..28];
     let nonce = &bytes[28..40];
     let nonce: [u8; 12] = nonce.try_into().map_err(|_| corrupt())?;
-    let mut key = derive_key(password, salt, iterations);
+    let key = zeroize::Zeroizing::new(derive_key(password, salt, iterations));
     let opened = crate::aead::open(&key, &nonce, &bytes[..HEADER_LEN], &bytes[HEADER_LEN..]);
-    key.zeroize();
     let plain = opened.ok_or_else(|| {
         AppError::BadRequest(
             "could not open the backup: wrong backup password, or the file is damaged".into(),
@@ -484,10 +558,8 @@ fn inspect_plain(buf: &[u8]) -> Result<Vec<(String, usize)>, AppError> {
 /// Open a bundle and list what it holds (names and sizes) without copying
 /// the files out: for the admin page's "Check a backup".
 pub fn inspect(bytes: &[u8], password: &str) -> Result<Vec<(String, usize)>, AppError> {
-    let mut plain = decrypt(bytes, password)?;
-    let result = inspect_plain(&plain);
-    plain.zeroize();
-    result
+    let plain = zeroize::Zeroizing::new(decrypt(bytes, password)?);
+    inspect_plain(&plain)
 }
 
 /// Like [`inspect`], decrypting `bytes` in place so checking a large backup
@@ -496,10 +568,8 @@ pub fn inspect_in_place(
     bytes: &mut [u8],
     password: &str,
 ) -> Result<Vec<(String, usize)>, AppError> {
-    let plain = decrypt_in_place(bytes, password)?;
-    let result = inspect_plain(plain);
-    plain.zeroize();
-    result
+    let plain = ZeroizeOnDrop(decrypt_in_place(bytes, password)?);
+    inspect_plain(plain.0)
 }
 
 /// Files a restore does not need: lock files (they belong to a running
@@ -524,7 +594,7 @@ fn is_sqlite_sidecar(n: &str) -> bool {
 fn sqlite_snapshot_to_file(
     src: &Path,
     tmp_dir: &Path,
-) -> Result<(ScratchDir, PathBuf, usize), AppError> {
+) -> Result<(ScratchDir, std::fs::File, usize), AppError> {
     let scratch = ScratchDir::new_in(tmp_dir)?;
     let tmp = scratch.path().join("snapshot.sqlite3");
     let conn = rusqlite::Connection::open_with_flags(
@@ -537,15 +607,8 @@ fn sqlite_snapshot_to_file(
          PRAGMA mmap_size = 0;",
     )?;
     conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])?;
-    let meta = std::fs::metadata(&tmp)
-        .map_err(|e| AppError::Internal(format!("backup read failed: {e}")))?;
-    let len = usize::try_from(meta.len()).map_err(|_| {
-        AppError::BadRequest(
-            "the wallet folder is too large for this backup; snapshot the whole server volume instead"
-                .into(),
-        )
-    })?;
-    Ok((scratch, tmp, len))
+    let (file, len) = open_regular_file_nofollow(&tmp)?;
+    Ok((scratch, file, len))
 }
 
 /// Scrubbed database snapshot kept on disk in its private `0700` scratch dir
@@ -595,8 +658,13 @@ pub fn snapshot_raw_database(conn: &rusqlite::Connection) -> Result<RawDbSnapsho
 pub fn snapshot_raw_database_from_path(src: &Path) -> Result<RawDbSnapshot, AppError> {
     let dir: PathBuf = src
         .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
+        .map(|p| {
+            if p.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                p.to_path_buf()
+            }
+        })
         .filter(|p| p.is_dir())
         .unwrap_or_else(std::env::temp_dir);
     let scratch = ScratchDir::new_in(&dir)?;
@@ -805,10 +873,10 @@ fn walk(
             )));
         }
         let (source, len) = if is_sqlite_name(&fname) {
-            let (scratch, snap_path, len) = sqlite_snapshot_to_file(&path, tmp_dir)?;
+            let (scratch, file, len) = sqlite_snapshot_to_file(&path, tmp_dir)?;
             (
                 BackupSource::File {
-                    path: snap_path,
+                    file,
                     len,
                     _scratch: Some(scratch),
                 },
@@ -877,15 +945,11 @@ pub fn open_and_restore_to_in_place(
     password: &str,
     dest: &Path,
 ) -> Result<usize, AppError> {
-    let plain = decrypt_in_place(bytes, password)?;
-    let res = (|| {
-        let refs = decode_refs(plain)?;
-        let count = refs.len();
-        restore_to_refs(&refs, dest)?;
-        Ok(count)
-    })();
-    plain.zeroize();
-    res
+    let plain = ZeroizeOnDrop(decrypt_in_place(bytes, password)?);
+    let refs = decode_refs(plain.0)?;
+    let count = refs.len();
+    restore_to_refs(&refs, dest)?;
+    Ok(count)
 }
 
 // ---------------------------------------------------------------------------
@@ -1041,13 +1105,9 @@ pub fn open_and_stage_restore_in_place(
     password: &str,
     data_dir: &Path,
 ) -> Result<Staged, AppError> {
-    let plain = decrypt_in_place(bytes, password)?;
-    let res = (|| {
-        let refs = decode_refs(plain)?;
-        stage_restore_refs(&refs, data_dir)
-    })();
-    plain.zeroize();
-    res
+    let plain = ZeroizeOnDrop(decrypt_in_place(bytes, password)?);
+    let refs = decode_refs(plain.0)?;
+    stage_restore_refs(&refs, data_dir)
 }
 
 fn unix_now() -> u64 {
@@ -2033,12 +2093,14 @@ mod tests {
         let dir = tmpdir("wire-compat");
         let db_file = dir.join("ebp.sqlite3");
         std::fs::write(&db_file, &entries[0].data).unwrap();
+        let (file, len) = open_regular_file_nofollow(&db_file).unwrap();
+        assert_eq!(len, entries[0].data.len());
         let items = vec![
             BackupItem {
                 name: entries[0].name.clone(),
                 source: BackupSource::File {
-                    path: db_file,
-                    len: entries[0].data.len(),
+                    file,
+                    len,
                     _scratch: None,
                 },
             },
@@ -2212,6 +2274,58 @@ mod tests {
                 .any(|w| w == session_marker.as_bytes()),
             "deleted session bytes must not linger after scrub"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn backup_source_file_rejects_growing_shrinking_and_symlinks() {
+        let dir = tmpdir("file-eof-check");
+        let path = dir.join("snap.sqlite3");
+        std::fs::write(&path, b"initial-content").unwrap();
+
+        // Growing between open/stat and streaming read must fail instead of sealing a truncated file.
+        let (file, len) = open_regular_file_nofollow(&path).unwrap();
+        assert_eq!(len, b"initial-content".len());
+        {
+            use std::io::Write;
+            let mut appender = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            appender.write_all(b"-extra-bytes").unwrap();
+        }
+        let items = vec![BackupItem {
+            name: "ebp.sqlite3".into(),
+            source: BackupSource::File {
+                file,
+                len,
+                _scratch: None,
+            },
+        }];
+        let err =
+            seal_items_with_params(items, PW, MIN_ITERATIONS, [1u8; 16], [2u8; 12]).unwrap_err();
+        assert!(format!("{err:?}").contains("grew"), "{err:?}");
+
+        // Shrinking between open/stat and streaming read must also fail.
+        let (file, len) = open_regular_file_nofollow(&path).unwrap();
+        std::fs::write(&path, b"short").unwrap();
+        let items = vec![BackupItem {
+            name: "ebp.sqlite3".into(),
+            source: BackupSource::File {
+                file,
+                len,
+                _scratch: None,
+            },
+        }];
+        assert!(seal_items_with_params(items, PW, MIN_ITERATIONS, [1u8; 16], [2u8; 12]).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("symlink.sqlite3");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(open_regular_file_nofollow(&link).is_err());
+        }
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1862,6 +1862,10 @@ fn parse_history_page(v: Json) -> Result<HistoryPage, WalletError> {
     Ok(HistoryPage { entries })
 }
 
+/// Maximum concurrent RPCs allowed on the dedicated `BarkdWallet` bridge
+/// runtime so request bursts cannot spawn unbounded bridge tasks.
+const MAX_BRIDGE_CONCURRENCY: usize = 32;
+
 /// The synchronous [`WalletAdapter`] over a [`BarkdClient`].
 ///
 /// Each trait call is spawned concurrently onto a dedicated tokio runtime
@@ -1874,6 +1878,7 @@ fn parse_history_page(v: Json) -> Result<HistoryPage, WalletError> {
 pub struct BarkdWallet {
     client: BarkdClient,
     runtime: tokio::runtime::Handle,
+    semaphore: Arc<tokio::sync::Semaphore>,
     shutdown: Arc<tokio::sync::Notify>,
     _handle: std::thread::JoinHandle<()>,
 }
@@ -1930,6 +1935,7 @@ impl BarkdWallet {
         Ok(Self {
             client,
             runtime,
+            semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_BRIDGE_CONCURRENCY)),
             shutdown,
             _handle: handle,
         })
@@ -1958,15 +1964,22 @@ impl BarkdWallet {
         F: Future<Output = Result<T, WalletError>> + Send + 'static,
     {
         let (tx, rx) = mpsc::sync_channel(1);
+        let semaphore = Arc::clone(&self.semaphore);
         let task = self.runtime.spawn(async move {
+            let run = async move {
+                let _permit = semaphore.acquire_owned().await.map_err(|_| {
+                    WalletError::Unavailable("the barkd bridge is shutting down".to_string())
+                })?;
+                fut.await
+            };
             let outcome = match timeout {
-                Some(limit) => match tokio::time::timeout(limit, fut).await {
+                Some(limit) => match tokio::time::timeout(limit, run).await {
                     Ok(res) => res,
                     Err(_) => Err(WalletError::Unavailable(format!(
                         "barkd request timed out after {limit:?}"
                     ))),
                 },
-                None => fut.await,
+                None => run.await,
             };
             let _ = tx.send(outcome);
         });
@@ -2032,6 +2045,27 @@ impl BarkdWallet {
         }
     }
 
+    fn should_retry_without_expiry(err: &WalletError) -> bool {
+        match err {
+            // HTTP 400 (validation refusal), never 401/403 auth failures or
+            // unparseable responses.
+            WalletError::Rejected(msg) => msg.contains("HTTP 400"),
+            // barkd maps ASP gRPC expiry rejections to HTTP 500; retry only
+            // when the 500 message specifically indicates an expiry/lifetime
+            // rejection, never on transport/timeout/connect or 502/503/504.
+            WalletError::Unavailable(msg) => {
+                if !msg.contains("HTTP 500") {
+                    return false;
+                }
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("expiry")
+                    || lower.contains("expire")
+                    || lower.contains("lifetime")
+                    || lower.contains("too long")
+            }
+        }
+    }
+
     async fn create_lightning_invoice(
         client: BarkdClient,
         amount_sats: i64,
@@ -2043,19 +2077,20 @@ impl BarkdWallet {
             .await
         {
             Ok(invoice) => Ok(invoice),
-            Err(err @ WalletError::Unavailable(_)) => Err(err),
-            Err(err @ WalletError::Rejected(_)) => {
+            Err(err) if expiry_secs > 0 && Self::should_retry_without_expiry(&err) => {
                 // The Ark server has its own longest invoice lifetime and may
-                // refuse a longer one (4xx -> Rejected). Lightning must not
-                // vanish from checkout over that: ask again with its default.
-                // Never retry Unavailable (timeout / 5xx / connect failure),
-                // which would double outage latency and break Ark-only fallback.
+                // refuse a longer one (HTTP 400, or HTTP 500 carrying an ASP
+                // expiry/lifetime error). Lightning must not vanish from
+                // checkout over that: ask once more with the server's default.
+                // Never retry transport/timeout/connect, 401/403, 502/503/504,
+                // or generic 500 errors.
                 tracing::warn!(
                     error = %err,
                     "lightning invoice with our expiry was refused; retrying with the server's default"
                 );
                 client.ln_invoice(amount_sats, &description).await
             }
+            Err(err) => Err(err),
         }
     }
 }
@@ -3251,7 +3286,47 @@ mod tests {
         assert_eq!(
             recorded.lock().unwrap().len(),
             1,
-            "Unavailable errors must never be retried"
+            "generic HTTP 500 errors must never be retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn lightning_invoice_retries_http_500_expiry_rejection_once_without_expiry() {
+        let (base, recorded) = mock::spawn(|req| {
+            if req.body.contains("expiry_secs") {
+                (
+                    500,
+                    r#"{"message": "ASP rejected invoice: expiry lifetime too long"}"#.to_string(),
+                )
+            } else {
+                (200, r#"{"invoice": "lnbc1fallback500"}"#.to_string())
+            }
+        });
+        let wallet = BarkdWallet::new(BarkdConfig::new(base, "t")).unwrap();
+        let ln = wallet.lightning_invoice(21_000, "order 1", 86_400).unwrap();
+        assert_eq!(ln.bolt11, "lnbc1fallback500");
+        let calls = recorded.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            2,
+            "one HTTP 500 expiry refusal, one fallback retry"
+        );
+        assert!(calls[0].body.contains("expiry_secs"));
+        assert!(!calls[1].body.contains("expiry_secs"));
+    }
+
+    #[tokio::test]
+    async fn lightning_invoice_does_not_retry_http_401_auth_errors() {
+        let (base, recorded) = mock::spawn(|_| (401, r#"{"message": "unauthorized"}"#.to_string()));
+        let wallet = BarkdWallet::new(BarkdConfig::new(base, "t")).unwrap();
+        let err = wallet
+            .lightning_invoice(21_000, "order 1", 1_200)
+            .unwrap_err();
+        assert!(matches!(err, WalletError::Rejected(_)), "got: {err:?}");
+        assert_eq!(
+            recorded.lock().unwrap().len(),
+            1,
+            "HTTP 401 auth errors must never be retried"
         );
     }
 

@@ -516,7 +516,7 @@ const WALLET_STATUS_ERROR_TTL: std::time::Duration = std::time::Duration::from_s
 /// Wall-clock cap for best-effort barkd status probes on Home/Doctor.
 const WALLET_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-type WalletStatusKey = (String, bool);
+type WalletStatusKey = (String, [u8; 32], bool);
 
 struct WalletStatusEntry {
     at: std::time::Instant,
@@ -579,7 +579,7 @@ impl Drop for InFlightGuard {
 
 /// Cached, singleflight-coalesced wrapper around [`fetch_wallet_status`]
 /// (5-second positive and negative TTLs, 3-second probe timeout, keyed by
-/// `(barkd_url, renewals_waiting)`).
+/// `(barkd_url, sha256(token), renewals_waiting)`).
 async fn fetch_wallet_status_cached(client: &BarkdClient, renewals_waiting: bool) -> Value {
     fetch_wallet_status_cached_with_timeout(client, renewals_waiting, WALLET_STATUS_TIMEOUT).await
 }
@@ -589,6 +589,8 @@ async fn fetch_wallet_status_cached_with_timeout(
     renewals_waiting: bool,
     timeout: std::time::Duration,
 ) -> Value {
+    use sha2::{Digest, Sha256};
+
     enum Action {
         Hit(Value),
         Wait(tokio::sync::watch::Receiver<Option<Value>>),
@@ -599,7 +601,12 @@ async fn fetch_wallet_status_cached_with_timeout(
         },
     }
 
-    let key = (client.config().base_url.clone(), renewals_waiting);
+    let token_hash: [u8; 32] = Sha256::digest(client.config().token().as_bytes()).into();
+    let key = (
+        client.config().base_url.clone(),
+        token_hash,
+        renewals_waiting,
+    );
     loop {
         let action = {
             let mut state = WALLET_STATUS_STATE

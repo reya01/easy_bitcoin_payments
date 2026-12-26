@@ -972,18 +972,103 @@ pub async fn list(
     ))
 }
 
+/// Append one CSV cell directly to `out`, matching [`csv_cell`] byte-for-byte
+/// without allocating a temporary `String`.
+pub(crate) fn push_csv_cell(out: &mut String, raw: &str) {
+    let formula = raw.starts_with(['=', '+', '-', '@', '\t', '\r']);
+    let needs_quote = raw.contains([',', '"', '\n', '\r']);
+    if needs_quote {
+        out.push('"');
+        if formula {
+            out.push('\'');
+        }
+        if raw.contains('"') {
+            for ch in raw.chars() {
+                if ch == '"' {
+                    out.push('"');
+                }
+                out.push(ch);
+            }
+        } else {
+            out.push_str(raw);
+        }
+        out.push('"');
+    } else {
+        if formula {
+            out.push('\'');
+        }
+        out.push_str(raw);
+    }
+}
+
 /// One CSV cell. Quoted when needed, and a leading `=`, `+`, `-`, `@`, tab or
 /// carriage return is defused with a leading `'` so a spreadsheet never runs
 /// text that came from a shop as a formula.
 pub fn csv_cell(raw: &str) -> String {
-    let mut s = raw.to_string();
-    if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-        s.insert(0, '\'');
+    let mut out = String::with_capacity(raw.len());
+    push_csv_cell(&mut out, raw);
+    out
+}
+
+fn build_payments_csv(
+    invoices: &[Invoice],
+    received: &std::collections::HashMap<String, i64>,
+    labels: &std::collections::HashMap<String, (Option<String>, Option<String>)>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let cut = invoices.len() as i64 >= invoice::EXPORT_MAX_ROWS;
+    // A byte-order mark so Excel reads the file as UTF-8.
+    let mut out = String::with_capacity(192 + invoices.len().saturating_mul(160));
+    out.push_str(
+        "\u{feff}created_at,paid_at,invoice_id,order_id,status,amount_sats,paid_sats,received_sats,fiat_currency,fiat_amount,rate,rate_source,invoice_number,customer_name\r\n",
+    );
+    for inv in invoices {
+        // Owner-chosen labels (empty for shop orders). Last, so the columns
+        // that were already there keep their places in owners' spreadsheets.
+        let (number, name) = labels
+            .get(&inv.id)
+            .map(|(n, c)| (n.as_deref().unwrap_or(""), c.as_deref().unwrap_or("")))
+            .unwrap_or(("", ""));
+        let created_at = to_rfc3339(inv.created_at);
+        let paid_at = inv.paid_at.map(to_rfc3339);
+        push_csv_cell(&mut out, &created_at);
+        out.push(',');
+        push_csv_cell(&mut out, paid_at.as_deref().unwrap_or(""));
+        out.push(',');
+        push_csv_cell(&mut out, &inv.id);
+        out.push(',');
+        push_csv_cell(&mut out, inv.order_id.as_deref().unwrap_or(""));
+        out.push(',');
+        push_csv_cell(&mut out, inv.status.as_str());
+        let _ = write!(
+            out,
+            ",{},{},{},",
+            inv.amount_sats,
+            inv.paid_sats,
+            received.get(&inv.id).copied().unwrap_or(0)
+        );
+        push_csv_cell(&mut out, inv.fiat_currency.as_deref().unwrap_or(""));
+        out.push(',');
+        push_csv_cell(&mut out, inv.fiat_amount.as_deref().unwrap_or(""));
+        out.push(',');
+        push_csv_cell(&mut out, inv.rate.as_deref().unwrap_or(""));
+        out.push(',');
+        push_csv_cell(&mut out, inv.rate_source.as_deref().unwrap_or(""));
+        out.push(',');
+        push_csv_cell(&mut out, number);
+        out.push(',');
+        push_csv_cell(&mut out, name);
+        out.push_str("\r\n");
     }
-    if s.contains([',', '"', '\n', '\r']) {
-        s = format!("\"{}\"", s.replace('"', "\"\""));
+    if cut {
+        let _ = write!(
+            out,
+            "# Only the oldest {} payments are included.\r\n",
+            invoice::EXPORT_MAX_ROWS
+        );
     }
-    s
+    out
 }
 
 /// `GET /api/v1/invoices.csv` — every payment, oldest first, as a CSV file
@@ -1013,44 +1098,10 @@ pub async fn export_csv(
             ))
         })
         .await?;
-    let cut = invoices.len() as i64 >= invoice::EXPORT_MAX_ROWS;
-    // A byte-order mark so Excel reads the file as UTF-8.
-    let mut out = String::from(
-        "\u{feff}created_at,paid_at,invoice_id,order_id,status,amount_sats,paid_sats,received_sats,fiat_currency,fiat_amount,rate,rate_source,invoice_number,customer_name\r\n",
-    );
-    for inv in &invoices {
-        let r = to_response(inv, &state.config, None);
-        // Owner-chosen labels (empty for shop orders). Last, so the columns
-        // that were already there keep their places in owners' spreadsheets.
-        let (number, name) = labels
-            .get(&r.id)
-            .map(|(n, c)| (n.as_deref().unwrap_or(""), c.as_deref().unwrap_or("")))
-            .unwrap_or(("", ""));
-        let cells = [
-            csv_cell(&r.created_at),
-            csv_cell(r.paid_at.as_deref().unwrap_or("")),
-            csv_cell(&r.id),
-            csv_cell(r.order_id.as_deref().unwrap_or("")),
-            csv_cell(r.status.as_str()),
-            r.amount_sats.to_string(),
-            r.paid_sats.to_string(),
-            received.get(&r.id).copied().unwrap_or(0).to_string(),
-            csv_cell(r.fiat_currency.as_deref().unwrap_or("")),
-            csv_cell(r.fiat_amount.as_deref().unwrap_or("")),
-            csv_cell(r.rate.as_deref().unwrap_or("")),
-            csv_cell(r.rate_source.as_deref().unwrap_or("")),
-            csv_cell(number),
-            csv_cell(name),
-        ];
-        out.push_str(&cells.join(","));
-        out.push_str("\r\n");
-    }
-    if cut {
-        out.push_str(&format!(
-            "# Only the oldest {} payments are included.\r\n",
-            invoice::EXPORT_MAX_ROWS
-        ));
-    }
+    let out =
+        tokio::task::spawn_blocking(move || build_payments_csv(&invoices, &received, &labels))
+            .await
+            .map_err(|e| AppError::Internal(format!("payments csv task failed: {e}")))?;
     Ok((
         [
             (CONTENT_TYPE, "text/csv; charset=utf-8"),
@@ -1180,6 +1231,53 @@ mod csv_tests {
                 assert_eq!(out, expected, "case {case}: raw={raw:?} out={out:?}");
             }
         }
+    }
+
+    #[test]
+    fn build_payments_csv_matches_columns_and_escapes_cells() {
+        use super::{build_payments_csv, to_rfc3339, Invoice, InvoiceStatus};
+        use std::collections::HashMap;
+
+        let inv = Invoice {
+            id: "inv-1".into(),
+            store_id: "s1".into(),
+            order_id: Some("=CMD".into()),
+            status: InvoiceStatus::Paid,
+            amount_sats: 25_000,
+            fiat_currency: Some("USD".into()),
+            fiat_amount: Some("16.75".into()),
+            rate: Some("67000.00".into()),
+            rate_source: Some("median(a,b)".into()),
+            rate_locked_at: Some(1_795_000_000),
+            ark_address: "ark1q1".into(),
+            expires_at: 1_795_001_200,
+            paid_at: Some(1_795_000_120),
+            paid_sats: 25_000,
+            confs_required: 1,
+            metadata_json: "not even valid json".into(),
+            created_at: 1_795_000_000,
+        };
+        let mut received = HashMap::new();
+        received.insert("inv-1".to_string(), 25_010);
+        let mut labels = HashMap::new();
+        labels.insert(
+            "inv-1".to_string(),
+            (Some("INV-7".to_string()), Some("Sam, \"Plumbing\"".into())),
+        );
+
+        let csv = build_payments_csv(&[inv], &received, &labels);
+        let lines: Vec<&str> = csv.split("\r\n").collect();
+        assert_eq!(
+            lines[0],
+            "\u{feff}created_at,paid_at,invoice_id,order_id,status,amount_sats,paid_sats,received_sats,fiat_currency,fiat_amount,rate,rate_source,invoice_number,customer_name"
+        );
+        let expected_row = format!(
+            "{},{},inv-1,'=CMD,paid,25000,25000,25010,USD,16.75,67000.00,\"median(a,b)\",INV-7,\"Sam, \"\"Plumbing\"\"\"",
+            to_rfc3339(1_795_000_000),
+            to_rfc3339(1_795_000_120)
+        );
+        assert_eq!(lines[1], expected_row);
+        assert_eq!(lines[2], "");
     }
 }
 

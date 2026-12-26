@@ -24,7 +24,7 @@ repository cannot be taken back cleanly, so check first.
 | Upgrade and restore | Previous release upgraded in place keeps data; encrypted backup, verify (wrong password refused) and restore |
 | DigitalOcean rehearsal | The paste-in setup run on a clean Ubuntu 24.04 machine, minus the real internet certificate |
 | Scripts and blueprints | shellcheck, cloud-init validity, Render blueprint safety rules |
-| barkd API drift | Our client matches barkd 0.9.1's published API |
+| barkd API drift | Our client matches barkd 0.9.3's published API |
 | Dependency audit | Known-vulnerability scan (`cargo audit` / RustSec) |
 | Formal proofs (`kani`) & PR mutation testing (`mutants-pr`) | Kani bounded proofs for `credit_rule`, `payout_rule`, and the ledger model; per-PR mutation checks on changed money-code lines |
 | Reproducible build (`reproducible-build`) | Builds the binary and musl tarball on `ubuntu-22.04` and `ubuntu-24.04` and requires byte-for-byte identity |

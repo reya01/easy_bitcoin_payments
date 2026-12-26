@@ -645,7 +645,7 @@ pub const TOPICS: &[Topic] = &[
             step(SERVER, "If the line turns red because coins are due and renewals are still failing, open Settings → Send my money now and move your money to your own payout address now rather than waiting."),
         ],
         existing_action: Some("On your payment server: Settings → Send my money now → Move my money to my payout address now (if coins are due and the warning is red)."),
-        details: "With barkd 0.9.1 the wallet schedules delegated refreshes for coins and renews them in hourly Ark rounds on mainnet; a renewal can show as requested for up to about an hour. Very small remainders below 330 sats cannot be renewed quietly. Phone alerts warn under 12 hours when no active or scheduled round covers a coin, or under 4 hours unless a round is actively locking. You can always reach the money with your 12 recovery words even if the Ark server disappears; see emergency withdrawal.",
+        details: "With barkd 0.9.1+ the wallet schedules delegated refreshes for coins and renews them in hourly Ark rounds on mainnet; a renewal can show as requested for up to about an hour. Very small remainders below 330 sats cannot be renewed quietly. Phone alerts warn under 12 hours when no active or scheduled round covers a coin, or under 4 hours unless a round is actively locking. You can always reach the money with your 12 recovery words even if the Ark server disappears; see emergency withdrawal.",
         related: &["wallet-not-answering", "emergency-withdrawal", "large-balance"],
         source: "EBP guides: docs/IF_SOMETHING_LOOKS_WRONG.md section 7 and docs/KNOWN_ISSUES.md",
     },

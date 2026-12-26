@@ -1,6 +1,6 @@
-# Moving barkd to a new version: the recipe (written for 0.8.0 → 0.9.0; now on 0.9.1)
+# Moving barkd to a new version: the recipe (written for 0.8.0 → 0.9.0; now on 0.9.3)
 
-**Status 21 December 2026:** the 0.8.0 → 0.9.0 move was done in `v0.3.0-rc1`, and the 0.9.0 → 0.9.1 move was done in `v0.3.7-rc1` (current pin: barkd 0.9.1 in both Dockerfiles, the mainnet-compat workflow and `docs/barkd-openapi.json`). This page stays as the recipe for the next move (the `bark-canary` workflow points here). The details below describe the 0.9.0 move in the past tense; repeat them for the next version. Still unconfirmed on a real 0.9.1 send: settling an unclear transfer from the wallet's history; the emergency-exit re-drill with small coins; Second's answers (step 8).
+**Status 25 December 2026:** the 0.8.0 → 0.9.0 move was done in `v0.3.0-rc1`, 0.9.0 → 0.9.1 in `v0.3.7-rc1`, and 0.9.1 → 0.9.3 ahead of `v0.4.0` (skipping `0.9.2`, whose binaries panicked on first TLS connection — fixed in `0.9.3`; current pin: barkd 0.9.3 in both Dockerfiles, the mainnet-compat workflow, and `docs/barkd-openapi.json`). This page stays as the recipe for the next move (the `bark-canary` workflow points here). The details below describe the 0.9.0 move in the past tense; repeat them for the next version. Still unconfirmed on a real 0.9.3 send: settling an unclear transfer from the wallet's history; the emergency-exit re-drill with small coins; Second's answers (step 8).
 
 ## Why a version move is not a one-line change
 

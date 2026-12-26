@@ -131,6 +131,7 @@ def main():
 
         @step("1.3 create the wallet on the real signet server; the server restarts itself and reconnects", critical=True)
         def _():
+            page.select_option("#network", "signet")
             page.click("#btn-wallet")
             page.wait_for_selector("#step-backup:not(.hidden)", timeout=180000)
 

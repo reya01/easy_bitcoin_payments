@@ -352,20 +352,23 @@ def handle(method, path, query, body):
         }]
     if path == "/wallet/send":
         amt = body.get("amount_sat") or 0
-        S["moves"].append(
-            new_move(
-                "bark.arkoor",
-                "send",
-                -amt,
-                sent_to=[{"destination": {"type": "ark", "value": body["destination"]}, "amount_sat": amt}],
-            )
+        move = new_move(
+            "bark.arkoor",
+            "send",
+            -amt,
+            sent_to=[{"destination": {"type": "ark", "value": body["destination"]}, "amount_sat": amt}],
         )
+        S["moves"].append(move)
         S["vtxos"] = [v for v in S["vtxos"] if v["amount_sat"] != amt] or S["vtxos"]
-        return 200, {"message": "sent", "payment_hash": None}
+        return 200, {"message": "sent", "payment_hash": None, "movement_id": move["id"]}
     if path in ("/wallet/offboard/all", "/wallet/offboard/vtxos"):
         return 200, {"movement_id": 1, "offboard_txid": txid_for("offboard")}
     if path == "/lightning/receives/invoice":
-        return 200, {"invoice": "lntbs%dn1fake%s" % (body["amount_sat"], "q" * 20)}
+        return 200, {
+            "invoice": "lntbs%dn1fake%s" % (body["amount_sat"], "q" * 20),
+            "payment_hash": txid_for(f"ln:{len(S['log'])}:{body['amount_sat']}"),
+            "expires_at": iso(int(time.time()) + 3600),
+        }
     if path == "/fees/lightning/receive":
         a = int(query.get("amount_sat", ["0"])[0])
         return 200, {"gross_amount_sat": a, "fee_sat": 3, "net_amount_sat": a - 3, "vtxos_spent": []}

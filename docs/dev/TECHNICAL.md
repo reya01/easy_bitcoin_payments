@@ -17,7 +17,7 @@ browser tests in `tests/e2e/`, see [E2E_TESTING.md](E2E_TESTING.md)); test count
 written down here because they go stale at once.
 
 The wallet layer talks to a [barkd](https://second.tech/docs/barkd_index.md) sidecar
-(Second's reference Bark wallet daemon, **pinned to barkd 0.9.1**; the earlier 0.9.0 move is in
+(Second's reference Bark wallet daemon, **pinned to barkd 0.9.3**; the earlier 0.9.0 move is in
 [BARKD_0_9_0_UPGRADE.md](BARKD_0_9_0_UPGRADE.md) and [archive/BARK_0_9_REVIEW.md](archive/BARK_0_9_REVIEW.md)) over its local REST API:
 Ark and Lightning receive, a polling payment watcher with a persisted cursor, a per-coin
 expiry queue, and a settlement engine that sends the whole balance to your own wallet once
@@ -321,7 +321,7 @@ variables. See [`docs/ebp.example.toml`](../ebp.example.toml) for the TOML keys;
 | `EBP_SETTLEMENT_DESTINATION` | unset | Merchant's Ark or on-chain sweep destination. Checked at startup like any saved address: a typo or an address for the wrong network (mainnet on a test server, or the reverse) stops the server from starting |
 | `EBP_SETTLEMENT_INTERVAL_SECS` | `300` | Settlement engine cadence |
 | `EBP_CONFIG` | unset | Path to an extra TOML config file (see `docs/ebp.example.toml`) |
-| `EBP_RENEWAL_LEAD_TIME_SECS` | `604800` | Lead time before a VTXO's expiry for EBP's expiry-warning queue (`vtxo_expiry.renew_by`). Coin renewals themselves are handled by `barkd 0.9.1`; EBP no longer runs a renewal scheduler |
+| `EBP_RENEWAL_LEAD_TIME_SECS` | `604800` | Lead time before a VTXO's expiry for EBP's expiry-warning queue (`vtxo_expiry.renew_by`). Coin renewals themselves are handled by `barkd 0.9.1+`; EBP no longer runs a renewal scheduler |
 | `EBP_LIGHTNING_RECEIVE_ENABLED` | `true` | LN invoice per checkout invoice |
 | `EBP_MODE` | unset (`live` on fresh `/setup`; `test` fallback for legacy/CLI installs without `server_mode`) | Optional override for the setup page's initial network: `live` (mainnet, real bitcoin, experimental — the setup page's default with a warning and confirmation box) or `test` (signet, play money). Once the wallet exists, the choice made on the setup page is saved (`server_mode` setting) and always wins over `EBP_MODE`, because a wallet belongs to one network for good. |
 | `EBP_RATES_TIMEOUT_SECS` | `4` | How long each Bitcoin-price source gets to answer. The price is fetched in the background (see "The Bitcoin price" below), so this never slows a page down |

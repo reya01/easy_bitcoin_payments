@@ -119,14 +119,16 @@ run3
 [ ! -f "$T/ebp3/update.args" ] || fail "re-run called update.sh even though EBP_IMAGE was already set"
 echo "PASS  re-running with saved EBP_IMAGE skips update.sh"
 
-# 3) Failed verification/download must NOT fall back to a source build via start.sh.
+# 3) Failed verification/download must NOT fall back to a source build via start.sh,
+#    and must NOT nudge the user to bypass a signature failure on the login banner.
 rm -f "$T/ebp3/.env" "$T/ebp3/update.args" "$T/ebp3/start.args"
 FAKE_UPDATE_FAIL=1 run3
 [ -f "$T/ebp3/update.args" ] || fail "update.sh was not called"
 [ ! -f "$T/ebp3/start.args" ] || fail "failed signed image verification fell back to start.sh!"
 grep -q "could not be verified or downloaded" "$T/info3.txt" || fail "failure info missing helpful message"
-grep -q "EBP_BUILD_FROM_SOURCE=1" "$T/info3.txt" || fail "failure info missing source opt-in hint"
-echo "PASS  failed signed release check stops cleanly without falling back to source build"
+grep -q "do not bypass a signature failure" "$T/info3.txt" || fail "failure info missing signature warning"
+! grep -q "EBP_BUILD_FROM_SOURCE" "$T/info3.txt" || fail "failure banner must not suggest bypassing signature check"
+echo "PASS  failed signed release check stops cleanly without suggesting bypass"
 
 # 4) Non-x86_64 (arm64) skips prebuilt image cleanly and builds from source.
 rm -f "$T/ebp3/.env" "$T/ebp3/update.args" "$T/ebp3/start.args"
@@ -141,3 +143,39 @@ EBP_BUILD_FROM_SOURCE=1 run3
 [ ! -f "$T/ebp3/update.args" ] || fail "EBP_BUILD_FROM_SOURCE=1 still called update.sh"
 [ "$(cat "$T/ebp3/start.args")" = "--https" ] || fail "EBP_BUILD_FROM_SOURCE=1 did not run start.sh --https"
 echo "PASS  EBP_BUILD_FROM_SOURCE=1 opts out cleanly"
+
+# 6) Existing stopped ebp container (even with no .env) skips prebuilt image so
+#    an existing localhost/reverse-proxy server never has its version switched.
+rm -f "$T/ebp3/.env" "$T/ebp3/update.args" "$T/ebp3/start.args"
+cat > "$T/bin3/docker" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  *"compose ps -a -q ebp"*) echo "deadbeef"; exit 0 ;;
+esac
+exit 0
+FAKE
+chmod +x "$T/bin3/docker"
+run3
+[ ! -f "$T/ebp3/update.args" ] || fail "existing ebp container should skip update.sh"
+[ "$(cat "$T/ebp3/start.args")" = "--https" ] || fail "existing container run did not call start.sh"
+rm -f "$T/bin3/docker"
+echo "PASS  existing ebp container skips prebuilt prepare"
+
+# 7) Cloning a specific release tag honors that exact tag instead of jumping to latest.
+mkdir -p "$T/ebp4/scripts"
+cp "$T/ebp3/scripts/update.sh" "$T/ebp3/scripts/start.sh" "$T/ebp4/scripts/"
+(
+  cd "$T/ebp4"
+  git init -q
+  git config user.email t@example.com
+  git config user.name t
+  git add -A
+  git commit -q -m "pin"
+  git tag v0.3.8-rc1
+)
+PATH="$T/bin3:$PATH" EBP_SKIP_SYSTEM=1 EBP_DIR="$T/ebp4" EBP_ARCH=x86_64 \
+  EBP_INFO_FILE="$T/info4.txt" EBP_ISSUE_FILE="$T/issue4" EBP_MOTD_FILE="$T/motd4" \
+  EBP_LOG_FILE="$T/log4.txt" ./scripts/vps-setup.sh >/dev/null 2>&1
+[ "$(cat "$T/ebp4/update.args")" = "--prepare-only --allow-unknown-running-version --yes 0.3.8-rc1" ] \
+  || fail "pinned git tag was overridden: $(cat "$T/ebp4/update.args" 2>/dev/null || true)"
+echo "PASS  pinned release tag at HEAD is honored instead of jumping to latest"

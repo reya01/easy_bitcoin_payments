@@ -19,8 +19,9 @@ runcmd:
   # publishes Caddy's 80/443 itself; EBP's 8080 stays on loopback in compose.)
   - [ sh, -c, "ufw default deny incoming && ufw default allow outgoing && ufw allow OpenSSH && ufw allow 80/tcp && ufw allow 443/tcp && ufw --force enable" ]
   - [ sh, -c, "systemctl enable --now fail2ban unattended-upgrades" ]
-  # This installs the latest tested version ("main"). Leave it as it is
-  # unless we tell you to use a specific release (for example v0.2.0-rc3);
-  # then change "main" to that name.
+  # On x86-64 servers, vps-setup.sh verifies and downloads the latest signed
+  # release image (2 to 5 minutes). Leave "main" as it is unless we tell you
+  # to pin a specific release tag (for example v0.3.9-rc1); then change "main"
+  # to that tag name and that exact signed release will be installed.
   - [ sh, -c, "git clone --depth 1 --branch main https://github.com/reya01/easy_bitcoin_payments.git /opt/ebp" ]
   - [ sh, -c, "/opt/ebp/scripts/vps-setup.sh > /var/log/ebp-vps-setup.log 2>&1" ]

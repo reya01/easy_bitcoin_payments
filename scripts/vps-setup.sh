@@ -20,10 +20,10 @@
 # so the whole file must be parsed into memory before anything changes.
 set -euo pipefail
 
-REPO="${EBP_REPO:-reya01/easy_bitcoin_payments}"
+REPO="reya01/easy_bitcoin_payments"
 VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 
-resolve_latest_release() {
+resolve_release_version() {
   local tag="" url="" feed="" json=""
   if [ -n "${EBP_RELEASE_VERSION:-}" ]; then
     tag="${EBP_RELEASE_VERSION#v}"
@@ -35,7 +35,20 @@ resolve_latest_release() {
     return 1
   fi
 
-  local -a curl_cmd=(curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 30)
+  # If the user explicitly cloned a specific release tag (for example
+  # `git clone --branch v0.3.9-rc1 ...` in cloud-init.yaml), honor that exact
+  # tag instead of jumping to a newer release.
+  if command -v git >/dev/null 2>&1; then
+    tag="$(git -c safe.directory="$PWD" describe --tags --exact-match HEAD 2>/dev/null || true)"
+    tag="${tag#v}"
+    if [ -n "$tag" ] && printf '%s' "$tag" | grep -Eq "$VERSION_RE"; then
+      printf '%s\n' "$tag"
+      return 0
+    fi
+    tag=""
+  fi
+
+  local -a curl_cmd=(curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 30 --max-filesize 524288)
   url="$("${curl_cmd[@]}" -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
   tag="${url##*/tag/}"
   case "$tag" in
@@ -68,11 +81,15 @@ prepare_prebuilt_image() {
 
   # Skip if building from source was requested, a custom start command was given
   # (e.g. CI testing the current checkout), an image is already configured, or
-  # this server was already set up (re-running ebp-info must not switch versions).
+  # this server already exists (re-running ebp-info must not switch versions).
   if [ -n "${EBP_BUILD_FROM_SOURCE:-}" ] || [ -n "$start_cmd" ] || [ -n "${EBP_IMAGE:-}" ]; then
     return 0
   fi
   if grep -q '^EBP_IMAGE=' .env 2>/dev/null || grep -q '^EBP_DOMAIN=' .env 2>/dev/null; then
+    return 0
+  fi
+  if command -v docker >/dev/null 2>&1 \
+    && docker compose ps -a -q ebp 2>/dev/null | grep -q .; then
     return 0
   fi
   if [ ! -x ./scripts/update.sh ]; then
@@ -90,11 +107,10 @@ prepare_prebuilt_image() {
   esac
 
   local ver=""
-  if ! ver="$(resolve_latest_release)"; then
+  if ! ver="$(resolve_release_version)"; then
     {
       echo "Could not look up the latest signed release from GitHub."
-      echo "Check internet access and run:  ebp-info"
-      echo "Or to build from source instead:  EBP_BUILD_FROM_SOURCE=1 /opt/ebp/scripts/vps-setup.sh"
+      echo "Check internet access, then run:  ebp-info"
     } | tee "$log_file" >&2
     return 1
   fi
@@ -104,8 +120,7 @@ prepare_prebuilt_image() {
     {
       echo
       echo "Could not verify or download signed release v$ver (not falling back to a source build)."
-      echo "Check /var/log/ebp-vps-setup.log, then run:  ebp-info"
-      echo "Or to build from source instead:  EBP_BUILD_FROM_SOURCE=1 /opt/ebp/scripts/vps-setup.sh"
+      echo "Check /var/log/ebp-vps-setup.log for why it stopped. If it was a temporary network error, run:  ebp-info"
     } | tee -a "$log_file" >&2
     return 1
   fi
@@ -162,6 +177,8 @@ main() {
         start_cmd="./scripts/start.sh --https"
       fi
     fi
+    # Overwrite $log_file (not append) so awk below reads only start.sh's
+    # SETUP CODE box and never update.sh's verification summary box.
     # shellcheck disable=SC2086 # start_cmd is a command line on purpose
     $start_cmd 2>&1 | tee "$log_file" || true
 
@@ -172,9 +189,8 @@ main() {
     fi
   else
     box="The signed server image could not be verified or downloaded.
-Check /var/log/ebp-vps-setup.log, then run:  ebp-info
-To build from source instead (15 to 30 minutes):
-  EBP_BUILD_FROM_SOURCE=1 /opt/ebp/scripts/vps-setup.sh"
+Check /var/log/ebp-vps-setup.log for the reason (do not bypass a signature failure).
+If it was a temporary network error, run:  ebp-info"
   fi
 
   {

@@ -237,8 +237,8 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
             "Open your dashboard, Home, to see it. (No amounts are sent in alerts.)",
         )),
         "invoice_paid_late" => Some((
-            "An invoice was paid late",
-            "Money arrived for one of the invoices you made on the Invoices tab after it stopped taking payments. It is in your wallet. Open your dashboard, Invoices or Alerts, to see which one.",
+            "A closed invoice received money",
+            "Money arrived for an invoice that was already paid, cancelled, or expired. It is in your wallet. Open your dashboard, Get Paid or Alerts, to see which one.",
         )),
         "exit_started" => Some((
             "An emergency withdrawal was started",

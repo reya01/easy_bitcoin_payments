@@ -164,6 +164,14 @@ mod tests {
         );
         assert!(set_allowed(
             &c,
+            &(1..=10)
+                .map(|i| format!("10.0.0.{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+        .is_ok());
+        assert!(set_allowed(
+            &c,
             &(1..=11)
                 .map(|i| format!("10.0.0.{i}"))
                 .collect::<Vec<_>>()
@@ -182,6 +190,21 @@ mod tests {
         settings::set(&c, BLOCKED, &format!("198.51.100.9|{}", at - 10)).unwrap();
         note_blocked(&c, "198.51.100.9").unwrap();
         assert_eq!(last_blocked(&c).unwrap().unwrap().1, at - 10);
+
+        // A different address within the same minute IS recorded immediately.
+        note_blocked(&c, "198.51.100.10").unwrap();
+        assert_eq!(last_blocked(&c).unwrap().unwrap().0, "198.51.100.10");
+
+        // Same address again at the exact 60-second boundary IS recorded.
+        let before = now_unix();
+        settings::set(&c, BLOCKED, &format!("198.51.100.10|{}", before - 60)).unwrap();
+        note_blocked(&c, "198.51.100.10").unwrap();
+        let (ip2, at2) = last_blocked(&c).unwrap().unwrap();
+        assert_eq!(ip2, "198.51.100.10");
+        assert!(
+            at2 >= before,
+            "expected refresh at 60s boundary, got {at2} < {before}"
+        );
     }
 
     #[test]

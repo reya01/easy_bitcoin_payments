@@ -708,4 +708,37 @@ mod tests {
         assert!(!words.contains("in progress"), "a known state fell through");
         assert_eq!(state_words("something-new"), "in progress");
     }
+
+    #[test]
+    fn pending_onchain_sats_ignores_non_positive_and_missing_fields() {
+        assert_eq!(pending_onchain_sats(&serde_json::json!({})), 0);
+        assert_eq!(
+            pending_onchain_sats(&serde_json::json!({
+                "trusted_pending_sat": 0,
+                "untrusted_pending_sat": 0
+            })),
+            0
+        );
+        assert_eq!(
+            pending_onchain_sats(&serde_json::json!({
+                "trusted_pending_sat": -500,
+                "untrusted_pending_sat": 1200
+            })),
+            1200
+        );
+        assert_eq!(
+            pending_onchain_sats(&serde_json::json!({
+                "trusted_pending_sat": -1,
+                "untrusted_pending_sat": -2
+            })),
+            0
+        );
+        assert_eq!(
+            pending_onchain_sats(&serde_json::json!({
+                "trusted_pending_sat": i64::MAX,
+                "untrusted_pending_sat": 100
+            })),
+            i64::MAX
+        );
+    }
 }

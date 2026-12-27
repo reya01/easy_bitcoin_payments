@@ -435,4 +435,90 @@ mod tests {
             "expected almost all fresh visitors to avoid the attacker's overflow shard, got {unchallenged}/32"
         );
     }
+
+    #[test]
+    fn verify_enforces_nonce_timestamp_and_difficulty_boundaries() {
+        fn solve_with(ch: &PowChallenge, mut make_nonce: impl FnMut(u64) -> String) -> String {
+            for i in 0u64.. {
+                let nonce = make_nonce(i);
+                let input = format!("{}:{nonce}", ch.token);
+                if leading_zero_bits_ok(&Sha256::digest(input.as_bytes()), ch.difficulty) {
+                    return nonce;
+                }
+            }
+            unreachable!()
+        }
+
+        let now = 1_700_000_000i64;
+
+        // Exact 20-digit nonce is accepted.
+        let ch20 = issue_at("coffee", now, 4);
+        let nonce20 = solve_with(&ch20, |i| {
+            format!("{:020}", 10_000_000_000_000_000_000u128 + u128::from(i))
+        });
+        assert_eq!(nonce20.len(), 20);
+        assert!(verify("coffee", &ch20.token, &nonce20, now));
+
+        // 21-digit numeric nonce is refused even with valid PoW digest.
+        let ch21 = issue_at("coffee", now, 4);
+        let nonce21 = solve_with(&ch21, |i| {
+            format!("{:021}", 100_000_000_000_000_000_000u128 + u128::from(i))
+        });
+        assert_eq!(nonce21.len(), 21);
+        assert!(!verify("coffee", &ch21.token, &nonce21, now));
+
+        // Non-digit short nonce is refused even with valid PoW digest.
+        let ch_alpha = issue_at("coffee", now, 4);
+        let nonce_alpha = solve_with(&ch_alpha, |i| format!("a{i}"));
+        assert!(!verify("coffee", &ch_alpha.token, &nonce_alpha, now));
+
+        // Empty nonce is refused even when `token:` itself satisfies the leading-zero check.
+        let ch_empty = loop {
+            let candidate = issue_at("coffee", now, 1);
+            let input = format!("{}:", candidate.token);
+            if leading_zero_bits_ok(&Sha256::digest(input.as_bytes()), 1) {
+                break candidate;
+            }
+        };
+        assert!(!verify("coffee", &ch_empty.token, "", now));
+
+        // Exact expiry and future-slack boundaries.
+        let ch_exp = issue_at("coffee", now, 4);
+        let nonce_exp = solve(&ch_exp, 0);
+        let expiry = now + CHALLENGE_LIFETIME_SECS;
+        assert!(!verify("coffee", &ch_exp.token, &nonce_exp, expiry));
+        assert!(!verify(
+            "coffee",
+            &ch_exp.token,
+            &nonce_exp,
+            expiry - CHALLENGE_FUTURE_SLACK_SECS - 1
+        ));
+        assert!(!verify(
+            "coffee",
+            &ch_exp.token,
+            &nonce_exp,
+            expiry - CHALLENGE_FUTURE_SLACK_SECS - 2
+        ));
+        assert!(verify(
+            "coffee",
+            &ch_exp.token,
+            &nonce_exp,
+            expiry - CHALLENGE_FUTURE_SLACK_SECS
+        ));
+
+        let ch_last_sec = issue_at("coffee", now, 4);
+        let nonce_last_sec = solve(&ch_last_sec, 0);
+        assert!(verify(
+            "coffee",
+            &ch_last_sec.token,
+            &nonce_last_sec,
+            expiry - 1
+        ));
+
+        // Difficulty 0 (trivial hash) and > 32 are rejected.
+        let ch_zero = issue_at("coffee", now, 0);
+        assert!(!verify("coffee", &ch_zero.token, "0", now));
+        let ch_over = issue_at("coffee", now, 33);
+        assert!(!verify("coffee", &ch_over.token, "0", now));
+    }
 }

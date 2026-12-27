@@ -2088,4 +2088,105 @@ mod tests {
         service.set_sources(vec![SourceKind::Kraken]);
         assert_eq!(service.sources_total(), 2);
     }
+
+    #[test]
+    fn source_kind_display_labels_and_currency_notes_are_exact() {
+        assert_eq!(SourceKind::MempoolSpace.display_label(), "mempool.space");
+        assert_eq!(
+            SourceKind::BlockchainInfo.display_label(),
+            "blockchain.info"
+        );
+        assert_eq!(SourceKind::Kraken.display_label(), "Kraken");
+        assert_eq!(SourceKind::Coinbase.display_label(), "Coinbase");
+        assert_eq!(SourceKind::BullBitcoin.display_label(), "Bull Bitcoin");
+
+        assert_eq!(
+            SourceKind::BullBitcoin.currency_note(),
+            "USD, EUR, CAD, AUD"
+        );
+        for kind in [
+            SourceKind::MempoolSpace,
+            SourceKind::BlockchainInfo,
+            SourceKind::Kraken,
+            SourceKind::Coinbase,
+        ] {
+            assert_eq!(kind.currency_note(), "All 7 currencies");
+        }
+    }
+
+    #[tokio::test]
+    async fn https_public_redirect_policy_blocks_non_https_local_and_private_redirects() {
+        fn error_chain(mut err: &dyn std::error::Error) -> String {
+            let mut out = err.to_string();
+            while let Some(src) = err.source() {
+                out.push_str(": ");
+                out.push_str(&src.to_string());
+                err = src;
+            }
+            out
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ok_url = format!("http://{addr}/ok");
+        let app = Router::new()
+            .route("/ok", get(|| async { "ok" }))
+            .route(
+                "/to-http",
+                get(move || {
+                    let target = ok_url.clone();
+                    async move { axum::response::Redirect::to(&target) }
+                }),
+            )
+            .route(
+                "/to-local",
+                get(|| async { axum::response::Redirect::to("https://printer.local/prices") }),
+            )
+            .route(
+                "/to-internal",
+                get(|| async { axum::response::Redirect::to("https://meta.internal/prices") }),
+            )
+            .route(
+                "/to-localhost",
+                get(|| async { axum::response::Redirect::to("https://localhost/prices") }),
+            )
+            .route(
+                "/to-sublocalhost",
+                get(|| async { axum::response::Redirect::to("https://a.localhost/prices") }),
+            )
+            .route(
+                "/to-private-ip",
+                get(|| async { axum::response::Redirect::to("https://10.0.0.1/prices") }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(https_public_redirect_policy())
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+
+        for (path, expected_reason) in [
+            ("/to-http", "refusing non-https redirect"),
+            ("/to-local", "refusing redirect to local host"),
+            ("/to-internal", "refusing redirect to local host"),
+            ("/to-localhost", "refusing redirect to local host"),
+            ("/to-sublocalhost", "refusing redirect to local host"),
+            ("/to-private-ip", "refusing redirect to private IP"),
+        ] {
+            let err = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap_err();
+            let chain = error_chain(&err);
+            assert!(
+                chain.contains(expected_reason),
+                "{path}: expected {expected_reason:?} in {chain:?}"
+            );
+        }
+    }
 }

@@ -2328,4 +2328,58 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn sqlite_filename_helpers_and_inspect_entry_cap_boundaries() {
+        for ok in ["wallet.sqlite", "EBP.SQLITE3", "state.db", "STATE.DB"] {
+            assert!(is_sqlite_name(ok), "{ok} should be recognised as SQLite");
+        }
+        for bad in ["wallet.txt", "wallet.sqlite-wal", "db", "backup.ebp"] {
+            assert!(!is_sqlite_name(bad), "{bad} must not be SQLite");
+        }
+
+        for sidecar in [
+            "ebp.sqlite3-wal",
+            "ebp.sqlite3-shm",
+            "ebp.sqlite3-journal",
+            "EBP.SQLITE3-JOURNAL",
+        ] {
+            assert!(
+                is_sqlite_sidecar(sidecar),
+                "{sidecar} should be recognised as SQLite sidecar"
+            );
+        }
+        for not_sidecar in ["ebp.sqlite3", "wal", "journal.txt"] {
+            assert!(
+                !is_sqlite_sidecar(not_sidecar),
+                "{not_sidecar} must not be SQLite sidecar"
+            );
+        }
+
+        // Exact MAX_ENTRIES passes inspect_plain; MAX_ENTRIES + 1 and + 2 fail.
+        let exact_entries: Vec<Entry> = (0..MAX_ENTRIES)
+            .map(|i| Entry {
+                name: format!("f{i}"),
+                data: Vec::new(),
+            })
+            .collect();
+        let exact_plain = encode(&exact_entries).unwrap();
+        assert_eq!(inspect_plain(&exact_plain).unwrap().len(), MAX_ENTRIES);
+
+        for extra in [1usize, 2] {
+            let count = MAX_ENTRIES + extra;
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&(count as u32).to_be_bytes());
+            for i in 0..count {
+                let name = format!("f{i}");
+                raw.extend_from_slice(&(name.len() as u16).to_be_bytes());
+                raw.extend_from_slice(name.as_bytes());
+                raw.extend_from_slice(&0u64.to_be_bytes());
+            }
+            assert!(
+                inspect_plain(&raw).is_err(),
+                "inspect_plain must reject count={count} (> MAX_ENTRIES)"
+            );
+        }
+    }
 }

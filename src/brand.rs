@@ -1203,4 +1203,37 @@ mod tests {
             assert_eq!(crc32(&buf), bitwise_crc32(&buf), "len={len}");
         }
     }
+
+    #[test]
+    fn color_luminance_wcag_contrast_and_very_light_boundaries() {
+        assert_eq!(luminance("#000000"), Some(0.0));
+        assert!((luminance("#ffffff").unwrap() - 1.0).abs() < 1e-12);
+        assert!((luminance("#ff0000").unwrap() - 0.2126).abs() < 1e-12);
+        assert!((luminance("#00ff00").unwrap() - 0.7152).abs() < 1e-12);
+        assert!((luminance("#0000ff").unwrap() - 0.0722).abs() < 1e-12);
+        assert_eq!(luminance("invalid"), None);
+
+        assert_eq!(wcag_luminance("#000000"), Some(0.0));
+        assert!((wcag_luminance("#ffffff").unwrap() - 1.0).abs() < 1e-12);
+        assert!((wcag_luminance("#ff0000").unwrap() - 0.2126).abs() < 1e-12);
+        assert!((wcag_luminance("#00ff00").unwrap() - 0.7152).abs() < 1e-12);
+        assert!((wcag_luminance("#0000ff").unwrap() - 0.0722).abs() < 1e-12);
+        // Linear sRGB branch (10 / 255 = 0.039215... <= 0.03928) vs gamma branch (11 / 255).
+        let expected_linear = (10.0 / 255.0) / 12.92;
+        assert!((wcag_luminance("#0a0a0a").unwrap() - expected_linear).abs() < 1e-12);
+        let expected_gamma = ((11.0 / 255.0 + 0.055) / 1.055_f64).powf(2.4);
+        assert!((wcag_luminance("#0b0b0b").unwrap() - expected_gamma).abs() < 1e-12);
+
+        // Contrast crossover around mid-gray and extremes.
+        assert_eq!(on_accent("#000000"), "#ffffff");
+        assert_eq!(on_accent("#7a7a7a"), "#ffffff");
+        assert_eq!(on_accent("#7c7c7c"), "#1d1530");
+        assert_eq!(on_accent("#ffffff"), "#1d1530");
+        assert_eq!(on_accent("invalid"), "#1d1530");
+
+        // #a9f0e9 has exact luminance 0.88 ((0.2126*169 + 0.7152*240 + 0.0722*233) / 255 == 0.88).
+        assert_eq!(luminance("#a9f0e9"), Some(0.88));
+        assert!(!is_very_light("#a9f0e9"));
+        assert!(is_very_light("#aaf0e9"));
+    }
 }

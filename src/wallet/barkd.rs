@@ -3493,6 +3493,100 @@ mod tests {
         assert!(matches!(payments[0].rail, Rail::Ark));
         assert_eq!(payments[0].vtxo_id.as_deref(), Some("aa11:0:0"));
     }
+
+    #[test]
+    fn loopback_url_detection_checks_host_strictly() {
+        for ok in [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://127.0.0.2:3000",
+            "http://[::1]:3000",
+            "https://127.0.0.1:3000",
+            "https://localhost",
+        ] {
+            assert!(is_loopback_url(ok), "{ok} should be loopback");
+        }
+        for bad in [
+            "http://example.com:3000",
+            "http://127.0.0.1.evil.tld",
+            "http://10.0.0.1:3000",
+            "not a url",
+        ] {
+            assert!(!is_loopback_url(bad), "{bad} must not be loopback");
+        }
+    }
+
+    #[tokio::test]
+    async fn ark_and_onchain_addresses_return_exact_barkd_values() {
+        let (base, _) = mock::spawn(|req| match req.route() {
+            "/api/v1/wallet/addresses/next" => {
+                (200, r#"{"address":"tark1qexactarkaddr000"}"#.to_string())
+            }
+            "/api/v1/onchain/addresses/next" => {
+                (200, r#"{"address":"tb1qexactonchainaddr0"}"#.to_string())
+            }
+            _ => (404, "{}".to_string()),
+        });
+        let c = client(&base);
+        assert_eq!(c.ark_address().await.unwrap(), "tark1qexactarkaddr000");
+        assert_eq!(c.onchain_address().await.unwrap(), "tb1qexactonchainaddr0");
+    }
+
+    #[tokio::test]
+    async fn vtxos_excludes_spent_coins_and_vtxo_queue_skips_tip_when_timestamp_present() {
+        let (base, recorded) = mock::spawn(|req| {
+            match req.route() {
+            "/api/v1/wallet/vtxos" => (
+                200,
+                r#"[
+                    {"id":"live:0","amount_sat":5000,"expires_at":1900000000,"expiry_height":900100,"state":{"type":"spendable"}},
+                    {"id":"old:0","amount_sat":4000,"expires_at":1900000000,"state":{"type":"spent"}},
+                    {"id":"pend:0","amount_sat":3000,"expires_at":1900000000,"state":{"type":"locked"}}
+                ]"#
+                .to_string(),
+            ),
+            "/api/v1/bitcoin/tip" => (200, r#"{"tip_height":900000}"#.to_string()),
+            _ => (404, "{}".to_string()),
+        }
+        });
+        let c = client(&base);
+        let set = c.vtxos().await.unwrap();
+        assert_eq!(set.spendable.len(), 1);
+        assert_eq!(set.spendable[0].id, "live:0");
+        assert_eq!(set.pending.len(), 1);
+        assert_eq!(set.pending[0].id, "pend:0");
+
+        recorded.lock().unwrap().clear();
+        let queue = c.vtxo_queue().await.unwrap();
+        assert_eq!(queue.len(), 2);
+        assert!(queue.iter().all(|v| v.id != "old:0"));
+        assert!(
+            recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| r.route() != "/api/v1/bitcoin/tip"),
+            "vtxo_queue must not query /bitcoin/tip when every VTXO already has expires_at"
+        );
+    }
+
+    #[test]
+    fn shared_client_pool_retains_multiple_clients_below_eviction_cap() {
+        let cfg1 = crate::config::Config {
+            barkd_url: "http://127.0.0.1:41001/api/v1".to_string(),
+            barkd_token: Some("pool-test-token-1".to_string()),
+            ..Default::default()
+        };
+        let cfg2 = crate::config::Config {
+            barkd_url: "http://127.0.0.1:41002/api/v1".to_string(),
+            barkd_token: Some("pool-test-token-2".to_string()),
+            ..Default::default()
+        };
+        let c1 = BarkdClient::shared_from_app_config(&cfg1).unwrap();
+        let _c2 = BarkdClient::shared_from_app_config(&cfg2).unwrap();
+        let c1_again = BarkdClient::shared_from_app_config(&cfg1).unwrap();
+        assert!(Arc::ptr_eq(&c1, &c1_again));
+    }
 }
 
 #[cfg(test)]

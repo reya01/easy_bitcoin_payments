@@ -1583,4 +1583,111 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn token_answers_enforces_byte_caps_and_public_resolver_and_precheck_classifies_private_ip(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let token = path.strip_prefix("/.well-known/ebp-check/").unwrap_or("");
+                    let padded = |total: usize| {
+                        format!("{token}{}", " ".repeat(total.saturating_sub(token.len())))
+                    };
+                    let resp = match token {
+                        "cl256" => {
+                            let body = padded(MAX_TOKEN_BODY_BYTES);
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "cl257" => {
+                            let body = padded(MAX_TOKEN_BODY_BYTES + 1);
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "cl258" => {
+                            let body = padded(MAX_TOKEN_BODY_BYTES + 2);
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "ch256" => {
+                            let body = padded(MAX_TOKEN_BODY_BYTES);
+                            format!(
+                                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                                body.len()
+                            )
+                        }
+                        "ch257" => {
+                            let body = padded(MAX_TOKEN_BODY_BYTES + 1);
+                            format!(
+                                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                                body.len()
+                            )
+                        }
+                        "ch258" => {
+                            let body = padded(MAX_TOKEN_BODY_BYTES + 2);
+                            format!(
+                                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                                body.len()
+                            )
+                        }
+                        other => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{other}",
+                            other.len()
+                        ),
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let host = addr.to_string();
+        // Exact Content-Length cap: 256 passes, 257 and 258 fail.
+        assert!(token_answers("http", &host, "cl256").await);
+        assert!(!token_answers("http", &host, "cl257").await);
+        assert!(!token_answers("http", &host, "cl258").await);
+
+        // Exact streaming chunk cap (no Content-Length): 256 passes, 257 and 258 fail.
+        assert!(token_answers("http", &host, "ch256").await);
+        assert!(!token_answers("http", &host, "ch257").await);
+        assert!(!token_answers("http", &host, "ch258").await);
+
+        // Domain hostnames (even `localhost:<port>`) always use PublicOnlyResolver and must fail.
+        let localhost_host = format!("localhost:{}", addr.port());
+        assert!(!token_answers("http", &localhost_host, "cl256").await);
+
+        // precheck classifies a resolved private IP that differs from expected as Elsewhere.
+        let expected = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7));
+        let finding = precheck("127.0.0.1", "cl256", Some(expected)).await;
+        assert_eq!(
+            finding,
+            Finding::Elsewhere {
+                found: vec!["a private network address".to_string()]
+            }
+        );
+    }
 }

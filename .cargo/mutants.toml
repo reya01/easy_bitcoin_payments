@@ -14,7 +14,7 @@ profile = "mutants"
 # second. Patterns match the operator and function, not line numbers.
 exclude_re = [
     # Bits shifted in are always zero, so | and ^ give the same result.
-    'replace \| with \^ in (polymod|five_to_eight|bolt11_expires_at|ark_server_tag)',
+    'replace \| with \^ in (polymod|five_to_eight|bolt11_expires_at|ark_server_tag|b64url_encode|b64url_decode)',
     'replace \^ with \| in polymod',
     # five_to_eight's bytes are only used for their count and the padding check (which is tested).
     'replace (<< with >>|>> with <<|& with [|^]) in five_to_eight',
@@ -63,9 +63,11 @@ exclude_re = [
     # QR mask penalty scoring is a visual heuristic; every mask produces a valid decodable QR code.
     'in penalty$',
     # Memory zeroization on Drop is not observable from safe Rust tests.
-    'replace <impl Drop for Entry>::drop with \(\)',
+    'replace <impl Drop for (Entry|SecretBox|BackupSource)>::drop with \(\)',
     # Logging-only branch in credited_amount (info vs warn message does not change the returned amount).
     'replace == with != in credited_amount$',
     # Single-row INSERT OR IGNORE returns 0 or 1; falling through to load_row returns the exact same token.
     'replace > with == in get_or_create_for_paid',
+    # Adding 0 to saturating_add is a no-op, so filtering `> 0` vs `>= 0` gives the exact same sum.
+    'replace > with >= in pending_onchain_sats',
 ]

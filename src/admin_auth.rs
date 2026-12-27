@@ -552,4 +552,53 @@ mod tests {
         assert!(set_cookie_value("t", true).contains("Secure"));
         assert!(set_cookie_value("t", false).contains("SameSite=Strict"));
     }
+
+    #[test]
+    fn legacy_pbkdf2_enforces_exact_iteration_floor() {
+        let salt = b"0123456789abcdef";
+        let pw = "correct horse battery";
+        let make = |iters: u32| {
+            let hash = pbkdf2(pw.as_bytes(), salt, iters);
+            format!(
+                "pbkdf2-sha256${iters}${}${}",
+                hex::encode(salt),
+                hex::encode(hash)
+            )
+        };
+        assert!(!verify_password(pw, &make(MIN_ITERATIONS - 1)));
+        assert!(verify_password(pw, &make(MIN_ITERATIONS)));
+        assert!(verify_password(pw, &make(MIN_ITERATIONS + 1)));
+    }
+
+    #[test]
+    fn password_length_accepts_exact_max_and_rejects_above_max() {
+        let exact_max = format!("k9!mP2$x{}", "z".repeat(MAX_PASSWORD_LEN - 8));
+        assert_eq!(exact_max.chars().count(), MAX_PASSWORD_LEN);
+        assert!(validate_password(&exact_max).is_ok());
+
+        let one_over = format!("{exact_max}q");
+        assert_eq!(one_over.chars().count(), MAX_PASSWORD_LEN + 1);
+        assert!(validate_password(&one_over).is_err());
+
+        let two_over = format!("{exact_max}qr");
+        assert_eq!(two_over.chars().count(), MAX_PASSWORD_LEN + 2);
+        assert!(validate_password(&two_over).is_err());
+    }
+
+    #[test]
+    fn session_token_format_and_duration_constants_are_strict() {
+        assert_eq!(SESSION_ABSOLUTE_SECS, 604_800);
+        assert_eq!(SESSION_IDLE_SECS, 43_200);
+
+        let valid = "0123456789abcdef".repeat(4);
+        assert_eq!(valid.len(), 64);
+        assert!(looks_like_session_token(&valid));
+        // Valid hex characters but wrong length.
+        assert!(!looks_like_session_token(&valid[..63]));
+        assert!(!looks_like_session_token(&format!("{valid}0")));
+        assert!(!looks_like_session_token("deadbeef"));
+        // Exact 64-byte length but non-lowercase-hex characters.
+        assert!(!looks_like_session_token(&"g".repeat(64)));
+        assert!(!looks_like_session_token(&"A".repeat(64)));
+    }
 }

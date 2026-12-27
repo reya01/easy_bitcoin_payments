@@ -1101,4 +1101,24 @@ mod tests {
             .unwrap();
         });
     }
+
+    #[test]
+    fn hmac_secret_reads_and_trims_env_var() {
+        let key = "EBP_BRANTA_HMAC_SECRET";
+        let prev = std::env::var(key).ok();
+
+        std::env::remove_var(key);
+        assert_eq!(hmac_secret(), None);
+
+        std::env::set_var(key, "   ");
+        assert_eq!(hmac_secret(), None);
+
+        std::env::set_var(key, "  branta_hmac_test_secret  ");
+        assert_eq!(hmac_secret().as_deref(), Some("branta_hmac_test_secret"));
+
+        match prev {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+    }
 }

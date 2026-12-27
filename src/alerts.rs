@@ -1521,4 +1521,35 @@ mod tests {
         assert!(req.contains("priority: high"));
         assert!(req.contains("world"));
     }
+
+    #[test]
+    fn every_known_notice_has_distinct_non_empty_text() {
+        let names = [
+            "payout_requested",
+            "payout_dropped",
+            "payout_changed",
+            "wallet_update_needed",
+            "transfer_unknown",
+            "payment_not_saved",
+            "invoice_paid",
+            "own_address_problem",
+            "own_address_backup_soon",
+            "own_address_backup_retired",
+            "milestone",
+            "invoice_paid_late",
+            "exit_started",
+            "exit_claimed",
+            "exit_claimed_new_address",
+            "exit_leftover_sent",
+        ];
+        let mut titles = std::collections::HashSet::new();
+        for name in names {
+            let (title, body) = notice_text(name)
+                .unwrap_or_else(|| panic!("notice_text({name:?}) must return Some"));
+            assert!(!title.trim().is_empty(), "{name}: empty title");
+            assert!(!body.trim().is_empty(), "{name}: empty body");
+            assert!(titles.insert(title), "{name}: duplicate title {title:?}");
+        }
+        assert_eq!(notice_text("unknown_notice_kind"), None);
+    }
 }

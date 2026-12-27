@@ -780,4 +780,40 @@ mod tests {
         }))
         .is_none());
     }
+
+    #[test]
+    fn host_kind_hex_of_len_and_run_url_validation_are_strict() {
+        // Default non-Render environment reports docker.
+        if std::env::var("RENDER").as_deref() != Ok("true") {
+            assert_eq!(host_kind(), "docker");
+        }
+
+        // hex_of_len requires BOTH valid length AND lowercase hex digits.
+        assert!(hex_of_len("0123456789abcdef", 16, 64));
+        assert!(hex_of_len(&"f".repeat(64), 16, 64));
+        assert!(!hex_of_len("0123456789abcde", 16, 64));
+        assert!(!hex_of_len(&"a".repeat(65), 16, 64));
+        assert!(!hex_of_len("0123456789abcdeg", 16, 64));
+        assert!(!hex_of_len("0123456789ABCDEF", 16, 64));
+
+        // parse_with_states rejects both an empty run_url tail and non-allowed tail chars.
+        let empty_tail = json!({
+            "state": "ready",
+            "run_url": format!("{REPO_URL}/actions/runs/")
+        });
+        assert_eq!(parse_status(&empty_tail).unwrap().run_url, "");
+
+        let bad_tail = json!({
+            "state": "ready",
+            "run_url": format!("{REPO_URL}/actions/runs/123?x=1")
+        });
+        assert_eq!(parse_status(&bad_tail).unwrap().run_url, "");
+
+        let good_url = format!("{REPO_URL}/actions/runs/12345/attempts/1");
+        let good = json!({
+            "state": "ready",
+            "run_url": good_url
+        });
+        assert_eq!(parse_status(&good).unwrap().run_url, good_url);
+    }
 }

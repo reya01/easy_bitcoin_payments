@@ -2222,5 +2222,36 @@ mod tests {
             validate_return_url(Some("example.com:8443/ok")).unwrap(),
             Some("https://example.com:8443/ok".to_string())
         );
+        assert_eq!(
+            validate_return_url(Some("example.com:65535/maxport")).unwrap(),
+            Some("https://example.com:65535/maxport".to_string())
+        );
+        assert_eq!(
+            validate_return_url(Some("HTTP://example.com/ok")).unwrap(),
+            Some("http://example.com/ok".to_string())
+        );
+        for bad in [
+            "example.com:+80",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "https://user:pass@example.com/ok",
+            "https://example.com/\n",
+        ] {
+            assert!(
+                validate_return_url(Some(bad)).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+
+        // Exact 512-byte return URL passes; 513 bytes is rejected.
+        let prefix = "https://example.com/";
+        let exact_512 = format!("{prefix}{}", "a".repeat(512 - prefix.len()));
+        assert_eq!(exact_512.len(), 512);
+        assert_eq!(
+            validate_return_url(Some(&exact_512)).unwrap(),
+            Some(exact_512.clone())
+        );
+        assert!(validate_return_url(Some(&format!("{exact_512}b"))).is_err());
+        assert_eq!(OPEN_SECS, 900);
     }
 }

@@ -299,4 +299,25 @@ mod tests {
             b1.keyed_pbkdf2_hex("domain-a", "recovery-code", 1),
         );
     }
+
+    #[test]
+    fn key_hex_round_trips_and_empty_plaintext_hits_exact_min_ciphertext_len() {
+        let key = [0xabu8; 32];
+        let b = SecretBox::from_key_bytes(key);
+        let hex_key = b.key_hex();
+        assert_eq!(hex_key, "ab".repeat(32));
+        assert_eq!(parse_key_hex(&hex_key).unwrap(), key);
+
+        // Encrypting "" produces exactly NONCE_LEN + 16 bytes (nonce + Poly1305 tag).
+        let ct_empty = b.encrypt("", "store_1").unwrap();
+        assert_eq!(
+            ct_empty.strip_prefix(PREFIX).unwrap().len(),
+            (NONCE_LEN + 16) * 2
+        );
+        assert_eq!(b.decrypt(&ct_empty, "store_1").unwrap(), "");
+
+        // One byte shorter than NONCE_LEN + 16 is rejected.
+        let too_short = format!("{PREFIX}{}", "00".repeat(NONCE_LEN + 15));
+        assert!(b.decrypt(&too_short, "store_1").is_err());
+    }
 }

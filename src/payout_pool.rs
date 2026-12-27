@@ -955,6 +955,7 @@ mod tests {
     #[tokio::test]
     async fn release_unused_returns_address_and_uploads_queue_alerts() {
         let db = Db::open(":memory:").unwrap();
+        let before = now_unix();
         let due = db
             .call(|conn| {
                 let res = stage_upload(
@@ -977,6 +978,11 @@ mod tests {
             })
             .await
             .unwrap();
+        let after = now_unix();
+        assert!(
+            (before + 3600..=after + 3600).contains(&due),
+            "expected effective_at near now + 3600, got {due} (now in {before}..={after})"
+        );
 
         db.call(move |conn| {
             assert!(promote_due(conn, due + 1, "test")?);
@@ -1001,5 +1007,44 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn split_csv_row_and_csv_bounds_handle_quotes_headers_and_exact_caps() {
+        assert_eq!(MAX_CSV_BYTES, 524_288);
+
+        // Quoted commas, escaped double quotes, leading whitespace, and empty cells.
+        assert_eq!(
+            split_csv_row(r#"0,"a,b","say ""hi""",plain"#),
+            vec!["0", "a,b", "say \"hi\"", "plain"]
+        );
+        assert_eq!(split_csv_row(r#"  "a,b" ,  ""  , "#), vec!["a,b", "", ""]);
+        // Quote appearing after non-whitespace is literal and does not suppress the next comma.
+        assert_eq!(split_csv_row(r#"a"b,c"#), vec!["a\"b", "c"]);
+
+        // Single-column header is skipped without restricting later rows to 1 column.
+        let single_header_multi = format!("Address\n{TB1_A},{TB1_B}\n");
+        assert_eq!(
+            parse_csv_addresses(&single_header_multi, "test")
+                .unwrap()
+                .addresses,
+            vec![TB1_A, TB1_B]
+        );
+        // Single-column without header keeps row 0.
+        let no_header = format!("{TB1_A}\n{TB1_B}\n");
+        assert_eq!(
+            parse_csv_addresses(&no_header, "test").unwrap().addresses,
+            vec![TB1_A, TB1_B]
+        );
+
+        // Exact MAX_CSV_BYTES is accepted; +1 and +2 bytes are rejected.
+        let exact = format!("{TB1_A}{}", " ".repeat(MAX_CSV_BYTES - TB1_A.len()));
+        assert_eq!(exact.len(), MAX_CSV_BYTES);
+        assert_eq!(
+            parse_csv_addresses(&exact, "test").unwrap().addresses,
+            vec![TB1_A]
+        );
+        assert!(parse_csv_addresses(&format!("{exact} "), "test").is_err());
+        assert!(parse_csv_addresses(&format!("{exact}  "), "test").is_err());
     }
 }

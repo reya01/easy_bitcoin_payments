@@ -765,4 +765,65 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn finder_separators_alignment_patterns_and_version_boundaries_are_exact() {
+        // Verify v9/v10 (8->16 bit length header) and v10/v11 exact capacity boundaries.
+        assert_eq!(encode(&"a".repeat(230)).unwrap().version, 9);
+        assert_eq!(encode(&"a".repeat(231)).unwrap().version, 10);
+        assert_eq!(encode(&"a".repeat(271)).unwrap().version, 10);
+        assert_eq!(encode(&"a".repeat(272)).unwrap().version, 11);
+
+        // Version 7 has alignment grid [6, 22, 38]: 3 corners overlap the 3 finder patterns
+        // and must be skipped, while all 6 remaining positions must be drawn intact.
+        for (len, expected_ver) in [(10usize, 1usize), (140, 7)] {
+            let m = encode(&"a".repeat(len)).unwrap();
+            assert_eq!(m.version, expected_ver);
+            let s = m.size;
+
+            // Every pixel of all three 7x7 finder patterns + 1-module white separators
+            // (including row y = 0 and col x = 0).
+            for (cx, cy) in [(3isize, 3isize), (s as isize - 4, 3), (3, s as isize - 4)] {
+                for dy in -4..=4isize {
+                    for dx in -4..=4isize {
+                        let x = cx + dx;
+                        let y = cy + dy;
+                        if x < 0 || y < 0 || x >= s as isize || y >= s as isize {
+                            continue;
+                        }
+                        let d = dx.abs().max(dy.abs());
+                        let expected_dark = d != 2 && d != 4;
+                        assert_eq!(
+                            m.modules[y as usize * s + x as usize],
+                            expected_dark,
+                            "v{expected_ver} finder/separator mismatch at ({x}, {y})"
+                        );
+                    }
+                }
+            }
+
+            // Every non-overlapping 5x5 alignment pattern must match its exact ring shape.
+            let ap = align_positions(m.version);
+            for &ay in &ap {
+                for &ax in &ap {
+                    if (ax == 6 && ay == 6) || (ax == 6 && ay == s - 7) || (ax == s - 7 && ay == 6)
+                    {
+                        continue;
+                    }
+                    for dy in -2..=2isize {
+                        for dx in -2..=2isize {
+                            let expected_dark = dx.abs().max(dy.abs()) != 1;
+                            let x = (ax as isize + dx) as usize;
+                            let y = (ay as isize + dy) as usize;
+                            assert_eq!(
+                                m.modules[y * s + x],
+                                expected_dark,
+                                "v{expected_ver} alignment ({ax},{ay}) mismatch at ({x},{y})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

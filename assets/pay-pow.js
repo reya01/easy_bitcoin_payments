@@ -14,7 +14,8 @@
     if (e && e.persisted) window.location.reload();
   });
 
-  var bits = parseInt(form.getAttribute("data-pow-bits") || "14", 10);
+  var rawBits = parseInt(form.getAttribute("data-pow-bits") || "14", 10);
+  var bits = isFinite(rawBits) ? Math.max(1, Math.min(32, rawBits)) : 14;
   var challenge = challengeInput.value || "";
   function setBusy(busy) {
     for (var i = 0; i < buttons.length; i++) buttons[i].disabled = busy;
@@ -47,6 +48,7 @@
   var batch = 512;
   var MAX_NONCE = 0x10000000;
   var nonce = 0;
+  var stopped = false;
 
   var prefixBytes = enc.encode(prefix);
   var prefixLen = prefixBytes.length;
@@ -70,20 +72,23 @@
   var scheduleNext;
   if (typeof MessageChannel !== "undefined") {
     mc = new MessageChannel();
-    mc.port1.onmessage = function () { runBatch(); };
-    scheduleNext = function () { mc.port2.postMessage(null); };
+    mc.port1.onmessage = function () { if (!stopped) runBatch(); };
+    scheduleNext = function () { if (!stopped && mc) mc.port2.postMessage(null); };
   } else {
-    scheduleNext = function () { setTimeout(runBatch, 0); };
+    scheduleNext = function () { if (!stopped) setTimeout(runBatch, 0); };
   }
   function cleanup() {
+    stopped = true;
     if (mc) {
       try { mc.port1.close(); } catch (e) {}
       try { mc.port2.close(); } catch (e) {}
       mc = null;
     }
   }
+  window.addEventListener("pagehide", cleanup);
 
   function runBatch() {
+    if (stopped) return;
     var rem = MAX_NONCE - nonce;
     var count = rem < batch ? rem : batch;
     ensureSlab(count);
@@ -112,6 +117,7 @@
     }
     Promise.all(jobs)
       .then(function (digests) {
+        if (stopped) return;
         for (var i = 0; i < digests.length; i++) {
           if (meetsDifficulty(digests[i])) {
             cleanup();

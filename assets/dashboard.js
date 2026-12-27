@@ -208,6 +208,9 @@ window.addEventListener("pageshow", function (e) {
   if (e && e.persisted) {
     clearOneTimeSecrets({ keepRecoveryCodes: true });
     if (csrf && !$("tf-codes")) loadTwofa();
+    if (csrf && typeof invWatch === "function" && typeof INV !== "undefined" && INV.cur && $("v-inv") && !$("v-inv").classList.contains("hidden")) {
+      invWatch(INV.cur);
+    }
   }
 });
 
@@ -1149,11 +1152,11 @@ function renderPriceSources(msg) {
 }
 // "€0.38" for an amount in sats, in the owner's currency at the given (or Home's) price; "" when
 // no price is known. Below the smallest coin it says "<€0.01" ("<¥1" for yen).
-var FIAT_FMT = {};
+var FIAT_FMT = Object.create(null);
 var FIAT_FMT_KEYS = 0;
 function fiatFmt(code) {
   if (Object.prototype.hasOwnProperty.call(FIAT_FMT, code)) return FIAT_FMT[code];
-  if (FIAT_FMT_KEYS >= 64) { FIAT_FMT = {}; FIAT_FMT_KEYS = 0; }
+  if (FIAT_FMT_KEYS >= 64) { FIAT_FMT = Object.create(null); FIAT_FMT_KEYS = 0; }
   FIAT_FMT_KEYS++;
   try {
     var f = new Intl.NumberFormat("en-US", { style: "currency", currency: code });
@@ -1516,6 +1519,7 @@ function cheerCheck(force) {
     CHEER.busy = true;
     api("GET", "/api/v1/invoices?limit=10").then(function (list) {
       CHEER.busy = false;
+      if (!csrf) return;
       CHEER.fails = 0;
       CHEER.nextAt = 0;
       try {
@@ -1574,7 +1578,7 @@ function cheer(fresh) {
   CHEER.hide = setTimeout(function () { box.classList.add("hidden"); }, 9000);
 }
 setInterval(function () { cheerCheck(false); }, CHEER_BASE_MS);
-window.addEventListener("online", function () { cheerCheck(true); });
+window.addEventListener("online", function () { CHEER.fails = 0; CHEER.nextAt = 0; cheerCheck(true); });
 
 // The optional "ka-ching" for a new payment: off until the owner turns it on in this browser
 // (Home, under the balance). Made on the spot with the browser's own sound engine, so there is no
@@ -3740,8 +3744,9 @@ function loadExit() {
     // The emergency withdrawal is opt-in: off until the owner turns it on. One
     // that is already running always shows, whatever the switch says.
     var opted = !!s.opted_in;
+    var liveError = !!s.live_error;
     var runningNow = !!s.in_progress_since || (s.live || []).length > 0;
-    var showExit = opted || runningNow;
+    var showExit = opted || runningNow || liveError;
     reserveFloor = s.reserve_floor_sats || 5000;
     $("ex-off-box").classList.toggle("hidden", showExit);
     $("ex-on-box").classList.toggle("hidden", !opted);
@@ -3749,8 +3754,8 @@ function loadExit() {
     $("ex-facts-box").classList.toggle("hidden", !showExit);
     $("exo-floor").textContent = reserveFloor.toLocaleString("en-US");
     $("exo-twostep").classList.toggle("hidden", !!s.two_step_on);
-    $("exo-state").textContent = "Turned on. The server keeps at least " + plainSats(reserveFloor) + " of regular Bitcoin for the network fees and never sends that part out" + (s.onchain_confirmed_sats == null ? "." : (s.onchain_confirmed_sats >= reserveFloor ? ". It has " + plainSats(s.onchain_confirmed_sats) + " now: enough." : ". It has " + plainSats(s.onchain_confirmed_sats) + " now: please add " + plainSats(s.reserve_short_sats == null ? reserveFloor - s.onchain_confirmed_sats : s.reserve_short_sats) + " more (see below).")) ;
-    $("exo-state").className = "msg " + (s.onchain_confirmed_sats != null && s.onchain_confirmed_sats < reserveFloor ? "warn" : "ok");
+    $("exo-state").textContent = "Turned on. The server keeps at least " + plainSats(reserveFloor) + " of regular Bitcoin for the network fees and never sends that part out" + (s.onchain_confirmed_sats == null ? ". Could not check the fee money balance right now." : (s.onchain_confirmed_sats >= reserveFloor ? ". It has " + plainSats(s.onchain_confirmed_sats) + " now: enough." : ". It has " + plainSats(s.onchain_confirmed_sats) + " now: please add " + plainSats(s.reserve_short_sats == null ? reserveFloor - s.onchain_confirmed_sats : s.reserve_short_sats) + " more (see below).")) ;
+    $("exo-state").className = "msg " + (s.onchain_confirmed_sats == null || s.onchain_confirmed_sats < reserveFloor ? "warn" : "ok");
     if (!showExit) {
       $("ex-refusal").className = "msg hidden";
       $("ex-deposit").classList.add("hidden");
@@ -3790,53 +3795,60 @@ function loadExit() {
     $("ex-deposit").classList.toggle("hidden", !(canGo || fund));
     if (fund) {
       var tgt = s.reserve_target_sats || 5000;
-      var cf = s.onchain_confirmed_sats || 0, pd = s.onchain_pending_sats || 0;
-      var short = Math.max(0, tgt - cf);
+      var cfKnown = s.onchain_confirmed_sats != null;
+      var cf = cfKnown ? s.onchain_confirmed_sats : 0, pd = s.onchain_pending_sats || 0;
+      var short = cfKnown ? Math.max(0, tgt - cf) : null;
       $("ex-fund-title").textContent = "Keep fee money on the server";
       var frows = $("ex-fee-rows"); clear(frows);
-      frows.appendChild(row("On the server now (confirmed)", fmtSats(cf)));
+      frows.appendChild(row("On the server now (confirmed)", cfKnown ? fmtSats(cf) : "unknown"));
       if (pd > 0) frows.appendChild(row("Sent, waiting for 1 confirmation", fmtSats(pd)));
-      frows.appendChild(row("Still to send", short > 0 ? fmtSats(short) : "nothing"));
+      frows.appendChild(row("Still to send", !cfKnown ? "unknown" : (short > 0 ? fmtSats(short) : "nothing")));
       var fv = $("ex-fee-verdict");
-      if (short === 0) { fv.textContent = "\u2713 Set aside: the fee money is on the server and confirmed."; fv.className = "msg ok"; }
+      if (!cfKnown) { fv.textContent = "Could not check the fee money on the server right now. This page checks again every minute."; fv.className = "msg warn"; }
+      else if (short === 0) { fv.textContent = "\u2713 Set aside: the fee money is on the server and confirmed."; fv.className = "msg ok"; }
       else if (cf + pd >= tgt) { fv.textContent = "Sent, waiting for 1 confirmation. This page checks again every minute."; fv.className = "msg warn"; }
       else { fv.textContent = "Please send " + fmtSats(short) + " to the address below, so an emergency withdrawal can be paid for."; fv.className = "msg warn"; }
       var fn = $("ex-deposit-need");
       fn.textContent = "";
-      $("ex-addr-box").classList.toggle("hidden", !(short > 0));
-      if (short > 0 && !exAddrShown) exFetchAddr();
+      $("ex-addr-box").classList.toggle("hidden", !(cfKnown && short > 0));
+      if (cfKnown && short > 0 && !exAddrShown) exFetchAddr();
     } else if (canGo) {
       $("ex-fund-title").textContent = "Step 1: put the fee money on the server";
       $("ex-deposit-need").title = "";
     }
     if (canGo && s.fee) {
-      var needed = s.deposit_needed_sats, conf = s.onchain_confirmed_sats || 0, pend = s.onchain_pending_sats || 0;
+      var cfKnown2 = s.onchain_confirmed_sats != null;
+      var neededKnown = cfKnown2 && s.deposit_needed_sats != null;
+      var needed = neededKnown ? s.deposit_needed_sats : null, conf = cfKnown2 ? s.onchain_confirmed_sats : 0, pend = s.onchain_pending_sats || 0;
       var rows = $("ex-fee-rows"); clear(rows);
       rows.appendChild(row("Fee money the server needs", fmtSats(s.fee.broadcast_sat)));
-      rows.appendChild(row("On the server now (confirmed)", fmtSats(conf)));
+      rows.appendChild(row("On the server now (confirmed)", cfKnown2 ? fmtSats(conf) : "unknown"));
       if (pend > 0) rows.appendChild(row("Sent, waiting for 1 confirmation", fmtSats(pend)));
-      rows.appendChild(row("Still to send", needed > 0 ? fmtSats(needed) : "nothing"));
+      rows.appendChild(row("Still to send", !neededKnown ? "unknown" : (needed > 0 ? fmtSats(needed) : "nothing")));
       var v = $("ex-fee-verdict");
-      if (needed === 0 && s.fundable === false) { v.textContent = "Not usable yet: the wallet does not count the fee money as usable. This page checks again every minute."; v.className = "msg warn"; }
+      if (!neededKnown) { v.textContent = "Could not check the fee money on the server right now. This page checks again every minute."; v.className = "msg warn"; }
+      else if (needed === 0 && s.fundable === false) { v.textContent = "Not usable yet: the wallet does not count the fee money as usable. This page checks again every minute."; v.className = "msg warn"; }
       else if (needed === 0) { v.textContent = "\u2713 Enough: the fee money is on the server and confirmed."; v.className = "msg ok"; }
       else if (conf + pend >= s.fee.broadcast_sat) { v.textContent = "\u2717 Not confirmed yet: the money was sent and is waiting for 1 confirmation. This page checks again every minute."; v.className = "msg warn"; }
       else { v.textContent = "\u2717 Not enough yet: send at least " + fmtSats(needed) + " more to the address below."; v.className = "msg warn"; }
-      $("ex-deposit-need").textContent = needed > 0
+      $("ex-deposit-need").textContent = (neededKnown && needed > 0)
         ? "The fees are paid from the server's own Bitcoin balance, which is normally empty. Send from any wallet or exchange, then wait for 1 confirmation. (The final step's fee, about " + fmtSats(s.fee.claim_sat) + ", comes out of the money itself.)"
         : "";
-      $("ex-addr-box").classList.toggle("hidden", !(needed > 0));
-      if (needed > 0 && !exAddrShown) exFetchAddr();
+      $("ex-addr-box").classList.toggle("hidden", !(neededKnown && needed > 0));
+      if (neededKnown && needed > 0 && !exAddrShown) exFetchAddr();
     }
     $("ex-start-box").classList.toggle("hidden", !canGo);
-    $("ex-auth").classList.toggle("hidden", !(canGo || running));
+    $("ex-auth").classList.toggle("hidden", !(canGo || running || liveError));
     $("ex-dest").placeholder = EBP_MODE === "live" ? "bc1\u2026" : EBP_MODE === "test" ? "tb1\u2026" : "";
     if (!$("ex-dest").value && s.destination) $("ex-dest").value = s.destination;
     if (!$("exl-dest").value && s.destination) $("exl-dest").value = s.destination;
-    $("ex-running").classList.toggle("hidden", !running);
+    $("ex-running").classList.toggle("hidden", !(running || liveError));
     var list = $("ex-list"); clear(list);
     if (s.in_progress_since) list.appendChild(row("Started", when(s.in_progress_since * 1000)));
+    if (liveError) list.appendChild(row("Live withdrawal status", "Could not read live withdrawal status from the wallet right now; try again in a moment."));
     live.forEach(function (e) { list.appendChild(row("Coin " + e.vtxo_id.slice(0, 10) + "…", e.words)); });
-    $("ex-claim").classList.toggle("hidden", !s.claimable);
+    if (liveError) $("ex-claim").classList.remove("hidden");
+    else $("ex-claim").classList.toggle("hidden", !s.claimable);
     // The fee money can be taken back. While the withdrawal is turned on, only what
     // is above the floor goes (the server works out the fee); off, all of it.
     var canBack = s.onchain_confirmed_sats > (opted ? reserveFloor : 0);
@@ -3854,9 +3866,11 @@ function loadExit() {
     } else { why.className = "msg warn hidden"; }
     var nx = $("ex-next"), cfm = s.onchain_confirmed_sats, pnd = s.onchain_pending_sats || 0;
     if (running) { nx.textContent = "Next step: a withdrawal is running. Leave the server on and download a fresh backup (under Backups below). Open \u201CStart an emergency withdrawal\u201D below to follow it."; nx.className = "msg warn"; }
+    else if (liveError) { nx.textContent = "Could not read live withdrawal status from the wallet right now. Try again in a moment before starting or claiming a withdrawal."; nx.className = "msg warn"; }
     else if (!s.two_step_on) { nx.textContent = "Next step: turn on two-step sign-in (under Safety below). An emergency withdrawal needs your password and a code."; nx.className = "msg warn"; }
-    else if (cfm != null && cfm < reserveFloor && cfm + pnd >= reserveFloor) { nx.textContent = "Next step: wait. Your fee money was sent and is waiting for 1 confirmation. Nothing else to do."; nx.className = "msg warn"; }
-    else if (cfm != null && cfm < reserveFloor) { nx.textContent = "Next step: send at least " + plainSats(reserveFloor - cfm) + " of fee money to the address below."; nx.className = "msg warn"; }
+    else if (cfm == null) { nx.textContent = "Could not check the fee money on the server right now. This page checks again every minute."; nx.className = "msg warn"; }
+    else if (cfm < reserveFloor && cfm + pnd >= reserveFloor) { nx.textContent = "Next step: wait. Your fee money was sent and is waiting for 1 confirmation. Nothing else to do."; nx.className = "msg warn"; }
+    else if (cfm < reserveFloor) { nx.textContent = "Next step: send at least " + plainSats(reserveFloor - cfm) + " of fee money to the address below."; nx.className = "msg warn"; }
     else { nx.textContent = "You are set. Nothing more to do now. If you ever need it, open \u201CStart an emergency withdrawal\u201D at the bottom."; nx.className = "msg ok"; }
     syncStartFold(opted, running);
     exReady();
@@ -5270,6 +5284,7 @@ function invCreate(body) {
   var b = $("inv-go"); b.disabled = true; $("inv-msg").className = "msg hidden";
   api("POST", "/api/v1/admin/invoices", body).then(function (r) {
     $("inv-amt").value = ""; $("inv-note").value = ""; $("inv-cust").value = ""; $("inv-num").setAttribute("data-auto", "1"); $("inv-num").value = "";
+    PAGE.inv = 0;
     invHint(); renderInvoice(r); loadInvList(); loadInvSettings();
     celebrate("surfer", "Invoice ready!", "Send it to your customer and ride the Bitcoin wave.");
     try { $("inv-out").scrollIntoView({ behavior: "smooth" }); } catch (e) {}

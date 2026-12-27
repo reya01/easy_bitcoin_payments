@@ -112,6 +112,7 @@ struct ExitWalletSnapshot {
     fee_answer: Result<Value, crate::wallet::WalletError>,
     connected: Option<bool>,
     live: Vec<ee::LiveExit>,
+    live_error: bool,
     deadline: Option<i64>,
     ark_network: Option<String>,
 }
@@ -155,10 +156,10 @@ async fn fetch_exit_wallet_status(
 
     let ark_sats = balances.ok().map(|b| b.offchain_sats);
     let connected = connected.ok().and_then(|x| x.connected);
-    let live = live_raw
-        .ok()
-        .map(|v| ee::parse_live(&v))
-        .unwrap_or_default();
+    let (live, live_error) = match live_raw {
+        Ok(v) => (ee::parse_live(&v), false),
+        Err(_) => (Vec::new(), true),
+    };
     let vtxos = vtxos.ok();
     let tip = tip.ok();
     let ark_info = ark_info.ok();
@@ -181,6 +182,7 @@ async fn fetch_exit_wallet_status(
         fee_answer,
         connected,
         live,
+        live_error,
         deadline,
         ark_network,
     }
@@ -235,6 +237,7 @@ pub async fn status(
     let unpriceable = fee.is_none() && fee_error.as_deref().is_some_and(ee::fee_cannot_be_priced);
     let connected = snap.connected;
     let live = snap.live;
+    let live_err = snap.live_error;
     let deadline = snap.deadline;
     let off = if ee::ENABLED_ON_MAINNET {
         None
@@ -260,7 +263,7 @@ pub async fn status(
         "onchain_confirmed_sats": confirmed,
         "onchain_pending_sats": pending,
         "fundable": fee.as_ref().and_then(|f| f.fundable),
-        "deposit_needed_sats": fee.map(|f| ee::deposit_still_needed(&f, confirmed.unwrap_or(0))),
+        "deposit_needed_sats": fee.zip(confirmed).map(|(f, c)| ee::deposit_still_needed(&f, c)),
         "deadline": deadline,
         "asp_connected": connected,
         "two_step_on": two_step_on,
@@ -277,6 +280,7 @@ pub async fn status(
         "preparing_since": preparing_since,
         "in_progress_since": started_at,
         "live": live_view,
+        "live_error": live_err,
         "claimable": ee::any_claimable(&live),
         "destination": claim_to,
     })))
@@ -341,6 +345,7 @@ pub async fn prepare(
         })
         .await?;
     c.refresh_all().await.map_err(AppError::from)?;
+    crate::routes::admin::invalidate_wallet_status_cache();
     Ok(Json(json!({ "started": true })))
 }
 
@@ -511,6 +516,7 @@ pub async fn start(
                     crate::settings::set(conn, ee::EXIT_STARTED_AT_KEY, &now.to_string())
                 })
                 .await;
+            crate::routes::admin::invalidate_wallet_status_cache();
         } else {
             // Clear refusal: remove the saved destination so it is never left
             // orphaned and cannot override a later adopted exit.
@@ -618,6 +624,9 @@ pub async fn cancel(
             Ok(())
         })
         .await?;
+    if stopped > 0 {
+        crate::routes::admin::invalidate_wallet_status_cache();
+    }
     let message = if refused == 0 {
         format!("Stopped for {stopped} coin(s). Those coins are back to normal.")
     } else {
@@ -856,6 +865,7 @@ pub async fn leftover(
             Ok(())
         })
         .await?;
+    crate::routes::admin::invalidate_wallet_status_cache();
     let message = match plan {
         ee::Leftover::Everything => "Sent the left-over on-chain money to your address.".to_string(),
         ee::Leftover::Amount(sats) => format!(
@@ -1018,6 +1028,7 @@ mod tests {
         assert_eq!(snap.ark_sats, Some(25_000));
         assert_eq!(snap.connected, Some(true));
         assert_eq!(snap.ark_network.as_deref(), Some("signet"));
+        assert!(!snap.live_error);
         assert!(snap.deadline.is_some());
         assert_eq!(
             snap.onchain.as_ref().and_then(ee::confirmed_onchain_sats),
@@ -1065,6 +1076,8 @@ mod tests {
         assert!(snap.onchain.is_none());
         assert!(snap.connected.is_none());
         assert!(snap.live.is_empty());
+        assert!(snap.live_error);
+        assert!(snap.deadline.is_none());
         assert!(snap.fee_answer.is_err());
     }
 }

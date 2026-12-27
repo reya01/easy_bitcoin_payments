@@ -150,10 +150,9 @@ pub fn verify(slug: &str, token: &str, nonce: &str, now: i64) -> bool {
     }
 
     let mut used = used_challenges().lock().unwrap_or_else(|e| e.into_inner());
-    let prune_due = used.map.len() >= MAX_USED_CHALLENGES
-        || used.last_prune.is_none_or(|prev| {
-            now_u64 < prev || now_u64.saturating_sub(prev) >= PRUNE_INTERVAL_SECS as u64
-        });
+    let prune_due = used.last_prune.is_none_or(|prev| {
+        now_u64 < prev || now_u64.saturating_sub(prev) >= PRUNE_INTERVAL_SECS as u64
+    });
     if prune_due {
         used.last_prune = Some(now_u64);
         used.map.retain(|_, exp| *exp > now_u64);

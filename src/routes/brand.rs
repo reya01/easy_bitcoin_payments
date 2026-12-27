@@ -193,14 +193,15 @@ pub async fn set_logo(
     let cached = Arc::new(CachedLogo::new(ty, cleaned));
     let hex_body = hex::encode(cached.bytes.as_ref());
     let ver = cached.version.clone();
+    let logo_cache = state.logo_cache.clone();
     let view = state
         .db
         .call(move |c| {
             brand::store_sanitized_logo_hex(c, &hex_body, &ver)?;
+            logo_cache.set(Some(cached));
             brand::admin_view(c)
         })
         .await?;
-    state.logo_cache.set(Some(cached));
     Ok(Json(view))
 }
 
@@ -209,14 +210,15 @@ pub async fn remove_logo(
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     require_session(&state, &headers).await?;
+    let logo_cache = state.logo_cache.clone();
     let view = state
         .db
-        .call(|c| {
+        .call(move |c| {
             brand::clear_logo(c)?;
+            logo_cache.set(None);
             brand::admin_view(c)
         })
         .await?;
-    state.logo_cache.set(None);
     Ok(Json(view))
 }
 

@@ -1062,6 +1062,7 @@ pub async fn create_wallet(
             recompute_setup_complete(conn)
         })
         .await?;
+    crate::routes::admin::invalidate_wallet_status_cache();
     maybe_schedule_restart(setup_complete);
 
     let mnemonic_source = if restored {
@@ -1502,6 +1503,7 @@ pub async fn set_token(
     // database — the durable copy is EBP_BARKD_TOKEN in the deploy env.
     let restart_required = state.config.barkd_token.as_deref() != Some(token.as_str());
     set_runtime_barkd_token(&token);
+    crate::routes::admin::invalidate_wallet_status_cache();
 
     let setup_complete = state
         .db
@@ -1864,8 +1866,11 @@ async fn restore_backup_inner(
     let password = zeroize::Zeroizing::new(pw_preview.to_string());
     let data_dir = crate::backup::data_dir_of(&state.config.database_path);
     let staged = crate::admin_auth::run_slow(move || match body.try_into_mut() {
-        Ok(mut mutable) => {
-            let slice: &mut [u8] = &mut mutable;
+        Ok(mutable) => {
+            use zeroize::Zeroize;
+            let mut guarded = crate::routes::backup::ZeroizeBufOnDrop(mutable);
+            let slice: &mut [u8] = &mut guarded.0;
+            slice[..file_offset].zeroize();
             crate::backup::open_and_stage_restore_in_place(
                 &mut slice[file_offset..],
                 password.as_str(),

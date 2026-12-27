@@ -63,6 +63,17 @@ pub struct BackupRequest {
 /// Biggest backup file the check accepts (the same ceiling as a backup).
 pub const MAX_CHECK_BYTES: usize = crate::backup::MAX_TOTAL_BYTES + 1024 * 1024;
 
+/// RAII guard that zeroizes an owned mutable byte buffer on drop (including
+/// early error returns and unwinds).
+pub(crate) struct ZeroizeBufOnDrop<T: std::ops::DerefMut<Target = [u8]>>(pub(crate) T);
+
+impl<T: std::ops::DerefMut<Target = [u8]>> Drop for ZeroizeBufOnDrop<T> {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        std::ops::DerefMut::deref_mut(&mut self.0).zeroize();
+    }
+}
+
 /// `POST /admin/backup/check` — open a backup file you downloaded earlier and
 /// say what is inside (file names and sizes only), without a terminal.
 ///
@@ -82,8 +93,11 @@ pub async fn check(
     // Decrypt in place when uniquely owned (zero extra copies of the upload)
     // and only return names and sizes.
     let entries = aa::run_slow(move || match body.try_into_mut() {
-        Ok(mut mutable) => {
-            let slice: &mut [u8] = &mut mutable;
+        Ok(mutable) => {
+            use zeroize::Zeroize;
+            let mut guarded = ZeroizeBufOnDrop(mutable);
+            let slice: &mut [u8] = &mut guarded.0;
+            slice[..file_offset].zeroize();
             crate::backup::inspect_in_place(&mut slice[file_offset..], password.as_str())
         }
         Err(shared) => crate::backup::inspect(&shared[file_offset..], password.as_str()),

@@ -410,8 +410,6 @@ impl PollingWatcher {
                 });
             }
         }
-        let looked_at = payments.clone();
-
         // One payment that cannot be saved must not hold up the others (a
         // persistent error on one row would otherwise stall every customer's
         // payment and every expiry). Each is handled on its own; the first
@@ -420,13 +418,20 @@ impl PollingWatcher {
         let mut first_error: Option<AppError> = None;
         let mut failed_addresses: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        let mut candidates: Vec<(String, Option<String>, Option<String>)> =
+            Vec::with_capacity(payments.len());
         for payment in payments {
             newest = newest.max(payment.detected_at);
             let wallet_seen_at = payment.detected_at;
             let payment_address = payment.address.clone();
+            let candidate = handled_key(&payment)
+                .map(|key| (key, payment.vtxo_id.clone(), payment.txid.clone()));
             match self.handle_payment(payment).await {
                 Ok(true) => {
                     applied += 1;
+                    if let Some(c) = candidate {
+                        candidates.push(c);
+                    }
                     // handle_payment woke only this invoice's waiters and the
                     // webhook outbox (see invoice_changed_for).
                     // How long from the wallet's own timestamp to credited (for
@@ -436,7 +441,11 @@ impl PollingWatcher {
                         "payment credited"
                     );
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    if let Some(c) = candidate {
+                        candidates.push(c);
+                    }
+                }
                 Err(err) => {
                     tracing::warn!(error = %err, "a payment could not be saved; carrying on with the others");
                     failed_addresses.insert(payment_address);
@@ -454,13 +463,6 @@ impl PollingWatcher {
         // Remember the entries that the database now provably holds. An entry
         // that was ignored or whose write failed is not remembered, so it is
         // looked at again next tick. Checked in one batched DB call.
-        let candidates: Vec<(String, Option<String>, Option<String>)> = looked_at
-            .into_iter()
-            .filter_map(|p| {
-                let key = handled_key(&p)?;
-                Some((key, p.vtxo_id, p.txid))
-            })
-            .collect();
         if !candidates.is_empty() {
             let held_keys = self
                 .db
@@ -1356,7 +1358,7 @@ fn credited_amount(
 }
 
 fn upsert_vtxo_expiry(
-    conn: &Connection,
+    conn: &mut Connection,
     vtxos: &[WalletVtxo],
     renewal_lead_secs: i64,
 ) -> Result<(), AppError> {
@@ -1392,10 +1394,10 @@ fn upsert_vtxo_expiry(
     let to_upsert: Vec<(&WalletVtxo, i64)> = vtxos
         .iter()
         .filter_map(|v| {
-            // Unknown expiries (0) get renew_by = now: the queue treats them as
-            // urgent rather than guessing a lifetime.
+            // Unknown expiries (<= 0) get renew_by = now: the queue treats them
+            // as urgent rather than guessing a lifetime.
             let renew_by = if v.expires_at > 0 {
-                v.expires_at - renewal_lead_secs
+                v.expires_at.saturating_sub(renewal_lead_secs)
             } else {
                 now
             };
@@ -1403,7 +1405,7 @@ fn upsert_vtxo_expiry(
                 amt == v.amount_sats
                     && exp == v.expires_at
                     && ln == v.likely_lightning
-                    && ((v.expires_at == 0 && rb <= now) || rb == renew_by)
+                    && ((v.expires_at <= 0 && rb <= now) || rb == renew_by)
             });
             (!unchanged).then_some((v, renew_by))
         })
@@ -1413,7 +1415,7 @@ fn upsert_vtxo_expiry(
         return Ok(());
     }
 
-    let tx = conn.unchecked_transaction()?;
+    let tx = conn.transaction()?;
     if !gone_ids.is_empty() {
         let mut mark_gone =
             tx.prepare("UPDATE vtxo_expiry SET status = 'gone', updated_at = ?1 WHERE id = ?2")?;

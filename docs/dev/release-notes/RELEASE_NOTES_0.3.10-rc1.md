@@ -62,9 +62,11 @@ On **your WooCommerce site** (optional if already on `0.3.9-rc1`, as only the pl
 - A payment that is one sat over shows as "overpaid" (decided: left as is).
 - Release signatures prove this project's release workflow built the files. They do not show that a particular person vouches for them.
 
-## Test sheet (about 10–15 minutes)
+## Test sheet (about 10–15 minutes for release check + ~15–20 min Day 1 / 5 min Day 2 for v0.4.0 invoice gate)
 
 On a desktop, with your phone next to you. Use small amounts. You are updating from `0.3.9-rc1`.
+
+### Part A — Release update & smoke checks (~10–15 minutes)
 
 1. **Take a fresh backup first** (**Settings → Backups → Download backup**) and confirm you still have your 12 recovery words (`barkd` migrates from `0.9.1` to `0.9.3`).
 2. **Check & update** (**Home → Update**): it offers `0.3.10-rc1`. Verify version, digest, and "signature OK", tick both boxes, and confirm.
@@ -79,3 +81,52 @@ On a desktop, with your phone next to you. Use small amounts. You are updating f
    - Open **Get Paid** → **Website button** on a Pay Page and verify the shortcut link to the website-button Help guide works.
 6. **Optional (only if testing a fresh droplet):**
    - Run a clean DigitalOcean install via `docs/START_HERE.md`, confirm `vps-setup.sh` pulls the Cosign-verified signed image quickly without compiling Rust, and verify Step 4 pre-selects **Mainnet (experimental)** with the warning banner and required confirmation checkbox (while **Signet** stays one click away).
+
+### Part B — Remaining v0.4.0 gate checks: Invoice Drill (5 checks, ~10,000 sats total)
+
+The 30-day zero-loss soak, 1,000,000-sat volume gate, and WooCommerce CI/mainnet checks are already complete. Completing these **5 remaining real-money checks** (from `docs/dev/INVOICE_DRILL.md` and `docs/dev/INVOICE_DRILL_COVERAGE.md`) closes the **v0.4.0** gate. You are paying yourself — all ~10,000 sats sweep back to your payout address, less fees.
+
+**Before you start:**
+- Make sure **Invoices** is turned on (**Get Paid → Invoices**).
+- Keep a private temporary note open to paste copied invoice text (delete the note when done — never paste real addresses/invoices into GitHub or chat). **Remember:** EBP stops showing the text/address once an invoice closes, so always press **Copy text** *before* cancelling, paying twice, or letting a 24 h deadline pass.
+- Have your **Ark wallet** (e.g. Noah / Arké on `ark.second.tech`) and a **second wallet** (Lightning wallet) ready.
+
+#### Day 1 (~15–20 minutes)
+
+1. **Check `1.5` — Two different real wallets scan the QR codes (no payment needed for this step alone, or reuse `Drill C` below):**
+   - Open **Get Paid → Invoices** and make a **2,000-sat** invoice (customer `Drill C`, or view its invoice picture/QR codes on your desktop).
+   - Scan the **Lightning QR** with one real wallet (confirm it reads the BOLT11 invoice cleanly — you don't need to pay it), then scan the **Ark QR** with a **second** real wallet (confirm it reads the Ark address cleanly).
+   - Write down the names of both wallets (e.g. "Phoenix + Noah" or "Zeus + Arké").
+2. **Check `3.1 + 3.2` — Part payment, then finish within 15 minutes (2,000 sats):**
+   - On `Drill C` (2,000 sats), pay **1,000 sats by Ark** (typing `1000` in your Ark wallet).
+   - **Expect (`3.1`):** within ~1–2 minutes the invoice shows pill **Part paid** and *"Part paid: 1,000 of 2,000 sats so far"*.
+   - Within **15 minutes**, pay the remaining **1,000 sats by Ark** to the same Ark address.
+   - **Expect (`3.2`):** the invoice flips to **Paid** (2,000 sats counted).
+3. **Check `4.1–4.3` — Cancelled, then paid anyway (2,000 sats):**
+   - Make a new **2,000-sat** invoice (`Drill F`).
+   - Press **Copy text** and paste it into your private note **first**.
+   - Press **Cancel this invoice** and confirm. **Expect (`4.1`):** pill **Cancelled**.
+   - From your Ark wallet, pay the copied Ark address **2,000 sats** anyway.
+   - **Expect (`4.2`):** money reaches your wallet; the invoice shows **Cancelled** + **Paid after cancelling** (*"2,000 sats arrived by Ark after it was cancelled. It is in your wallet."*), is **not** counted as paid, appears under **Alerts**, and sends a late-payment phone alert (if enabled).
+   - On the invoice, press **Mark handled**. **Expect (`4.3`):** line shows marked handled, stays in "What happened", Alerts item clears, and Home's "Payments that need you" count drops.
+4. **Check `5.1` — Paid twice to the same Ark address (4,000 sats):**
+   - Make a new **2,000-sat** invoice (`Drill G`) and press **Copy text** into your private note **first**.
+   - Pay **2,000 sats by Ark** and wait until it shows **Paid**.
+   - Pay **2,000 sats by Ark** a **second time** to the same copied Ark address.
+   - **Expect (`5.1`):** invoice shows **Paid** + **Paid again**; only the first 2,000 sats are counted as paid, and the second 2,000 sats appear under **Alerts** and on the invoice. Press **Mark handled**.
+5. **Set up Day 2 (`10a + 10d` — create now, pay tomorrow):**
+   - Make two **2,000-sat** invoices: **`Drill L1`** and **`Drill L3`**.
+   - Press **Copy text** on **both**, paste them into your private note, and note the exact **made at** time (their 24-hour deadline is `made at + 24 hours`). Do **not** pay either today.
+
+#### Day 2 (~5 minutes, right after `made at + 24 hours`)
+
+6. **Check `10a` — Full Ark payment inside the 3-hour late grace window (2,000 sats):**
+   - Between **deadline + 5 minutes** and **deadline + 2 hours**, confirm `Drill L1` shows **Expired**, then pay `Drill L1`'s copied Ark address the full **2,000 sats** from your Ark wallet.
+   - **Expect (`10a`):** `Drill L1` flips from **Expired** → **Paid** (within ~1–2 minutes) and does **not** go under Alerts.
+7. **Check `10d` — Expired Lightning invoice in a real Lightning wallet (0 sats):**
+   - Just after `Drill L3`'s 24-hour deadline, paste `Drill L3`'s copied Lightning invoice into a real Lightning wallet and try to pay it.
+   - **Expect (`10d`):** the Lightning wallet refuses it as expired and nothing moves (**PASS** — write down what the wallet showed; if a wallet somehow paid it inside 3 h, EBP should handle it like `10a`).
+8. **Final quick check (`8.4`) — CSV reconciliation after the drill settles:**
+   - Open **Get Paid → Invoices → Download all invoices (CSV)** (plus **Payments CSV** / **Transfers CSV** once swept) and confirm `Drill C` (`paid_sats = 2000`), `Drill F` (`paid_sats = 0`, `late_sats = 2000`), `Drill G` (`paid_sats = 2000`, `late_sats = 2000`), and `Drill L1` (`paid_sats = 2000`) match to the sat.
+   - Delete your temporary private note containing copied addresses/invoices, and share which two wallets you used for `1.5` + what your Lightning wallet showed for `10d` so we can record the completed v0.4.0 gate in `INVOICE_DRILL.md` and `MAINNET_RELEASE_STATUS.md`.
+

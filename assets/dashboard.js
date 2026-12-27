@@ -2313,41 +2313,86 @@ var OTHER_WHY = {
   unknown_address: "This arrived at an address of your server that belongs to no invoice or order, for example a payment to an old address after a restore, or money someone sent you directly. It is in your wallet and was not counted toward anything. If you know where it came from, mark it handled"
 };
 
+var UNMATCHED_HANDLED_PAGE = 5;
+
+function renderUnmatchedCard(p) {
+  var c = el("div", "", "card");
+  c.appendChild(row(fmtSats(p.amount_sats) + " · " + ({ ark: "Ark", onchain: "regular Bitcoin", lightning: "Lightning" }[p.rail] || p.rail), p.resolved_at ? "handled" : "open", p.resolved_at ? "ok" : "bad"));
+  if (p.source === "none") {
+    c.appendChild(el("div", p.reason === "exit_fees" ? "Fee money for the emergency withdrawal" : "Money from elsewhere", "pd"));
+    c.appendChild(el("div", (OTHER_WHY[p.reason] || String(p.reason).replace(/_/g, " ")) + " · " + when(p.detected_at), "muted"));
+  } else if (p.source === "manual") {
+    c.appendChild(el("div", "Invoice " + (p.invoice_number || "") + (p.customer_name ? " · " + p.customer_name : ""), "pd"));
+    c.appendChild(el("div", "Why: " + (INV_ALERT_WHY[p.reason] || ALERT_WHY[p.reason] || String(p.reason).replace(/_/g, " ")) + " · " + when(p.detected_at), "muted"));
+  } else {
+    c.appendChild(el("div", "Why: " + (ALERT_WHY[p.reason] || String(p.reason).replace(/_/g, " ")) + " · " + when(p.detected_at) + (p.order_id ? " · order " + p.order_id : ""), "muted"));
+  }
+  if (!p.resolved_at) {
+    var err = el("p", "", "msg bad hidden");
+    var b = el("button", "Mark as handled", "small"); b.type = "button"; b.style.marginTop = "8px";
+    b.addEventListener("click", function () {
+      b.disabled = true; err.classList.add("hidden");
+      api("POST", "/api/v1/unmatched-payments/" + encodeURIComponent(p.id) + "/resolve", {})
+        .then(loadAlerts)
+        .catch(function (e) { b.disabled = false; err.textContent = e.message || "Could not mark handled. Try again."; err.classList.remove("hidden"); });
+    });
+    c.appendChild(b);
+    c.appendChild(err);
+  }
+  return c;
+}
+
 function loadAlerts() {
   renderSoundCard();
   api("GET", "/api/v1/unmatched-payments").then(function (list) {
     var u = $("unmatched"); clear(u);
-    var openCount = 0;
+    var open = [];
+    var handled = [];
     list.forEach(function (p) {
-      if (!p.resolved_at) openCount++;
-      var c = el("div", "", "card");
-      c.appendChild(row(fmtSats(p.amount_sats) + " · " + ({ ark: "Ark", onchain: "regular Bitcoin", lightning: "Lightning" }[p.rail] || p.rail), p.resolved_at ? "handled" : "open", p.resolved_at ? "ok" : "bad"));
-      if (p.source === "none") {
-        c.appendChild(el("div", p.reason === "exit_fees" ? "Fee money for the emergency withdrawal" : "Money from elsewhere", "pd"));
-        c.appendChild(el("div", (OTHER_WHY[p.reason] || String(p.reason).replace(/_/g, " ")) + " · " + when(p.detected_at), "muted"));
-      } else if (p.source === "manual") {
-        c.appendChild(el("div", "Invoice " + (p.invoice_number || "") + (p.customer_name ? " · " + p.customer_name : ""), "pd"));
-        c.appendChild(el("div", "Why: " + (INV_ALERT_WHY[p.reason] || ALERT_WHY[p.reason] || String(p.reason).replace(/_/g, " ")) + " · " + when(p.detected_at), "muted"));
-      } else {
-        c.appendChild(el("div", "Why: " + (ALERT_WHY[p.reason] || String(p.reason).replace(/_/g, " ")) + " · " + when(p.detected_at) + (p.order_id ? " · order " + p.order_id : ""), "muted"));
-      }
-      if (!p.resolved_at) {
-        var err = el("p", "", "msg bad hidden");
-        var b = el("button", "Mark as handled", "small"); b.type = "button"; b.style.marginTop = "8px";
-        b.addEventListener("click", function () {
-          b.disabled = true; err.classList.add("hidden");
-          api("POST", "/api/v1/unmatched-payments/" + encodeURIComponent(p.id) + "/resolve", {})
-            .then(loadAlerts)
-            .catch(function (e) { b.disabled = false; err.textContent = e.message || "Could not mark handled. Try again."; err.classList.remove("hidden"); });
-        });
-        c.appendChild(b);
-        c.appendChild(err);
-      }
-      u.appendChild(c);
+      if (p.resolved_at) handled.push(p);
+      else open.push(p);
     });
+    if (open.length) {
+      open.forEach(function (p) { u.appendChild(renderUnmatchedCard(p)); });
+    } else {
+      u.appendChild(el("div", "Nothing here — good.", "card muted"));
+    }
+    if (handled.length) {
+      var fold = el("details", "", "fold");
+      fold.id = "fold-handled-unmatched";
+      var sum = el("summary");
+      var fx = el("span", "", "fx");
+      fx.appendChild(el("span", "Past handled payments (" + handled.length + ")", "ft"));
+      fx.appendChild(el("span", "Already sorted out — kept for your records.", "fs"));
+      sum.appendChild(fx);
+      fold.appendChild(sum);
+      var body = el("div");
+      fold.appendChild(body);
+      var page = 0;
+      var totalPages = Math.max(1, Math.ceil(handled.length / UNMATCHED_HANDLED_PAGE));
+      function drawHandledPage() {
+        clear(body);
+        var start = page * UNMATCHED_HANDLED_PAGE;
+        handled.slice(start, start + UNMATCHED_HANDLED_PAGE).forEach(function (p) {
+          body.appendChild(renderUnmatchedCard(p));
+        });
+        if (totalPages > 1) {
+          var bar = el("div", "", "pager");
+          bar.style.cssText = "display:flex;justify-content:space-between;align-items:center;margin-top:12px";
+          var prev = el("button", "← Newer", "small"); prev.type = "button"; prev.disabled = page === 0;
+          prev.addEventListener("click", function () { if (page > 0) { page--; drawHandledPage(); } });
+          var label = el("span", "Page " + (page + 1) + " of " + totalPages, "muted"); label.style.fontSize = "14px";
+          var next = el("button", "Older →", "small"); next.type = "button"; next.disabled = page + 1 >= totalPages;
+          next.addEventListener("click", function () { if (page + 1 < totalPages) { page++; drawHandledPage(); } });
+          bar.appendChild(prev); bar.appendChild(label); bar.appendChild(next);
+          body.appendChild(bar);
+        }
+      }
+      drawHandledPage();
+      u.appendChild(fold);
+    }
     var badge = $("alert-badge");
-    if (badge) { badge.textContent = String(openCount); badge.classList.toggle("hidden", !openCount); }
-    if (!list.length) u.appendChild(el("div", "Nothing here — good.", "card muted"));
+    if (badge) { badge.textContent = String(open.length); badge.classList.toggle("hidden", !open.length); }
   }).catch(function (e) { $("unmatched").textContent = e.message; });
 }
 

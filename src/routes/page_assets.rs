@@ -198,6 +198,12 @@ static_asset!(
     include_bytes!("../../assets/pay-pow.js")
 );
 static_asset!(
+    PAY_QTY_JS,
+    JS,
+    NO_CACHE,
+    include_bytes!("../../assets/pay-qty.js")
+);
+static_asset!(
     EMBED_JS,
     JS,
     NO_CACHE,
@@ -246,6 +252,10 @@ pub async fn pay_css(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Respo
 
 pub async fn pay_pow_js(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Response {
     PAY_POW_JS.respond_versioned(&headers, q.v.as_deref())
+}
+
+pub async fn pay_qty_js(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Response {
+    PAY_QTY_JS.respond_versioned(&headers, q.v.as_deref())
 }
 
 /// Optional self-hosted Pay Page button embed script (`/assets/embed.js`).

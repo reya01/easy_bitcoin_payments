@@ -1,4 +1,4 @@
-# First real-money release: where things stand (updated 25 December 2026)
+# First real-money release: where things stand (updated 27 December 2026)
 
 This is the one page to read before deciding to cut a release that is meant to be
 tried with real money. It replaces older signet-only wording in
@@ -33,6 +33,7 @@ repository. Results are described in words.
 | `v0.3.7-rc1` & `v0.3.7-rc2` signed Home updates on `barkd 0.9.1` (117 cumulative mainnet payments, 776,857 sats, 34 sweeps) | Worked: Home update cleanly moved to `0.3.7-rc2` + WooCommerce `0.3.7-rc2`; framed logos, Get Paid tab, Help tab, mascot celebrations, fiat comma guard (`1,500` refused), 8/8 Doctor checks OK, and penny-exact reconciliation across Payments, Transfers, QuickBooks, Xero, and Monthly Statement CSVs | owner's run, 17 & 20 Dec (`v0.3.7-rc1`/`rc2`) |
 | `v0.3.8-rc1` signed Home update + **1,000,000-sat milestone** (135 cumulative mainnet payments, **1,098,922 sats**, 0 sats held) | Worked: 2 WooCommerce orders + 1 Pay Page payment, Passkey-only sign-in, mobile native Share, test notification, 8/8 Doctor checks OK (DB schema 21), and penny-exact reconciliation across all 5 CSVs | owner's run, 22 Dec (`v0.3.8-rc1`) |
 | `v0.3.9-rc1` signed Home update + WooCommerce `0.3.9-rc1` + buyer receipt links + HTML Website button (143 cumulative mainnet payments, **1,107,677 sats**) | Worked: 5 WooCommerce orders + 2 Pay Page payments (including via pasted HTML Website button + auto-return), printable buyer receipts (`/r/{token}` with `RCPT-…`), Ark auto-sweep (4,444 sats exact), 8/8 Doctor checks OK (DB schema 23, plugin `0.3.9-rc1`), and sat-/penny-exact reconciliation across all 5 CSVs | owner's run, 25 Dec (`v0.3.9-rc1`) |
+| `v0.3.10-rc1` signed Home update (`barkd 0.9.3`, DB schema `24`) + Day 1 `v0.4.0` invoice drills (148+ cumulative mainnet payments, **1,114,100+ sats**) | Worked: clean update to `0.3.10-rc1` + `barkd 0.9.3` (8/8 Doctor checks OK), 2 WooCommerce orders (exact + 1-sat overpaid with buyer receipt), and all 4 Day 1 invoice drills passed on mainnet: **3.1+3.2** part-paid (`1,000 + 1,000` sats Ark → `Part paid` → `Paid`), **4.1–4.3** cancelled then paid (`Cancelled` + `Paid after cancelling` alert → marked handled), **5.1** paid twice (`Paid` + `Paid again` alert, not double-counted → marked handled), and **1.5** two real wallets (Arké & Noah on iPhone) scanned QR and paid via Ark on Noah | owner's run, 27 Dec (`v0.3.10-rc1`) |
 
 ## 2. Built before the later live runs, checked by CI and browser tests first
 

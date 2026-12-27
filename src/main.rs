@@ -217,6 +217,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         webhooks: webhooks.clone(),
         pow: easy_bitcoin_payments::pow::PowTracker::new(),
         logo_cache: easy_bitcoin_payments::routes::brand::LogoCache::new(),
+        pay_link_image_cache: easy_bitcoin_payments::routes::pay_links::PayLinkImageCache::new(),
     };
 
     // Optional phone alerts (ntfy). Idle unless the merchant turned them on.

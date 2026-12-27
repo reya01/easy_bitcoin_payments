@@ -9950,11 +9950,16 @@ async fn rich_pay_pages_item_photos_caching_grid_and_qty_script() {
         0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
     ];
 
-    let (base, state, _store_id, api_key) = spawn_test_server().await;
+    let (base, state, _store_id, shop_api_key) = serve_with_rates(
+        Config::default(),
+        RateService::seeded_for_tests(&[("USD", 100_000.0)]),
+    )
+    .await;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
+    let (cookie, csrf) = owner_session(&base, &state).await;
 
     // 1. Static /assets/pay-qty.js serves with nosniff + JS content-type.
     let js_res = client
@@ -9972,18 +9977,22 @@ async fn rich_pay_pages_item_photos_caching_grid_and_qty_script() {
     assert_eq!(
         client
             .post(format!("{base}/api/v1/admin/pay-links/enabled"))
-            .bearer_auth(&api_key)
-            .json(&json!({ "enabled": true }))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "enabled": true }))
             .send()
             .await
             .unwrap()
             .status(),
         200
     );
-    let created: Value = client
+    let created: serde_json::Value = client
         .post(format!("{base}/api/v1/admin/pay-links"))
-        .bearer_auth(&api_key)
-        .json(&json!({
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
             "slug": "mug",
             "title": "Bitcoin Mug",
             "description": "Ceramic 12oz",
@@ -10005,10 +10014,11 @@ async fn rich_pay_pages_item_photos_caching_grid_and_qty_script() {
     let link_id = created["id"].as_str().unwrap().to_string();
     assert!(created["image_version"].is_null());
 
-    // 3. Unauthenticated upload rejected with 401; SVG and oversized rejected.
+    // 3. Unauthenticated, shop-API-key, and missing-CSRF uploads rejected with 401; SVG & oversized rejected.
     assert_eq!(
         client
             .post(format!("{base}/api/v1/admin/pay-links/{link_id}/image"))
+            .header("host", "localhost")
             .body(PNG_1X1.to_vec())
             .send()
             .await
@@ -10019,7 +10029,33 @@ async fn rich_pay_pages_item_photos_caching_grid_and_qty_script() {
     assert_eq!(
         client
             .post(format!("{base}/api/v1/admin/pay-links/{link_id}/image"))
-            .bearer_auth(&api_key)
+            .header("host", "localhost")
+            .bearer_auth(&shop_api_key)
+            .body(PNG_1X1.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/{link_id}/image"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .body(PNG_1X1.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/{link_id}/image"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
             .body(b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec())
             .send()
             .await
@@ -10031,7 +10067,9 @@ async fn rich_pay_pages_item_photos_caching_grid_and_qty_script() {
     too_big.resize(easy_bitcoin_payments::pay_links::MAX_IMAGE_BYTES + 2048, 0);
     let big_status = client
         .post(format!("{base}/api/v1/admin/pay-links/{link_id}/image"))
-        .bearer_auth(&api_key)
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
         .body(too_big)
         .send()
         .await
@@ -10048,14 +10086,16 @@ async fn rich_pay_pages_item_photos_caching_grid_and_qty_script() {
     polyglot.extend_from_slice(b"TRAILING_GARBAGE<script>alert(1)</script>");
     let up_res = client
         .post(format!("{base}/api/v1/admin/pay-links/{link_id}/image"))
-        .bearer_auth(&api_key)
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
         .header("content-type", "application/octet-stream")
         .body(polyglot)
         .send()
         .await
         .unwrap();
     assert_eq!(up_res.status(), 200);
-    let up_json: Value = up_res.json().await.unwrap();
+    let up_json: serde_json::Value = up_res.json().await.unwrap();
     let ver = up_json["image_version"].as_str().unwrap().to_string();
     assert_eq!(ver.len(), 12);
 
@@ -10135,8 +10175,10 @@ async fn rich_pay_pages_item_photos_caching_grid_and_qty_script() {
     assert_eq!(
         client
             .post(format!("{base}/api/v1/admin/pay-links/{link_id}/toggle"))
-            .bearer_auth(&api_key)
-            .json(&json!({ "active": false }))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "active": false }))
             .send()
             .await
             .unwrap()
@@ -10156,8 +10198,10 @@ async fn rich_pay_pages_item_photos_caching_grid_and_qty_script() {
     assert_eq!(
         client
             .post(format!("{base}/api/v1/admin/pay-links/{link_id}/toggle"))
-            .bearer_auth(&api_key)
-            .json(&json!({ "active": true }))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "active": true }))
             .send()
             .await
             .unwrap()
@@ -10179,8 +10223,10 @@ async fn rich_pay_pages_item_photos_caching_grid_and_qty_script() {
     assert_eq!(
         client
             .post(format!("{base}/api/v1/admin/pay-links/enabled"))
-            .bearer_auth(&api_key)
-            .json(&json!({ "enabled": false }))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "enabled": false }))
             .send()
             .await
             .unwrap()
@@ -10200,8 +10246,10 @@ async fn rich_pay_pages_item_photos_caching_grid_and_qty_script() {
     assert_eq!(
         client
             .post(format!("{base}/api/v1/admin/pay-links/enabled"))
-            .bearer_auth(&api_key)
-            .json(&json!({ "enabled": true }))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "enabled": true }))
             .send()
             .await
             .unwrap()
@@ -10222,12 +10270,14 @@ async fn rich_pay_pages_item_photos_caching_grid_and_qty_script() {
     // 10. Deleting photo clears image_version and invalidates cache -> 404 immediately.
     let del_res = client
         .delete(format!("{base}/api/v1/admin/pay-links/{link_id}/image"))
-        .bearer_auth(&api_key)
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
         .send()
         .await
         .unwrap();
     assert_eq!(del_res.status(), 200);
-    let del_json: Value = del_res.json().await.unwrap();
+    let del_json: serde_json::Value = del_res.json().await.unwrap();
     assert!(del_json["image_version"].is_null());
     assert_eq!(
         client
@@ -10239,8 +10289,6 @@ async fn rich_pay_pages_item_photos_caching_grid_and_qty_script() {
             .status(),
         404
     );
-
-    let _ = state;
 }
 
 #[tokio::test]

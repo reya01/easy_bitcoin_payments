@@ -3752,17 +3752,49 @@ mod tests {
                 Some(1_700_000_000),
             );
             for (kind, doc) in [("page", page), ("dir", dir)] {
-                assert!(!doc.contains("<style>"), "{kind} case {case}: inline style");
-                assert!(!doc.contains("style=\""), "{kind} case {case}: style attr");
-                assert!(!doc.contains("onerror="), "{kind} case {case}: onerror");
-                for seg in doc.split("<img").skip(1) {
+                let lower = doc.to_ascii_lowercase();
+                assert!(
+                    !lower.contains("<style>"),
+                    "{kind} case {case}: inline style"
+                );
+                assert!(
+                    !lower.contains("style=\""),
+                    "{kind} case {case}: style attr"
+                );
+                assert!(
+                    !lower.contains("src=\"javascript:"),
+                    "{kind} case {case}: javascript: img src"
+                );
+                // No unescaped <script tags except our own /assets/pay-qty.js on fixed+qty pages.
+                for (idx, _) in lower.match_indices("<script") {
+                    let tail = &doc[idx..];
                     assert!(
-                        seg.starts_with(" class=\"logo\" src=\"/brand/logo")
-                            || seg
-                                .starts_with(" class=\"item-hero\" src=\"/pay/coffee-mug/image?v=")
-                            || seg
-                                .starts_with(" class=\"card-img\" src=\"/pay/coffee-mug/image?v="),
-                        "{kind} case {case}: unexpected <img>: {seg:?}"
+                        kind == "page"
+                            && tail
+                                .starts_with("<script src=\"/assets/pay-qty.js\" defer></script>"),
+                        "{kind} case {case}: unexpected <script tag: {tail:?}"
+                    );
+                }
+                // Every <img tag must come exclusively from our safe logo, item-hero, or card-img templates.
+                for (idx, _) in lower.match_indices("<img") {
+                    let tail = &doc[idx..];
+                    let end = tail.find('>').expect("img tag must close");
+                    let tag = &tail[..=end];
+                    let quotes = tag.bytes().filter(|&b| b == b'"').count();
+                    let ok_logo = tag.starts_with("<img class=\"logo\" src=\"/brand/logo")
+                        && tag.ends_with("\" alt=\"\">")
+                        && quotes == 6;
+                    let ok_hero = tag
+                        .starts_with("<img class=\"item-hero\" src=\"/pay/coffee-mug/image?v=")
+                        && tag.ends_with("\" alt=\"\">")
+                        && quotes == 6;
+                    let ok_card = tag
+                        .starts_with("<img class=\"card-img\" src=\"/pay/coffee-mug/image?v=")
+                        && tag.ends_with("\" alt=\"\" loading=\"lazy\">")
+                        && quotes == 8;
+                    assert!(
+                        ok_logo || ok_hero || ok_card,
+                        "{kind} case {case}: unexpected <img>: {tag:?}"
                     );
                 }
             }

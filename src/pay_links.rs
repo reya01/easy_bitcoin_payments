@@ -8,6 +8,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::error::AppError;
 use crate::rates::{fiat_to_sats, RateQuote};
@@ -59,6 +60,8 @@ pub const MAX_CLOSES_AT: i64 = 4_102_444_800;
 /// Allowed storefront ordering range.
 pub const MIN_SORT_ORDER: i64 = -10_000;
 pub const MAX_SORT_ORDER: i64 = 10_000;
+/// Maximum item photo size accepted per Pay Page (250 KB, sanitized PNG/JPEG/WebP).
+pub const MAX_IMAGE_BYTES: usize = 250 * 1024;
 
 /// Default label for the copy-paste "Pay with Bitcoin" website button.
 pub const DEFAULT_BUTTON_LABEL: &str = "Pay with Bitcoin";
@@ -1385,6 +1388,139 @@ pub fn delete(conn: &Connection, store_id: &str, id: &str) -> Result<bool, AppEr
     Ok(changed > 0)
 }
 
+/// Strictly validate and strip metadata/EXIF/polyglot trailing bytes from an
+/// uploaded Pay Page item photo (PNG, JPEG, or WebP, max 250 KB).
+///
+/// Reuses [`crate::brand::sanitize_logo`] and [`crate::brand::logo_type`] so
+/// SVG and damaged files are refused and `Content-Type` is always derived from
+/// magic bytes rather than caller headers.
+pub fn sanitize_item_image(bytes: &[u8]) -> Result<(&'static str, Vec<u8>, String), AppError> {
+    if bytes.is_empty() {
+        return Err(AppError::BadRequest("Choose a picture first.".into()));
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(AppError::BadRequest(
+            "That picture is too big. Use one under 250 KB (a PNG, JPEG or WebP picture).".into(),
+        ));
+    }
+    let cleaned = crate::brand::sanitize_logo(bytes)?;
+    if cleaned.is_empty() || cleaned.len() > MAX_IMAGE_BYTES {
+        return Err(AppError::BadRequest(
+            "That picture is too big. Use one under 250 KB (a PNG, JPEG or WebP picture).".into(),
+        ));
+    }
+    let mime = crate::brand::logo_type(&cleaned)
+        .ok_or_else(|| AppError::BadRequest("Use a PNG, JPEG or WebP picture.".into()))?;
+    let digest = Sha256::digest(&cleaned);
+    let version = hex::encode(&digest[..6]);
+    Ok((mime, cleaned, version))
+}
+
+/// Persist an already-sanitized item photo (from [`sanitize_item_image`]) for
+/// one Pay Page so callers can run image parsing outside the SQLite lock.
+pub fn store_sanitized_image(
+    conn: &Connection,
+    store_id: &str,
+    id: &str,
+    mime: &'static str,
+    cleaned: &[u8],
+    version: &str,
+    now: i64,
+) -> Result<Option<PayLink>, AppError> {
+    if get_by_id(conn, store_id, id)?.is_none() {
+        return Ok(None);
+    }
+    if cleaned.is_empty()
+        || cleaned.len() > MAX_IMAGE_BYTES
+        || crate::brand::logo_type(cleaned) != Some(mime)
+    {
+        return Err(AppError::BadRequest(
+            "Use a PNG, JPEG or WebP picture under 250 KB.".into(),
+        ));
+    }
+    conn.execute(
+        "INSERT INTO pay_link_images (link_id, mime, bytes, version)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(link_id) DO UPDATE
+         SET mime = excluded.mime,
+             bytes = excluded.bytes,
+             version = excluded.version",
+        params![id, mime, cleaned, version],
+    )?;
+    conn.execute(
+        "UPDATE pay_links SET updated_at = ?1 WHERE id = ?2 AND store_id = ?3",
+        params![now, id, store_id],
+    )?;
+    get_by_id(conn, store_id, id)
+}
+
+/// Store or replace a sanitized item photo for one Pay Page.
+/// Returns `Ok(None)` when the link does not exist for this store.
+pub fn set_image(
+    conn: &Connection,
+    store_id: &str,
+    id: &str,
+    bytes: &[u8],
+    now: i64,
+) -> Result<Option<PayLink>, AppError> {
+    let (mime, cleaned, version) = sanitize_item_image(bytes)?;
+    store_sanitized_image(conn, store_id, id, mime, &cleaned, &version, now)
+}
+
+/// Remove any stored item photo for one Pay Page.
+/// Returns `Ok(None)` when the link does not exist for this store.
+pub fn delete_image(
+    conn: &Connection,
+    store_id: &str,
+    id: &str,
+    now: i64,
+) -> Result<Option<PayLink>, AppError> {
+    if get_by_id(conn, store_id, id)?.is_none() {
+        return Ok(None);
+    }
+    conn.execute(
+        "DELETE FROM pay_link_images WHERE link_id = ?1",
+        params![id],
+    )?;
+    conn.execute(
+        "UPDATE pay_links SET updated_at = ?1 WHERE id = ?2 AND store_id = ?3",
+        params![now, id, store_id],
+    )?;
+    get_by_id(conn, store_id, id)
+}
+
+/// Load a public Pay Page's item photo by slug (active links only).
+/// Re-verifies the magic-byte MIME type on read so served responses never trust
+/// a database column over the actual image bytes.
+pub fn get_image_by_slug(
+    conn: &Connection,
+    slug: &str,
+) -> Result<Option<(&'static str, Vec<u8>, String)>, AppError> {
+    let Ok(clean) = validate_slug(slug) else {
+        return Ok(None);
+    };
+    let row: Option<(Vec<u8>, String)> = conn
+        .query_row(
+            "SELECT img.bytes, img.version
+             FROM pay_link_images img
+             JOIN pay_links p ON p.id = img.link_id
+             WHERE p.slug = ?1 AND p.active = 1",
+            params![clean],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((bytes, version)) = row else {
+        return Ok(None);
+    };
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return Ok(None);
+    }
+    let Some(mime) = crate::brand::logo_type(&bytes) else {
+        return Ok(None);
+    };
+    Ok(Some((mime, bytes, version)))
+}
+
 fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -1543,6 +1679,22 @@ fn logo_markup(logo_url: Option<&str>) -> String {
     }
 }
 
+/// Build a strictly validated same-origin item photo path (`/pay/{slug}/image?v={ver}`)
+/// when the link has a valid slug and lowercase hex image version.
+fn safe_image_src(link: &PayLink) -> Option<String> {
+    let clean_slug = validate_slug(&link.slug).ok()?;
+    let ver = link.image_version.as_deref()?.trim();
+    if ver.is_empty()
+        || ver.len() > 32
+        || !ver
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    Some(format!("/pay/{clean_slug}/image?v={ver}"))
+}
+
 /// Server-side rendered HTML for `GET /pay` (directory of active payment links).
 /// Strict CSP-compliant: zero inline `<style>`, `<script>`, or `style=""`.
 pub fn render_directory_html(
@@ -1551,6 +1703,19 @@ pub fn render_directory_html(
     links: &[PayLink],
     is_test_mode: bool,
 ) -> String {
+    render_directory_html_at(store_name, logo_url, links, is_test_mode, None)
+}
+
+/// Server-side rendered storefront catalog grid for `GET /pay`, evaluating
+/// optional `closes_at` timestamps against `now` when supplied.
+/// Strict CSP-compliant: zero inline `<style>`, `<script>`, or `style=""`.
+pub fn render_directory_html_at(
+    store_name: &str,
+    logo_url: Option<&str>,
+    links: &[PayLink],
+    is_test_mode: bool,
+    now: Option<i64>,
+) -> String {
     let safe_store = escape_html(store_name);
     let logo = logo_markup(logo_url);
     let test_banner = if is_test_mode {
@@ -1558,10 +1723,16 @@ pub fn render_directory_html(
     } else {
         ""
     };
+    let main_open = if links.is_empty() {
+        "<main>"
+    } else {
+        "<main class=\"store-main\">"
+    };
     let items_html = if links.is_empty() {
         "<p class=\"muted\">No payment links are active right now.</p>".to_string()
     } else {
-        let mut buf = String::from("<div class=\"link-list\">\n");
+        let mut buf = String::from("<div class=\"catalog-grid\">\n");
+        let clock = now.unwrap_or(0);
         for l in links {
             let safe_slug = escape_html(&l.slug);
             let safe_title = escape_html(&l.title);
@@ -1573,16 +1744,47 @@ pub fn render_directory_html(
                     escape_html(&l.description)
                 )
             };
-            let badge = if l.stock_limit.is_some_and(|cap| l.sold_count >= cap) {
-                "Sold out".to_string()
-            } else {
-                match &l.fixed_amount {
-                    Some(a) => escape_html(&format_display_amount(&l.currency, a)),
-                    None => "Choose amount".to_string(),
+            let card_img = match safe_image_src(l) {
+                Some(src) => {
+                    format!("<img class=\"card-img\" src=\"{src}\" alt=\"\" loading=\"lazy\">")
                 }
+                None => String::new(),
+            };
+            let price_pill = match &l.fixed_amount {
+                Some(a) => format!(
+                    "<span class=\"pill\">{}</span>",
+                    escape_html(&format_display_amount(&l.currency, a))
+                ),
+                None => "<span class=\"pill\">Choose amount</span>".to_string(),
+            };
+            let avail = availability(l, clock);
+            let meta_html = match avail {
+                LinkAvailability::Closed => {
+                    if l.fixed_amount.is_some() {
+                        format!("{price_pill}<span class=\"pill pill-muted\">Closed</span>")
+                    } else {
+                        "<span class=\"pill pill-muted\">Closed</span>".to_string()
+                    }
+                }
+                LinkAvailability::SoldOut => {
+                    if l.fixed_amount.is_some() {
+                        format!("{price_pill}<span class=\"pill pill-sold\">Sold out</span>")
+                    } else {
+                        "<span class=\"pill pill-sold\">Sold out</span>".to_string()
+                    }
+                }
+                LinkAvailability::Available { remaining } => match remaining {
+                    Some(1) => {
+                        format!("{price_pill}<span class=\"pill pill-stock\">Only 1 left</span>")
+                    }
+                    Some(rem) => {
+                        format!("{price_pill}<span class=\"pill pill-stock\">{rem} left</span>")
+                    }
+                    None => price_pill,
+                },
             };
             buf.push_str(&format!(
-                "<a class=\"item\" href=\"/pay/{safe_slug}\"><span class=\"item-text\"><strong>{safe_title}</strong>{safe_desc}</span><span class=\"pill\">{badge}</span></a>\n"
+                "<a class=\"catalog-card\" href=\"/pay/{safe_slug}\">{card_img}<div class=\"card-body\"><strong>{safe_title}</strong>{safe_desc}<div class=\"card-meta\">{meta_html}</div></div></a>\n"
             ));
         }
         buf.push_str("</div>");
@@ -1600,7 +1802,7 @@ pub fn render_directory_html(
 <link rel=\"stylesheet\" href=\"/assets/pay.css\">\n\
 </head>\n\
 <body>\n\
-<main>\n\
+{main_open}\n\
 {test_banner}\
 <article class=\"sheet\">\n\
 <header><div class=\"brand\">{logo}<div><h1>{safe_store}</h1><div class=\"sub\">Pay with Bitcoin (Lightning or Ark)</div></div></div></header>\n\
@@ -1626,7 +1828,7 @@ pub struct RenderLinkOpts<'a> {
 }
 
 /// Server-side rendered HTML for `GET /pay/{slug}` (and validation errors on `POST`).
-/// Zero JavaScript, zero inline styles, 100% CSP-compliant.
+/// Zero inline scripts or styles, 100% CSP-compliant.
 pub fn render_link_html(
     store_name: &str,
     logo_url: Option<&str>,
@@ -1686,6 +1888,10 @@ pub fn render_link_html_with_opts(
     let safe_slug = escape_html(&link.slug);
     let safe_title = escape_html(&link.title);
     let logo = logo_markup(logo_url);
+    let hero_html = match safe_image_src(link) {
+        Some(src) => format!("<img class=\"item-hero\" src=\"{src}\" alt=\"\">\n"),
+        None => String::new(),
+    };
     let test_banner = if opts.is_test_mode {
         "<div class=\"banner\">TEST MODE: play money (signet). Nothing here is real.</div>\n"
     } else {
@@ -1755,18 +1961,20 @@ pub fn render_link_html_with_opts(
             let amt_label = escape_html(&format_display_amount(&link.currency, fixed));
             if link.allow_quantity {
                 let max_qty = effective_max_quantity(link, remaining);
+                let safe_fixed = escape_html(fixed);
+                let safe_currency = escape_html(&link.currency);
                 body.push_str(&format!(
-                    "<div class=\"amt-box\"><div class=\"amt-lbl\">Price each</div><div class=\"amt\">{amt_label}</div>{stock_html}</div>\n\
+                    "<div class=\"amt-box\" data-unit=\"{safe_fixed}\" data-currency=\"{safe_currency}\"><div class=\"amt-lbl\">Price each</div><div class=\"amt\">{amt_label}</div><div class=\"amt-total\" id=\"qty-total\" aria-live=\"polite\"></div>{stock_html}</div>\n\
 <label class=\"lbl\" for=\"quantity\">Quantity</label>\n\
 <select id=\"quantity\" name=\"quantity\">\n"
                 ));
                 for q in 1..=max_qty {
                     body.push_str(&format!("<option value=\"{q}\">{q}</option>\n"));
                 }
-                body.push_str(
+                body.push_str(&format!(
                     "</select>\n\
-<button class=\"btn primary\" type=\"submit\">Continue to Bitcoin checkout</button>\n",
-                );
+<button class=\"btn primary\" id=\"pay-submit-btn\" type=\"submit\">Pay {amt_label} with Bitcoin</button>\n"
+                ));
             } else {
                 body.push_str(&format!(
                     "<div class=\"amt-box\"><div class=\"amt-lbl\">Amount</div><div class=\"amt\">{amt_label}</div>{stock_html}</div>\n\
@@ -1820,10 +2028,13 @@ pub fn render_link_html_with_opts(
         body
     };
 
-    let pow_script = if !opts.paused
-        && matches!(avail, LinkAvailability::Available { .. })
-        && opts.pow.is_some()
-    {
+    let is_available = !opts.paused && matches!(avail, LinkAvailability::Available { .. });
+    let qty_script = if is_available && link.fixed_amount.is_some() && link.allow_quantity {
+        "<script src=\"/assets/pay-qty.js\" defer></script>\n"
+    } else {
+        ""
+    };
+    let pow_script = if is_available && opts.pow.is_some() {
         "<script src=\"/assets/pay-pow.js\" defer></script>\n"
     } else {
         ""
@@ -1843,6 +2054,7 @@ pub fn render_link_html_with_opts(
 {test_banner}\
 <article class=\"sheet\">\n\
 <header><div class=\"brand\">{logo}<div><h1>{safe_store}</h1><div class=\"sub\">Bitcoin payment (Lightning or Ark)</div></div></div></header>\n\
+{hero_html}\
 <h2 class=\"title\">{safe_title}</h2>\n\
 {desc_html}\
 {err_html}\
@@ -1850,6 +2062,7 @@ pub fn render_link_html_with_opts(
 <footer><span>Bitcoin payments cannot be reversed. No account or tracking.</span><span>Easy Bitcoin Payments</span></footer>\n\
 </article>\n\
 </main>\n\
+{qty_script}\
 {pow_script}\
 </body>\n\
 </html>"
@@ -3134,7 +3347,7 @@ mod tests {
 
         // Directory shows Sold out pill for sold-out link.
         let dir = render_directory_html("Zine Press", None, &[link.clone()], false);
-        assert!(dir.contains("<span class=\"pill\">Sold out</span>"));
+        assert!(dir.contains("<span class=\"pill pill-sold\">Sold out</span>"));
 
         // Closed state suppresses form and PoW script even if stock remains.
         link.sold_count = 0;
@@ -3151,6 +3364,7 @@ mod tests {
         assert!(html_closed.contains("closed and no longer accepting payments"));
         assert!(!html_closed.contains("<form"));
         assert!(!html_closed.contains("pay-pow.js"));
+        assert!(!html_closed.contains("pay-qty.js"));
     }
 
     #[tokio::test]
@@ -3317,5 +3531,229 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    const TEST_PNG_1X1: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0,
+        0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89, 0, 0, 0, 10, b'I', b'D', b'A',
+        b'T', 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4,
+        0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn sanitize_item_image_enforces_250kb_and_strips_trailing_bytes() {
+        // Valid 1x1 PNG with trailing polyglot garbage passes and strips trailing bytes.
+        let mut with_tail = TEST_PNG_1X1.to_vec();
+        with_tail.extend_from_slice(b"<script>alert(1)</script>");
+        let (mime, cleaned, version) = sanitize_item_image(&with_tail).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(cleaned, TEST_PNG_1X1);
+        assert_eq!(version.len(), 12);
+        assert!(version
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+
+        // Empty, SVG, damaged bytes, and >250 KB are all refused.
+        assert!(sanitize_item_image(b"").is_err());
+        assert!(sanitize_item_image(b"<svg xmlns='http://www.w3.org/2000/svg'/>").is_err());
+        assert!(sanitize_item_image(&TEST_PNG_1X1[..20]).is_err());
+        let mut oversized = TEST_PNG_1X1.to_vec();
+        oversized.resize(MAX_IMAGE_BYTES + 1, 0);
+        assert!(sanitize_item_image(&oversized).is_err());
+    }
+
+    #[tokio::test]
+    async fn item_image_db_crud_active_gate_and_cascade_delete() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Photo Shop", None)?;
+            let (other, _, _) = store::create(conn, "Other Shop", None)?;
+            let link = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "mug".into(),
+                    title: "Coffee Mug".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("18".into()),
+                    allow_custom: false,
+                    ..Default::default()
+                },
+                1_700_000_000,
+            )?;
+            assert!(link.image_version.is_none());
+            assert!(get_image_by_slug(conn, "mug")?.is_none());
+
+            // Cross-store set_image returns None.
+            assert!(set_image(conn, &other.id, &link.id, TEST_PNG_1X1, 1_700_000_001)?.is_none());
+
+            // Upload image populates image_version and serves via get_image_by_slug.
+            let updated = set_image(conn, &s.id, &link.id, TEST_PNG_1X1, 1_700_000_002)?.unwrap();
+            let ver = updated.image_version.clone().expect("version set");
+            let (mime, bytes, got_ver) = get_image_by_slug(conn, "mug")?.expect("image stored");
+            assert_eq!(mime, "image/png");
+            assert_eq!(bytes, TEST_PNG_1X1);
+            assert_eq!(got_ver, ver);
+
+            // Pausing the link hides its public image; resuming brings it back.
+            assert!(set_active(conn, &s.id, &link.id, false, 1_700_000_003)?);
+            assert!(get_image_by_slug(conn, "mug")?.is_none());
+            assert!(set_active(conn, &s.id, &link.id, true, 1_700_000_004)?);
+            assert!(get_image_by_slug(conn, "mug")?.is_some());
+
+            // Delete image clears version and BLOB.
+            let cleared = delete_image(conn, &s.id, &link.id, 1_700_000_005)?.unwrap();
+            assert!(cleared.image_version.is_none());
+            assert!(get_image_by_slug(conn, "mug")?.is_none());
+
+            // Re-upload then delete link: ON DELETE CASCADE removes image row.
+            assert!(set_image(conn, &s.id, &link.id, TEST_PNG_1X1, 1_700_000_006)?.is_some());
+            assert!(delete(conn, &s.id, &link.id)?);
+            let remaining: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM pay_link_images WHERE link_id = ?1",
+                params![link.id],
+                |r| r.get(0),
+            )?;
+            assert_eq!(remaining, 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn render_hero_photo_live_qty_script_and_storefront_catalog_grid() {
+        let mut mug = PayLink {
+            slug: "mug".into(),
+            title: "Bitcoin Mug".into(),
+            description: "Ceramic 12oz".into(),
+            currency: "USD".into(),
+            fixed_amount: Some("15.50".into()),
+            allow_quantity: true,
+            max_quantity: 5,
+            stock_limit: Some(4),
+            sold_count: 1,
+            image_version: Some("0123456789ab".into()),
+            ..sample_link()
+        };
+        let html = render_link_html_with_opts(
+            "Shop",
+            None,
+            &mug,
+            RenderLinkOpts {
+                now: Some(1_700_000_000),
+                ..Default::default()
+            },
+        );
+        assert!(html
+            .contains("<img class=\"item-hero\" src=\"/pay/mug/image?v=0123456789ab\" alt=\"\">"));
+        assert!(html.contains("data-unit=\"15.50\" data-currency=\"USD\""));
+        assert!(html.contains("id=\"qty-total\""));
+        assert!(html.contains("id=\"pay-submit-btn\""));
+        assert!(html.contains("<script src=\"/assets/pay-qty.js\" defer></script>"));
+        assert!(!html.contains("style=\""));
+        assert!(!html.contains("<style>"));
+
+        // Non-quantity fixed link does not load pay-qty.js.
+        mug.allow_quantity = false;
+        let no_qty_html = render_link_html("Shop", None, &mug, false, false, None);
+        assert!(!no_qty_html.contains("pay-qty.js"));
+
+        // Storefront grid renders cards, lazy image, price pill, stock pill, and closed pill.
+        let closed = PayLink {
+            slug: "early-bird".into(),
+            title: "Early Bird".into(),
+            currency: "SATS".into(),
+            fixed_amount: Some("5000".into()),
+            closes_at: Some(1_600_000_000),
+            image_version: Some("not-valid-hex!".into()),
+            ..sample_link()
+        };
+        let dir = render_directory_html_at(
+            "Shop",
+            Some("/brand/logo?v=abc123"),
+            &[mug.clone(), closed],
+            false,
+            Some(1_700_000_000),
+        );
+        assert!(dir.contains("<main class=\"store-main\">"));
+        assert!(dir.contains("<div class=\"catalog-grid\">"));
+        assert!(dir.contains("<a class=\"catalog-card\" href=\"/pay/mug\">"));
+        assert!(dir.contains("<img class=\"card-img\" src=\"/pay/mug/image?v=0123456789ab\" alt=\"\" loading=\"lazy\">"));
+        assert!(dir.contains("<span class=\"pill pill-stock\">3 left</span>"));
+        assert!(dir.contains("<span class=\"pill pill-muted\">Closed</span>"));
+        // Invalid image_version must be ignored (no broken/unsafe <img> rendered).
+        assert!(!dir.contains("early-bird/image"));
+        assert!(!dir.contains("style=\""));
+        assert!(!dir.contains("<script"));
+    }
+
+    #[test]
+    fn fuzz_render_rich_image_and_directory_xss() {
+        use crate::fuzz::{cases, Rng};
+
+        let payloads = [
+            "\" onerror=\"alert(1)",
+            "javascript:alert(1)",
+            "<script>alert(1)</script>",
+            "abc123\" onclick=\"x",
+            "0123456789abcdef",
+            "../brand/logo",
+            "ABC123",
+            "",
+        ];
+        for case in 0..cases(200) {
+            let mut rng = Rng::for_case(0x1EA6_E550, case);
+            let evil_ver = if rng.below(2) == 0 {
+                payloads[rng.below(payloads.len() as u64) as usize].to_string()
+            } else {
+                rng.ascii(28)
+            };
+            let evil_title = rng.ascii(40);
+            let evil_desc = rng.ascii(60);
+            let link = PayLink {
+                slug: "coffee-mug".into(),
+                title: evil_title,
+                description: evil_desc,
+                currency: "USD".into(),
+                fixed_amount: Some("9.99".into()),
+                allow_quantity: true,
+                stock_limit: Some(5),
+                sold_count: (rng.below(7) as i64),
+                image_version: Some(evil_ver),
+                ..sample_link()
+            };
+            let page = render_link_html_with_opts(
+                "<img src=x onerror=1>",
+                Some("/brand/logo?v=1"),
+                &link,
+                RenderLinkOpts {
+                    now: Some(1_700_000_000),
+                    ..Default::default()
+                },
+            );
+            let dir = render_directory_html_at(
+                "<img src=x onerror=1>",
+                Some("/brand/logo?v=1"),
+                &[link],
+                false,
+                Some(1_700_000_000),
+            );
+            for (kind, doc) in [("page", page), ("dir", dir)] {
+                assert!(!doc.contains("<style>"), "{kind} case {case}: inline style");
+                assert!(!doc.contains("style=\""), "{kind} case {case}: style attr");
+                assert!(!doc.contains("onerror="), "{kind} case {case}: onerror");
+                for seg in doc.split("<img").skip(1) {
+                    assert!(
+                        seg.starts_with(" class=\"logo\" src=\"/brand/logo")
+                            || seg
+                                .starts_with(" class=\"item-hero\" src=\"/pay/coffee-mug/image?v=")
+                            || seg
+                                .starts_with(" class=\"card-img\" src=\"/pay/coffee-mug/image?v="),
+                        "{kind} case {case}: unexpected <img>: {seg:?}"
+                    );
+                }
+            }
+        }
     }
 }

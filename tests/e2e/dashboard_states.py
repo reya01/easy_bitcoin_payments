@@ -2492,6 +2492,138 @@ def main():
 
         ok &= run_case(pw, "sad paths: upkeep empty state, alerts & phone error recovery, live badge, empty backup password",
                        sad_paths_handler, c_sad_paths)
+
+        # ---- Rich Pay Pages (Tier A micro-store) dashboard UI ----
+        rich_pl = {
+            "enabled": True,
+            "links": [
+                {
+                    "id": "pl_oversold", "store_id": "st_1",
+                    "slug": "zine", "title": "Bitcoin Zine", "description": "Issue 1",
+                    "currency": "USD", "fixed_amount": "15", "presets": [], "allow_custom": False,
+                    "min_sats": 1000, "max_sats": None, "allow_note": False, "return_url": None,
+                    "allow_quantity": True, "max_quantity": 5, "stock_limit": 3, "sold_count": 4,
+                    "closes_at": None, "show_in_directory": True, "hide_when_sold_out": False,
+                    "sort_order": -2, "image_version": "0123456789ab",
+                    "active": True, "created_at": 1700000000, "updated_at": 1700000000,
+                }
+            ],
+            "last_create": None,
+            "last_patch": None,
+            "img_uploads": 0,
+            "img_deletes": 0,
+        }
+        def rich_pl_handler(path, req, calls):
+            if path == "/api/v1/admin/invoices/settings":
+                return 200, {"enabled": False, "currencies": ["USD"], "next_number": "1", "customer_names": []}
+            if path.startswith("/pay/") and path.endswith("/image"):
+                return 200, PNG_BYTES
+            if path == "/api/v1/admin/pay-links":
+                if req.method == "POST":
+                    b = json.loads(req.post_data or "{}")
+                    rich_pl["last_create"] = b
+                    item = {
+                        "id": "pl_new_mug", "store_id": "st_1",
+                        "slug": b["slug"], "title": b["title"], "description": b.get("description", ""),
+                        "currency": b.get("currency", "USD"), "fixed_amount": b.get("fixed_amount"),
+                        "presets": b.get("presets", []), "allow_custom": b.get("allow_custom", True),
+                        "min_sats": 1000, "max_sats": None, "allow_note": b.get("allow_note", False),
+                        "return_url": b.get("return_url"),
+                        "allow_quantity": b.get("allow_quantity", False),
+                        "max_quantity": b.get("max_quantity", 10),
+                        "stock_limit": b.get("stock_limit"), "sold_count": 0,
+                        "closes_at": b.get("closes_at"),
+                        "show_in_directory": b.get("show_in_directory", True),
+                        "hide_when_sold_out": b.get("hide_when_sold_out", False),
+                        "sort_order": b.get("sort_order", 0),
+                        "image_version": None,
+                        "active": True, "created_at": 1700000010, "updated_at": 1700000010,
+                    }
+                    rich_pl["links"].append(item)
+                    return 201, item
+                return 200, {"enabled": rich_pl["enabled"], "public_base": "https://pay.example.com", "links": rich_pl["links"]}
+            if path == "/api/v1/admin/pay-links/pl_oversold" and req.method == "PATCH":
+                b = json.loads(req.post_data or "{}")
+                rich_pl["last_patch"] = b
+                for l in rich_pl["links"]:
+                    if l["id"] == "pl_oversold":
+                        for k in ("title", "description", "return_url", "allow_note", "allow_quantity",
+                                  "max_quantity", "stock_limit", "closes_at", "show_in_directory",
+                                  "hide_when_sold_out", "sort_order"):
+                            if k in b: l[k] = b[k]
+                        return 200, l
+                return 404, {"error": {"message": "not found"}}
+            if path.startswith("/api/v1/admin/pay-links/") and path.endswith("/image"):
+                lid = path.split("/")[5]
+                if req.method == "POST":
+                    rich_pl["img_uploads"] += 1
+                    for l in rich_pl["links"]:
+                        if l["id"] == lid:
+                            l["image_version"] = "abcdef123456"
+                            return 200, l
+                if req.method == "DELETE":
+                    rich_pl["img_deletes"] += 1
+                    for l in rich_pl["links"]:
+                        if l["id"] == lid:
+                            l["image_version"] = None
+                            return 200, l
+                return 404, {"error": {"message": "not found"}}
+            return signed_in(path, req, calls)
+
+        def c_rich_pay_pages_store_ui(p, pr, calls):
+            p.click("#tab-inv"); p.wait_for_timeout(400)
+            # 1. Existing oversold item renders thumbnail and red Oversold pill.
+            want(pr, "oversold pill rendered", p.inner_text("#pl-list-wrap"), "Oversold (4 / 3)")
+            if not p.locator('#pl-list-wrap img.pl-thumb[src="/pay/zine/image?v=0123456789ab"]').count():
+                pr.append("item thumbnail must render for pay page with image_version")
+            # 2. Edit / Restock drawer raises stock_limit to 10 -> clears Oversold to 4 / 10 sold, then removes photo.
+            p.click('#pl-list-wrap [data-pl-slug="zine"] button:text-is("Edit / Restock")'); p.wait_for_timeout(200)
+            want(pr, "edit drawer shows sold count hint", p.inner_text('[data-pl-edit-box="zine"]'), "Sold so far: 4")
+            p.fill('[data-pl-edit-stock="zine"]', "10")
+            p.click('[data-pl-edit-box="zine"] button:text-is("Save changes")'); p.wait_for_timeout(350)
+            want(pr, "restocked pill clears oversold", p.inner_text("#pl-list-wrap"), "4 / 10 sold")
+            if "Oversold" in p.inner_text("#pl-list-wrap"):
+                pr.append("Oversold pill must clear once restocked above sold_count")
+            if not rich_pl["last_patch"] or rich_pl["last_patch"].get("stock_limit") != 10:
+                pr.append(f"PATCH must send stock_limit=10, got {rich_pl['last_patch']!r}")
+            p.click('#pl-list-wrap [data-pl-slug="zine"] button:text-is("Edit / Restock")'); p.wait_for_timeout(200)
+            p.click('[data-pl-edit-box="zine"] button:text-is("Remove photo")'); p.wait_for_timeout(350)
+            if rich_pl["img_deletes"] != 1:
+                pr.append("Remove photo must call DELETE /api/v1/admin/pay-links/{id}/image")
+            if p.locator('#pl-list-wrap [data-pl-slug="zine"] img.pl-thumb').count():
+                pr.append("thumbnail must disappear after photo removal")
+            # 3. Create form: Store item options starts collapsed, disables quantity until fixed price set, creates rich item with photo.
+            p.click('#inv-links-body button:text-is("+ New pay page")'); p.wait_for_timeout(200)
+            if p.evaluate("document.getElementById('pl-store-opts').open"):
+                pr.append("Store item options fold must start collapsed")
+            p.click("#pl-store-opts summary"); p.wait_for_timeout(150)
+            if not p.is_disabled("#pl-allow-qty"):
+                pr.append("allow-quantity must be disabled until a fixed price is entered")
+            p.fill("#pl-title", "Bitcoin Mug")
+            p.fill("#pl-fixed", "18")
+            if p.is_disabled("#pl-allow-qty"):
+                pr.append("allow-quantity must enable once a fixed price is entered")
+            p.check("#pl-allow-qty")
+            p.fill("#pl-max-qty", "4")
+            p.fill("#pl-stock-limit", "25")
+            p.check("#pl-hide-sold")
+            p.fill("#pl-sort-order", "-5")
+            p.set_input_files("#pl-photo", {"name": "mug.png", "mimeType": "image/png", "buffer": PNG_BYTES})
+            p.click('#inv-links-body button:text-is("Create pay page")'); p.wait_for_timeout(450)
+            if not rich_pl["last_create"]:
+                pr.append("Create pay page must POST /api/v1/admin/pay-links")
+            else:
+                lc = rich_pl["last_create"]
+                if not lc.get("allow_quantity") or lc.get("max_quantity") != 4 or lc.get("stock_limit") != 25 or not lc.get("hide_when_sold_out") or lc.get("sort_order") != -5:
+                    pr.append(f"Rich store options mismatch in POST body: {lc!r}")
+            if rich_pl["img_uploads"] != 1:
+                pr.append("Selecting #pl-photo on create must auto-upload via POST .../image")
+            want(pr, "new item shows stock pill", p.inner_text("#pl-list-wrap"), "0 / 25 sold")
+            if not p.locator('#pl-list-wrap [data-pl-slug="bitcoin-mug"] img.pl-thumb').count():
+                pr.append("newly created item with photo must display thumbnail")
+
+        ok &= run_case(pw, "Rich Pay Pages store UI: thumbnails, Oversold/stock pills, Edit/Restock PATCH, photo upload/remove, and collapsed store options",
+                       rich_pl_handler, c_rich_pay_pages_store_ui)
     print(f"SHARD_SUMMARY shard={_SHARD['k']}/{_SHARD['n']} ran={_SHARD['ran']} total={_SHARD['i']}")
     sys.exit(0 if ok else 1)
 

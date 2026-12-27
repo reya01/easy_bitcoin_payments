@@ -292,6 +292,7 @@ mod tests {
             webhooks: Arc::new(WebhookEmitter::new(5)),
             pow: crate::pow::PowTracker::new(),
             logo_cache: LogoCache::new(),
+            pay_link_image_cache: crate::routes::pay_links::PayLinkImageCache::new(),
         }
     }
 

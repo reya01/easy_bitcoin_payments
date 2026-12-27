@@ -1,12 +1,14 @@
 //! HTTP routes for opt-in public Payment Links (`/pay`, `/pay/{slug}`) and
 //! their owner-authenticated admin API (`/api/v1/admin/pay-links/...`).
 
-use std::sync::{Arc, LazyLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
-use axum::extract::{Form, Path, Request, State};
+use axum::body::Bytes;
+use axum::extract::{Form, Path, Query, Request, State};
 use axum::http::{
-    header::{CACHE_CONTROL, REFERRER_POLICY},
+    header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, REFERRER_POLICY},
     HeaderMap, HeaderValue, Method, StatusCode,
 };
 use axum::middleware::Next;
@@ -19,6 +21,9 @@ use crate::error::AppError;
 use crate::invoice::{self, NewInvoice};
 use crate::pay_links::{self, CreatePayLink, PayLink};
 use crate::routes::manual_invoices::issue_lightning;
+use crate::routes::page_assets::{
+    etag_header, etag_matches_version, if_none_match, VersionQuery, IMMUTABLE_CACHE,
+};
 use crate::routes::AppState;
 use crate::store;
 use crate::util::{new_id, now_unix};
@@ -29,6 +34,99 @@ use tokio::sync::Semaphore;
 const PUBLIC_CREATE_SLOTS: usize = 4;
 static CREATE_SLOTS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(PUBLIC_CREATE_SLOTS)));
+
+/// Bounded in-memory cache cap for `GET /pay/{slug}/image` (max 64 × 250 KB).
+const MAX_CACHED_IMAGES: usize = 64;
+const FALLBACK_IMAGE_CACHE: &str = "public, max-age=3600";
+
+/// Decoded Pay Page item photo cached in memory so `/pay/{slug}/image` serves
+/// repeat storefront visitors without acquiring the SQLite mutex or re-hashing.
+#[derive(Clone, Debug)]
+pub struct CachedPayLinkImage {
+    pub content_type: &'static str,
+    pub bytes: Bytes,
+    pub etag: HeaderValue,
+    pub version: String,
+}
+
+impl CachedPayLinkImage {
+    fn new(content_type: &'static str, bytes: Vec<u8>, version: String) -> Self {
+        let etag = etag_header(&bytes);
+        Self {
+            content_type,
+            bytes: Bytes::from(bytes),
+            etag,
+            version,
+        }
+    }
+
+    fn matches_version(&self, version: Option<&str>) -> bool {
+        let Some(v) = version.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if v == self.version {
+            return true;
+        }
+        let etag_str = self.etag.to_str().unwrap_or("");
+        etag_matches_version(etag_str, Some(v))
+    }
+}
+
+#[derive(Default)]
+struct PayLinkImageCacheInner {
+    generation: u64,
+    entries: HashMap<String, Arc<CachedPayLinkImage>>,
+    order: VecDeque<String>,
+}
+
+/// Per-`AppState` bounded cache for active Pay Page item photos.
+/// Only caches verified active images (never negative 404s) so arbitrary
+/// attacker slug probes cannot evict real catalog photos.
+#[derive(Clone, Default)]
+pub struct PayLinkImageCache {
+    inner: Arc<RwLock<PayLinkImageCacheInner>>,
+}
+
+impl PayLinkImageCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_cached(&self, slug: &str) -> Result<Arc<CachedPayLinkImage>, u64> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        match guard.entries.get(slug) {
+            Some(img) => Ok(img.clone()),
+            None => Err(guard.generation),
+        }
+    }
+
+    fn populate_if_unchanged(&self, generation: u64, slug: String, img: Arc<CachedPayLinkImage>) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if guard.generation != generation {
+            return;
+        }
+        if !guard.entries.contains_key(&slug) {
+            while guard.entries.len() >= MAX_CACHED_IMAGES {
+                if let Some(evicted) = guard.order.pop_front() {
+                    guard.entries.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            guard.order.push_back(slug.clone());
+        }
+        guard.entries.insert(slug, img);
+    }
+
+    /// Clear all cached photos and bump the generation counter so any in-flight
+    /// cold read cannot repopulate stale bytes after a write/toggle/delete.
+    pub fn invalidate_all(&self) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.entries.clear();
+        guard.order.clear();
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct PaySubmit {
@@ -224,8 +322,79 @@ pub async fn public_directory(State(state): State<AppState>) -> Result<Response,
             ),
         ));
     };
-    let html = pay_links::render_directory_html(&s.name, brand["logo"].as_str(), &links, is_test);
+    let html = pay_links::render_directory_html_at(
+        &s.name,
+        brand["logo"].as_str(),
+        &links,
+        is_test,
+        Some(now_unix()),
+    );
     Ok(html_response(StatusCode::OK, html))
+}
+
+/// `GET /pay/{slug}/image` — serve the sanitized PNG/JPEG/WebP item photo for
+/// an active public Pay Page (404 when Pay Pages are disabled, the link is
+/// paused/missing, or no photo is set).
+pub async fn public_link_image(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Query(q): Query<VersionQuery>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let Ok(clean_slug) = pay_links::validate_slug(&slug) else {
+        return Err(AppError::NotFound);
+    };
+    let cached = match state.pay_link_image_cache.get_cached(&clean_slug) {
+        Ok(img) => img,
+        Err(generation) => {
+            let slug_for_db = clean_slug.clone();
+            let loaded = state
+                .db
+                .call(move |conn| {
+                    if !pay_links::is_enabled(conn)? {
+                        return Ok(None);
+                    }
+                    pay_links::get_image_by_slug(conn, &slug_for_db)
+                })
+                .await?
+                .map(|(mime, bytes, version)| {
+                    Arc::new(CachedPayLinkImage::new(mime, bytes, version))
+                });
+            let Some(img) = loaded else {
+                return Err(AppError::NotFound);
+            };
+            state
+                .pay_link_image_cache
+                .populate_if_unchanged(generation, clean_slug, img.clone());
+            img
+        }
+    };
+
+    let cache_control = if cached.matches_version(q.v.as_deref()) {
+        IMMUTABLE_CACHE
+    } else {
+        FALLBACK_IMAGE_CACHE
+    };
+    let etag_str = cached.etag.to_str().unwrap_or("");
+    if if_none_match(&headers, etag_str) {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
+                (ETAG, cached.etag.clone()),
+            ],
+        )
+            .into_response());
+    }
+    Ok((
+        [
+            (CONTENT_TYPE, HeaderValue::from_static(cached.content_type)),
+            (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
+            (ETAG, cached.etag.clone()),
+        ],
+        cached.bytes.clone(),
+    )
+        .into_response())
 }
 
 fn is_private_lan_ip(raw: &str) -> bool {
@@ -1125,9 +1294,14 @@ pub async fn admin_set_enabled(
     Json(req): Json<SetEnabledRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let enabled = req.enabled;
+    let img_cache = state.pay_link_image_cache.clone();
     state
         .db
-        .call(move |conn| pay_links::set_enabled(conn, enabled))
+        .call(move |conn| {
+            pay_links::set_enabled(conn, enabled)?;
+            img_cache.invalidate_all();
+            Ok(())
+        })
         .await?;
     Ok(Json(serde_json::json!({ "enabled": enabled })))
 }
@@ -1200,6 +1374,61 @@ pub async fn admin_update(
     Ok(Json(link))
 }
 
+/// `POST /api/v1/admin/pay-links/{id}/image` — upload or replace a Pay Page item
+/// photo (sanitized PNG, JPEG, or WebP, max 250 KB).
+pub async fn admin_set_image(
+    State(state): State<AppState>,
+    auth: OwnerAuth,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<PayLink>, AppError> {
+    let (mime, cleaned, version) = pay_links::sanitize_item_image(&body)?;
+    let store_id = auth.store.id.clone();
+    let now = now_unix();
+    let img_cache = state.pay_link_image_cache.clone();
+    let updated = state
+        .db
+        .call(move |conn| {
+            let link = pay_links::store_sanitized_image(
+                conn, &store_id, &id, mime, &cleaned, &version, now,
+            )?;
+            if link.is_some() {
+                img_cache.invalidate_all();
+            }
+            Ok(link)
+        })
+        .await?;
+    let Some(link) = updated else {
+        return Err(AppError::NotFound);
+    };
+    Ok(Json(link))
+}
+
+/// `DELETE /api/v1/admin/pay-links/{id}/image` — remove a Pay Page's item photo.
+pub async fn admin_delete_image(
+    State(state): State<AppState>,
+    auth: OwnerAuth,
+    Path(id): Path<String>,
+) -> Result<Json<PayLink>, AppError> {
+    let store_id = auth.store.id.clone();
+    let now = now_unix();
+    let img_cache = state.pay_link_image_cache.clone();
+    let updated = state
+        .db
+        .call(move |conn| {
+            let link = pay_links::delete_image(conn, &store_id, &id, now)?;
+            if link.is_some() {
+                img_cache.invalidate_all();
+            }
+            Ok(link)
+        })
+        .await?;
+    let Some(link) = updated else {
+        return Err(AppError::NotFound);
+    };
+    Ok(Json(link))
+}
+
 /// `POST /api/v1/admin/pay-links/{id}/toggle` — pause or resume one payment link.
 pub async fn admin_toggle(
     State(state): State<AppState>,
@@ -1210,9 +1439,16 @@ pub async fn admin_toggle(
     let store_id = auth.store.id.clone();
     let now = now_unix();
     let active = req.active;
+    let img_cache = state.pay_link_image_cache.clone();
     let found = state
         .db
-        .call(move |conn| pay_links::set_active(conn, &store_id, &id, active, now))
+        .call(move |conn| {
+            let ok = pay_links::set_active(conn, &store_id, &id, active, now)?;
+            if ok {
+                img_cache.invalidate_all();
+            }
+            Ok(ok)
+        })
         .await?;
     if !found {
         return Err(AppError::NotFound);
@@ -1227,9 +1463,16 @@ pub async fn admin_delete(
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     let store_id = auth.store.id.clone();
+    let img_cache = state.pay_link_image_cache.clone();
     let found = state
         .db
-        .call(move |conn| pay_links::delete(conn, &store_id, &id))
+        .call(move |conn| {
+            let ok = pay_links::delete(conn, &store_id, &id)?;
+            if ok {
+                img_cache.invalidate_all();
+            }
+            Ok(ok)
+        })
         .await?;
     if !found {
         return Err(AppError::NotFound);

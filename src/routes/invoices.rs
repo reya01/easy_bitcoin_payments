@@ -1572,6 +1572,7 @@ mod lightning_timeout_tests {
             webhooks: Arc::new(WebhookEmitter::new(5)),
             pow: crate::pow::PowTracker::new(),
             logo_cache: crate::routes::brand::LogoCache::new(),
+            pay_link_image_cache: crate::routes::pay_links::PayLinkImageCache::new(),
         };
 
         let (status, Json(resp)) = create(
@@ -1656,6 +1657,7 @@ mod lightning_timeout_tests {
             webhooks: Arc::new(WebhookEmitter::new(5)),
             pow: crate::pow::PowTracker::new(),
             logo_cache: crate::routes::brand::LogoCache::new(),
+            pay_link_image_cache: crate::routes::pay_links::PayLinkImageCache::new(),
         };
 
         let call = |order_id: &str, expiry_minutes: i64| {

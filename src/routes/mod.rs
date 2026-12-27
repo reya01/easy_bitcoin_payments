@@ -56,6 +56,8 @@ pub struct AppState {
     pub pow: crate::pow::PowTracker,
     /// Per-server in-memory cache for `GET /brand/logo` (invalidated on logo upload/removal).
     pub logo_cache: crate::routes::brand::LogoCache,
+    /// Per-server bounded cache for `GET /pay/{slug}/image` (invalidated on photo/link mutations).
+    pub pay_link_image_cache: crate::routes::pay_links::PayLinkImageCache,
 }
 
 impl AppState {
@@ -310,9 +312,10 @@ pub fn router(state: AppState) -> Router {
         .route("/r/{token}", get(checkout::receipt))
         // The shop's logo on the checkout page, served from here (no outside site).
         .route("/brand/logo", get(brand::logo))
-        // Opt-in public Payment Links (read-only pages).
+        // Opt-in public Payment Links (read-only pages and sanitized item photos).
         .route("/pay", get(pay_links::public_directory))
         .route("/pay/{slug}", get(pay_links::public_link))
+        .route("/pay/{slug}/image", get(pay_links::public_link_image))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             pay_links::stamp_client_ip,
@@ -468,6 +471,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/admin/pay-links/{id}",
             axum::routing::patch(pay_links::admin_update).delete(pay_links::admin_delete),
+        )
+        .route(
+            "/api/v1/admin/pay-links/{id}/image",
+            post(pay_links::admin_set_image)
+                .delete(pay_links::admin_delete_image)
+                .layer(DefaultBodyLimit::max(
+                    crate::pay_links::MAX_IMAGE_BYTES + 1024,
+                )),
         )
         .route("/api/v1/admin/status", get(admin::status))
         .route("/api/v1/admin/settlements", get(admin::settlements))
@@ -714,6 +725,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/assets/pay.css", get(page_assets::pay_css))
         .route("/assets/pay-pow.js", get(page_assets::pay_pow_js))
+        .route("/assets/pay-qty.js", get(page_assets::pay_qty_js))
         .route("/assets/embed.js", get(page_assets::embed_js))
         .route("/assets/setup.js", get(page_assets::setup_js))
         .route("/assets/setup.css", get(page_assets::setup_css))

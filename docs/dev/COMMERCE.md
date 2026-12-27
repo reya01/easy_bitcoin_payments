@@ -1,7 +1,7 @@
-# Sovereign commerce: making WooCommerce optional (planned)
+# Sovereign commerce: making WooCommerce optional
 
-**Status: Stage 1 (v0.5) is built in code (awaiting its mainnet gate); Stages 2–4 remain planned
-for after 1.0. Nothing here is a promise of dates.**
+**Status: Stage 1 (v0.5) and Stage 2 (Tier A — Rich Pay Pages) are built in code (awaiting their
+mainnet gates); Stages 3–4 remain planned for after 1.0. Nothing here is a promise of dates.**
 This is the "after 1.0" commerce track in [ROADMAP.md](../ROADMAP.md). Each stage is a gate
 someone can run, in the same way as the stages before 1.0.
 
@@ -23,13 +23,16 @@ Only then do we look at Shopify, payouts and hosts again. In-person counter POS 
 Shopify. The aim is not to replace an accountant's software or a full storefront platform;
 it is to make the common small-shop case need nothing else.
 
-## What already exists (checked in the code, 24 December 2026)
+## What already exists (checked in the code, 27 December 2026)
 
-- **Pay Pages & Website button** (`src/pay_links.rs`, `src/routes/pay_links.rs`, `assets/embed.js`,
-  `src/routes/page_assets.rs`, migration 0018): opt-in public `/pay` and `/pay/{slug}` pages,
+- **Pay Pages, Website button & Rich Pay Pages micro-store** (`src/pay_links.rs`,
+  `src/routes/pay_links.rs`, `assets/embed.js`, `assets/pay-qty.js`, `src/routes/page_assets.rs`,
+  migrations 0018 and 0025): opt-in public `/pay` storefront catalog grid and `/pay/{slug}` pages,
   fresh single-use invoices with a 15-minute expiry, strict per-IP, per-link and global caps,
-  WebCrypto SHA-256 PoW, optional return page, copy-paste HTML/Markdown buttons, and an optional
-  self-hosted display-only `/assets/embed.js` script.
+  WebCrypto SHA-256 PoW, optional return page, copy-paste HTML/Markdown buttons, optional
+  self-hosted display-only `/assets/embed.js`, server-authoritative quantity multiplication,
+  atomic stock caps & oversold alerts, close dates, storefront visibility/ordering, sanitized
+  item photos (`/pay/{slug}/image`), and owner Edit / Restock controls.
 - **Hosted checkout** `/i/{id}` with `/i/{id}/json`, `/i/{id}/status`, and backwards-compatible
   `/i/{id}/rails`; Lightning and Ark, live status, return to the shop link.
 - **Signed webhook outbox & custom webhook endpoints** (`src/webhook_outbox.rs`,
@@ -99,31 +102,30 @@ no new money rules.
 verified by an outside receiver; the receipt opens on a phone without signing in; upgrade
 from the previous release keeps all data.
 
-## Stage 2 (Tier A, planned — candidate to pull forward ahead of v1.1): Rich Pay Pages
+## Stage 2 (Tier A, pulled forward ahead of v0.4.0 — built; awaiting mainnet gate): Rich Pay Pages
 
 The Stripe Payment Links / single-page micro-store step — still with zero buyer accounts, zero customer PII, zero cart complexity, and zero breaking changes. Every existing Pay Page, checkout, backup, and API stays untouched.
 
-- **Additive migration (`migrations/0024_pay_links_rich.sql`):**
-  - Add columns with safe defaults to `pay_links`: `allow_quantity INTEGER NOT NULL DEFAULT 0`, `max_quantity INTEGER NOT NULL DEFAULT 10`, `stock_limit INTEGER`, `sold_count INTEGER NOT NULL DEFAULT 0`, and `closes_at INTEGER`.
-  - Store optional item photos in a separate `pay_link_images(link_id TEXT PRIMARY KEY REFERENCES pay_links(id) ON DELETE CASCADE, mime TEXT NOT NULL, bytes BLOB NOT NULL, version TEXT NOT NULL)` table so normal `pay_links` queries stay lean and backup size stays bounded.
-- **Server-authoritative quantity math (`src/pay_links.rs`):**
-  - Extend `resolve_charge` with `submitted_qty: Option<u32>`. Quantity is honoured **only** when `fixed_amount.is_some() && allow_quantity` (clamped in Rust to `1..=max_quantity`, hard upper bound `50`); otherwise forced to `1`.
-  - Multiply in Rust with checked arithmetic (`unit_minor * qty` before `fiat_to_sats`, or `checked_mul` for sats), still enforcing `MIN_AMOUNT_SATS`, `max_sats`, and `server_max_sats`.
-  - Record `pay_link_qty` in `invoices.metadata_json` (stripped from shop API creates like other reserved keys), include additive `"quantity"` in `pay_link.paid` / `pay_link.overpaid` webhook payloads, and show `× N` on `/r/{token}` receipts when `qty > 1`.
-- **Spam-proof atomic stock cap & close date (`src/pay_links.rs`, `src/watcher.rs`):**
-  - `POST /pay/{slug}` refuses new invoices when `closes_at <= now` or `sold_count + qty > stock_limit` (plain message: *"Sold out"*, *"Only N left"*, or *"Sales closed"*).
-  - Stock is **never** reserved on `pending` (so unpaid spam cannot lock out buyers); `sold_count` increments atomically in the watcher's SQLite transaction when an invoice first transitions to `paid` or `overpaid`.
-  - If two buyers simultaneously pay for the last unit, both payments still credit and sweep safely (never lose money), and `new_sold_count > stock_limit` raises an **Alerts** item (*"Pay Page oversold — contact buyer or restock"*).
-- **Item photos (`src/brand.rs`, `src/routes/pay_links.rs`):**
-  - Reuse `brand::sanitize_logo` (decode/re-encode PNG/JPEG/WebP, strip EXIF, per-image byte cap e.g. `<= 250 KB`, browser auto-shrink on upload).
-  - Serve at `GET /pay/{slug}/image?v=<version>` with magic-byte `Content-Type`, `X-Content-Type-Options: nosniff`, and `Cross-Origin-Resource-Policy: same-origin`.
-- **Mini-store UI (`assets/pay.css`, `assets/dashboard.js`):**
-  - Upgrade `/pay` into a responsive catalog card grid showing optional thumbnails, prices, and availability pills (`"3 left"`, `"Sold out"`, `"Closed"`).
-  - Show optional photo, quantity stepper, and sold-out/closed states on `/pay/{slug}`.
-  - Add a folded *"Store item options (optional)"* section in **Get Paid → Pay Pages** with photo picker, quantity toggle, stock limit (with live `sold / limit` counter and restock adjustment), and close date.
-- **2-PR rollout & tests:**
-  - **PR 1 (data + Rust money/stock rules):** migration `0024`, `resolve_charge` quantity math, atomic `sold_count` + oversell alert, webhook/receipt quantity fields, unit + property tests on quantity/stock overflow, concurrent 300-request stock-cap test, and mutant/Kani coverage.
-  - **PR 2 (photos + mini-store UI):** `pay_link_images` route + upload, `/pay` grid & `/pay/{slug}` quantity/sold-out views, dashboard controls, mocked & desktop/phone E2E, and backup/restore round-trip test.
+- **Additive migration (`migrations/0025_pay_links_rich.sql`, built):**
+  - Adds columns with safe defaults to `pay_links`: `allow_quantity INTEGER NOT NULL DEFAULT 0`, `max_quantity INTEGER NOT NULL DEFAULT 10`, `stock_limit INTEGER`, `sold_count INTEGER NOT NULL DEFAULT 0`, `closes_at INTEGER`, `show_in_directory INTEGER NOT NULL DEFAULT 1`, `hide_when_sold_out INTEGER NOT NULL DEFAULT 0`, and `sort_order INTEGER NOT NULL DEFAULT 0`.
+  - Stores optional item photos in a separate `pay_link_images(link_id TEXT PRIMARY KEY REFERENCES pay_links(id) ON DELETE CASCADE, mime TEXT NOT NULL, bytes BLOB NOT NULL, version TEXT NOT NULL)` table so normal `pay_links` queries stay lean and backup size stays bounded.
+- **Server-authoritative quantity math (`src/pay_links.rs`, built):**
+  - `resolve_charge_with_qty` honours quantity **only** when `fixed_amount.is_some() && allow_quantity` (clamped in Rust to `1..=max_quantity`, hard upper bound `50`); otherwise forced to `1`.
+  - Multiplies in Rust with exact checked `i128` minor-unit arithmetic (`unit_minor * qty` before `fiat_to_sats`, or `checked_mul` for sats), still enforcing `MIN_AMOUNT_SATS`, `max_sats`, and `server_max_sats`.
+  - Records `pay_link_qty` in `invoices.metadata_json` (stripped from shop API creates like other reserved keys), includes additive `"quantity"` in `pay_link.paid` / `pay_link.overpaid` webhook payloads, and shows `× N` on `/r/{token}` receipts when `qty > 1`.
+- **Spam-proof atomic stock cap & close date (`src/pay_links.rs`, `src/invoice.rs`, `src/watcher.rs`, built):**
+  - `POST /pay/{slug}` refuses new invoices (pre-quote and atomically inside the creation transaction, HTTP `409 Conflict`) when `closes_at <= now` or `sold_count + qty > stock_limit`.
+  - Stock is **never** reserved on `pending` (so unpaid spam cannot lock out buyers); `sold_count` increments atomically inside `invoice::record_payment` when an invoice first transitions to `paid` or `overpaid`.
+  - If two buyers simultaneously pay for the last unit, both payments still credit and sweep safely (never lose money), and `sold_count > stock_limit` records a `pay_link.oversold` audit row and queues a `pay_link_oversold` phone alert.
+- **Item photos (`src/pay_links.rs`, `src/routes/pay_links.rs`, built):**
+  - Reuses `brand::sanitize_logo` (strict PNG/JPEG/WebP allowlist & EXIF/polyglot stripping, max `250 KB`, client-side auto-shrink on upload) and serves at `GET /pay/{slug}/image?v=<version>` from a bounded per-`AppState` cache (`PayLinkImageCache`, invalidated on upload/delete/toggle/disable) with magic-byte `Content-Type`, `ETag`/`304`, `immutable` caching, `X-Content-Type-Options: nosniff`, and `Cross-Origin-Resource-Policy: same-origin`.
+- **Mini-store UI (`assets/pay.css`, `assets/pay-qty.js`, `assets/dashboard.js`, `assets/dashboard.css`, built):**
+  - Upgrades `/pay` into a responsive catalog card grid showing optional thumbnails, prices, and availability pills (`"3 left"`, `"Only 1 left"`, `"Sold out"`, `"Closed"`).
+  - Shows optional hero photo, quantity selector with progressive-enhancement live total preview (`assets/pay-qty.js`), and sold-out/closed states on `/pay/{slug}`.
+  - Adds a collapsed *"Store item options"* fold in **Get Paid → Pay Pages** plus thumbnails, live `sold / limit` & `Oversold` pills, and an inline **Edit / Restock** drawer (`PATCH /api/v1/admin/pay-links/{id}` + photo upload/remove).
+- **2-PR rollout & tests (both built):**
+  - **PR 1 (`#687`, merged):** migration `0025`, `resolve_charge_with_qty` minor-unit math, atomic `sold_count` + oversell alert, `PATCH /api/v1/admin/pay-links/{id}`, webhook/receipt quantity fields, unit + fuzz tests, and 300-task concurrency test.
+  - **PR 2:** `pay_link_images` endpoints & bounded cache, `/pay` catalog grid & `/pay/{slug}` hero photo + `pay-qty.js`, dashboard controls, mocked Playwright E2E, HTTP photo/cache tests, and encrypted backup/restore round-trip test.
 
 *Gate:* a real capped product sells on mainnet without overselling; concurrent test passes; the totals appear correctly in the accounting exports; upgrade and restore drills pass.
 

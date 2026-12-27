@@ -153,6 +153,7 @@ mod tests {
             webhooks: Arc::new(WebhookEmitter::new(5)),
             pow: crate::pow::PowTracker::new(),
             logo_cache: crate::routes::brand::LogoCache::new(),
+            pay_link_image_cache: crate::routes::pay_links::PayLinkImageCache::new(),
         };
 
         let (open_hdrs, Json(open_res)) =

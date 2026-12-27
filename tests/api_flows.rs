@@ -87,6 +87,7 @@ async fn serve_with_rates(
         webhooks: Arc::new(WebhookEmitter::new(5)),
         pow: easy_bitcoin_payments::pow::PowTracker::new(),
         logo_cache: easy_bitcoin_payments::routes::brand::LogoCache::new(),
+        pay_link_image_cache: easy_bitcoin_payments::routes::pay_links::PayLinkImageCache::new(),
     };
     let app = router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5619,6 +5620,7 @@ async fn serve_fresh_setup(barkd_url: String, tried_before: bool) -> (String, Ap
         webhooks: Arc::new(WebhookEmitter::new(5)),
         pow: easy_bitcoin_payments::pow::PowTracker::new(),
         logo_cache: easy_bitcoin_payments::routes::brand::LogoCache::new(),
+        pay_link_image_cache: easy_bitcoin_payments::routes::pay_links::PayLinkImageCache::new(),
     };
     let app = router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5736,6 +5738,7 @@ async fn fresh_setup_defaults_to_mainnet_and_requires_confirmation() {
         webhooks: Arc::new(WebhookEmitter::new(5)),
         pow: easy_bitcoin_payments::pow::PowTracker::new(),
         logo_cache: easy_bitcoin_payments::routes::brand::LogoCache::new(),
+        pay_link_image_cache: easy_bitcoin_payments::routes::pay_links::PayLinkImageCache::new(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let test_base = format!("http://{}", listener.local_addr().unwrap());
@@ -9936,4 +9939,411 @@ async fn pay_link_concurrent_300_payments_stock_cap_oversell_alert_and_idempoten
     assert!(!restocked.is_oversold());
     assert_eq!(restocked.sold_count, 12);
     assert_eq!(restocked.remaining_stock(), Some(3));
+}
+
+#[tokio::test]
+async fn rich_pay_pages_item_photos_caching_grid_and_qty_script() {
+    const PNG_1X1: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0,
+        0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89, 0, 0, 0, 10, b'I', b'D', b'A',
+        b'T', 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4,
+        0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let (base, state, _store_id, api_key) = spawn_test_server().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Static /assets/pay-qty.js serves with nosniff + JS content-type.
+    let js_res = client
+        .get(format!("{base}/assets/pay-qty.js"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(js_res.status(), 200);
+    assert_eq!(js_res.headers()["x-content-type-options"], "nosniff");
+    let js_body = js_res.text().await.unwrap();
+    assert!(js_body.contains("pay-submit-btn"));
+
+    // 2. Enable Pay Pages and create a fixed-price quantity item.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/enabled"))
+            .bearer_auth(&api_key)
+            .json(&json!({ "enabled": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let created: Value = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .bearer_auth(&api_key)
+        .json(&json!({
+            "slug": "mug",
+            "title": "Bitcoin Mug",
+            "description": "Ceramic 12oz",
+            "currency": "USD",
+            "fixed_amount": "15",
+            "allow_custom": false,
+            "allow_quantity": true,
+            "max_quantity": 4,
+            "stock_limit": 5,
+            "show_in_directory": true,
+            "sort_order": -1
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let link_id = created["id"].as_str().unwrap().to_string();
+    assert!(created["image_version"].is_null());
+
+    // 3. Unauthenticated upload rejected with 401; SVG and oversized rejected.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/{link_id}/image"))
+            .body(PNG_1X1.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/{link_id}/image"))
+            .bearer_auth(&api_key)
+            .body(b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let mut too_big = PNG_1X1.to_vec();
+    too_big.resize(easy_bitcoin_payments::pay_links::MAX_IMAGE_BYTES + 2048, 0);
+    let big_status = client
+        .post(format!("{base}/api/v1/admin/pay-links/{link_id}/image"))
+        .bearer_auth(&api_key)
+        .body(too_big)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert!(
+        big_status == 400 || big_status == 413,
+        "oversized upload must be rejected with 400 or 413, got {big_status}"
+    );
+
+    // 4. Upload PNG with trailing polyglot garbage -> sanitized bytes + version returned.
+    let mut polyglot = PNG_1X1.to_vec();
+    polyglot.extend_from_slice(b"TRAILING_GARBAGE<script>alert(1)</script>");
+    let up_res = client
+        .post(format!("{base}/api/v1/admin/pay-links/{link_id}/image"))
+        .bearer_auth(&api_key)
+        .header("content-type", "application/octet-stream")
+        .body(polyglot)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_res.status(), 200);
+    let up_json: Value = up_res.json().await.unwrap();
+    let ver = up_json["image_version"].as_str().unwrap().to_string();
+    assert_eq!(ver.len(), 12);
+
+    // 5. Public GET /pay/mug/image?v=... serves immutable sanitized PNG with security headers.
+    let img_res = client
+        .get(format!("{base}/pay/mug/image?v={ver}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(img_res.status(), 200);
+    assert_eq!(img_res.headers()["content-type"], "image/png");
+    assert_eq!(
+        img_res.headers()["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(img_res.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(
+        img_res.headers()["cross-origin-resource-policy"],
+        "same-origin"
+    );
+    let etag = img_res.headers()["etag"].to_str().unwrap().to_string();
+    let img_bytes = img_res.bytes().await.unwrap();
+    assert_eq!(img_bytes.as_ref(), PNG_1X1);
+
+    // 6. Conditional If-None-Match returns 304 Not Modified; unversioned uses 1h cache.
+    let not_mod = client
+        .get(format!("{base}/pay/mug/image?v={ver}"))
+        .header("host", "localhost")
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_mod.status(), 304);
+    let unversioned = client
+        .get(format!("{base}/pay/mug/image"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unversioned.status(), 200);
+    assert_eq!(
+        unversioned.headers()["cache-control"],
+        "public, max-age=3600"
+    );
+
+    // 7. Storefront /pay shows catalog grid + card image + stock pill; /pay/mug shows hero + pay-qty.js.
+    let dir_html = client
+        .get(format!("{base}/pay"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(dir_html.contains("class=\"catalog-grid\""));
+    assert!(dir_html.contains(&format!("/pay/mug/image?v={ver}")));
+    assert!(dir_html.contains("5 left"));
+
+    let item_html = client
+        .get(format!("{base}/pay/mug"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(item_html.contains(&format!(
+        "class=\"item-hero\" src=\"/pay/mug/image?v={ver}\""
+    )));
+    assert!(item_html.contains("data-unit=\"15\" data-currency=\"USD\""));
+    assert!(item_html.contains("/assets/pay-qty.js"));
+
+    // 8. Pausing link invalidates RAM cache -> 404 immediately; resuming restores 200.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/{link_id}/toggle"))
+            .bearer_auth(&api_key)
+            .json(&json!({ "active": false }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/pay/mug/image?v={ver}"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/{link_id}/toggle"))
+            .bearer_auth(&api_key)
+            .json(&json!({ "active": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/pay/mug/image?v={ver}"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 9. Turning Pay Pages off invalidates cache -> 404 immediately; turning back on restores 200.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/enabled"))
+            .bearer_auth(&api_key)
+            .json(&json!({ "enabled": false }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/pay/mug/image?v={ver}"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/enabled"))
+            .bearer_auth(&api_key)
+            .json(&json!({ "enabled": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/pay/mug/image?v={ver}"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 10. Deleting photo clears image_version and invalidates cache -> 404 immediately.
+    let del_res = client
+        .delete(format!("{base}/api/v1/admin/pay-links/{link_id}/image"))
+        .bearer_auth(&api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), 200);
+    let del_json: Value = del_res.json().await.unwrap();
+    assert!(del_json["image_version"].is_null());
+    assert_eq!(
+        client
+            .get(format!("{base}/pay/mug/image?v={ver}"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    let _ = state;
+}
+
+#[tokio::test]
+async fn rich_pay_pages_encrypted_backup_and_restore_round_trip() {
+    const PNG_1X1: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0,
+        0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89, 0, 0, 0, 10, b'I', b'D', b'A',
+        b'T', 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4,
+        0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let root = std::env::temp_dir().join(format!(
+        "ebp-rich-backup-{}-{}",
+        std::process::id(),
+        now_unix()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let src_path = root.join("src.sqlite3");
+    let db = Db::open(src_path.to_str().unwrap()).unwrap();
+
+    let (store_id, link_id, expected_ver, db_entry) = db
+        .call(|conn| {
+            let (s, _, _) = store::create(conn, "Backup Store", None)?;
+            let link = easy_bitcoin_payments::pay_links::create(
+                conn,
+                &s.id,
+                easy_bitcoin_payments::pay_links::CreatePayLink {
+                    slug: "zine-pack".into(),
+                    title: "Zine Pack".into(),
+                    description: "Signed edition".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("24.50".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(6),
+                    stock_limit: Some(12),
+                    closes_at: Some(2_000_000_000),
+                    show_in_directory: true,
+                    hide_when_sold_out: true,
+                    sort_order: -3,
+                    ..Default::default()
+                },
+                1_700_000_000,
+            )?;
+            let meta = format!(r#"{{"pay_link_id":"{}","pay_link_qty":2}}"#, link.id);
+            assert!(!easy_bitcoin_payments::pay_links::record_paid_sale(
+                conn,
+                &meta,
+                1_700_000_010
+            )?);
+            let with_img = easy_bitcoin_payments::pay_links::set_image(
+                conn,
+                &s.id,
+                &link.id,
+                PNG_1X1,
+                1_700_000_020,
+            )?
+            .unwrap();
+            let ver = with_img.image_version.clone().expect("version present");
+            let entry = easy_bitcoin_payments::backup::database_entry(conn)?;
+            Ok((s.id, link.id, ver, entry))
+        })
+        .await
+        .unwrap();
+
+    // Seal encrypted backup bundle, reopen, and restore into a brand new folder.
+    let pw = "RichPayPagesBackupPw123!";
+    let sealed = easy_bitcoin_payments::backup::seal_with(&[db_entry], pw, 1_000).unwrap();
+    let entries = easy_bitcoin_payments::backup::open(&sealed, pw).unwrap();
+    let restore_root = root.join("restored");
+    easy_bitcoin_payments::backup::restore_to(&entries, &restore_root).unwrap();
+
+    let restored_db = Db::open(restore_root.join("ebp.sqlite3").to_str().unwrap()).unwrap();
+    let (restored_link, restored_img) = restored_db
+        .call(move |conn| {
+            let link = easy_bitcoin_payments::pay_links::get_by_id(conn, &store_id, &link_id)?
+                .expect("pay link restored");
+            let img = easy_bitcoin_payments::pay_links::get_image_by_slug(conn, "zine-pack")?
+                .expect("item photo BLOB restored");
+            Ok((link, img))
+        })
+        .await
+        .unwrap();
+
+    drop(restored_db);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(restored_link.title, "Zine Pack");
+    assert!(restored_link.allow_quantity);
+    assert_eq!(restored_link.max_quantity, 6);
+    assert_eq!(restored_link.stock_limit, Some(12));
+    assert_eq!(restored_link.sold_count, 2);
+    assert_eq!(restored_link.closes_at, Some(2_000_000_000));
+    assert!(restored_link.show_in_directory);
+    assert!(restored_link.hide_when_sold_out);
+    assert_eq!(restored_link.sort_order, -3);
+    assert_eq!(
+        restored_link.image_version.as_deref(),
+        Some(expected_ver.as_str())
+    );
+    assert_eq!(restored_img.0, "image/png");
+    assert_eq!(restored_img.1, PNG_1X1);
+    assert_eq!(restored_img.2, expected_ver);
 }

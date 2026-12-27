@@ -1388,13 +1388,21 @@ pub fn delete(conn: &Connection, store_id: &str, id: &str) -> Result<bool, AppEr
     Ok(changed > 0)
 }
 
+/// Sanitized Pay Page item photo ready for storage or public serving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayLinkImage {
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
+    pub version: String,
+}
+
 /// Strictly validate and strip metadata/EXIF/polyglot trailing bytes from an
 /// uploaded Pay Page item photo (PNG, JPEG, or WebP, max 250 KB).
 ///
 /// Reuses [`crate::brand::sanitize_logo`] and [`crate::brand::logo_type`] so
 /// SVG and damaged files are refused and `Content-Type` is always derived from
 /// magic bytes rather than caller headers.
-pub fn sanitize_item_image(bytes: &[u8]) -> Result<(&'static str, Vec<u8>, String), AppError> {
+pub fn sanitize_item_image(bytes: &[u8]) -> Result<PayLinkImage, AppError> {
     if bytes.is_empty() {
         return Err(AppError::BadRequest("Choose a picture first.".into()));
     }
@@ -1413,7 +1421,11 @@ pub fn sanitize_item_image(bytes: &[u8]) -> Result<(&'static str, Vec<u8>, Strin
         .ok_or_else(|| AppError::BadRequest("Use a PNG, JPEG or WebP picture.".into()))?;
     let digest = Sha256::digest(&cleaned);
     let version = hex::encode(&digest[..6]);
-    Ok((mime, cleaned, version))
+    Ok(PayLinkImage {
+        mime,
+        bytes: cleaned,
+        version,
+    })
 }
 
 /// Persist an already-sanitized item photo (from [`sanitize_item_image`]) for
@@ -1422,17 +1434,15 @@ pub fn store_sanitized_image(
     conn: &Connection,
     store_id: &str,
     id: &str,
-    mime: &'static str,
-    cleaned: &[u8],
-    version: &str,
+    image: &PayLinkImage,
     now: i64,
 ) -> Result<Option<PayLink>, AppError> {
     if get_by_id(conn, store_id, id)?.is_none() {
         return Ok(None);
     }
-    if cleaned.is_empty()
-        || cleaned.len() > MAX_IMAGE_BYTES
-        || crate::brand::logo_type(cleaned) != Some(mime)
+    if image.bytes.is_empty()
+        || image.bytes.len() > MAX_IMAGE_BYTES
+        || crate::brand::logo_type(&image.bytes) != Some(image.mime)
     {
         return Err(AppError::BadRequest(
             "Use a PNG, JPEG or WebP picture under 250 KB.".into(),
@@ -1445,7 +1455,7 @@ pub fn store_sanitized_image(
          SET mime = excluded.mime,
              bytes = excluded.bytes,
              version = excluded.version",
-        params![id, mime, cleaned, version],
+        params![id, image.mime, &image.bytes, &image.version],
     )?;
     conn.execute(
         "UPDATE pay_links SET updated_at = ?1 WHERE id = ?2 AND store_id = ?3",
@@ -1463,8 +1473,8 @@ pub fn set_image(
     bytes: &[u8],
     now: i64,
 ) -> Result<Option<PayLink>, AppError> {
-    let (mime, cleaned, version) = sanitize_item_image(bytes)?;
-    store_sanitized_image(conn, store_id, id, mime, &cleaned, &version, now)
+    let image = sanitize_item_image(bytes)?;
+    store_sanitized_image(conn, store_id, id, &image, now)
 }
 
 /// Remove any stored item photo for one Pay Page.
@@ -1492,10 +1502,7 @@ pub fn delete_image(
 /// Load a public Pay Page's item photo by slug (active links only).
 /// Re-verifies the magic-byte MIME type on read so served responses never trust
 /// a database column over the actual image bytes.
-pub fn get_image_by_slug(
-    conn: &Connection,
-    slug: &str,
-) -> Result<Option<(&'static str, Vec<u8>, String)>, AppError> {
+pub fn get_image_by_slug(conn: &Connection, slug: &str) -> Result<Option<PayLinkImage>, AppError> {
     let Ok(clean) = validate_slug(slug) else {
         return Ok(None);
     };
@@ -1518,7 +1525,11 @@ pub fn get_image_by_slug(
     let Some(mime) = crate::brand::logo_type(&bytes) else {
         return Ok(None);
     };
-    Ok(Some((mime, bytes, version)))
+    Ok(Some(PayLinkImage {
+        mime,
+        bytes,
+        version,
+    }))
 }
 
 fn escape_html(s: &str) -> String {
@@ -3545,11 +3556,12 @@ mod tests {
         // Valid 1x1 PNG with trailing polyglot garbage passes and strips trailing bytes.
         let mut with_tail = TEST_PNG_1X1.to_vec();
         with_tail.extend_from_slice(b"<script>alert(1)</script>");
-        let (mime, cleaned, version) = sanitize_item_image(&with_tail).unwrap();
-        assert_eq!(mime, "image/png");
-        assert_eq!(cleaned, TEST_PNG_1X1);
-        assert_eq!(version.len(), 12);
-        assert!(version
+        let img = sanitize_item_image(&with_tail).unwrap();
+        assert_eq!(img.mime, "image/png");
+        assert_eq!(img.bytes, TEST_PNG_1X1);
+        assert_eq!(img.version.len(), 12);
+        assert!(img
+            .version
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
 
@@ -3590,10 +3602,10 @@ mod tests {
             // Upload image populates image_version and serves via get_image_by_slug.
             let updated = set_image(conn, &s.id, &link.id, TEST_PNG_1X1, 1_700_000_002)?.unwrap();
             let ver = updated.image_version.clone().expect("version set");
-            let (mime, bytes, got_ver) = get_image_by_slug(conn, "mug")?.expect("image stored");
-            assert_eq!(mime, "image/png");
-            assert_eq!(bytes, TEST_PNG_1X1);
-            assert_eq!(got_ver, ver);
+            let img = get_image_by_slug(conn, "mug")?.expect("image stored");
+            assert_eq!(img.mime, "image/png");
+            assert_eq!(img.bytes, TEST_PNG_1X1);
+            assert_eq!(img.version, ver);
 
             // Pausing the link hides its public image; resuming brings it back.
             assert!(set_active(conn, &s.id, &link.id, false, 1_700_000_003)?);
@@ -3707,10 +3719,10 @@ mod tests {
             let evil_ver = if rng.below(2) == 0 {
                 payloads[rng.below(payloads.len() as u64) as usize].to_string()
             } else {
-                rng.ascii(28)
+                String::from_utf8_lossy(&rng.bytes(28)).into_owned()
             };
-            let evil_title = rng.ascii(40);
-            let evil_desc = rng.ascii(60);
+            let evil_title = String::from_utf8_lossy(&rng.bytes(40)).into_owned();
+            let evil_desc = String::from_utf8_lossy(&rng.bytes(60)).into_owned();
             let link = PayLink {
                 slug: "coffee-mug".into(),
                 title: evil_title,

@@ -10343,7 +10343,7 @@ async fn rich_pay_pages_encrypted_backup_and_restore_round_trip() {
         restored_link.image_version.as_deref(),
         Some(expected_ver.as_str())
     );
-    assert_eq!(restored_img.0, "image/png");
-    assert_eq!(restored_img.1, PNG_1X1);
-    assert_eq!(restored_img.2, expected_ver);
+    assert_eq!(restored_img.mime, "image/png");
+    assert_eq!(restored_img.bytes, PNG_1X1);
+    assert_eq!(restored_img.version, expected_ver);
 }

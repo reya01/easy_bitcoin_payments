@@ -357,9 +357,7 @@ pub async fn public_link_image(
                     pay_links::get_image_by_slug(conn, &slug_for_db)
                 })
                 .await?
-                .map(|(mime, bytes, version)| {
-                    Arc::new(CachedPayLinkImage::new(mime, bytes, version))
-                });
+                .map(|img| Arc::new(CachedPayLinkImage::new(img.mime, img.bytes, img.version)));
             let Some(img) = loaded else {
                 return Err(AppError::NotFound);
             };
@@ -1382,16 +1380,14 @@ pub async fn admin_set_image(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<PayLink>, AppError> {
-    let (mime, cleaned, version) = pay_links::sanitize_item_image(&body)?;
+    let image = pay_links::sanitize_item_image(&body)?;
     let store_id = auth.store.id.clone();
     let now = now_unix();
     let img_cache = state.pay_link_image_cache.clone();
     let updated = state
         .db
         .call(move |conn| {
-            let link = pay_links::store_sanitized_image(
-                conn, &store_id, &id, mime, &cleaned, &version, now,
-            )?;
+            let link = pay_links::store_sanitized_image(conn, &store_id, &id, &image, now)?;
             if link.is_some() {
                 img_cache.invalidate_all();
             }

@@ -6,12 +6,22 @@
 //! case number in its message. Every `cargo test` runs a quick number of cases;
 //! the scheduled fuzz job runs many more with `EBP_FUZZ_CASES`.
 
-/// How many cases to run: `default` normally, `EBP_FUZZ_CASES` when set.
+/// Pure helper for [`cases`]: applies optional `EBP_FUZZ_CASES` override and
+/// optional `EBP_FUZZ_MAX_CASES` cap without inflating smaller defaults.
+fn cases_from(default: u64, exact: Option<&str>, max: Option<&str>) -> u64 {
+    let n = exact.and_then(|v| v.parse().ok()).unwrap_or(default);
+    match max.and_then(|v| v.parse().ok()) {
+        Some(cap) => n.min(cap),
+        None => n,
+    }
+}
+
+/// How many cases to run: `default` normally, overridden by `EBP_FUZZ_CASES`
+/// when set, and capped (never inflated) by `EBP_FUZZ_MAX_CASES` when set.
 pub(crate) fn cases(default: u64) -> u64 {
-    std::env::var("EBP_FUZZ_CASES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
+    let exact = std::env::var("EBP_FUZZ_CASES").ok();
+    let max = std::env::var("EBP_FUZZ_MAX_CASES").ok();
+    cases_from(default, exact.as_deref(), max.as_deref())
 }
 
 /// xorshift64*: tiny, fast, the same on every machine.
@@ -84,5 +94,33 @@ mod tests {
             }
         }
         assert!(changed > 90);
+    }
+
+    #[test]
+    fn cases_caps_large_defaults_without_inflating_small_ones() {
+        // Neither env var set: keeps default unchanged.
+        assert_eq!(cases_from(40, None, None), 40);
+        assert_eq!(cases_from(5_000, None, None), 5_000);
+
+        // EBP_FUZZ_MAX_CASES caps large defaults without inflating small defaults.
+        assert_eq!(cases_from(40, None, Some("500")), 40);
+        assert_eq!(cases_from(60, None, Some("500")), 60);
+        assert_eq!(cases_from(500, None, Some("500")), 500);
+        assert_eq!(cases_from(5_000, None, Some("500")), 500);
+        assert_eq!(cases_from(20_000, None, Some("500")), 500);
+
+        // EBP_FUZZ_CASES overrides default directly (both up and down).
+        assert_eq!(cases_from(40, Some("200"), None), 200);
+        assert_eq!(cases_from(5_000, Some("200"), None), 200);
+
+        // When both are set, EBP_FUZZ_MAX_CASES caps EBP_FUZZ_CASES.
+        assert_eq!(cases_from(60, Some("1000"), Some("500")), 500);
+        assert_eq!(cases_from(5_000, Some("200"), Some("500")), 200);
+
+        // Zero cap and invalid/empty values are handled cleanly.
+        assert_eq!(cases_from(60, None, Some("0")), 0);
+        assert_eq!(cases_from(60, Some(""), Some("")), 60);
+        assert_eq!(cases_from(5_000, Some("not-a-number"), Some("500")), 500);
+        assert_eq!(cases_from(40, Some("200"), Some("not-a-number")), 200);
     }
 }

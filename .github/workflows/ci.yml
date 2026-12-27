@@ -107,13 +107,17 @@ jobs:
       - name: Install Playwright Python package
         id: pw-mocked
         run: |
+          set -euo pipefail
           python3 -m pip install --user playwright
-          echo "ver=$(python3 -m pip show playwright | awk '/^Version:/{print $2}')" >> "$GITHUB_OUTPUT"
+          ver=$(python3 -m pip show playwright | awk '/^Version:/{print $2}')
+          test -n "$ver"
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          echo "ImageOS=${ImageOS:-${RUNNER_OS:-linux}}" >> "$GITHUB_ENV"
       - name: Cache Playwright Chromium
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ steps.pw-mocked.outputs.ver }}
+          key: playwright-chromium-${{ env.ImageOS }}-${{ runner.arch }}-${{ steps.pw-mocked.outputs.ver }}
       - name: Install Playwright Chromium and OS deps
         run: |
           for attempt in 1 2 3 4; do
@@ -151,13 +155,17 @@ jobs:
       - name: Install end-to-end Python dependencies
         id: pw-desktop
         run: |
+          set -euo pipefail
           python3 -m pip install --user playwright jsonschema
-          echo "ver=$(python3 -m pip show playwright | awk '/^Version:/{print $2}')" >> "$GITHUB_OUTPUT"
+          ver=$(python3 -m pip show playwright | awk '/^Version:/{print $2}')
+          test -n "$ver"
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          echo "ImageOS=${ImageOS:-${RUNNER_OS:-linux}}" >> "$GITHUB_ENV"
       - name: Cache Playwright Chromium
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ steps.pw-desktop.outputs.ver }}
+          key: playwright-chromium-${{ env.ImageOS }}-${{ runner.arch }}-${{ steps.pw-desktop.outputs.ver }}
       - name: Install Playwright Chromium and OS deps
         run: |
           for attempt in 1 2 3 4; do
@@ -197,13 +205,17 @@ jobs:
       - name: Install end-to-end Python dependencies
         id: pw-phone
         run: |
+          set -euo pipefail
           python3 -m pip install --user playwright jsonschema
-          echo "ver=$(python3 -m pip show playwright | awk '/^Version:/{print $2}')" >> "$GITHUB_OUTPUT"
+          ver=$(python3 -m pip show playwright | awk '/^Version:/{print $2}')
+          test -n "$ver"
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          echo "ImageOS=${ImageOS:-${RUNNER_OS:-linux}}" >> "$GITHUB_ENV"
       - name: Cache Playwright Chromium
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ steps.pw-phone.outputs.ver }}
+          key: playwright-chromium-${{ env.ImageOS }}-${{ runner.arch }}-${{ steps.pw-phone.outputs.ver }}
       - name: Install Playwright Chromium and OS deps
         run: |
           for attempt in 1 2 3 4; do
@@ -317,7 +329,9 @@ jobs:
         run: |
           sudo mkdir -p /opt
           sudo ln -sfn "$PWD" /opt/ebp
-          sudo DOCKER_CONFIG="$HOME/.docker" EBP_SKIP_SYSTEM=1 EBP_CURL_OPTS=-k \
+          rm -rf "$RUNNER_TEMP/docker-config-root"
+          cp -a "$HOME/.docker" "$RUNNER_TEMP/docker-config-root"
+          sudo DOCKER_CONFIG="$RUNNER_TEMP/docker-config-root" EBP_SKIP_SYSTEM=1 EBP_CURL_OPTS=-k \
             EBP_START_CMD="./scripts/start.sh --domain localhost" \
             EBP_INFO_FILE=/tmp/ebp-info.txt EBP_ISSUE_FILE=/tmp/issue EBP_MOTD_FILE=/tmp/motd \
             EBP_LOG_FILE=/tmp/ebp-start.log /opt/ebp/scripts/vps-setup.sh
@@ -346,7 +360,7 @@ jobs:
 
       - name: Re-running keeps the saved address
         run: |
-          sudo DOCKER_CONFIG="$HOME/.docker" EBP_SKIP_SYSTEM=1 EBP_CURL_OPTS=-k EBP_INFO_FILE=/tmp/ebp-info2.txt \
+          sudo DOCKER_CONFIG="$RUNNER_TEMP/docker-config-root" EBP_SKIP_SYSTEM=1 EBP_CURL_OPTS=-k EBP_INFO_FILE=/tmp/ebp-info2.txt \
             EBP_ISSUE_FILE=/tmp/issue2 EBP_MOTD_FILE=/tmp/motd2 EBP_LOG_FILE=/tmp/ebp-start2.log \
             /opt/ebp/scripts/vps-setup.sh
           sudo grep -q '^EBP_DOMAIN=localhost' .env
@@ -404,15 +418,23 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ebp-release-bin
-          path: target/release
+          path: /tmp/ebp-new-bin
       - name: Mark downloaded binary executable
-        run: chmod +x target/release/ebp
+        run: chmod +x /tmp/ebp-new-bin/ebp
+      - name: Resolve baseline commit SHA
+        id: baseline-ref
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse "${BASELINE_REF}^{commit}")
+          test -n "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "ImageOS=${ImageOS:-${RUNNER_OS:-linux}}" >> "$GITHUB_ENV"
       - name: Cache compiled baseline binary
         id: baseline-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/ebp-old-bin/ebp
-          key: upgrade-baseline-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.baseline }}
+          key: upgrade-baseline-v1-${{ env.ImageOS }}-${{ runner.arch }}-${{ steps.baseline-ref.outputs.sha }}
       - name: Check out the previous version beside this one
         if: steps.baseline-cache.outputs.cache-hit != 'true'
         run: git worktree add /tmp/ebp-old "$BASELINE_REF"
@@ -432,7 +454,7 @@ jobs:
       - name: Upgrade and backup/restore test
         run: |
           chmod +x /tmp/ebp-old-bin/ebp
-          python3 tests/upgrade/run_upgrade.py /tmp/ebp-old-bin/ebp target/release/ebp
+          python3 tests/upgrade/run_upgrade.py /tmp/ebp-old-bin/ebp /tmp/ebp-new-bin/ebp
 
   docker:
     name: docker image builds (amd64)

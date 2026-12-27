@@ -467,7 +467,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/admin/pay-links/{id}",
-            axum::routing::delete(pay_links::admin_delete),
+            axum::routing::patch(pay_links::admin_update).delete(pay_links::admin_delete),
         )
         .route("/api/v1/admin/status", get(admin::status))
         .route("/api/v1/admin/settlements", get(admin::settlements))

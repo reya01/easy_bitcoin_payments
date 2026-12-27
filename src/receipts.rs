@@ -280,6 +280,7 @@ pub fn lookup_by_token(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         });
+    let pay_link_qty = crate::pay_links::parse_metadata_quantity(&metadata_json);
     let clean_note = note
         .as_deref()
         .map(str::trim)
@@ -290,7 +291,13 @@ pub fn lookup_by_token(
     // (they can contain PII); keep merchant-authored Pay Page titles and manual
     // invoice descriptions.
     let item_label = match source.as_str() {
-        "pay_link" => pay_link_title,
+        "pay_link" => pay_link_title.map(|t| {
+            if pay_link_qty > 1 {
+                format!("{t} × {pay_link_qty}")
+            } else {
+                t
+            }
+        }),
         "manual" => clean_note,
         _ => None,
     };
@@ -742,6 +749,49 @@ mod tests {
             let v2 = lookup_by_token(conn, &t2)?.unwrap();
             assert!(v2.reference.starts_with("RCPT-"));
             assert_eq!(v2.item_label, None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pay_link_receipt_displays_quantity_suffix_only_when_above_one() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Bean Roasters", None)?;
+            let inv_one = sample_invoice(
+                &s.id,
+                "inv_pl_q1",
+                r#"{"pay_link_title":"Espresso Bag","pay_link_qty":1}"#,
+            );
+            insert(conn, &inv_one)?;
+            conn.execute(
+                "UPDATE invoices SET source = 'pay_link', status = 'paid', paid_sats = 25000, paid_at = 1764000000 WHERE id = 'inv_pl_q1'",
+                [],
+            )?;
+            let inv_three = sample_invoice(
+                &s.id,
+                "inv_pl_q3",
+                r#"{"pay_link_title":"Espresso Bag","pay_link_qty":3}"#,
+            );
+            insert(conn, &inv_three)?;
+            conn.execute(
+                "UPDATE invoices SET source = 'pay_link', status = 'paid', paid_sats = 75000, paid_at = 1764000000 WHERE id = 'inv_pl_q3'",
+                [],
+            )?;
+
+            let i1 = crate::invoice::get(conn, &s.id, "inv_pl_q1")?.unwrap();
+            let t1 = get_or_create_for_paid(conn, &i1)?.unwrap();
+            let v1 = lookup_by_token(conn, &t1)?.unwrap();
+            assert_eq!(v1.item_label.as_deref(), Some("Espresso Bag"));
+
+            let i3 = crate::invoice::get(conn, &s.id, "inv_pl_q3")?.unwrap();
+            let t3 = get_or_create_for_paid(conn, &i3)?.unwrap();
+            let v3 = lookup_by_token(conn, &t3)?.unwrap();
+            assert_eq!(v3.item_label.as_deref(), Some("Espresso Bag × 3"));
+            let html = render_receipt_html(&v3, false, None);
+            assert!(html.contains("Espresso Bag × 3"));
             Ok(())
         })
         .await

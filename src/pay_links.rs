@@ -48,6 +48,18 @@ const MAX_DESC_LEN: usize = 240;
 const MAX_NOTE_LEN: usize = 120;
 const MAX_PRESETS: usize = 6;
 
+/// Default per-order quantity cap when `allow_quantity` is enabled.
+pub const DEFAULT_MAX_QUANTITY: u32 = 10;
+/// Hard server ceiling on per-order quantity (cannot be exceeded by merchant or buyer).
+pub const MAX_QUANTITY_HARD_CAP: u32 = 50;
+/// Maximum configurable stock cap on a single Pay Page.
+pub const MAX_STOCK_LIMIT: i64 = 1_000_000;
+/// Maximum accepted close timestamp (`2100-01-01T00:00:00Z`).
+pub const MAX_CLOSES_AT: i64 = 4_102_444_800;
+/// Allowed storefront ordering range.
+pub const MIN_SORT_ORDER: i64 = -10_000;
+pub const MAX_SORT_ORDER: i64 = 10_000;
+
 /// Default label for the copy-paste "Pay with Bitcoin" website button.
 pub const DEFAULT_BUTTON_LABEL: &str = "Pay with Bitcoin";
 /// Maximum character length of a custom website button label.
@@ -93,6 +105,71 @@ pub struct PayLink {
     pub active: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Whether visitors may pick a quantity (`1..=max_quantity`) on a fixed-price link.
+    pub allow_quantity: bool,
+    /// Per-order quantity cap (`1..=MAX_QUANTITY_HARD_CAP`).
+    pub max_quantity: u32,
+    /// Optional total units available across all paid orders (`None` = unlimited).
+    pub stock_limit: Option<i64>,
+    /// Total units paid across settled (`paid` / `overpaid`) orders.
+    pub sold_count: i64,
+    /// Optional Unix timestamp after which new payments are refused.
+    pub closes_at: Option<i64>,
+    /// Whether this active link appears in the public `/pay` directory.
+    pub show_in_directory: bool,
+    /// Whether this link hides from `/pay` once sold out (direct `/pay/{slug}` still shows Sold out).
+    pub hide_when_sold_out: bool,
+    /// Storefront display order (lower values appear first).
+    pub sort_order: i64,
+    /// Content version tag of the optional item photo, if uploaded.
+    pub image_version: Option<String>,
+}
+
+impl PayLink {
+    /// True when a finite stock limit was exceeded (e.g. simultaneous payment for the last unit).
+    pub fn is_oversold(&self) -> bool {
+        self.stock_limit.is_some_and(|cap| self.sold_count > cap)
+    }
+
+    /// Units still available (`Some(0)` when sold out or oversold, `None` when unlimited).
+    pub fn remaining_stock(&self) -> Option<i64> {
+        self.stock_limit
+            .map(|cap| cap.saturating_sub(self.sold_count).max(0))
+    }
+}
+
+/// Live availability of an active Pay Page at a given Unix timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkAvailability {
+    /// Accepting payments; `remaining` is `Some(n)` (`n >= 1`) when stock-capped.
+    Available { remaining: Option<i64> },
+    /// Past `closes_at`.
+    Closed,
+    /// `stock_limit` reached or exceeded.
+    SoldOut,
+}
+
+/// Reason a Pay Page cannot accept a checkout right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvailabilityError {
+    Closed,
+    SoldOut,
+    InsufficientStock { remaining: i64 },
+}
+
+impl AvailabilityError {
+    pub fn message(self) -> String {
+        match self {
+            Self::Closed => "This payment page is closed and no longer accepting payments.".into(),
+            Self::SoldOut => "This item is sold out.".into(),
+            Self::InsufficientStock { remaining: 1 } => {
+                "Only 1 left in stock. Choose quantity 1.".into()
+            }
+            Self::InsufficientStock { remaining } => {
+                format!("Only {remaining} left in stock. Choose a smaller quantity.")
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +185,54 @@ pub struct CreatePayLink {
     pub max_sats: Option<i64>,
     pub allow_note: bool,
     pub return_url: Option<String>,
+    pub allow_quantity: bool,
+    pub max_quantity: Option<u32>,
+    pub stock_limit: Option<i64>,
+    pub closes_at: Option<i64>,
+    pub show_in_directory: bool,
+    pub hide_when_sold_out: bool,
+    pub sort_order: i64,
+}
+
+impl Default for CreatePayLink {
+    fn default() -> Self {
+        Self {
+            slug: String::new(),
+            title: String::new(),
+            description: String::new(),
+            currency: "SATS".to_string(),
+            fixed_amount: None,
+            presets: Vec::new(),
+            allow_custom: true,
+            min_sats: None,
+            max_sats: None,
+            allow_note: false,
+            return_url: None,
+            allow_quantity: false,
+            max_quantity: None,
+            stock_limit: None,
+            closes_at: None,
+            show_in_directory: true,
+            hide_when_sold_out: false,
+            sort_order: 0,
+        }
+    }
+}
+
+/// Partial owner update for an existing Pay Page (store options, restock, visibility, ordering).
+#[derive(Debug, Clone, Default)]
+pub struct UpdatePayLink {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub allow_note: Option<bool>,
+    pub return_url: Option<Option<String>>,
+    pub allow_quantity: Option<bool>,
+    pub max_quantity: Option<u32>,
+    pub stock_limit: Option<Option<i64>>,
+    pub closes_at: Option<Option<i64>>,
+    pub show_in_directory: Option<bool>,
+    pub hide_when_sold_out: Option<bool>,
+    pub sort_order: Option<i64>,
 }
 
 /// Normalize and validate an optional owner-configured return page URL.
@@ -194,6 +319,7 @@ pub fn validate_return_url(raw: Option<&str>) -> Result<Option<String>, AppError
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedCharge {
     pub amount_sats: i64,
+    pub quantity: u32,
     pub fiat_currency: Option<String>,
     pub fiat_amount: Option<String>,
     pub rate: Option<String>,
@@ -403,7 +529,199 @@ pub fn validate_amount_for_currency(raw: &str, currency: &str) -> Result<(String
     Ok((clean, parsed))
 }
 
-/// Resolve the exact charge in sats for a public submission.
+/// Maximum scaled minor-unit total accepted for quantity multiplication
+/// (9 trillion major units in 2-decimal fiat or 900 trillion JPY; fits
+/// exactly inside IEEE-754 `f64` integer mantissa without rounding drift).
+const MAX_SCALED_FIAT_MINOR: i128 = 900_000_000_000_000;
+
+/// Validate optional per-order quantity cap (`1..=MAX_QUANTITY_HARD_CAP`).
+pub fn validate_max_quantity(raw: Option<u32>) -> Result<u32, AppError> {
+    let n = raw.unwrap_or(DEFAULT_MAX_QUANTITY);
+    if !(1..=MAX_QUANTITY_HARD_CAP).contains(&n) {
+        return Err(AppError::BadRequest(format!(
+            "Max quantity per order must be between 1 and {MAX_QUANTITY_HARD_CAP}."
+        )));
+    }
+    Ok(n)
+}
+
+/// Validate optional total stock cap (`1..=MAX_STOCK_LIMIT`).
+pub fn validate_stock_limit(raw: Option<i64>) -> Result<Option<i64>, AppError> {
+    match raw {
+        None => Ok(None),
+        Some(n) if (1..=MAX_STOCK_LIMIT).contains(&n) => Ok(Some(n)),
+        Some(_) => Err(AppError::BadRequest(format!(
+            "Stock limit must be between 1 and {}.",
+            format_sats(MAX_STOCK_LIMIT)
+        ))),
+    }
+}
+
+/// Validate optional close date Unix timestamp (`1..=MAX_CLOSES_AT`).
+pub fn validate_closes_at(raw: Option<i64>) -> Result<Option<i64>, AppError> {
+    match raw {
+        None => Ok(None),
+        Some(ts) if (1..=MAX_CLOSES_AT).contains(&ts) => Ok(Some(ts)),
+        Some(_) => Err(AppError::BadRequest(
+            "Close date must be a valid timestamp before year 2100.".into(),
+        )),
+    }
+}
+
+/// Validate storefront sort order (`MIN_SORT_ORDER..=MAX_SORT_ORDER`).
+pub fn validate_sort_order(raw: i64) -> Result<i64, AppError> {
+    if !(MIN_SORT_ORDER..=MAX_SORT_ORDER).contains(&raw) {
+        return Err(AppError::BadRequest(format!(
+            "Sort order must be between {MIN_SORT_ORDER} and {MAX_SORT_ORDER}."
+        )));
+    }
+    Ok(raw)
+}
+
+/// Parse and bound a visitor-submitted quantity for `link`.
+///
+/// Security invariants:
+/// - Variable-price links or links with `allow_quantity == false` **always**
+///   resolve to `1` (ignoring tampered form fields).
+/// - Fixed-price links with `allow_quantity == true` default omitted/blank
+///   quantity to `1` and strictly require ASCII digits in `1..=cap`.
+pub fn parse_quantity(link: &PayLink, raw: Option<&str>) -> Result<u32, AppError> {
+    if link.fixed_amount.is_none() || !link.allow_quantity {
+        return Ok(1);
+    }
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(1);
+    };
+    let cap = link.max_quantity.clamp(1, MAX_QUANTITY_HARD_CAP);
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AppError::BadRequest(format!(
+            "Choose a quantity between 1 and {cap}."
+        )));
+    }
+    let qty = s
+        .parse::<u32>()
+        .ok()
+        .filter(|q| (1..=cap).contains(q))
+        .ok_or_else(|| AppError::BadRequest(format!("Choose a quantity between 1 and {cap}.")))?;
+    Ok(qty)
+}
+
+/// Read the validated `pay_link_qty` stored inside an invoice's `metadata_json`,
+/// defaulting safely to `1` for legacy invoices or missing/invalid values.
+pub fn parse_metadata_quantity(metadata_json: &str) -> u32 {
+    serde_json::from_str::<serde_json::Value>(metadata_json)
+        .ok()
+        .and_then(|v| v.get("pay_link_qty").and_then(|q| q.as_u64()))
+        .filter(|&n| (1..=u64::from(MAX_QUANTITY_HARD_CAP)).contains(&n))
+        .map(|n| n as u32)
+        .unwrap_or(1)
+}
+
+/// Compute live availability of an active Pay Page at Unix timestamp `now`.
+pub fn availability(link: &PayLink, now: i64) -> LinkAvailability {
+    if link.closes_at.is_some_and(|t| now >= t) {
+        return LinkAvailability::Closed;
+    }
+    if let Some(limit) = link.stock_limit {
+        let rem = limit.saturating_sub(link.sold_count);
+        if rem <= 0 {
+            return LinkAvailability::SoldOut;
+        }
+        return LinkAvailability::Available {
+            remaining: Some(rem),
+        };
+    }
+    LinkAvailability::Available { remaining: None }
+}
+
+/// Verify that `link` can accept an order of `qty` units at Unix timestamp `now`.
+pub fn check_availability(link: &PayLink, qty: u32, now: i64) -> Result<(), AvailabilityError> {
+    match availability(link, now) {
+        LinkAvailability::Closed => Err(AvailabilityError::Closed),
+        LinkAvailability::SoldOut => Err(AvailabilityError::SoldOut),
+        LinkAvailability::Available {
+            remaining: Some(rem),
+        } if i64::from(qty) > rem => Err(AvailabilityError::InsufficientStock { remaining: rem }),
+        LinkAvailability::Available { .. } => Ok(()),
+    }
+}
+
+/// Effective maximum selectable quantity in the public `<select>`, capped by
+/// both `link.max_quantity` (within [`MAX_QUANTITY_HARD_CAP`]) and remaining stock.
+pub fn effective_max_quantity(link: &PayLink, remaining: Option<i64>) -> u32 {
+    let cap = link.max_quantity.clamp(1, MAX_QUANTITY_HARD_CAP);
+    match remaining {
+        Some(rem) if rem > 0 => cap.min(u32::try_from(rem).unwrap_or(u32::MAX)),
+        _ => cap,
+    }
+}
+
+/// Multiply a validated fiat unit amount by `qty` using exact `i128` minor units
+/// (cents for 2-decimal fiat, whole yen for `JPY`), eliminating IEEE-754 float
+/// accumulation drift like `19.99 * 3 = 59.970000000000006`.
+pub fn multiply_fiat_amount(
+    currency: &str,
+    unit_clean: &str,
+    qty: u32,
+) -> Result<(String, f64), AppError> {
+    if !(1..=MAX_QUANTITY_HARD_CAP).contains(&qty) {
+        return Err(AppError::BadRequest(format!(
+            "Choose a quantity between 1 and {MAX_QUANTITY_HARD_CAP}."
+        )));
+    }
+    let q = i128::from(qty);
+    let trimmed = unit_clean.trim();
+    if currency.eq_ignore_ascii_case("JPY") {
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(AppError::BadRequest("Enter a valid amount.".into()));
+        }
+        let whole: i128 = trimmed
+            .parse()
+            .map_err(|_| AppError::BadRequest("Enter a valid amount.".into()))?;
+        let total = whole
+            .checked_mul(q)
+            .filter(|v| (1..=MAX_SCALED_FIAT_MINOR).contains(v))
+            .ok_or_else(|| AppError::BadRequest("Total amount is too large.".into()))?;
+        return Ok((total.to_string(), total as f64));
+    }
+    let mut parts = trimmed.split('.');
+    let whole_str = parts.next().unwrap_or("");
+    let frac_opt = parts.next();
+    if parts.next().is_some()
+        || whole_str.is_empty()
+        || !whole_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(AppError::BadRequest("Enter a valid amount.".into()));
+    }
+    let whole: i128 = whole_str
+        .parse()
+        .map_err(|_| AppError::BadRequest("Enter a valid amount.".into()))?;
+    let frac: i128 = match frac_opt {
+        None => 0,
+        Some(f) if f.len() == 1 && f.bytes().all(|b| b.is_ascii_digit()) => {
+            f.parse::<i128>()
+                .map_err(|_| AppError::BadRequest("Enter a valid amount.".into()))?
+                * 10
+        }
+        Some(f) if f.len() == 2 && f.bytes().all(|b| b.is_ascii_digit()) => f
+            .parse::<i128>()
+            .map_err(|_| AppError::BadRequest("Enter a valid amount.".into()))?,
+        Some(_) => return Err(AppError::BadRequest("Enter a valid amount.".into())),
+    };
+    let unit_minor = whole
+        .checked_mul(100)
+        .and_then(|w| w.checked_add(frac))
+        .filter(|&v| v > 0)
+        .ok_or_else(|| AppError::BadRequest("Total amount is too large.".into()))?;
+    let total_minor = unit_minor
+        .checked_mul(q)
+        .filter(|v| (1..=MAX_SCALED_FIAT_MINOR).contains(v))
+        .ok_or_else(|| AppError::BadRequest("Total amount is too large.".into()))?;
+    let formatted = format!("{}.{:02}", total_minor / 100, total_minor % 100);
+    Ok((formatted, (total_minor as f64) / 100.0))
+}
+
+/// Resolve the exact charge in sats for a public submission (default quantity 1).
 ///
 /// Security invariants:
 /// - Fixed-amount links **always** ignore client-submitted amounts (prevents tampering).
@@ -417,6 +735,27 @@ pub fn resolve_charge(
     quote: Option<&RateQuote>,
     server_max_sats: i64,
 ) -> Result<ResolvedCharge, AppError> {
+    resolve_charge_with_qty(
+        link,
+        submitted_preset,
+        submitted_custom,
+        None,
+        quote,
+        server_max_sats,
+    )
+}
+
+/// Resolve the exact charge in sats for a public submission, including optional
+/// server-validated quantity multiplication for fixed-price Pay Pages.
+pub fn resolve_charge_with_qty(
+    link: &PayLink,
+    submitted_preset: Option<&str>,
+    submitted_custom: Option<&str>,
+    submitted_quantity: Option<&str>,
+    quote: Option<&RateQuote>,
+    server_max_sats: i64,
+) -> Result<ResolvedCharge, AppError> {
+    let quantity = parse_quantity(link, submitted_quantity)?;
     let is_sats = link.currency == "SATS";
     let chosen_raw: String = if let Some(fixed) = &link.fixed_amount {
         fixed.clone()
@@ -439,12 +778,15 @@ pub fn resolve_charge(
         ));
     };
 
-    let (clean_str, parsed) = validate_amount_for_currency(&chosen_raw, &link.currency)?;
+    let (clean_str, _parsed) = validate_amount_for_currency(&chosen_raw, &link.currency)?;
     let (amount_sats, fiat_currency, fiat_amount, rate, rate_source, rate_locked_at) = if is_sats {
-        let sats: i64 = clean_str
+        let unit_sats: i64 = clean_str
             .parse()
             .map_err(|_| AppError::BadRequest("Invalid sats amount.".into()))?;
-        (sats, None, None, None, None, None)
+        let total_sats = unit_sats
+            .checked_mul(i64::from(quantity))
+            .ok_or_else(|| AppError::BadRequest("Total amount is too large.".into()))?;
+        (total_sats, None, None, None, None, None)
     } else {
         let q = quote.ok_or_else(|| {
             AppError::Unavailable(
@@ -456,11 +798,13 @@ pub fn resolve_charge(
                 "Bitcoin price is temporarily unavailable. Please try again in a minute.".into(),
             ));
         }
-        let sats = fiat_to_sats(parsed, q.fiat_per_btc)?;
+        let (total_fiat_str, total_fiat_val) =
+            multiply_fiat_amount(&link.currency, &clean_str, quantity)?;
+        let sats = fiat_to_sats(total_fiat_val, q.fiat_per_btc)?;
         (
             sats,
             Some(q.currency.clone()),
-            Some(format_fiat_amount(&q.currency, &clean_str)),
+            Some(total_fiat_str),
             Some(format!("{:.2}", q.fiat_per_btc)),
             Some(q.source.clone()),
             Some(q.quoted_at),
@@ -488,6 +832,7 @@ pub fn resolve_charge(
 
     Ok(ResolvedCharge {
         amount_sats,
+        quantity,
         fiat_currency,
         fiat_amount,
         rate,
@@ -577,6 +922,9 @@ pub fn is_non_shop_invoice(conn: &Connection, invoice_id: &str) -> Result<bool, 
 fn row_to_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<PayLink> {
     let presets_raw: String = r.get(7)?;
     let presets: Vec<String> = serde_json::from_str(&presets_raw).unwrap_or_default();
+    let max_quantity = u32::try_from(r.get::<_, i64>(17)?)
+        .unwrap_or(DEFAULT_MAX_QUANTITY)
+        .clamp(1, MAX_QUANTITY_HARD_CAP);
     Ok(PayLink {
         id: r.get(0)?,
         store_id: r.get(1)?,
@@ -594,6 +942,15 @@ fn row_to_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<PayLink> {
         created_at: r.get(13)?,
         updated_at: r.get(14)?,
         return_url: r.get(15)?,
+        allow_quantity: r.get::<_, i64>(16)? != 0,
+        max_quantity,
+        stock_limit: r.get(18)?,
+        sold_count: r.get(19)?,
+        closes_at: r.get(20)?,
+        show_in_directory: r.get::<_, i64>(21)? != 0,
+        hide_when_sold_out: r.get::<_, i64>(22)? != 0,
+        sort_order: r.get(23)?,
+        image_version: r.get(24)?,
     })
 }
 
@@ -650,6 +1007,11 @@ pub fn create(
     }
 
     let allow_custom = fixed_amount.is_none() && input.allow_custom;
+    let allow_quantity = fixed_amount.is_some() && input.allow_quantity;
+    let max_quantity = validate_max_quantity(input.max_quantity)?;
+    let stock_limit = validate_stock_limit(input.stock_limit)?;
+    let closes_at = validate_closes_at(input.closes_at)?;
+    let sort_order = validate_sort_order(input.sort_order)?;
     let min_sats = input
         .min_sats
         .unwrap_or(MIN_AMOUNT_SATS)
@@ -712,8 +1074,15 @@ pub fn create(
         "INSERT INTO pay_links (
             id, store_id, slug, title, description, currency, fixed_amount,
             presets_json, allow_custom, min_sats, max_sats, allow_note,
-            active, created_at, updated_at, return_url
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?13, ?14)",
+            active, created_at, updated_at, return_url,
+            allow_quantity, max_quantity, stock_limit, sold_count,
+            closes_at, show_in_directory, hide_when_sold_out, sort_order
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+            1, ?13, ?13, ?14,
+            ?15, ?16, ?17, 0,
+            ?18, ?19, ?20, ?21
+        )",
         params![
             id,
             store_id,
@@ -729,6 +1098,13 @@ pub fn create(
             i64::from(input.allow_note),
             now,
             return_url,
+            i64::from(allow_quantity),
+            i64::from(max_quantity),
+            stock_limit,
+            closes_at,
+            i64::from(input.show_in_directory),
+            i64::from(input.hide_when_sold_out),
+            sort_order,
         ],
     )?;
 
@@ -749,17 +1125,30 @@ pub fn create(
         active: true,
         created_at: now,
         updated_at: now,
+        allow_quantity,
+        max_quantity,
+        stock_limit,
+        sold_count: 0,
+        closes_at,
+        show_in_directory: input.show_in_directory,
+        hide_when_sold_out: input.hide_when_sold_out,
+        sort_order,
+        image_version: None,
     })
 }
 
 pub fn list(conn: &Connection, store_id: &str) -> Result<Vec<PayLink>, AppError> {
     let mut stmt = conn.prepare(
-        "SELECT id, store_id, slug, title, description, currency, fixed_amount,
-                presets_json, allow_custom, min_sats, max_sats, allow_note,
-                active, created_at, updated_at, return_url
-         FROM pay_links
-         WHERE store_id = ?1
-         ORDER BY created_at DESC",
+        "SELECT p.id, p.store_id, p.slug, p.title, p.description, p.currency, p.fixed_amount,
+                p.presets_json, p.allow_custom, p.min_sats, p.max_sats, p.allow_note,
+                p.active, p.created_at, p.updated_at, p.return_url,
+                p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
+                p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
+                img.version
+         FROM pay_links p
+         LEFT JOIN pay_link_images img ON img.link_id = p.id
+         WHERE p.store_id = ?1
+         ORDER BY p.sort_order ASC, p.created_at DESC",
     )?;
     let rows = stmt.query_map(params![store_id], row_to_link)?;
     let mut out = Vec::new();
@@ -771,12 +1160,19 @@ pub fn list(conn: &Connection, store_id: &str) -> Result<Vec<PayLink>, AppError>
 
 pub fn list_active_public(conn: &Connection, store_id: &str) -> Result<Vec<PayLink>, AppError> {
     let mut stmt = conn.prepare(
-        "SELECT id, store_id, slug, title, description, currency, fixed_amount,
-                presets_json, allow_custom, min_sats, max_sats, allow_note,
-                active, created_at, updated_at, return_url
-         FROM pay_links
-         WHERE store_id = ?1 AND active = 1
-         ORDER BY created_at ASC",
+        "SELECT p.id, p.store_id, p.slug, p.title, p.description, p.currency, p.fixed_amount,
+                p.presets_json, p.allow_custom, p.min_sats, p.max_sats, p.allow_note,
+                p.active, p.created_at, p.updated_at, p.return_url,
+                p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
+                p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
+                img.version
+         FROM pay_links p
+         LEFT JOIN pay_link_images img ON img.link_id = p.id
+         WHERE p.store_id = ?1
+           AND p.active = 1
+           AND p.show_in_directory = 1
+           AND NOT (p.hide_when_sold_out = 1 AND p.stock_limit IS NOT NULL AND p.sold_count >= p.stock_limit)
+         ORDER BY p.sort_order ASC, p.created_at ASC",
     )?;
     let rows = stmt.query_map(params![store_id], row_to_link)?;
     let mut out = Vec::new();
@@ -792,16 +1188,179 @@ pub fn get_by_slug(conn: &Connection, slug: &str) -> Result<Option<PayLink>, App
     };
     let row = conn
         .query_row(
-            "SELECT id, store_id, slug, title, description, currency, fixed_amount,
-                    presets_json, allow_custom, min_sats, max_sats, allow_note,
-                    active, created_at, updated_at, return_url
-             FROM pay_links
-             WHERE slug = ?1",
+            "SELECT p.id, p.store_id, p.slug, p.title, p.description, p.currency, p.fixed_amount,
+                    p.presets_json, p.allow_custom, p.min_sats, p.max_sats, p.allow_note,
+                    p.active, p.created_at, p.updated_at, p.return_url,
+                    p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
+                    p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
+                    img.version
+             FROM pay_links p
+             LEFT JOIN pay_link_images img ON img.link_id = p.id
+             WHERE p.slug = ?1",
             params![clean],
             row_to_link,
         )
         .optional()?;
     Ok(row)
+}
+
+pub fn get_by_id(conn: &Connection, store_id: &str, id: &str) -> Result<Option<PayLink>, AppError> {
+    let row = conn
+        .query_row(
+            "SELECT p.id, p.store_id, p.slug, p.title, p.description, p.currency, p.fixed_amount,
+                    p.presets_json, p.allow_custom, p.min_sats, p.max_sats, p.allow_note,
+                    p.active, p.created_at, p.updated_at, p.return_url,
+                    p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
+                    p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
+                    img.version
+             FROM pay_links p
+             LEFT JOIN pay_link_images img ON img.link_id = p.id
+             WHERE p.id = ?1 AND p.store_id = ?2",
+            params![id, store_id],
+            row_to_link,
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Apply an owner partial update to an existing Pay Page (copy, return page,
+/// quantity, stock cap / restock, close date, storefront visibility, ordering).
+/// `sold_count` is managed exclusively by settled invoices and is never edited here.
+pub fn update(
+    conn: &Connection,
+    store_id: &str,
+    id: &str,
+    patch: UpdatePayLink,
+    now: i64,
+) -> Result<Option<PayLink>, AppError> {
+    let Some(existing) = get_by_id(conn, store_id, id)? else {
+        return Ok(None);
+    };
+
+    let title = match patch.title {
+        Some(raw) => {
+            let clean = clean_text(&raw, MAX_TITLE_LEN);
+            if clean.is_empty() {
+                return Err(AppError::BadRequest("Enter a title for this link.".into()));
+            }
+            clean
+        }
+        None => existing.title,
+    };
+    let description = match patch.description {
+        Some(raw) => clean_text(&raw, MAX_DESC_LEN),
+        None => existing.description,
+    };
+    let allow_note = patch.allow_note.unwrap_or(existing.allow_note);
+    let return_url = match patch.return_url {
+        Some(opt) => validate_return_url(opt.as_deref())?,
+        None => existing.return_url,
+    };
+    let allow_quantity = match patch.allow_quantity {
+        Some(true) if existing.fixed_amount.is_none() => {
+            return Err(AppError::BadRequest(
+                "Quantity selection is only available on fixed-price payment pages.".into(),
+            ));
+        }
+        Some(v) => v,
+        None => existing.allow_quantity,
+    };
+    let max_quantity = match patch.max_quantity {
+        Some(v) => validate_max_quantity(Some(v))?,
+        None => existing.max_quantity,
+    };
+    let stock_limit = match patch.stock_limit {
+        Some(opt) => validate_stock_limit(opt)?,
+        None => existing.stock_limit,
+    };
+    let closes_at = match patch.closes_at {
+        Some(opt) => validate_closes_at(opt)?,
+        None => existing.closes_at,
+    };
+    let show_in_directory = patch
+        .show_in_directory
+        .unwrap_or(existing.show_in_directory);
+    let hide_when_sold_out = patch
+        .hide_when_sold_out
+        .unwrap_or(existing.hide_when_sold_out);
+    let sort_order = match patch.sort_order {
+        Some(v) => validate_sort_order(v)?,
+        None => existing.sort_order,
+    };
+
+    conn.execute(
+        "UPDATE pay_links
+         SET title = ?1,
+             description = ?2,
+             allow_note = ?3,
+             return_url = ?4,
+             allow_quantity = ?5,
+             max_quantity = ?6,
+             stock_limit = ?7,
+             closes_at = ?8,
+             show_in_directory = ?9,
+             hide_when_sold_out = ?10,
+             sort_order = ?11,
+             updated_at = ?12
+         WHERE id = ?13 AND store_id = ?14",
+        params![
+            title,
+            description,
+            i64::from(allow_note),
+            return_url,
+            i64::from(allow_quantity),
+            i64::from(max_quantity),
+            stock_limit,
+            closes_at,
+            i64::from(show_in_directory),
+            i64::from(hide_when_sold_out),
+            sort_order,
+            now,
+            id,
+            store_id,
+        ],
+    )?;
+
+    get_by_id(conn, store_id, id)
+}
+
+/// Atomically credit a settled Pay Page invoice's units into `pay_links.sold_count`
+/// inside the caller's payment-recording transaction.
+///
+/// Returns `Ok(true)` if the Pay Page now exceeds its configured `stock_limit`
+/// (e.g. two simultaneous buyers paid for the final unit). The payment itself
+/// is never refused — funds are always accounted for and the owner is alerted.
+pub fn record_paid_sale(
+    conn: &Connection,
+    metadata_json: &str,
+    now: i64,
+) -> Result<bool, AppError> {
+    let meta =
+        serde_json::from_str::<serde_json::Value>(metadata_json).unwrap_or(serde_json::Value::Null);
+    let Some(link_id) = meta
+        .get("pay_link_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    let qty = i64::from(parse_metadata_quantity(metadata_json));
+    let changed = conn.execute(
+        "UPDATE pay_links
+         SET sold_count = sold_count + ?1, updated_at = ?2
+         WHERE id = ?3",
+        params![qty, now, link_id],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    let (stock_limit, sold_count): (Option<i64>, i64) = conn.query_row(
+        "SELECT stock_limit, sold_count FROM pay_links WHERE id = ?1",
+        params![link_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(stock_limit.is_some_and(|cap| sold_count > cap))
 }
 
 pub fn set_active(
@@ -1014,9 +1573,13 @@ pub fn render_directory_html(
                     escape_html(&l.description)
                 )
             };
-            let badge = match &l.fixed_amount {
-                Some(a) => escape_html(&format_display_amount(&l.currency, a)),
-                None => "Choose amount".to_string(),
+            let badge = if l.stock_limit.is_some_and(|cap| l.sold_count >= cap) {
+                "Sold out".to_string()
+            } else {
+                match &l.fixed_amount {
+                    Some(a) => escape_html(&format_display_amount(&l.currency, a)),
+                    None => "Choose amount".to_string(),
+                }
             };
             buf.push_str(&format!(
                 "<a class=\"item\" href=\"/pay/{safe_slug}\"><span class=\"item-text\"><strong>{safe_title}</strong>{safe_desc}</span><span class=\"pill\">{badge}</span></a>\n"
@@ -1050,6 +1613,18 @@ pub fn render_directory_html(
     )
 }
 
+/// Display options for [`render_link_html_with_opts`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RenderLinkOpts<'a> {
+    pub is_test_mode: bool,
+    pub paused: bool,
+    pub error_msg: Option<&'a str>,
+    pub pow: Option<&'a crate::pow::PowChallenge>,
+    /// Current Unix timestamp for evaluating `closes_at` (`None` skips clock
+    /// checks so callers without a clock still evaluate stock availability).
+    pub now: Option<i64>,
+}
+
 /// Server-side rendered HTML for `GET /pay/{slug}` (and validation errors on `POST`).
 /// Zero JavaScript, zero inline styles, 100% CSP-compliant.
 pub fn render_link_html(
@@ -1060,14 +1635,17 @@ pub fn render_link_html(
     paused: bool,
     error_msg: Option<&str>,
 ) -> String {
-    render_link_html_inner(
+    render_link_html_with_opts(
         store_name,
         logo_url,
         link,
-        is_test_mode,
-        paused,
-        error_msg,
-        None,
+        RenderLinkOpts {
+            is_test_mode,
+            paused,
+            error_msg,
+            pow: None,
+            now: None,
+        },
     )
 }
 
@@ -1083,31 +1661,32 @@ pub fn render_link_html_with_pow(
     error_msg: Option<&str>,
     pow: Option<&crate::pow::PowChallenge>,
 ) -> String {
-    render_link_html_inner(
+    render_link_html_with_opts(
         store_name,
         logo_url,
         link,
-        is_test_mode,
-        paused,
-        error_msg,
-        pow,
+        RenderLinkOpts {
+            is_test_mode,
+            paused,
+            error_msg,
+            pow,
+            now: None,
+        },
     )
 }
 
-fn render_link_html_inner(
+/// Render a public Pay Page with full runtime options (availability clock, PoW, errors).
+pub fn render_link_html_with_opts(
     store_name: &str,
     logo_url: Option<&str>,
     link: &PayLink,
-    is_test_mode: bool,
-    paused: bool,
-    error_msg: Option<&str>,
-    pow: Option<&crate::pow::PowChallenge>,
+    opts: RenderLinkOpts<'_>,
 ) -> String {
     let safe_store = escape_html(store_name);
     let safe_slug = escape_html(&link.slug);
     let safe_title = escape_html(&link.title);
     let logo = logo_markup(logo_url);
-    let test_banner = if is_test_mode {
+    let test_banner = if opts.is_test_mode {
         "<div class=\"banner\">TEST MODE: play money (signet). Nothing here is real.</div>\n"
     } else {
         ""
@@ -1117,24 +1696,39 @@ fn render_link_html_inner(
     } else {
         format!("<p class=\"desc\">{}</p>\n", escape_html(&link.description))
     };
-    let err_html = match error_msg {
+    let err_html = match opts.error_msg {
         Some(e) => format!(
             "<div class=\"err\" role=\"alert\">{}</div>\n",
             escape_html(e)
         ),
         None => String::new(),
     };
+    let avail = availability(link, opts.now.unwrap_or(0));
 
-    let form_html = if paused {
+    let form_html = if opts.paused {
         "<div class=\"err\">Payments are paused right now. Please try again later.</div>"
             .to_string()
+    } else if avail == LinkAvailability::Closed {
+        "<div class=\"err\">This payment page is closed and no longer accepting payments.</div>"
+            .to_string()
+    } else if avail == LinkAvailability::SoldOut {
+        "<div class=\"err\">Sold out. No more units are available right now.</div>".to_string()
     } else {
-        let pow_attr = match pow {
+        let remaining = match avail {
+            LinkAvailability::Available { remaining } => remaining,
+            _ => None,
+        };
+        let stock_html = match remaining {
+            Some(1) => "<div class=\"stock-note\">Only 1 left</div>".to_string(),
+            Some(rem) => format!("<div class=\"stock-note\">{rem} left</div>"),
+            None => String::new(),
+        };
+        let pow_attr = match opts.pow {
             Some(c) => format!(" data-pow-bits=\"{}\"", c.difficulty),
             None => String::new(),
         };
         let mut body = format!("<form method=\"post\" action=\"/pay/{safe_slug}\"{pow_attr}>\n");
-        if let Some(c) = pow {
+        if let Some(c) = opts.pow {
             body.push_str(&format!(
                 "<input type=\"hidden\" name=\"pow_challenge\" value=\"{}\">\n\
 <input type=\"hidden\" name=\"pow_nonce\" id=\"pow-nonce\" value=\"\">\n\
@@ -1159,11 +1753,31 @@ fn render_link_html_inner(
         }
         if let Some(fixed) = &link.fixed_amount {
             let amt_label = escape_html(&format_display_amount(&link.currency, fixed));
-            body.push_str(&format!(
-                "<div class=\"amt-box\"><div class=\"amt-lbl\">Amount</div><div class=\"amt\">{amt_label}</div></div>\n\
+            if link.allow_quantity {
+                let max_qty = effective_max_quantity(link, remaining);
+                body.push_str(&format!(
+                    "<div class=\"amt-box\"><div class=\"amt-lbl\">Price each</div><div class=\"amt\">{amt_label}</div>{stock_html}</div>\n\
+<label class=\"lbl\" for=\"quantity\">Quantity</label>\n\
+<select id=\"quantity\" name=\"quantity\">\n"
+                ));
+                for q in 1..=max_qty {
+                    body.push_str(&format!("<option value=\"{q}\">{q}</option>\n"));
+                }
+                body.push_str(
+                    "</select>\n\
+<button class=\"btn primary\" type=\"submit\">Continue to Bitcoin checkout</button>\n",
+                );
+            } else {
+                body.push_str(&format!(
+                    "<div class=\"amt-box\"><div class=\"amt-lbl\">Amount</div><div class=\"amt\">{amt_label}</div>{stock_html}</div>\n\
 <button class=\"btn primary\" type=\"submit\">Pay {amt_label} with Bitcoin</button>\n"
-            ));
+                ));
+            }
         } else {
+            if !stock_html.is_empty() {
+                body.push_str(&stock_html);
+                body.push('\n');
+            }
             if !link.presets.is_empty() {
                 body.push_str("<div class=\"lbl\">Pick an amount</div>\n<div class=\"presets\">\n");
                 for p in &link.presets {
@@ -1206,7 +1820,10 @@ fn render_link_html_inner(
         body
     };
 
-    let pow_script = if pow.is_some() {
+    let pow_script = if !opts.paused
+        && matches!(avail, LinkAvailability::Available { .. })
+        && opts.pow.is_some()
+    {
         "<script src=\"/assets/pay-pow.js\" defer></script>\n"
     } else {
         ""
@@ -1310,6 +1927,36 @@ mod tests {
         }
     }
 
+    fn sample_link() -> PayLink {
+        PayLink {
+            id: "pl_1".into(),
+            store_id: "st_1".into(),
+            slug: "item".into(),
+            title: "Item".into(),
+            description: String::new(),
+            currency: "USD".into(),
+            fixed_amount: None,
+            presets: vec![],
+            allow_custom: false,
+            min_sats: MIN_AMOUNT_SATS,
+            max_sats: None,
+            allow_note: false,
+            return_url: None,
+            active: true,
+            created_at: 1,
+            updated_at: 1,
+            allow_quantity: false,
+            max_quantity: DEFAULT_MAX_QUANTITY,
+            stock_limit: None,
+            sold_count: 0,
+            closes_at: None,
+            show_in_directory: true,
+            hide_when_sold_out: false,
+            sort_order: 0,
+            image_version: None,
+        }
+    }
+
     #[test]
     fn slug_validation_rejects_reserved_and_unsafe_characters() {
         assert_eq!(validate_slug("Coffee-Tip").unwrap(), "coffee-tip");
@@ -1388,22 +2035,10 @@ mod tests {
     #[test]
     fn fixed_link_ignores_tampered_client_amounts() {
         let link = PayLink {
-            id: "pl_1".into(),
-            store_id: "st_1".into(),
             slug: "consulting".into(),
             title: "Consulting".into(),
-            description: String::new(),
-            currency: "USD".into(),
             fixed_amount: Some("50".into()),
-            presets: vec![],
-            allow_custom: false,
-            min_sats: MIN_AMOUNT_SATS,
-            max_sats: None,
-            allow_note: false,
-            return_url: None,
-            active: true,
-            created_at: 1,
-            updated_at: 1,
+            ..sample_link()
         };
         // Even if an attacker submits amount=0.01 or preset=1, fixed_amount (50 USD = 50,000 sats) wins.
         let r = resolve_charge(
@@ -1415,6 +2050,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.amount_sats, 50_000);
+        assert_eq!(r.quantity, 1);
         assert_eq!(r.fiat_amount.as_deref(), Some("50.00"));
 
         // A quote in the wrong currency is refused instead of converting with the wrong rate.
@@ -1455,21 +2091,13 @@ mod tests {
     fn presets_and_bounds_are_strictly_enforced() {
         let link = PayLink {
             id: "pl_2".into(),
-            store_id: "st_1".into(),
             slug: "tips".into(),
             title: "Tips".into(),
-            description: String::new(),
             currency: "SATS".into(),
-            fixed_amount: None,
             presets: vec!["5000".into(), "10000".into()],
-            allow_custom: false,
-            min_sats: 1_000,
             max_sats: Some(50_000),
             allow_note: true,
-            return_url: None,
-            active: true,
-            created_at: 1,
-            updated_at: 1,
+            ..sample_link()
         };
         // Unlisted preset rejected when allow_custom is false.
         assert!(resolve_charge(&link, Some("1000"), None, None, 10_000_000).is_err());
@@ -1496,21 +2124,13 @@ mod tests {
     fn rendered_html_escapes_xss_and_obeys_strict_csp() {
         let link = PayLink {
             id: "pl_xss".into(),
-            store_id: "st_1".into(),
             slug: "tip-jar".into(),
             title: "<script>alert(1)</script>".into(),
             description: "Give \"a\" tip & smile".into(),
-            currency: "USD".into(),
-            fixed_amount: None,
             presets: vec!["5".into()],
             allow_custom: true,
-            min_sats: 1_000,
-            max_sats: None,
             allow_note: true,
-            return_url: None,
-            active: true,
-            created_at: 1,
-            updated_at: 1,
+            ..sample_link()
         };
         let html = render_link_html(
             "Bob's <Shop>",
@@ -1557,15 +2177,10 @@ mod tests {
                 CreatePayLink {
                     slug: "too-small".into(),
                     title: "Too small".into(),
-                    description: String::new(),
                     currency: "SATS".into(),
                     fixed_amount: Some("500".into()),
-                    presets: vec![],
                     allow_custom: false,
-                    min_sats: None,
-                    max_sats: None,
-                    allow_note: false,
-                    return_url: None,
+                    ..Default::default()
                 },
                 1_700_000_000,
             )
@@ -1577,15 +2192,12 @@ mod tests {
                 CreatePayLink {
                     slug: "preset-over".into(),
                     title: "Preset over".into(),
-                    description: String::new(),
                     currency: "SATS".into(),
-                    fixed_amount: None,
                     presets: vec!["5000".into(), "60000".into()],
                     allow_custom: false,
                     min_sats: Some(1_000),
                     max_sats: Some(50_000),
-                    allow_note: false,
-                    return_url: None,
+                    ..Default::default()
                 },
                 1_700_000_000,
             )
@@ -1597,15 +2209,10 @@ mod tests {
                 CreatePayLink {
                     slug: "min-over".into(),
                     title: "Min over".into(),
-                    description: String::new(),
                     currency: "SATS".into(),
-                    fixed_amount: None,
-                    presets: vec![],
                     allow_custom: true,
                     min_sats: Some(crate::invoice::MAX_INVOICE_SATS + 1),
-                    max_sats: None,
-                    allow_note: false,
-                    return_url: None,
+                    ..Default::default()
                 },
                 1_700_000_000,
             )
@@ -1634,12 +2241,10 @@ mod tests {
                     description: "Thanks!".into(),
                     currency: "USD".into(),
                     fixed_amount: Some("5".into()),
-                    presets: vec![],
                     allow_custom: false,
-                    min_sats: None,
-                    max_sats: None,
                     allow_note: true,
                     return_url: Some("https://example.org/thanks".into()),
+                    ..Default::default()
                 },
                 1_700_000_000,
             )?;
@@ -1663,15 +2268,10 @@ mod tests {
                 CreatePayLink {
                     slug: "coffee".into(),
                     title: "Dup".into(),
-                    description: String::new(),
                     currency: "SATS".into(),
                     fixed_amount: Some("2000".into()),
-                    presets: vec![],
                     allow_custom: false,
-                    min_sats: None,
-                    max_sats: None,
-                    allow_note: false,
-                    return_url: None,
+                    ..Default::default()
                 },
                 1_700_000_001,
             );
@@ -1785,18 +2385,14 @@ mod tests {
             store_id: "st_fuzz".into(),
             slug: "tip".into(),
             title: "Tip".into(),
-            description: String::new(),
-            currency: "USD".into(),
-            fixed_amount: None,
             presets: vec!["5".into(), "10".into(), "25".into()],
             allow_custom: true,
             min_sats: 1_500,
             max_sats: Some(500_000),
             allow_note: true,
-            return_url: None,
-            active: true,
             created_at: 1_700_000_000,
             updated_at: 1_700_000_000,
+            ..sample_link()
         };
 
         for case in 0..cases(500) {
@@ -1898,17 +2494,13 @@ mod tests {
                 slug: "coffee".into(),
                 title: pick(),
                 description: pick(),
-                currency: "USD".into(),
-                fixed_amount: None,
                 presets: vec!["5".into()],
                 allow_custom: true,
                 min_sats: 1_500,
-                max_sats: None,
                 allow_note: true,
-                return_url: None,
-                active: true,
                 created_at: 1_700_000_000,
                 updated_at: 1_700_000_000,
+                ..sample_link()
             };
 
             let html = render_link_html(
@@ -2017,21 +2609,11 @@ mod tests {
         // refuses the ambiguous "$1,000" form.
         let link = PayLink {
             id: "pl_sym".into(),
-            store_id: "st_1".into(),
             slug: "tips".into(),
             title: "Tips".into(),
-            description: String::new(),
-            currency: "USD".into(),
-            fixed_amount: None,
             presets: vec!["5".into()],
             allow_custom: true,
-            min_sats: MIN_AMOUNT_SATS,
-            max_sats: None,
-            allow_note: false,
-            return_url: None,
-            active: true,
-            created_at: 1,
-            updated_at: 1,
+            ..sample_link()
         };
         let r = resolve_charge(&link, None, Some("$5.50"), Some(&usd_quote()), 10_000_000).unwrap();
         assert_eq!(r.amount_sats, 5_500);
@@ -2253,5 +2835,487 @@ mod tests {
         );
         assert!(validate_return_url(Some(&format!("{exact_512}b"))).is_err());
         assert_eq!(OPEN_SECS, 900);
+    }
+
+    #[test]
+    fn rich_validators_enforce_exact_bounds() {
+        assert_eq!(validate_max_quantity(None).unwrap(), DEFAULT_MAX_QUANTITY);
+        assert_eq!(validate_max_quantity(Some(1)).unwrap(), 1);
+        assert_eq!(
+            validate_max_quantity(Some(MAX_QUANTITY_HARD_CAP)).unwrap(),
+            MAX_QUANTITY_HARD_CAP
+        );
+        assert!(validate_max_quantity(Some(0)).is_err());
+        assert!(validate_max_quantity(Some(MAX_QUANTITY_HARD_CAP + 1)).is_err());
+
+        assert_eq!(validate_stock_limit(None).unwrap(), None);
+        assert_eq!(validate_stock_limit(Some(1)).unwrap(), Some(1));
+        assert_eq!(
+            validate_stock_limit(Some(MAX_STOCK_LIMIT)).unwrap(),
+            Some(MAX_STOCK_LIMIT)
+        );
+        assert!(validate_stock_limit(Some(0)).is_err());
+        assert!(validate_stock_limit(Some(-1)).is_err());
+        assert!(validate_stock_limit(Some(MAX_STOCK_LIMIT + 1)).is_err());
+
+        assert_eq!(validate_closes_at(None).unwrap(), None);
+        assert_eq!(validate_closes_at(Some(1)).unwrap(), Some(1));
+        assert_eq!(
+            validate_closes_at(Some(MAX_CLOSES_AT)).unwrap(),
+            Some(MAX_CLOSES_AT)
+        );
+        assert!(validate_closes_at(Some(0)).is_err());
+        assert!(validate_closes_at(Some(-5)).is_err());
+        assert!(validate_closes_at(Some(MAX_CLOSES_AT + 1)).is_err());
+
+        assert_eq!(validate_sort_order(MIN_SORT_ORDER).unwrap(), MIN_SORT_ORDER);
+        assert_eq!(validate_sort_order(0).unwrap(), 0);
+        assert_eq!(validate_sort_order(MAX_SORT_ORDER).unwrap(), MAX_SORT_ORDER);
+        assert!(validate_sort_order(MIN_SORT_ORDER - 1).is_err());
+        assert!(validate_sort_order(MAX_SORT_ORDER + 1).is_err());
+    }
+
+    #[test]
+    fn quantity_parsing_availability_and_exact_fiat_multiplication() {
+        // Variable-price or allow_quantity=false links ignore tampered quantity inputs.
+        let variable = PayLink {
+            fixed_amount: None,
+            allow_custom: true,
+            allow_quantity: true,
+            ..sample_link()
+        };
+        assert_eq!(parse_quantity(&variable, Some("99")).unwrap(), 1);
+        assert_eq!(parse_quantity(&variable, Some("abc")).unwrap(), 1);
+
+        let fixed_no_qty = PayLink {
+            fixed_amount: Some("19.99".into()),
+            allow_quantity: false,
+            ..sample_link()
+        };
+        assert_eq!(parse_quantity(&fixed_no_qty, Some("5")).unwrap(), 1);
+
+        // Fixed link with allow_quantity=true validates exact range and rejects non-digits.
+        let fixed_qty = PayLink {
+            fixed_amount: Some("19.99".into()),
+            allow_quantity: true,
+            max_quantity: 5,
+            ..sample_link()
+        };
+        assert_eq!(parse_quantity(&fixed_qty, None).unwrap(), 1);
+        assert_eq!(parse_quantity(&fixed_qty, Some("  ")).unwrap(), 1);
+        assert_eq!(parse_quantity(&fixed_qty, Some("1")).unwrap(), 1);
+        assert_eq!(parse_quantity(&fixed_qty, Some(" 5 ")).unwrap(), 5);
+        for bad in ["0", "6", "-1", "+2", "1.5", "abc", "999999999999"] {
+            assert!(
+                parse_quantity(&fixed_qty, Some(bad)).is_err(),
+                "bad quantity {bad:?} must be refused"
+            );
+        }
+
+        // Corrupted max_quantity above hard cap is still clamped to MAX_QUANTITY_HARD_CAP.
+        let over_cap = PayLink {
+            max_quantity: 999,
+            ..fixed_qty.clone()
+        };
+        assert_eq!(
+            parse_quantity(&over_cap, Some("50")).unwrap(),
+            MAX_QUANTITY_HARD_CAP
+        );
+        assert!(parse_quantity(&over_cap, Some("51")).is_err());
+
+        // parse_metadata_quantity safely defaults to 1 on missing/malformed/out-of-range values.
+        assert_eq!(parse_metadata_quantity(""), 1);
+        assert_eq!(parse_metadata_quantity("{}"), 1);
+        assert_eq!(parse_metadata_quantity(r#"{"pay_link_qty":0}"#), 1);
+        assert_eq!(parse_metadata_quantity(r#"{"pay_link_qty":51}"#), 1);
+        assert_eq!(parse_metadata_quantity(r#"{"pay_link_qty":"3"}"#), 1);
+        assert_eq!(parse_metadata_quantity(r#"{"pay_link_qty":1}"#), 1);
+        assert_eq!(parse_metadata_quantity(r#"{"pay_link_qty":3}"#), 3);
+        assert_eq!(parse_metadata_quantity(r#"{"pay_link_qty":50}"#), 50);
+
+        // Exact minor-unit fiat multiplication eliminates IEEE-754 drift.
+        assert_eq!(multiply_fiat_amount("USD", "19.99", 3).unwrap().0, "59.97");
+        assert_eq!(multiply_fiat_amount("USD", "0.1", 3).unwrap().0, "0.30");
+        assert_eq!(multiply_fiat_amount("EUR", "12", 4).unwrap().0, "48.00");
+        assert_eq!(
+            multiply_fiat_amount("JPY", "500", 3).unwrap(),
+            ("1500".into(), 1500.0)
+        );
+        for (curr, amt, qty) in [
+            ("USD", "10", 0),
+            ("USD", "10", MAX_QUANTITY_HARD_CAP + 1),
+            ("USD", "-0.50", 2),
+            ("USD", "0.00", 2),
+            ("USD", "1.234", 2),
+            ("USD", "1.2.3", 2),
+            ("USD", "9999999999999.00", 2),
+            ("JPY", "10.5", 2),
+            ("JPY", "-100", 2),
+            ("JPY", "0", 2),
+            ("JPY", "900000000000001", 1),
+        ] {
+            assert!(
+                multiply_fiat_amount(curr, amt, qty).is_err(),
+                "multiply_fiat_amount({curr}, {amt}, {qty}) must fail"
+            );
+        }
+
+        // resolve_charge_with_qty multiplies fiat and sats cleanly and enforces ceiling.
+        let r = resolve_charge_with_qty(
+            &fixed_qty,
+            None,
+            None,
+            Some("3"),
+            Some(&usd_quote()),
+            10_000_000,
+        )
+        .unwrap();
+        assert_eq!(r.quantity, 3);
+        assert_eq!(r.fiat_amount.as_deref(), Some("59.97"));
+        assert_eq!(r.amount_sats, 59_970);
+
+        let sats_qty = PayLink {
+            currency: "SATS".into(),
+            fixed_amount: Some("5000".into()),
+            allow_quantity: true,
+            max_quantity: 5,
+            max_sats: Some(15_000),
+            ..sample_link()
+        };
+        let rs =
+            resolve_charge_with_qty(&sats_qty, None, None, Some("3"), None, 10_000_000).unwrap();
+        assert_eq!(rs.quantity, 3);
+        assert_eq!(rs.amount_sats, 15_000);
+        // 4 * 5000 = 20,000 exceeds link.max_sats (15,000).
+        assert!(
+            resolve_charge_with_qty(&sats_qty, None, None, Some("4"), None, 10_000_000).is_err()
+        );
+
+        // Availability, remaining_stock, is_oversold, and effective_max_quantity boundaries.
+        let mut stock_link = PayLink {
+            fixed_amount: Some("10".into()),
+            allow_quantity: true,
+            max_quantity: 5,
+            stock_limit: Some(3),
+            sold_count: 1,
+            closes_at: Some(2_000),
+            ..sample_link()
+        };
+        assert!(!stock_link.is_oversold());
+        assert_eq!(stock_link.remaining_stock(), Some(2));
+        assert_eq!(
+            availability(&stock_link, 1_999),
+            LinkAvailability::Available { remaining: Some(2) }
+        );
+        assert_eq!(availability(&stock_link, 2_000), LinkAvailability::Closed);
+        assert_eq!(check_availability(&stock_link, 2, 1_999), Ok(()));
+        assert_eq!(
+            check_availability(&stock_link, 3, 1_999),
+            Err(AvailabilityError::InsufficientStock { remaining: 2 })
+        );
+        assert!(AvailabilityError::InsufficientStock { remaining: 2 }
+            .message()
+            .contains("Only 2 left"));
+        assert!(AvailabilityError::InsufficientStock { remaining: 1 }
+            .message()
+            .contains("Only 1 left"));
+        assert_eq!(
+            check_availability(&stock_link, 1, 2_000),
+            Err(AvailabilityError::Closed)
+        );
+        assert!(AvailabilityError::Closed.message().contains("closed"));
+        assert_eq!(effective_max_quantity(&stock_link, Some(2)), 2);
+        assert_eq!(effective_max_quantity(&stock_link, Some(10)), 5);
+        assert_eq!(effective_max_quantity(&stock_link, None), 5);
+
+        stock_link.sold_count = 3;
+        assert!(!stock_link.is_oversold());
+        assert_eq!(stock_link.remaining_stock(), Some(0));
+        assert_eq!(availability(&stock_link, 1_500), LinkAvailability::SoldOut);
+        assert_eq!(
+            check_availability(&stock_link, 1, 1_500),
+            Err(AvailabilityError::SoldOut)
+        );
+        assert!(AvailabilityError::SoldOut.message().contains("sold out"));
+
+        stock_link.sold_count = 4;
+        assert!(stock_link.is_oversold());
+        assert_eq!(stock_link.remaining_stock(), Some(0));
+        assert_eq!(availability(&stock_link, 1_500), LinkAvailability::SoldOut);
+    }
+
+    #[test]
+    fn fuzz_multiply_fiat_amount_exactness() {
+        use crate::fuzz::{cases, Rng};
+
+        for case in 0..cases(400) {
+            let mut rng = Rng::for_case(0xF1A7_0025, case);
+            let dollars = rng.below(50_000) as i128;
+            let cents = rng.below(100) as i128;
+            if dollars == 0 && cents == 0 {
+                continue;
+            }
+            let qty = (rng.below(u64::from(MAX_QUANTITY_HARD_CAP)) as u32) + 1;
+            let unit_str = format!("{dollars}.{cents:02}");
+            let (out_str, out_val) = multiply_fiat_amount("USD", &unit_str, qty).unwrap();
+            let expected_minor = (dollars * 100 + cents) * i128::from(qty);
+            let expected_str = format!("{}.{:02}", expected_minor / 100, expected_minor % 100);
+            assert_eq!(out_str, expected_str, "case {case}: {unit_str} * {qty}");
+            assert!(
+                (out_val - (expected_minor as f64) / 100.0).abs() < 1e-9,
+                "case {case}: float mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn render_rich_states_quantity_sold_out_closed_and_directory() {
+        let mut link = PayLink {
+            slug: "zines".into(),
+            title: "Bitcoin Zine".into(),
+            currency: "USD".into(),
+            fixed_amount: Some("12".into()),
+            allow_quantity: true,
+            max_quantity: 5,
+            stock_limit: Some(3),
+            sold_count: 1,
+            closes_at: Some(2_000),
+            ..sample_link()
+        };
+        let pow = crate::pow::issue("zines", 1_500);
+
+        // Available with 2 left: quantity select capped at 2 (not 5), shows "2 left".
+        let html = render_link_html_with_opts(
+            "Zine Press",
+            None,
+            &link,
+            RenderLinkOpts {
+                now: Some(1_500),
+                ..Default::default()
+            },
+        );
+        assert!(html.contains("<select id=\"quantity\" name=\"quantity\">"));
+        assert!(html.contains("<option value=\"1\">1</option>"));
+        assert!(html.contains("<option value=\"2\">2</option>"));
+        assert!(!html.contains("<option value=\"3\">3</option>"));
+        assert!(html.contains("2 left"));
+        assert!(!html.contains("<style>"));
+        assert!(!html.contains("style=\""));
+
+        // Only 1 left shows singular wording.
+        link.sold_count = 2;
+        let html_one = render_link_html_with_opts(
+            "Zine Press",
+            None,
+            &link,
+            RenderLinkOpts {
+                now: Some(1_500),
+                ..Default::default()
+            },
+        );
+        assert!(html_one.contains("Only 1 left"));
+        assert!(!html_one.contains("<option value=\"2\">2</option>"));
+
+        // Sold out suppresses form and PoW script.
+        link.sold_count = 3;
+        let html_sold = render_link_html_with_opts(
+            "Zine Press",
+            None,
+            &link,
+            RenderLinkOpts {
+                pow: Some(&pow),
+                now: Some(1_500),
+                ..Default::default()
+            },
+        );
+        assert!(html_sold.contains("Sold out."));
+        assert!(!html_sold.contains("<form"));
+        assert!(!html_sold.contains("pay-pow.js"));
+
+        // Directory shows Sold out pill for sold-out link.
+        let dir = render_directory_html("Zine Press", None, &[link.clone()], false);
+        assert!(dir.contains("<span class=\"pill\">Sold out</span>"));
+
+        // Closed state suppresses form and PoW script even if stock remains.
+        link.sold_count = 0;
+        let html_closed = render_link_html_with_opts(
+            "Zine Press",
+            None,
+            &link,
+            RenderLinkOpts {
+                pow: Some(&pow),
+                now: Some(2_000),
+                ..Default::default()
+            },
+        );
+        assert!(html_closed.contains("closed and no longer accepting payments"));
+        assert!(!html_closed.contains("<form"));
+        assert!(!html_closed.contains("pay-pow.js"));
+    }
+
+    #[tokio::test]
+    async fn rich_pay_links_db_update_directory_and_atomic_sales() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Micro Store", None)?;
+            let first = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "shirt".into(),
+                    title: "Shirt".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("25".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(4),
+                    stock_limit: Some(5),
+                    closes_at: Some(2_000_000_000),
+                    show_in_directory: true,
+                    hide_when_sold_out: true,
+                    sort_order: 20,
+                    ..Default::default()
+                },
+                1_700_000_001,
+            )?;
+            let featured = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "sticker".into(),
+                    title: "Sticker".into(),
+                    currency: "SATS".into(),
+                    fixed_amount: Some("2000".into()),
+                    allow_custom: false,
+                    sort_order: -5,
+                    ..Default::default()
+                },
+                1_700_000_002,
+            )?;
+            let unlisted = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "vip-link".into(),
+                    title: "VIP".into(),
+                    currency: "USD".into(),
+                    allow_custom: true,
+                    show_in_directory: false,
+                    sort_order: -10,
+                    ..Default::default()
+                },
+                1_700_000_003,
+            )?;
+
+            // Public directory excludes show_in_directory=false and sorts by sort_order ASC.
+            let pub_list = list_active_public(conn, &s.id)?;
+            assert_eq!(pub_list.len(), 2);
+            assert_eq!(pub_list[0].slug, "sticker");
+            assert_eq!(pub_list[1].slug, "shirt");
+
+            // Admin list includes all 3, sorted by sort_order ASC, created_at DESC.
+            let all = list(conn, &s.id)?;
+            assert_eq!(all.len(), 3);
+            assert_eq!(all[0].slug, "vip-link");
+            assert_eq!(all[1].slug, "sticker");
+            assert_eq!(all[2].slug, "shirt");
+
+            // Record paid sales atomically and verify stock / oversold detection.
+            let meta_q3 = format!(r#"{{"pay_link_id":"{}","pay_link_qty":3}}"#, first.id);
+            assert!(!record_paid_sale(conn, &meta_q3, 1_700_000_010)?);
+            let after3 = get_by_id(conn, &s.id, &first.id)?.unwrap();
+            assert_eq!(after3.sold_count, 3);
+            assert!(!after3.is_oversold());
+            assert_eq!(after3.remaining_stock(), Some(2));
+
+            // Reaching exact limit (3 + 2 = 5) is sold out, NOT oversold; hide_when_sold_out hides it from /pay.
+            let meta_q2 = format!(r#"{{"pay_link_id":"{}","pay_link_qty":2}}"#, first.id);
+            assert!(!record_paid_sale(conn, &meta_q2, 1_700_000_011)?);
+            let after5 = get_by_id(conn, &s.id, &first.id)?.unwrap();
+            assert_eq!(after5.sold_count, 5);
+            assert!(!after5.is_oversold());
+            assert_eq!(list_active_public(conn, &s.id)?.len(), 1);
+
+            // Simultaneous extra unit (5 + 1 = 6 > 5) returns oversold=true.
+            let meta_q1 = format!(r#"{{"pay_link_id":"{}","pay_link_qty":1}}"#, first.id);
+            assert!(record_paid_sale(conn, &meta_q1, 1_700_000_012)?);
+            let after6 = get_by_id(conn, &s.id, &first.id)?.unwrap();
+            assert_eq!(after6.sold_count, 6);
+            assert!(after6.is_oversold());
+
+            // Missing or deleted link IDs are harmless no-ops.
+            assert!(!record_paid_sale(conn, "{}", 1_700_000_013)?);
+            assert!(!record_paid_sale(
+                conn,
+                r#"{"pay_link_id":"pl_deleted","pay_link_qty":2}"#,
+                1_700_000_013
+            )?);
+
+            // Owner PATCH restocks (raises stock_limit to 10), clears closes_at, and preserves sold_count=6.
+            let restocked = update(
+                conn,
+                &s.id,
+                &first.id,
+                UpdatePayLink {
+                    title: Some("Shirt (Restocked)".into()),
+                    stock_limit: Some(Some(10)),
+                    closes_at: Some(None),
+                    sort_order: Some(-20),
+                    ..Default::default()
+                },
+                1_700_000_020,
+            )?
+            .unwrap();
+            assert_eq!(restocked.title, "Shirt (Restocked)");
+            assert_eq!(restocked.stock_limit, Some(10));
+            assert_eq!(restocked.sold_count, 6);
+            assert!(!restocked.is_oversold());
+            assert_eq!(restocked.remaining_stock(), Some(4));
+            assert_eq!(restocked.closes_at, None);
+            assert_eq!(restocked.sort_order, -20);
+
+            // Now shirt reappears in /pay AND sorts ahead of sticker!
+            let pub_after = list_active_public(conn, &s.id)?;
+            assert_eq!(pub_after.len(), 2);
+            assert_eq!(pub_after[0].slug, "shirt");
+            assert_eq!(pub_after[1].slug, "sticker");
+
+            // Enabling allow_quantity on a variable-price link via update is rejected.
+            assert!(update(
+                conn,
+                &s.id,
+                &unlisted.id,
+                UpdatePayLink {
+                    allow_quantity: Some(true),
+                    ..Default::default()
+                },
+                1_700_000_021
+            )
+            .is_err());
+
+            // Empty title via update is rejected; unknown link ID returns None.
+            assert!(update(
+                conn,
+                &s.id,
+                &featured.id,
+                UpdatePayLink {
+                    title: Some("   ".into()),
+                    ..Default::default()
+                },
+                1_700_000_022
+            )
+            .is_err());
+            assert!(update(
+                conn,
+                &s.id,
+                "pl_missing",
+                UpdatePayLink::default(),
+                1_700_000_022
+            )?
+            .is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

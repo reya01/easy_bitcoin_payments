@@ -31,6 +31,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0022_buyer_receipts.sql"),
     include_str!("../migrations/0023_webhook_endpoints.sql"),
     include_str!("../migrations/0024_perf_indexes.sql"),
+    include_str!("../migrations/0025_pay_links_rich.sql"),
 ];
 
 /// The newest schema version this build understands (what `PRAGMA user_version`
@@ -512,5 +513,48 @@ mod tests {
                 "missing index {expected}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn migration_0025_adds_rich_pay_link_columns_and_images_table() {
+        let db = memory_db();
+        let (cols, has_images, has_idx): (Vec<String>, bool, bool) = db
+            .call(|conn| {
+                let mut stmt = conn.prepare("PRAGMA table_info(pay_links)")?;
+                let cols = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let has_images: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pay_link_images')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let has_idx: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_pay_links_directory')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((cols, has_images, has_idx))
+            })
+            .await
+            .unwrap();
+
+        for expected in [
+            "allow_quantity",
+            "max_quantity",
+            "stock_limit",
+            "sold_count",
+            "closes_at",
+            "show_in_directory",
+            "hide_when_sold_out",
+            "sort_order",
+        ] {
+            assert!(
+                cols.iter().any(|c| c == expected),
+                "missing pay_links column {expected}"
+            );
+        }
+        assert!(has_images, "missing pay_link_images table");
+        assert!(has_idx, "missing idx_pay_links_directory index");
     }
 }

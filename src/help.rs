@@ -1363,6 +1363,7 @@ pub const WARNINGS: &[WarningHelp] = &[
     map_warning("exit_claimed", "phone_notice", "emergency-withdrawal", None),
     map_warning("exit_claimed_new_address", "phone_notice", "emergency-withdrawal", None),
     map_warning("exit_leftover_sent", "phone_notice", "emergency-withdrawal", None),
+    map_warning("pay_link_oversold", "phone_notice", "website-button", Some("On your payment server: Get Paid → Pay Pages.")),
 ];
 
 /// Every answer book article, in curated order.

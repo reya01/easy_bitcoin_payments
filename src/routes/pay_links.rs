@@ -37,6 +37,8 @@ pub struct PaySubmit {
     #[serde(default)]
     pub amount: Option<String>,
     #[serde(default)]
+    pub quantity: Option<String>,
+    #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]
     pub pow_challenge: Option<String>,
@@ -96,6 +98,54 @@ pub struct CreateLinkRequest {
     pub allow_note: bool,
     #[serde(default)]
     pub return_url: Option<String>,
+    #[serde(default)]
+    pub allow_quantity: bool,
+    #[serde(default)]
+    pub max_quantity: Option<u32>,
+    #[serde(default)]
+    pub stock_limit: Option<i64>,
+    #[serde(default)]
+    pub closes_at: Option<i64>,
+    #[serde(default = "default_true")]
+    pub show_in_directory: bool,
+    #[serde(default)]
+    pub hide_when_sold_out: bool,
+    #[serde(default)]
+    pub sort_order: i64,
+}
+
+fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(de).map(Some)
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct UpdateLinkRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub allow_note: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub return_url: Option<Option<String>>,
+    #[serde(default)]
+    pub allow_quantity: Option<bool>,
+    #[serde(default)]
+    pub max_quantity: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub stock_limit: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub closes_at: Option<Option<i64>>,
+    #[serde(default)]
+    pub show_in_directory: Option<bool>,
+    #[serde(default)]
+    pub hide_when_sold_out: Option<bool>,
+    #[serde(default)]
+    pub sort_order: Option<i64>,
 }
 
 fn default_currency() -> String {
@@ -412,7 +462,9 @@ pub async fn public_link(
             ),
         ));
     };
+    let avail = pay_links::availability(&link, now);
     let challenge = if !paused
+        && matches!(avail, pay_links::LinkAvailability::Available { .. })
         && !is_plain_http_lan(&state.config, &headers, &ip)
         && state
             .pow
@@ -422,14 +474,17 @@ pub async fn public_link(
     } else {
         None
     };
-    let html = pay_links::render_link_html_with_pow(
+    let html = pay_links::render_link_html_with_opts(
         &s.name,
         brand["logo"].as_str(),
         &link,
-        is_test,
-        paused,
-        None,
-        challenge.as_ref(),
+        pay_links::RenderLinkOpts {
+            is_test_mode: is_test,
+            paused,
+            error_msg: None,
+            pow: challenge.as_ref(),
+            now: Some(now),
+        },
     );
     Ok(html_response(StatusCode::OK, html))
 }
@@ -676,23 +731,36 @@ pub async fn public_submit(
             .needs_challenge_for_link(&ip, open_count, open_for_link, now);
     state.pow.note_attempt(&ip, now);
 
-    let render_err = |status: StatusCode, msg: &str| {
+    let render_err_for = |current: &PayLink, status: StatusCode, msg: Option<&str>| {
+        let avail_cur = pay_links::availability(current, now);
         let next_pow_required = !paused
+            && matches!(avail_cur, pay_links::LinkAvailability::Available { .. })
             && !plain_lan
             && state
                 .pow
                 .needs_challenge_for_link(&ip, open_count, open_for_link, now);
-        let challenge = next_pow_required.then(|| crate::pow::issue(&link.slug, now));
-        let html = pay_links::render_link_html_with_pow(
+        let challenge = next_pow_required.then(|| crate::pow::issue(&current.slug, now));
+        let html = pay_links::render_link_html_with_opts(
             &s.name,
             brand["logo"].as_str(),
-            &link,
-            is_test,
-            paused,
-            Some(msg),
-            challenge.as_ref(),
+            current,
+            pay_links::RenderLinkOpts {
+                is_test_mode: is_test,
+                paused,
+                error_msg: msg,
+                pow: challenge.as_ref(),
+                now: Some(now),
+            },
         );
         html_response(status, html)
+    };
+    let render_err = |status: StatusCode, msg: &str| render_err_for(&link, status, Some(msg));
+    let render_avail_err = |current: &PayLink, err: pay_links::AvailabilityError| {
+        let msg = match err {
+            pay_links::AvailabilityError::Closed | pay_links::AvailabilityError::SoldOut => None,
+            pay_links::AvailabilityError::InsufficientStock { .. } => Some(err.message()),
+        };
+        render_err_for(current, StatusCode::CONFLICT, msg.as_deref())
     };
 
     if paused {
@@ -700,6 +768,9 @@ pub async fn public_submit(
             StatusCode::SERVICE_UNAVAILABLE,
             "Payments are paused right now. Please try again later.",
         ));
+    }
+    if let Err(err) = pay_links::check_availability(&link, 1, now) {
+        return Ok(render_avail_err(&link, err));
     }
     if open_count >= pay_links::MAX_OPEN_INVOICES {
         return Ok(render_err(
@@ -728,10 +799,11 @@ pub async fn public_submit(
         }
     };
 
-    let charge = match pay_links::resolve_charge(
+    let charge = match pay_links::resolve_charge_with_qty(
         &link,
         form.preset.as_deref(),
         form.amount.as_deref(),
+        form.quantity.as_deref(),
         quote.as_ref(),
         state.config.max_invoice_sats,
     ) {
@@ -742,6 +814,10 @@ pub async fn public_submit(
         }
         Err(e) => return Err(e),
     };
+
+    if let Err(err) = pay_links::check_availability(&link, charge.quantity, now) {
+        return Ok(render_avail_err(&link, err));
+    }
 
     if pow_required {
         let ok = match (form.pow_challenge.as_deref(), form.pow_nonce.as_deref()) {
@@ -757,6 +833,11 @@ pub async fn public_submit(
     }
 
     let note = pay_links::clean_note(&link, form.note.as_deref());
+    let default_label = if charge.quantity > 1 {
+        format!("{} × {}", link.title, charge.quantity)
+    } else {
+        link.title.clone()
+    };
     let invoice_id = new_id("inv");
 
     let mut metadata = serde_json::Map::new();
@@ -771,6 +852,10 @@ pub async fn public_submit(
     metadata.insert(
         "pay_link_title".into(),
         serde_json::Value::String(link.title.clone()),
+    );
+    metadata.insert(
+        "pay_link_qty".into(),
+        serde_json::Value::Number(serde_json::Number::from(charge.quantity)),
     );
     let return_url = link.return_url.clone().unwrap_or_else(|| {
         format!(
@@ -826,9 +911,16 @@ pub async fn public_submit(
         }
     };
 
-    // Fetch a fresh address and atomically check cap + address uniqueness +
-    // insert + source tagging inside one SQLite transaction. Retry once if an
-    // address collides concurrently.
+    enum InsertOutcome {
+        Created,
+        AddressInUse,
+        Paused,
+        Unavailable(Box<PayLink>, pay_links::AvailabilityError),
+    }
+
+    // Fetch a fresh address and atomically re-check link availability + open
+    // caps + address uniqueness + insert + source tagging inside one SQLite
+    // transaction. Retry once if an address collides concurrently.
     let mut created_ok = false;
     for attempt in 0..2 {
         let addresses = match fresh_address().await {
@@ -857,12 +949,22 @@ pub async fn public_submit(
             metadata_json: metadata_json.clone(),
         };
         let store_id = s.id.clone();
-        let note_for_db = note.clone().or_else(|| Some(link.title.clone()));
+        let note_for_db = note.clone().or_else(|| Some(default_label.clone()));
         let link_id_for_cap = link.id.clone();
+        let qty_for_tx = charge.quantity;
         let res = state
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
+                let Some(fresh) = pay_links::get_by_id(&tx, &store_id, &link_id_for_cap)? else {
+                    return Ok(InsertOutcome::Paused);
+                };
+                if !fresh.active {
+                    return Ok(InsertOutcome::Paused);
+                }
+                if let Err(err) = pay_links::check_availability(&fresh, qty_for_tx, now) {
+                    return Ok(InsertOutcome::Unavailable(Box::new(fresh), err));
+                }
                 if pay_links::count_open_invoices(&tx, now)? >= pay_links::MAX_OPEN_INVOICES {
                     return Err(AppError::TooManyRequests(
                         "Too many open payments right now. Please try again in a few minutes."
@@ -878,7 +980,7 @@ pub async fn public_submit(
                     ));
                 }
                 if invoice::ark_address_in_use(&tx, &new_invoice.ark_address)? {
-                    return Err(AppError::Conflict("ark_address_in_use".into()));
+                    return Ok(InsertOutcome::AddressInUse);
                 }
                 invoice::insert_with_cap(
                     &tx,
@@ -893,14 +995,38 @@ pub async fn public_submit(
                     note_for_db.as_deref(),
                 )?;
                 tx.commit()?;
-                Ok(())
+                Ok(InsertOutcome::Created)
             })
             .await;
 
         match res {
-            Ok(()) => {
+            Ok(InsertOutcome::Created) => {
                 created_ok = true;
                 break;
+            }
+            Ok(InsertOutcome::Paused) => {
+                return Ok(html_response(
+                    StatusCode::NOT_FOUND,
+                    pay_links::render_notice_html(
+                        Some(&s.name),
+                        brand["logo"].as_str(),
+                        &format!("{} is paused", link.title),
+                        "This payment page is paused right now. Please check back later.",
+                        action_href,
+                        action_label,
+                        is_test,
+                    ),
+                ));
+            }
+            Ok(InsertOutcome::Unavailable(fresh, err)) => {
+                return Ok(render_avail_err(&fresh, err));
+            }
+            Ok(InsertOutcome::AddressInUse) if attempt == 0 => continue,
+            Ok(InsertOutcome::AddressInUse) => {
+                return Ok(render_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The wallet could not give a new payment address just now. Please try again in a moment.",
+                ));
             }
             Err(AppError::TooManyRequests(msg)) => {
                 return Ok(render_err(StatusCode::TOO_MANY_REQUESTS, &msg));
@@ -932,7 +1058,7 @@ pub async fn public_submit(
         &state,
         &invoice_id,
         charge.amount_sats,
-        &link.title,
+        &default_label,
         pay_links::OPEN_SECS,
     )
     .await;
@@ -1026,12 +1152,52 @@ pub async fn admin_create(
         max_sats: req.max_sats,
         allow_note: req.allow_note,
         return_url: req.return_url,
+        allow_quantity: req.allow_quantity,
+        max_quantity: req.max_quantity,
+        stock_limit: req.stock_limit,
+        closes_at: req.closes_at,
+        show_in_directory: req.show_in_directory,
+        hide_when_sold_out: req.hide_when_sold_out,
+        sort_order: req.sort_order,
     };
     let created = state
         .db
         .call(move |conn| pay_links::create(conn, &store_id, input, now))
         .await?;
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+/// `PATCH /api/v1/admin/pay-links/{id}` — update copy, return page, quantity,
+/// stock cap / restock, close date, storefront visibility, or sort order.
+pub async fn admin_update(
+    State(state): State<AppState>,
+    auth: OwnerAuth,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateLinkRequest>,
+) -> Result<Json<PayLink>, AppError> {
+    let store_id = auth.store.id.clone();
+    let now = now_unix();
+    let patch = pay_links::UpdatePayLink {
+        title: req.title,
+        description: req.description,
+        allow_note: req.allow_note,
+        return_url: req.return_url,
+        allow_quantity: req.allow_quantity,
+        max_quantity: req.max_quantity,
+        stock_limit: req.stock_limit,
+        closes_at: req.closes_at,
+        show_in_directory: req.show_in_directory,
+        hide_when_sold_out: req.hide_when_sold_out,
+        sort_order: req.sort_order,
+    };
+    let updated = state
+        .db
+        .call(move |conn| pay_links::update(conn, &store_id, &id, patch, now))
+        .await?;
+    let Some(link) = updated else {
+        return Err(AppError::NotFound);
+    };
+    Ok(Json(link))
 }
 
 /// `POST /api/v1/admin/pay-links/{id}/toggle` — pause or resume one payment link.
@@ -1440,5 +1606,39 @@ mod cross_site_tests {
             serde_json::from_str(r#"{"slug":"coffee","title":"Coffee"}"#).unwrap();
         assert_eq!(req.currency, "SATS");
         assert!(req.allow_custom);
+        assert!(!req.allow_quantity);
+        assert_eq!(req.max_quantity, None);
+        assert_eq!(req.stock_limit, None);
+        assert_eq!(req.closes_at, None);
+        assert!(req.show_in_directory);
+        assert!(!req.hide_when_sold_out);
+        assert_eq!(req.sort_order, 0);
+    }
+
+    #[test]
+    fn update_link_request_distinguishes_omitted_from_explicit_null() {
+        let omitted: super::UpdateLinkRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.stock_limit, None);
+        assert_eq!(omitted.closes_at, None);
+        assert_eq!(omitted.return_url, None);
+
+        let cleared: super::UpdateLinkRequest =
+            serde_json::from_str(r#"{"stock_limit":null,"closes_at":null,"return_url":null}"#)
+                .unwrap();
+        assert_eq!(cleared.stock_limit, Some(None));
+        assert_eq!(cleared.closes_at, Some(None));
+        assert_eq!(cleared.return_url, Some(None));
+
+        let set: super::UpdateLinkRequest = serde_json::from_str(
+            r#"{"stock_limit":25,"closes_at":1800000000,"return_url":"https://example.com/ok","sort_order":-5}"#,
+        )
+        .unwrap();
+        assert_eq!(set.stock_limit, Some(Some(25)));
+        assert_eq!(set.closes_at, Some(Some(1_800_000_000)));
+        assert_eq!(
+            set.return_url,
+            Some(Some("https://example.com/ok".to_string()))
+        );
+        assert_eq!(set.sort_order, Some(-5));
     }
 }

@@ -1142,7 +1142,32 @@ pub fn record_payment(
         )?;
     }
 
+    let mut oversold_pay_link = false;
+    if !current.status.is_settled() && next.is_settled() {
+        let source: String = tx.query_row(
+            "SELECT source FROM invoices WHERE id = ?1",
+            params![invoice_id],
+            |r| r.get(0),
+        )?;
+        if source == "pay_link"
+            && crate::pay_links::record_paid_sale(&tx, &updated.metadata_json, now_unix())?
+        {
+            oversold_pay_link = true;
+            crate::audit::record(
+                &tx,
+                &updated.store_id,
+                "pay_link.oversold",
+                Some(invoice_id),
+            )?;
+            crate::alerts::store_notice(&tx, "pay_link_oversold")?;
+        }
+    }
+
     tx.commit()?;
+
+    if oversold_pay_link {
+        crate::alerts::wake_notices();
+    }
 
     Ok(Some((updated, next)))
 }

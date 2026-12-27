@@ -136,6 +136,12 @@ h1 {
   font-weight: 800;
   margin-top: 2px;
 }
+.stock-note {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--muted);
+  margin-top: 4px;
+}
 .lbl {
   display: block;
   font-size: 13px;
@@ -143,7 +149,7 @@ h1 {
   color: var(--muted);
   margin: 12px 0 6px;
 }
-input[type="text"] {
+input[type="text"], select {
   width: 100%;
   padding: 12px 14px;
   font: inherit;

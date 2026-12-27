@@ -838,6 +838,7 @@ fn build_pay_link_payload(
 ) -> serde_json::Value {
     let meta = serde_json::from_str::<serde_json::Value>(&invoice.metadata_json)
         .unwrap_or(serde_json::Value::Null);
+    let quantity = crate::pay_links::parse_metadata_quantity(&invoice.metadata_json);
     serde_json::json!({
         "event": event,
         "invoice_id": invoice.id,
@@ -852,6 +853,7 @@ fn build_pay_link_payload(
             "id": meta.get("pay_link_id").and_then(|v| v.as_str()),
             "slug": meta.get("pay_link_slug").and_then(|v| v.as_str()),
             "title": meta.get("pay_link_title").and_then(|v| v.as_str()),
+            "quantity": quantity,
         },
         "note": note,
     })

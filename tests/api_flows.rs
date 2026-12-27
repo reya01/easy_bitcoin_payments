@@ -8742,6 +8742,7 @@ async fn custom_webhook_endpoints_deliver_signed_pay_link_paid_without_touching_
         assert_eq!(payload["paid_sats"], 5000);
         assert_eq!(payload["pay_link"]["slug"], "coffee-hook");
         assert_eq!(payload["pay_link"]["title"], "Buy me a coffee");
+        assert_eq!(payload["pay_link"]["quantity"], 1);
         assert_eq!(payload["note"], "Great work!");
     }
 
@@ -8924,15 +8925,10 @@ async fn embed_js_route_serves_cross_origin_script_without_relaxing_other_routes
                 easy_bitcoin_payments::pay_links::CreatePayLink {
                     slug: "coffee".into(),
                     title: "Coffee".into(),
-                    description: String::new(),
                     currency: "SATS".into(),
                     fixed_amount: Some("1000".into()),
-                    presets: vec![],
                     allow_custom: false,
-                    min_sats: None,
-                    max_sats: None,
-                    allow_note: false,
-                    return_url: None,
+                    ..Default::default()
                 },
                 now_unix(),
             )?;
@@ -9027,6 +9023,7 @@ async fn shop_api_key_cannot_read_export_or_cancel_manual_or_pay_link_invoices()
             "metadata": {
                 "est_price": {"currency": "USD", "rate": "999999999.99", "at": 1700000000},
                 "pay_link_slug": "forged",
+                "pay_link_qty": 99,
                 "custom_ok": "kept"
             }
         }))
@@ -9058,6 +9055,10 @@ async fn shop_api_key_cannot_read_export_or_cancel_manual_or_pay_link_invoices()
     assert!(
         meta_val.get("pay_link_slug").is_none(),
         "shop pay_link_slug must be stripped"
+    );
+    assert!(
+        meta_val.get("pay_link_qty").is_none(),
+        "shop pay_link_qty must be stripped"
     );
     assert_eq!(
         meta_val.get("custom_ok").and_then(|v| v.as_str()),
@@ -9227,4 +9228,712 @@ async fn public_checkout_read_after_expiry_does_not_mutate_db_before_watcher_cre
         "on-time partial payment must credit cleanly"
     );
     assert_eq!(credited.unwrap().0.status.as_str(), "underpaid");
+}
+
+#[tokio::test]
+async fn rich_pay_pages_end_to_end_quantity_stock_close_date_patch_webhook_and_receipt() {
+    let (base, state, store_id, _key) = serve_with_rates(
+        Config::default(),
+        RateService::seeded_for_tests(&[("USD", 100_000.0)]),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+
+    // Local loopback webhook sink to capture signed pay_link.paid deliveries.
+    let captured_hooks: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_hooks);
+    let hook_app = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(move |axum::Json(v): axum::Json<serde_json::Value>| {
+            let cap = Arc::clone(&cap_clone);
+            async move {
+                cap.lock().unwrap().push(v);
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    let hook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_url = format!("http://{}/hook", hook_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(hook_listener, hook_app).await;
+    });
+
+    let sid_ep = store_id.clone();
+    state
+        .db
+        .call(move |c| {
+            easy_bitcoin_payments::webhook_endpoints::create(
+                c,
+                &sid_ep,
+                "Store Hook",
+                &hook_url,
+                None,
+                true,
+                now_unix(),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 1. Enable Pay Pages and create 3 links: espresso (qty + stock + hide_when_sold_out),
+    //    featured (lower sort_order), and unlisted (show_in_directory=false).
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/enabled"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "enabled": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let espresso: serde_json::Value = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "slug": "espresso",
+            "title": "Espresso Bag",
+            "currency": "USD",
+            "fixed_amount": "19.99",
+            "allow_custom": false,
+            "allow_quantity": true,
+            "max_quantity": 5,
+            "stock_limit": 4,
+            "show_in_directory": true,
+            "hide_when_sold_out": true,
+            "sort_order": 20
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let espresso_id = espresso["id"].as_str().unwrap().to_string();
+    assert_eq!(espresso["allow_quantity"], true);
+    assert_eq!(espresso["max_quantity"], 5);
+    assert_eq!(espresso["stock_limit"], 4);
+    assert_eq!(espresso["sold_count"], 0);
+    assert_eq!(espresso["hide_when_sold_out"], true);
+    assert_eq!(espresso["sort_order"], 20);
+
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({
+                "slug": "sticker",
+                "title": "Sticker Pack",
+                "currency": "SATS",
+                "fixed_amount": "2000",
+                "allow_custom": false,
+                "sort_order": -5
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({
+                "slug": "vip-only",
+                "title": "VIP Only",
+                "currency": "SATS",
+                "fixed_amount": "5000",
+                "allow_custom": false,
+                "show_in_directory": false,
+                "sort_order": -100
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+
+    // 2. Public /pay orders sticker before espresso and omits show_in_directory=false.
+    let dir_html = client
+        .get(format!("{base}/pay"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let pos_sticker = dir_html.find("/pay/sticker").expect("sticker in /pay");
+    let pos_espresso = dir_html.find("/pay/espresso").expect("espresso in /pay");
+    assert!(
+        pos_sticker < pos_espresso,
+        "sort_order -5 must precede sort_order 20"
+    );
+    assert!(
+        !dir_html.contains("vip-only"),
+        "unlisted link must not appear on /pay"
+    );
+
+    // 3. GET /pay/espresso caps quantity select to stock_limit=4 (< max_quantity=5).
+    let page_html = client
+        .get(format!("{base}/pay/espresso"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page_html.contains("<select id=\"quantity\" name=\"quantity\">"));
+    assert!(page_html.contains("<option value=\"4\">4</option>"));
+    assert!(!page_html.contains("<option value=\"5\">5</option>"));
+    assert!(page_html.contains("4 left"));
+
+    // 4. Submitting quantity=5 (> 4 remaining) returns 409 Conflict cleanly.
+    let too_many = client
+        .post(format!("{base}/pay/espresso"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("quantity", "5")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_many.status(), 409);
+    let too_many_body = too_many.text().await.unwrap();
+    assert!(too_many_body.contains("Only 4 left in stock"));
+
+    // 5. Submitting quantity=3 creates an invoice for exact 59.97 USD (59,970 sats).
+    let sub3 = client
+        .post(format!("{base}/pay/espresso"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("quantity", "3")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub3.status(), 303);
+    let inv3_id = sub3.headers()["location"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("/i/")
+        .unwrap()
+        .to_string();
+
+    let sid_q3 = store_id.clone();
+    let inv3_lookup = inv3_id.clone();
+    let (inv3_ark, inv3_fiat, inv3_sats, inv3_note, inv3_meta): (
+        String,
+        Option<String>,
+        i64,
+        Option<String>,
+        String,
+    ) = state
+        .db
+        .call(move |c| {
+            let inv = invoice::get(c, &sid_q3, &inv3_lookup)?.unwrap();
+            let note: Option<String> = c.query_row(
+                "SELECT note FROM invoices WHERE id = ?1",
+                rusqlite::params![inv3_lookup],
+                |r| r.get(0),
+            )?;
+            Ok((
+                inv.ark_address,
+                inv.fiat_amount,
+                inv.amount_sats,
+                note,
+                inv.metadata_json,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(inv3_fiat.as_deref(), Some("59.97"));
+    assert_eq!(inv3_sats, 59_970);
+    assert_eq!(inv3_note.as_deref(), Some("Espresso Bag × 3"));
+    assert_eq!(
+        easy_bitcoin_payments::pay_links::parse_metadata_quantity(&inv3_meta),
+        3
+    );
+
+    // 6. Settle inv3 via PollingWatcher so sold_count, pay_link.paid webhook, and receipt all run.
+    struct FixedWallet(String, i64, String);
+    impl easy_bitcoin_payments::wallet::WalletAdapter for FixedWallet {
+        fn receive_addresses(
+            &self,
+            _invoice_id: &str,
+        ) -> Result<
+            easy_bitcoin_payments::wallet::ReceiveAddresses,
+            easy_bitcoin_payments::wallet::WalletError,
+        > {
+            unreachable!()
+        }
+        fn balance_sats(&self) -> Result<i64, easy_bitcoin_payments::wallet::WalletError> {
+            Ok(self.1)
+        }
+        fn poll_payments(
+            &self,
+            _since: i64,
+        ) -> Result<
+            Vec<easy_bitcoin_payments::wallet::WalletPayment>,
+            easy_bitcoin_payments::wallet::WalletError,
+        > {
+            Ok(vec![easy_bitcoin_payments::wallet::WalletPayment {
+                address: self.0.clone(),
+                rail: easy_bitcoin_payments::models::Rail::Ark,
+                amount_sats: self.1,
+                vtxo_id: Some(self.2.clone()),
+                txid: None,
+                detected_at: now_unix(),
+                confirmed_at: Some(now_unix()),
+            }])
+        }
+        fn health(&self) -> easy_bitcoin_payments::wallet::WalletHealth {
+            easy_bitcoin_payments::wallet::WalletHealth {
+                reachable: true,
+                balance_sats: Some(self.1),
+                asp: easy_bitcoin_payments::wallet::AspStatus::Ok,
+                detail: "test".into(),
+            }
+        }
+    }
+
+    let emitter = Arc::new(WebhookEmitter::new(5));
+    let watcher = easy_bitcoin_payments::watcher::PollingWatcher::new(
+        Arc::new(FixedWallet(inv3_ark, 59_970, "vtxo_rich_q3".into())),
+        state.db.clone(),
+        Arc::clone(&emitter),
+        std::time::Duration::from_secs(10),
+        604_800,
+    );
+    watcher.tick().await.unwrap();
+    let delivered = easy_bitcoin_payments::webhook_outbox::dispatch_due(&state.db, &emitter, true)
+        .await
+        .unwrap();
+    assert_eq!(delivered, 1);
+    {
+        let hooks = captured_hooks.lock().unwrap();
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0]["event"], "pay_link.paid");
+        assert_eq!(hooks[0]["pay_link"]["slug"], "espresso");
+        assert_eq!(hooks[0]["pay_link"]["quantity"], 3);
+    }
+
+    // Verify buyer receipt `/r/{token}` shows "Espresso Bag × 3".
+    let sid_rcpt = store_id.clone();
+    let inv3_rcpt = inv3_id.clone();
+    let receipt_token = state
+        .db
+        .call(move |c| {
+            let inv = invoice::get(c, &sid_rcpt, &inv3_rcpt)?.unwrap();
+            easy_bitcoin_payments::receipts::get_or_create_for_paid(c, &inv)
+        })
+        .await
+        .unwrap()
+        .expect("paid invoice gets receipt token");
+    let rcpt_html = client
+        .get(format!("{base}/r/{receipt_token}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        rcpt_html.contains("Espresso Bag × 3"),
+        "buyer receipt must include quantity suffix"
+    );
+
+    // 7. Page now shows "Only 1 left"; buy final unit and settle to reach exact stock_limit=4.
+    let one_left_html = client
+        .get(format!("{base}/pay/espresso"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(one_left_html.contains("Only 1 left"));
+    assert!(!one_left_html.contains("<option value=\"2\">2</option>"));
+
+    let sub1 = client
+        .post(format!("{base}/pay/espresso"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("quantity", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub1.status(), 303);
+    let inv1_id = sub1.headers()["location"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("/i/")
+        .unwrap()
+        .to_string();
+    let sid_q1 = store_id.clone();
+    let inv1_lookup = inv1_id.clone();
+    state
+        .db
+        .call(move |c| {
+            let inv = invoice::get(c, &sid_q1, &inv1_lookup)?.unwrap();
+            invoice::record_payment(
+                c,
+                &invoice::ObservedPayment {
+                    invoice_id: inv.id,
+                    rail: "ark".into(),
+                    amount_sats: inv.amount_sats,
+                    received_sats: Some(inv.amount_sats),
+                    vtxo_id: Some("vtxo_rich_q1".into()),
+                    txid: None,
+                    detected_at: now_unix(),
+                    confirmed_at: Some(now_unix()),
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Sold out: hidden from /pay (hide_when_sold_out=true), /pay/espresso shows Sold out, POST -> 409.
+    let dir_sold = client
+        .get(format!("{base}/pay"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!dir_sold.contains("/pay/espresso"));
+
+    let sold_page = client
+        .get(format!("{base}/pay/espresso"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(sold_page.contains("Sold out."));
+    assert!(!sold_page.contains("<form"));
+
+    let sold_post = client
+        .post(format!("{base}/pay/espresso"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("quantity", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sold_post.status(), 409);
+
+    // 8. PATCH requires CSRF, restocks cleanly preserving sold_count=4, and handles closes_at + null clearing.
+    let no_csrf = client
+        .patch(format!("{base}/api/v1/admin/pay-links/{espresso_id}"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({ "stock_limit": 10 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), 401);
+
+    let restocked: serde_json::Value = client
+        .patch(format!("{base}/api/v1/admin/pay-links/{espresso_id}"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "title": "Espresso Bag (Restocked)",
+            "stock_limit": 10,
+            "sort_order": -10
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restocked["title"], "Espresso Bag (Restocked)");
+    assert_eq!(restocked["stock_limit"], 10);
+    assert_eq!(restocked["sold_count"], 4);
+    assert_eq!(restocked["sort_order"], -10);
+
+    let dir_restocked = client
+        .get(format!("{base}/pay"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        dir_restocked.find("/pay/espresso").unwrap() < dir_restocked.find("/pay/sticker").unwrap(),
+        "restocked espresso with sort_order -10 must appear before sticker (-5)"
+    );
+
+    // Set past closes_at -> GET shows closed without <form>, POST returns 409.
+    assert_eq!(
+        client
+            .patch(format!("{base}/api/v1/admin/pay-links/{espresso_id}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "closes_at": now_unix() - 60 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let closed_get = client
+        .get(format!("{base}/pay/espresso"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(closed_get.contains("closed and no longer accepting payments"));
+    assert!(!closed_get.contains("<form"));
+    let closed_post = client
+        .post(format!("{base}/pay/espresso"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("quantity", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(closed_post.status(), 409);
+
+    // Explicit null clears both closes_at and stock_limit.
+    let cleared: serde_json::Value = client
+        .patch(format!("{base}/api/v1/admin/pay-links/{espresso_id}"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "closes_at": null, "stock_limit": null }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cleared["closes_at"].is_null());
+    assert!(cleared["stock_limit"].is_null());
+    assert_eq!(cleared["sold_count"], 4);
+
+    let reopened = client
+        .get(format!("{base}/pay/espresso"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(reopened.contains("<form"));
+    assert!(reopened.contains("<option value=\"5\">5</option>"));
+}
+
+#[tokio::test]
+async fn pay_link_concurrent_300_payments_stock_cap_oversell_alert_and_idempotency() {
+    let db = Db::open(":memory:").unwrap();
+    let now = now_unix();
+
+    // Create store, Pay Page with stock_limit = 5, and 10 open pay_link invoices
+    // totaling 12 units (8 × qty 1 + 2 × qty 2), simulating simultaneous last-unit buyers.
+    let (store_id, link_id, invoices): (String, String, Vec<(String, i64, u32)>) = db
+        .call(move |conn| {
+            let (s, _, _) = store::create(conn, "Concurrent Shop", None)?;
+            let link = easy_bitcoin_payments::pay_links::create(
+                conn,
+                &s.id,
+                easy_bitcoin_payments::pay_links::CreatePayLink {
+                    slug: "drop".into(),
+                    title: "Limited Drop".into(),
+                    currency: "SATS".into(),
+                    fixed_amount: Some("5000".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(5),
+                    stock_limit: Some(5),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            let mut invs = Vec::new();
+            for i in 0..10u32 {
+                let qty = if i < 2 { 2 } else { 1 };
+                let amount = 5_000 * i64::from(qty);
+                let inv_id = format!("inv_conc_{i}");
+                let meta = serde_json::json!({
+                    "pay_link_id": link.id,
+                    "pay_link_slug": link.slug,
+                    "pay_link_title": link.title,
+                    "pay_link_qty": qty,
+                })
+                .to_string();
+                invoice::insert(
+                    conn,
+                    &invoice::NewInvoice {
+                        id: inv_id.clone(),
+                        store_id: s.id.clone(),
+                        order_id: None,
+                        amount_sats: amount,
+                        fiat_currency: None,
+                        fiat_amount: None,
+                        rate: None,
+                        rate_source: None,
+                        rate_locked_at: None,
+                        ark_address: format!("ark1conc{i:04}"),
+                        expires_at: now + 900,
+                        confs_required: 1,
+                        metadata_json: meta,
+                    },
+                )?;
+                easy_bitcoin_payments::pay_links::finish_new_invoice(
+                    conn,
+                    &s.id,
+                    &inv_id,
+                    Some("Limited Drop"),
+                )?;
+                invs.push((inv_id, amount, qty));
+            }
+            Ok((s.id, link.id, invs))
+        })
+        .await
+        .unwrap();
+
+    // Launch 300 concurrent tasks:
+    // - 200 racers hammering the 10 invoices with duplicate vtxo_ids (20 racers per invoice)
+    // - 100 racers delivering extra overpayments on the same invoices (Paid -> Overpaid)
+    let mut handles = Vec::with_capacity(300);
+    for task_idx in 0..300usize {
+        let db_task = db.clone();
+        let (inv_id, amount, _) = invoices[task_idx % 10].clone();
+        let is_extra = task_idx >= 200;
+        let vtxo = if is_extra {
+            format!("vtxo_extra_{inv_id}_{task_idx}")
+        } else {
+            format!("vtxo_primary_{inv_id}")
+        };
+        let pay_sats = if is_extra { 1_000 } else { amount };
+        handles.push(tokio::spawn(async move {
+            let _ = db_task
+                .call(move |conn| {
+                    invoice::record_payment(
+                        conn,
+                        &invoice::ObservedPayment {
+                            invoice_id: inv_id,
+                            rail: "ark".into(),
+                            amount_sats: pay_sats,
+                            received_sats: Some(pay_sats),
+                            vtxo_id: Some(vtxo),
+                            txid: None,
+                            detected_at: now,
+                            confirmed_at: Some(now),
+                        },
+                    )
+                })
+                .await;
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    // Verify invariants:
+    // 1. All 10 invoices settled (zero lost funds).
+    // 2. sold_count == EXACTLY 12 (8*1 + 2*2), never double-counted by duplicate/overpay racers.
+    // 3. is_oversold() == true (12 > 5), pay_link.oversold audit recorded, pay_link_oversold notice queued.
+    let sid_check = store_id.clone();
+    let lid_check = link_id.clone();
+    let (link_after, settled_count, oversold_audits, pending_notices): (
+        easy_bitcoin_payments::pay_links::PayLink,
+        i64,
+        i64,
+        String,
+    ) = db
+        .call(move |conn| {
+            let link = easy_bitcoin_payments::pay_links::get_by_id(conn, &sid_check, &lid_check)?
+                .unwrap();
+            let settled: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM invoices WHERE store_id = ?1 AND status IN ('paid', 'overpaid')",
+                rusqlite::params![sid_check],
+                |r| r.get(0),
+            )?;
+            let audits: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE store_id = ?1 AND action = 'pay_link.oversold'",
+                rusqlite::params![sid_check],
+                |r| r.get(0),
+            )?;
+            let notices = easy_bitcoin_payments::settings::get(conn, "alert_notices")?
+                .unwrap_or_default();
+            Ok((link, settled, audits, notices))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        settled_count, 10,
+        "every paid invoice must settle without loss"
+    );
+    assert_eq!(
+        link_after.sold_count, 12,
+        "sold_count must equal exact sum of settled quantities (no lost updates or double-counting)"
+    );
+    assert!(link_after.is_oversold());
+    assert_eq!(link_after.remaining_stock(), Some(0));
+    assert!(
+        oversold_audits >= 1,
+        "oversold sales must record pay_link.oversold audit rows"
+    );
+    assert!(
+        pending_notices.split(',').any(|n| n == "pay_link_oversold"),
+        "pay_link_oversold phone notice must be queued: {pending_notices:?}"
+    );
+
+    // Restocking above sold_count clears is_oversold() while keeping sold_count=12 intact.
+    let restocked = db
+        .call(move |conn| {
+            easy_bitcoin_payments::pay_links::update(
+                conn,
+                &store_id,
+                &link_id,
+                easy_bitcoin_payments::pay_links::UpdatePayLink {
+                    stock_limit: Some(Some(15)),
+                    ..Default::default()
+                },
+                now + 10,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!restocked.is_oversold());
+    assert_eq!(restocked.sold_count, 12);
+    assert_eq!(restocked.remaining_stock(), Some(3));
 }

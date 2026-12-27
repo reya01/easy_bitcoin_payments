@@ -150,13 +150,19 @@ const NOTICE_WAKE_DELAY_SECS: u64 = 1;
 /// Queue a one-off phone notice (sent within seconds if alerts are on).
 pub fn queue_notice(conn: &Connection, name: &str) -> Result<(), AppError> {
     store_notice(conn, name)?;
-    WAKE.notify_one();
+    wake_notices();
     Ok(())
+}
+
+/// Wake the alert sender after a transaction that called [`store_notice`] commits.
+pub(crate) fn wake_notices() {
+    WAKE.notify_one();
 }
 
 /// Write a notice into the queue without waking the sender. Used to put back a notice whose send
 /// failed: waking for that would retry every second while ntfy is down, and the next check retries.
-fn store_notice(conn: &Connection, name: &str) -> Result<(), AppError> {
+/// Also used inside SQLite transactions before committing (paired with [`wake_notices`]).
+pub(crate) fn store_notice(conn: &Connection, name: &str) -> Result<(), AppError> {
     let mut list: Vec<String> = settings::get(conn, NOTICES_KEY)?
         .unwrap_or_default()
         .split(',')
@@ -249,6 +255,10 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
         "exit_leftover_sent" => Some((
             "Left-over on-chain money was sent from your payment server",
             "The server's own Bitcoin balance was sent out from Settings, Emergency. If this was not you, change your admin password and follow If something looks wrong.",
+        )),
+        "pay_link_oversold" => Some((
+            "A Pay Page item oversold",
+            "Payments arrived for more than the stock limit on a Pay Page. All payments were saved safely in your wallet. Open your dashboard, Get Paid, to check the item, raise its stock limit, or follow up with the buyer.",
         )),
         _ => None,
     }
@@ -1541,6 +1551,7 @@ mod tests {
             "exit_claimed",
             "exit_claimed_new_address",
             "exit_leftover_sent",
+            "pay_link_oversold",
         ];
         let mut titles = std::collections::HashSet::new();
         for name in names {

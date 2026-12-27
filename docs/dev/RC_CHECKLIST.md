@@ -5,10 +5,11 @@ what is not, read [MAINNET_RELEASE_STATUS.md](MAINNET_RELEASE_STATUS.md) and
 [KNOWN_ISSUES.md](../KNOWN_ISSUES.md). The older signet-era to-do lists and the 0.2.2-rc1 notes draft are in
 [archive/RC_CHECKLIST_HISTORY.md](archive/RC_CHECKLIST_HISTORY.md).
 
-Goal of every tag so far: a **release candidate** that testers can install (play
-money by default, real money experimental) and that has a documented, short list
-of things it does not do. **Not** a "ready for real money" release. The first one
-was `v0.1.0-rc1`; the latest is `v0.3.9-rc1` (25 December 2026). Sections 3 and 4 below apply to each.
+Goal of every tag so far: a **release candidate** that testers can install
+(mainnet experimental with confirmation by default on fresh installs, play-money
+signet one click away) and that has a documented, short list of things it does
+not do. **Not** a "ready for production" release. The first one was `v0.1.0-rc1`;
+the latest is `v0.3.10-rc1` (27 December 2026). Sections 3 and 4 below apply to each.
 
 Nothing here is published until the owner publishes a release (the tag is made by it). Tags on a public
 repository cannot be taken back cleanly, so check first.

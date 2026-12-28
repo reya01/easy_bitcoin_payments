@@ -189,6 +189,9 @@ pub struct PayLinkOrder {
     pub pay_link_slug: Option<String>,
     pub pay_link_title: String,
     pub quantity: u32,
+    /// Invoice payment status (`"paid"` or `"overpaid"`). Future multi-stage
+    /// fulfillment workflows (`packed` / `shipped`) must add a separate
+    /// `fulfillment_status` field rather than repurposing `status`.
     pub status: String,
     pub amount_sats: i64,
     pub paid_sats: i64,
@@ -448,10 +451,15 @@ fn valid_bech32_npub(lower: &str) -> bool {
     for &b in b"npub" {
         step(&mut chk, u32::from(b & 31));
     }
-    for &ch in &lower.as_bytes()[5..] {
+    for (idx, &ch) in lower.as_bytes()[5..].iter().enumerate() {
         let Some(pos) = CHARSET.iter().position(|&c| c == ch) else {
             return false;
         };
+        // A 32-byte (256-bit) pubkey encodes into 52 5-bit groups (260 bits);
+        // BIP-173 / NIP-19 mandates the 4 trailing padding bits of group 51 be 0.
+        if idx == 51 && (pos & 0x0f) != 0 {
+            return false;
+        }
         step(&mut chk, pos as u32);
     }
     chk == 1
@@ -1266,9 +1274,13 @@ fn row_to_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<PayLink> {
         sort_order: r.get(23)?,
         image_version: r.get(24)?,
         require_contact: r.get::<_, i64>(25)? != 0,
-        kind: match r.get::<_, String>(26)?.as_str() {
-            KIND_STORE => KIND_STORE.to_string(),
-            _ => KIND_SIMPLE.to_string(),
+        kind: {
+            let raw: String = r.get(26)?;
+            if raw.trim().is_empty() {
+                KIND_SIMPLE.to_string()
+            } else {
+                raw
+            }
         },
     })
 }
@@ -1918,7 +1930,10 @@ pub fn record_paid_sale_and_order(
         .filter(|s| !s.is_empty());
 
     let mut oversold = false;
-    let mut is_store_link = false;
+    let mut is_store_link = meta
+        .get("pay_link_track_order")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
 
     if let Some(lid) = link_id {
         let qty = i64::from(parse_quantity_from_meta(&meta));
@@ -1942,8 +1957,11 @@ pub fn record_paid_sale_and_order(
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )?;
             oversold = stock_limit.is_some_and(|cap| sold_count > cap);
-            is_store_link =
-                kind == KIND_STORE || req_contact != 0 || stock_limit.is_some() || allow_qty != 0;
+            is_store_link = is_store_link
+                || kind == KIND_STORE
+                || req_contact != 0
+                || stock_limit.is_some()
+                || allow_qty != 0;
         }
     }
 
@@ -1992,7 +2010,7 @@ pub fn list_orders(
                 i.status, i.amount_sats, i.paid_sats, i.fiat_currency, i.fiat_amount,
                 i.paid_at, i.metadata_json, i.note
          FROM pay_link_fulfillments f
-         INNER JOIN invoices i ON i.id = f.invoice_id
+         INNER JOIN invoices i ON i.id = f.invoice_id AND i.store_id = f.store_id
          WHERE f.store_id = ?1
          ORDER BY (f.handled_at IS NOT NULL), COALESCE(i.paid_at, f.created_at) DESC, f.invoice_id
          LIMIT ?2",
@@ -5065,6 +5083,7 @@ mod tests {
             "...",
             "npub1short",
             "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6wq", // 1-char checksum typo
+            "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqplkg8xt", // valid checksum, non-zero BIP-173 4-bit padding
             &format!("npub1{}", "b".repeat(58)), // 'b' is invalid bech32
             "bad handle",
             "alice@example.com", // email belongs in the email box, not the npub/X box

@@ -2038,14 +2038,17 @@ def main():
                      "reason": "exit_fees", "detected_at": "2026-11-13T10:00:00Z", "resolved_at": "2026-11-13T10:00:00Z"},
                     {"id": "unm_5", "invoice_id": "inv_pl5", "order_id": None, "source": "pay_link",
                      "pay_link_title": "Limited Hat", "pay_link_qty": 2,
-                     "buyer_contact": {"email": "hatbuyer@example.com", "handle": "@hatfan"},
+                     "buyer_contact": None if state.get("pl5_cleared") else {"email": "hatbuyer@example.com", "handle": "@hatfan"},
                      "rail": "ark", "amount_sats": 4200,
-                     "reason": "invoice_closed", "detected_at": "2026-11-12T10:00:00Z", "resolved_at": "2026-11-12T11:00:00Z"},
+                     "reason": "paid_after_expiry", "detected_at": "2026-11-12T10:00:00Z", "resolved_at": "2026-11-12T11:00:00Z"},
                     {"id": "unm_6", "invoice_id": "inv_6", "order_id": "1039", "rail": "ark", "amount_sats": 1100,
                      "reason": "invoice_expired", "detected_at": "2026-11-11T10:00:00Z", "resolved_at": "2026-11-11T11:00:00Z"},
                     {"id": "unm_7", "invoice_id": "inv_7", "order_id": "1038", "rail": "ark", "amount_sats": 1200,
                      "reason": "invoice_expired", "detected_at": "2026-11-10T10:00:00Z", "resolved_at": "2026-11-10T11:00:00Z"},
                 ]
+            if path == "/api/v1/admin/invoices/inv_pl5/contact" and req.method == "DELETE":
+                state["pl5_cleared"] = True
+                return 200, {"cleared": True}
             if path == "/api/v1/unmatched-payments/unm_1/resolve":
                 state["handled"] = True
                 return 200, {"resolved": True}
@@ -2075,7 +2078,11 @@ def main():
             want(pr, "and explained", expanded_text, "belongs to no invoice or order")
             want(pr, "the owner's own fee money is named", expanded_text, "Fee money for the emergency withdrawal")
             want(pr, "pay_link unmatched card names the Pay Page and quantity", expanded_text, "Pay Page: Limited Hat × 2")
+            want(pr, "pay_link unmatched card shows 15-minute window wording", expanded_text, "15-minute payment window")
             want(pr, "pay_link unmatched card shows buyer contact", expanded_text, "Contact: hatbuyer@example.com · @hatfan")
+            p.click('[data-alert-clear-contact="inv_pl5"]'); p.wait_for_timeout(200)
+            if p.locator('[data-alert-contact="inv_pl5"]').count():
+                pr.append("Clear contact on Alerts Pay Page card must remove the contact row")
             want(pr, "handled pager shows Page 1 of 2", expanded_text, "Page 1 of 2")
             p.click('#fold-handled-unmatched .pager button:text-is("Older →")'); p.wait_for_timeout(150)
             page2_text = p.inner_text("#fold-handled-unmatched")
@@ -2552,7 +2559,7 @@ def main():
                     "slug": "paused-pin", "title": "Paused Pin", "description": "Limited enamel pin",
                     "currency": "USD", "fixed_amount": "10", "presets": [], "allow_custom": False,
                     "min_sats": 1000, "max_sats": None, "allow_note": False, "return_url": None,
-                    "allow_quantity": False, "max_quantity": 10, "stock_limit": None, "sold_count": 0,
+                    "allow_quantity": False, "max_quantity": 10, "stock_limit": None, "sold_count": 3,
                     "closes_at": None, "show_in_directory": True, "hide_when_sold_out": False,
                     "sort_order": 0, "image_version": "fedcba987654",
                     "active": False, "created_at": 1700000001, "updated_at": 1700000001,
@@ -2594,6 +2601,10 @@ def main():
                 return 200, {"checks": [], "counters": {"oversold_pay_links": oversold_n, "pay_link_orders_open": open_orders_n}, "wallet": {}, "mode": "test", "usd_per_btc": 67000}
             if path == "/api/v1/admin/invoices/settings":
                 return 200, {"enabled": False, "currencies": ["USD"], "next_number": "1", "customer_names": []}
+            if path == "/api/v1/admin/pay-links/enabled" and req.method == "POST":
+                b = json.loads(req.post_data or "{}")
+                rich_pl["enabled"] = bool(b.get("enabled", False))
+                return 200, {"enabled": rich_pl["enabled"]}
             if path == "/api/v1/admin/pay-links/orders" and req.method == "GET":
                 open_orders_n = sum(1 for o in rich_pl["orders"] if not o.get("handled_at"))
                 return 200, {"orders": rich_pl["orders"], "open_count": open_orders_n}
@@ -2680,7 +2691,9 @@ def main():
             want(pr, "Home surfaces oversold pay pages", p.inner_text("#attention"), "Oversold pay pages")
             if not p.is_visible("#inv-badge") or p.inner_text("#inv-badge").strip() != "1":
                 pr.append(f"#inv-badge must show '1' for open store order, got visible={p.is_visible('#inv-badge')} text={p.inner_text('#inv-badge')!r}")
-            p.click("#tab-inv"); p.wait_for_timeout(450)
+            p.click('#attention [role="button"]:has-text("Orders to fulfill")'); p.wait_for_timeout(450)
+            if not p.evaluate("document.getElementById('fold-inv-links').open"):
+                pr.append("clicking Home's Orders to fulfill row must keep #fold-inv-links open")
 
             # 0b. Orders to fulfill checklist renders open order, marks processed, collapses into Processed orders, supports undo & Clear contact.
             want(pr, "Orders to fulfill heading rendered", p.inner_text("#pl-orders-wrap"), "Orders to fulfill (1)")
@@ -2705,9 +2718,14 @@ def main():
                 pr.append("buyer contact row must disappear after Clear contact")
             p.click('[data-pl-handle="inv_ord_1"]'); p.wait_for_timeout(250)
 
-            # 1. Existing oversold store item renders Store item pill, red .st.st-bad pill, and admin thumbnail; paused item also loads thumbnail cleanly.
+            # 1. Existing oversold store item renders Store item pill, red .st.st-bad pill, and admin thumbnail;
+            #    simple item with sold_count=3 renders "3 paid" (not "3 sold") and loads paused thumbnail cleanly.
             want(pr, "Store item pill rendered", p.inner_text('#pl-list-wrap [data-pl-slug="zine"]'), "Store item")
             want(pr, "oversold pill rendered", p.inner_text("#pl-list-wrap"), "Oversold (4 / 3)")
+            simple_txt = p.inner_text('#pl-list-wrap [data-pl-slug="paused-pin"]')
+            want(pr, "simple pay page shows '3 paid' pill", simple_txt, "3 paid")
+            if "3 sold" in simple_txt or "Store item" in simple_txt:
+                pr.append(f"simple pay page should not say '3 sold' or 'Store item': {simple_txt!r}")
             bad_bg = p.evaluate("""(() => {
                 var el = document.querySelector('#pl-list-wrap .st.st-bad');
                 return el ? getComputedStyle(el).backgroundColor : '';
@@ -2774,21 +2792,31 @@ def main():
             if p.locator('[data-pl-edit-box="zine"]').count():
                 pr.append("leaving the Get Paid tab must clear PL.editingFor so the edit drawer closes")
 
-            # 3. Create form: Simple pay page vs Store item (Early testing) picker; switching toggles defaults cleanly, creates Store item with photo.
+            # 3. Create form: defaults to Simple pay page, shows beginner-friendly Store item (Early testing) option,
+            #    resets template highlight/untouched fixed price when switching kind, and creates Store item with photo.
             p.click('#inv-links-body button:text-is("+ New pay page")'); p.wait_for_timeout(200)
-            want(pr, "Store item Early testing badge visible", p.inner_text('#pl-create-card [data-pl-kind="store"]'), "Early testing")
-            if p.get_attribute('#pl-create-card [data-pl-kind="store"]', "aria-pressed") != "true":
-                pr.append("Store item kind must be selected by default on + New pay page")
-            if not p.is_checked("#pl-require-contact"):
-                pr.append("Require buyer contact must be checked by default on + New pay page")
-            p.click('#pl-create-card [data-pl-kind="simple"]'); p.wait_for_timeout(100)
+            store_card_txt = p.inner_text('#pl-create-card [data-pl-kind="store"]')
+            want(pr, "Store item Early testing badge visible", store_card_txt, "Early testing")
+            want(pr, "Store item beginner-friendly subtitle visible", store_card_txt, "Sell a product, service, or ticket on one simple page.")
+            if p.get_attribute('#pl-create-card [data-pl-kind="simple"]', "aria-pressed") != "true":
+                pr.append("Simple pay page must be selected by default on + New pay page")
             if p.is_checked("#pl-require-contact") or not p.is_checked("#pl-custom"):
-                pr.append("Picking Simple pay page must uncheck require_contact and check allow_custom")
+                pr.append("Default Simple pay page must have require_contact unchecked and allow_custom checked")
             if p.is_visible("#pl-kind-note"):
-                pr.append("Early testing store note must hide when Simple pay page is selected")
+                pr.append("Early testing store note must hide while Simple pay page is selected")
+            # Clicking Fixed price template fills fixed price & highlights template; switching back to Simple must clear both!
+            p.click('#pl-create-card button[data-tpl="fixed"]'); p.wait_for_timeout(100)
+            if p.get_attribute('#pl-create-card [data-pl-kind="store"]', "aria-pressed") != "true" or not p.input_value("#pl-fixed"):
+                pr.append("Fixed price template must switch to Store item and fill #pl-fixed")
+            p.click('#pl-create-card [data-pl-kind="simple"]'); p.wait_for_timeout(100)
+            if "on" in (p.get_attribute('#pl-create-card button[data-tpl="fixed"]', "class") or "").split():
+                pr.append("Switching top kind picker must clear starter template .on highlight")
+            if p.input_value("#pl-fixed") != "" or p.is_checked("#pl-require-contact") or not p.is_checked("#pl-custom"):
+                pr.append("Switching to Simple must clear untouched fixed price, uncheck require_contact, and check allow_custom")
+            # Now pick Store item and create a rich Store item with photo.
             p.click('#pl-create-card [data-pl-kind="store"]'); p.wait_for_timeout(100)
             if not p.is_checked("#pl-require-contact") or p.is_checked("#pl-custom") or not p.is_visible("#pl-kind-note"):
-                pr.append("Picking Store item must re-check require_contact, uncheck allow_custom, and show early-testing note")
+                pr.append("Picking Store item must check require_contact, uncheck allow_custom, and show early-testing note")
             if p.evaluate("document.getElementById('pl-store-opts').open"):
                 pr.append("Store item options fold must start collapsed")
             p.click("#pl-store-opts summary"); p.wait_for_timeout(150)
@@ -2819,7 +2847,20 @@ def main():
             if not p.locator('#pl-list-wrap [data-pl-slug="bitcoin-mug"] img.pl-thumb').count():
                 pr.append("newly created item with photo must display thumbnail")
 
-        ok &= run_case(pw, "Rich Pay Pages store UI: Orders to fulfill checklist, #inv-badge, Simple vs Store item picker, red Oversold pill, Home attention rows, and in-place photo edits",
+            # 4. Turning Pay Pages off while an open order exists must keep Orders to fulfill visible & actionable.
+            if not p.evaluate("document.getElementById('fold-handled-pl-orders').open"):
+                p.click("#fold-handled-pl-orders summary"); p.wait_for_timeout(150)
+            p.click('[data-pl-reopen="inv_ord_1"]'); p.wait_for_timeout(200)
+            p.click('#pay-links-card button:text-is("Turn Pay Pages off")'); p.wait_for_timeout(350)
+            if not p.is_visible("#fold-inv-links") or not p.evaluate("document.getElementById('fold-inv-links').open"):
+                pr.append("turning Pay Pages off while open orders exist must keep #fold-inv-links visible and open")
+            want(pr, "off-mode banner explains orders remain actionable", p.inner_text("#pl-off-attention"), "Pay Pages are currently off")
+            want(pr, "open order still rendered while Pay Pages are off", p.inner_text("#pl-open-orders"), "Bitcoin Zine × 2")
+            p.click('[data-pl-handle="inv_ord_1"]'); p.wait_for_timeout(250)
+            if p.is_visible("#inv-badge"):
+                pr.append("marking last order processed while Pay Pages are off must clear #inv-badge")
+
+        ok &= run_case(pw, "Rich Pay Pages store UI: default-to-simple picker, Orders to fulfill checklist (incl. off-mode), #inv-badge, red Oversold pill, Home jump, and in-place photo edits",
                        rich_pl_handler, c_rich_pay_pages_store_ui)
 
         # ---- Public Pay Page live quantity preview under strict CSP ----

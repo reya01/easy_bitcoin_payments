@@ -12059,16 +12059,16 @@ async fn pay_link_hardening_webhook_contact_hydration_deleted_link_tracking_and_
 
 #[tokio::test]
 async fn customer_pay_page_and_checkout_ux_polish() {
-    let (base, state, _api_key) = serve().await;
+    let (base, state, _store_id, _shop_key) = serve().await;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
-    let (cookie, csrf) = admin_login(&client, &base).await;
+    let (cookie, csrf) = owner_session(&base, &state).await;
 
     // Enable Pay Pages and create two items: one default-return Store item, one custom-return item.
     let en = client
-        .put(format!("{base}/api/v1/admin/pay-links/settings"))
+        .post(format!("{base}/api/v1/admin/pay-links/enabled"))
         .header("host", "localhost")
         .header("cookie", &cookie)
         .header("x-ebp-csrf", &csrf)

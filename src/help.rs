@@ -782,7 +782,7 @@ pub const TOPICS: &[Topic] = &[
         ],
         existing_action: Some("On your payment server: Connect → Paid notifications for your own tools and Resend on the Notification log."),
         details: "Custom notifications require an https:// address, are signed with HMAC-SHA256 using that entry's own secret, and never send your passwords or keys. Permanent 4xx rejections (other than 401, 403, 408 and 429) stop right away instead of retrying for hours. Deleting a broken entry clears its pending queue and clears the Home warning.",
-        related: &["shop-not-connected", "connections-privacy", "api-key-leaked"],
+        related: &["rich-pay-pages", "shop-not-connected", "connections-privacy", "api-key-leaked"],
         source: "EBP guides: docs/dev/TECHNICAL.md and docs/dev/THREAT_MODEL.md",
     },
     Topic {
@@ -937,7 +937,7 @@ pub const TOPICS: &[Topic] = &[
         ],
         existing_action: Some("On your payment server: Alerts → Phone alerts → Turn phone alerts on / Connect your phone and test it → Show topic name / Send a test alert / Turn phone alerts off."),
         details: "Alerts are sent through ntfy (a free app; default server ntfy.sh) using a long random topic name shown only to the signed-in admin. The weekly summary is on by default and arrives Monday afternoon UTC with counts only. A milestone alert celebrates a new total of received payments and sends no amounts. Alerts depend on the payment server, so they cannot warn you if the server itself is replaced; that is what your own wallet check and the shop-side warning are for. Phone-alert addresses that point at your own network require the local-testing switch.",
-        related: &["test-order-on-hold", "two-step-sign-in", "local-testing-switch"],
+        related: &["rich-pay-pages", "test-order-on-hold", "two-step-sign-in", "local-testing-switch"],
         source: "EBP guides: docs/KNOWN_ISSUES.md and dashboard alert wording",
     },
     Topic {
@@ -1019,7 +1019,7 @@ pub const TOPICS: &[Topic] = &[
         ],
         existing_action: Some("On your payment server: Get Paid → Invoices / Pay Pages; Alerts → Mark as handled for a late payment."),
         details: "Invoices are payable for 24 hours by Lightning or Ark; a full payment that covers the whole amount within 3 hours after the deadline still counts and shows Paid. Later or partial payments after the deadline are not counted automatically and are listed under Alerts. A payment to a cancelled or already-paid invoice is listed too. EBP cannot protect the message you send the invoice in. Invoices and Pay Pages are off until switched on in Get Paid.",
-        related: &["website-button", "custom-webhooks", "payments-needing-you", "phone-alerts"],
+        related: &["rich-pay-pages", "website-button", "custom-webhooks", "payments-needing-you", "phone-alerts"],
         source: "EBP guide: docs/KNOWN_ISSUES.md",
     },
     Topic {
@@ -1053,7 +1053,7 @@ pub const TOPICS: &[Topic] = &[
         ],
         existing_action: Some("On your payment server: Get Paid → Your pay pages → Copy link or Website button."),
         details: "Every Pay Page button — whether a plain link, a zero-JavaScript HTML button, or the optional embed.js panel — sends visitors to your own server's https://…/pay/<slug> address. No third-party scripts or plugins are loaded: even embed.js is served straight from your own server with no external dependencies, and falls back to a normal link if a visitor blocks JavaScript. Custom webhooks (Connect → Paid notifications for your own tools) fire from your payment server whenever the Pay Page is paid, so they work identically even with a plain link on a free website plan. To test an HTML button or embed.js panel on your own computer for free before publishing, save the pasted snippet inside a local test-button.html file and open it in your browser. Note that embed.js's confirmation panel only activates when your payment server uses https:// (or localhost for local testing); on a plain http:// local address it still works as a normal link.",
-        related: &["invoices", "custom-webhooks", "shop-brand", "own-domain"],
+        related: &["rich-pay-pages", "invoices", "custom-webhooks", "shop-brand", "own-domain"],
         source: "EBP guides: docs/dev/COMMERCE.md and docs/KNOWN_ISSUES.md",
     },
     Topic {
@@ -1193,14 +1193,14 @@ pub const TOPICS: &[Topic] = &[
             "privacy", "connections", "outside services", "tracking", "telemetry",
             "outbound", "what does it connect to", "data leaves",
         ],
-        cause: "EBP has no telemetry or analytics and loads no outside scripts, fonts or images. The only outside services it may contact are the Bitcoin price sources you choose, the update check (if on), your phone-alert service (if on), Branta (if on), your shop's notification address, and any custom webhook addresses you add for Pay Pages or invoices. It never sends your passwords, API keys or recovery words. Custom webhook addresses you add receive the signed payment event details you subscribed to (amounts, Pay Page title and slug, and any optional note the buyer typed).",
+        cause: "EBP has no telemetry or analytics and loads no outside scripts, fonts or images. The only outside services it may contact are the Bitcoin price sources you choose, the update check (if on), your phone-alert service (if on), Branta (if on), your shop's notification address, and any custom webhook addresses you add for Pay Pages or invoices. It never sends your passwords, API keys or recovery words. Custom webhook addresses you add receive the signed payment event details you subscribed to (amounts, Pay Page title, slug, quantity, oversold status, any optional note, and any buyer contact collected on that Pay Page unless cleared).",
         steps: &[
             step(SERVER, "Open Settings → Get help and press Make the report."),
             step(SERVER, "Look at the Connections and privacy section: it lists the price sources, update check, phone alerts, Branta, shop notices, and custom payment notifications (on/off with the count of active endpoints), and says when each is off."),
         ],
         existing_action: Some("On your payment server: Settings → Get help → Make the report → Connections and privacy."),
         details: "The doctor report is read-only and nothing is sent anywhere. Bitcoin price lookups are needed for fiat prices; if none answers, sats payments still work. Branta receives only encrypted payment destinations and a numeric expiry time. Phone alerts use ntfy (the default service or a server you set) and never carry amounts or addresses. The update check makes one cached anonymous request to the public releases page and never updates anything.",
-        related: &["branta-checkmark", "phone-alerts", "bitcoin-price", "shop-not-connected", "custom-webhooks"],
+        related: &["branta-checkmark", "phone-alerts", "bitcoin-price", "shop-not-connected", "custom-webhooks", "rich-pay-pages"],
         source: "EBP guides: docs/dev/THREAT_MODEL.md and docs/dev/TECHNICAL.md",
     },
     Topic {
@@ -1259,7 +1259,7 @@ pub const TOPICS: &[Topic] = &[
         ],
         existing_action: Some("On your payment server: Get Paid → Pay Pages → Orders to fulfill and Edit / Restock."),
         details: "All quantity multiplication, contact validation, stock checks, and order tracking happen on the server in Rust. Buyer contact details are encrypted at rest (never stored in plaintext in webhook delivery logs, phone alerts, Doctor reports, receipts, or CSV exports), automatically purged when unpaid invoices expire past the late-payment window, and auto-deleted after 90 days. Custom webhook subscribers for pay_link.paid and pay_link.overpaid receive live pay_link.quantity, pay_link.oversold, and pay_link.contact (hydrated at delivery time and omitted on resend once cleared).",
-        related: &["website-button", "custom-webhooks", "payments-needing-you"],
+        related: &["invoices", "website-button", "phone-alerts", "custom-webhooks", "payments-needing-you"],
         source: "EBP guide: docs/dev/COMMERCE.md",
     },
 ];
@@ -1348,6 +1348,13 @@ pub const AI_PROMPTS: &[(&str, &[AiPrompt])] = &[
         &[ai_prompt(
             "Import EBP's QuickBooks, Xero, or Monthly Statement CSV without double-counting",
             "I accept Bitcoin with Easy Bitcoin Payments and exported its CSV files (QuickBooks CSV, Xero CSV, Monthly Statement CSV, Payments CSV, and Transfers CSV) for [month or year] in [USD / EUR / GBP / CAD / AUD / CHF / JPY].\n\nWalk me step-by-step through importing these into [QuickBooks Online / Xero / Wave / Excel / Google Sheets]:\n1. Which CSV file to import for sales income.\n2. How to record transfers from my EBP server to my own Bitcoin wallet as internal transfers (not a second sale or expense) so nothing is double-counted.\n3. What to double-check on rows marked \"estimated value\" before giving the files to my accountant.",
+        )],
+    ),
+    (
+        "rich-pay-pages",
+        &[ai_prompt(
+            "Plan a simple one-page Bitcoin store item and fulfillment workflow",
+            "I want to sell [describe your product, digital download, service, or event ticket] directly on my Easy Bitcoin Payments server using a Pay Page Store item (`Get Paid → Pay Pages → + New pay page → Store item`).\n\nEBP collects the buyer's email or Nostr `npub1…` (White Noise chat) / X `@handle`, sends me a phone alert when paid, tracks open orders under `Orders to fulfill`, and can optionally fire a signed `pay_link.paid` webhook with `pay_link.quantity`, `pay_link.oversold`, and `pay_link.contact`.\n\nHelp me design a simple, beginner-friendly fulfillment checklist:\n1. Clear item title, short description, price, stock limit, and optional note prompt.\n2. A short thank-you / fulfillment message I can send buyers over email, White Noise chat, or X once they pay.\n3. A simple plan for handling an oversold or overpaid order cleanly (do not ask me for any passwords, keys, or real buyer details).",
         )],
     ),
 ];

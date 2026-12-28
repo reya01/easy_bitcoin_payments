@@ -270,7 +270,13 @@ def main():
             want(pr, "Payments row renders buyer receipt_ref", ord_txt, "RCPT-ABCDEF12")
             want(pr, "Payments row renders Pay Page title + qty", ord_txt, "Zine Drop × 2")
             want(pr, "Payments row renders buyer contact", ord_txt, "Contact: buyer@example.com · @satoshi_btc")
-            p.click('#orders button:text-is("Clear contact")'); p.wait_for_timeout(250)
+            p.click('#orders button:text-is("Clear contact")'); p.wait_for_timeout(150)
+            want(pr, "Clear contact shows confirmation dialog", p.inner_text("#dlg-body"), "permanently erases")
+            p.click('#dlg-back button:text-is("Keep it")'); p.wait_for_timeout(150)
+            if count(calls, "DELETE", "/api/v1/admin/invoices/inv_pl_contact/contact") != 0:
+                pr.append("Canceling Clear contact must not call DELETE")
+            p.click('#orders button:text-is("Clear contact")'); p.wait_for_timeout(150)
+            p.click('#dlg-back button:text-is("Delete contact")'); p.wait_for_timeout(250)
             if count(calls, "DELETE", "/api/v1/admin/invoices/inv_pl_contact/contact") != 1:
                 pr.append("Clear contact must call DELETE /api/v1/admin/invoices/{id}/contact once")
             if "buyer@example.com" in p.inner_text("#orders"):
@@ -2080,7 +2086,8 @@ def main():
             want(pr, "pay_link unmatched card names the Pay Page and quantity", expanded_text, "Pay Page: Limited Hat × 2")
             want(pr, "pay_link unmatched card shows 15-minute window wording", expanded_text, "15-minute payment window")
             want(pr, "pay_link unmatched card shows buyer contact", expanded_text, "Contact: hatbuyer@example.com · @hatfan")
-            p.click('[data-alert-clear-contact="inv_pl5"]'); p.wait_for_timeout(200)
+            p.click('[data-alert-clear-contact="inv_pl5"]'); p.wait_for_timeout(150)
+            p.click('#dlg-back button:text-is("Delete contact")'); p.wait_for_timeout(200)
             if p.locator('[data-alert-contact="inv_pl5"]').count():
                 pr.append("Clear contact on Alerts Pay Page card must remove the contact row")
             want(pr, "handled pager shows Page 1 of 2", expanded_text, "Page 1 of 2")
@@ -2572,9 +2579,9 @@ def main():
                     "pay_link_slug": "zine",
                     "pay_link_title": "Bitcoin Zine",
                     "quantity": 2,
-                    "status": "paid",
+                    "status": "overpaid",
                     "amount_sats": 44776,
-                    "paid_sats": 44776,
+                    "paid_sats": 45776,
                     "fiat_currency": "USD",
                     "fiat_amount": "30.00",
                     "note": "Ship fast",
@@ -2694,24 +2701,37 @@ def main():
             p.click('#attention [role="button"]:has-text("Orders to fulfill")'); p.wait_for_timeout(450)
             if not p.evaluate("document.getElementById('fold-inv-links').open"):
                 pr.append("clicking Home's Orders to fulfill row must keep #fold-inv-links open")
+            if not p.locator('#inv-links-body button:text-is("How Store items work")').count():
+                pr.append("Pay Pages top bar must include 'How Store items work' Help shortcut")
 
-            # 0b. Orders to fulfill checklist renders open order, marks processed, collapses into Processed orders, supports undo & Clear contact.
+            # 0b. Orders to fulfill checklist renders open overpaid order with extra sats, marks processed with neutral badge & 90-day note, supports undo & confirmed Clear contact.
             want(pr, "Orders to fulfill heading rendered", p.inner_text("#pl-orders-wrap"), "Orders to fulfill (1)")
             want(pr, "order title and qty rendered", p.inner_text("#pl-open-orders"), "Bitcoin Zine × 2")
+            want(pr, "overpaid order shows expected + extra sats", p.inner_text("#pl-open-orders"), "45,776 sats (expected 44,776, +1,000 sats extra)")
             want(pr, "order buyer contact rendered", p.inner_text("#pl-open-orders"), "buyer@example.com · @satoshi")
             want(pr, "order note rendered", p.inner_text("#pl-open-orders"), "Note: Ship fast")
             p.click('[data-pl-handle="inv_ord_1"]'); p.wait_for_timeout(250)
             if p.is_visible("#inv-badge"):
                 pr.append("#inv-badge must hide once all store orders are marked processed")
+            want(pr, "processed flash notes 90-day contact retention", p.inner_text("#pl-ord-msg"), "90 days")
             want(pr, "all caught up empty state shown", p.inner_text("#pl-open-orders"), "All caught up")
             if p.evaluate("document.getElementById('fold-handled-pl-orders').open"):
                 pr.append("Processed orders fold must start collapsed")
             want(pr, "processed fold summary shows count", p.inner_text("#fold-handled-pl-orders summary"), "Processed orders (1)")
             p.click("#fold-handled-pl-orders summary"); p.wait_for_timeout(150)
+            want(pr, "processed overpaid order shows neutral Processed · Overpaid pill", p.inner_text("#fold-handled-pl-orders"), "Processed · Overpaid")
+            if p.locator("#fold-handled-pl-orders .st.st-warn").count():
+                pr.append("processed overpaid order must drop warning .st-warn pill once handled")
             p.click('[data-pl-reopen="inv_ord_1"]'); p.wait_for_timeout(250)
             if not p.is_visible("#inv-badge") or p.inner_text("#inv-badge").strip() != "1":
                 pr.append("#inv-badge must return to '1' after Mark unprocessed")
-            p.click('[data-pl-clear-contact="inv_ord_1"]'); p.wait_for_timeout(250)
+            p.click('[data-pl-clear-contact="inv_ord_1"]'); p.wait_for_timeout(150)
+            want(pr, "unprocessed Clear contact warns before deleting", p.inner_text("#dlg-body"), "not marked processed yet")
+            p.click('#dlg-back button:text-is("Keep contact")'); p.wait_for_timeout(150)
+            if rich_pl["contact_clears"] != 0:
+                pr.append("canceling Clear contact dialog must not delete buyer contact")
+            p.click('[data-pl-clear-contact="inv_ord_1"]'); p.wait_for_timeout(150)
+            p.click('#dlg-back button:text-is("Delete contact")'); p.wait_for_timeout(250)
             if rich_pl["contact_clears"] != 1:
                 pr.append("Clear contact on order must call DELETE /api/v1/admin/invoices/{id}/contact")
             if p.locator('[data-pl-order-contact="inv_ord_1"]').count():
@@ -2741,11 +2761,16 @@ def main():
             if paused_thumb_w <= 0:
                 pr.append(f"paused item thumbnail must load cleanly via admin image route, got naturalWidth={paused_thumb_w}")
 
-            # 2. Edit / Restock drawer preserves unsaved input across Remove photo / Upload photo, rejects 1e3 / 5.5, and auto-uploads chosen photo on Save changes.
+            # 2. Edit / Restock drawer shows immutable-fields note & live kind hint, preserves unsaved input across Remove photo / Upload photo,
+            #    rejects non-image small files & invalid numbers (1e3 / 5.5), and auto-uploads chosen photo on Save changes.
             p.click('#pl-list-wrap [data-pl-slug="zine"] button:text-is("Edit / Restock")'); p.wait_for_timeout(200)
             if p.input_value('[data-pl-edit-kind="zine"]') != "store":
                 pr.append("Edit / Restock must select current kind='store'")
+            want(pr, "edit drawer shows immutable fields note", p.inner_text('[data-pl-edit-box="zine"]'), "cannot be changed after creation")
             want(pr, "edit drawer shows sold count hint", p.inner_text('[data-pl-edit-box="zine"]'), "Sold so far: 4")
+            p.select_option('[data-pl-edit-kind="zine"]', "simple"); p.wait_for_timeout(100)
+            want(pr, "switching Store->Simple with stock/qty warns owner", p.inner_text('[data-pl-edit-kind-hint="zine"]'), "turning off buyer contact, stock limit, and quantity")
+            p.select_option('[data-pl-edit-kind="zine"]', "store"); p.wait_for_timeout(100)
             p.fill('[data-pl-edit-title="zine"]', "Bitcoin Zine (Restocked)")
             p.fill('[data-pl-edit-stock="zine"]', "10")
             p.check('[data-pl-edit-contact="zine"]')
@@ -2756,6 +2781,13 @@ def main():
                 pr.append("thumbnail must disappear in-place after photo removal")
             if p.input_value('[data-pl-edit-title="zine"]') != "Bitcoin Zine (Restocked)" or p.input_value('[data-pl-edit-stock="zine"]') != "10":
                 pr.append("Remove photo must NOT wipe unsaved edits inside the open Edit / Restock drawer")
+
+            # Small non-image file must be rejected client-side BEFORE upload (MIME check runs before size fast-path).
+            p.set_input_files('[data-pl-edit-photo="zine"]', {"name": "notes.txt", "mimeType": "text/plain", "buffer": b"hello"})
+            p.click('[data-pl-edit-box="zine"] button:text-is("Upload photo")'); p.wait_for_timeout(150)
+            if rich_pl["img_uploads"] != 0:
+                pr.append("non-image file under 250 KB must be rejected client-side before POST .../image")
+            want(pr, "MIME error shown for non-image file", p.inner_text('[data-pl-edit-msg="zine"]'), "PNG, JPEG or WebP")
 
             # Invalid numeric strings (1e3, 5.5) must be blocked client-side before PATCH.
             for bad_stock in ("1e3", "5.5"):
@@ -2783,7 +2815,7 @@ def main():
             if not p.locator('#pl-list-wrap [data-pl-slug="zine"] img.pl-thumb').count():
                 pr.append("thumbnail must render after Save changes auto-uploads the chosen photo")
 
-            # Tab-switch must close an open Edit / Restock drawer cleanly.
+            # Tab-switch must close an open Edit / Restock drawer cleanly even within the 30s SWR window.
             p.click('#pl-list-wrap [data-pl-slug="zine"] button:text-is("Edit / Restock")'); p.wait_for_timeout(150)
             if not p.locator('[data-pl-edit-box="zine"]').count():
                 pr.append("edit drawer should open")
@@ -2793,7 +2825,8 @@ def main():
                 pr.append("leaving the Get Paid tab must clear PL.editingFor so the edit drawer closes")
 
             # 3. Create form: defaults to Simple pay page, shows beginner-friendly Store item (Early testing) option,
-            #    resets template highlight/untouched fixed price when switching kind, and creates Store item with photo.
+            #    auto-opens Store item options & swaps fixed-price label to "Price" when Store item is picked,
+            #    rejects past close dates, and creates Store item with photo.
             p.click('#inv-links-body button:text-is("+ New pay page")'); p.wait_for_timeout(200)
             store_card_txt = p.inner_text('#pl-create-card [data-pl-kind="store"]')
             want(pr, "Store item Early testing badge visible", store_card_txt, "Early testing")
@@ -2804,28 +2837,44 @@ def main():
                 pr.append("Default Simple pay page must have require_contact unchecked and allow_custom checked")
             if p.is_visible("#pl-kind-note"):
                 pr.append("Early testing store note must hide while Simple pay page is selected")
-            # Clicking Fixed price template fills fixed price & highlights template; switching back to Simple must clear both!
+            if p.evaluate("document.getElementById('pl-store-opts').open"):
+                pr.append("Store item options fold must start collapsed in Simple mode")
+            # Clicking Fixed price template fills fixed price & highlights template (with aria-pressed); switching back to Simple must clear both!
             p.click('#pl-create-card button[data-tpl="fixed"]'); p.wait_for_timeout(100)
             if p.get_attribute('#pl-create-card [data-pl-kind="store"]', "aria-pressed") != "true" or not p.input_value("#pl-fixed"):
                 pr.append("Fixed price template must switch to Store item and fill #pl-fixed")
+            if p.get_attribute('#pl-create-card button[data-tpl="fixed"]', "aria-pressed") != "true":
+                pr.append("Starter template button must set aria-pressed='true' when active")
             p.click('#pl-create-card [data-pl-kind="simple"]'); p.wait_for_timeout(100)
             if "on" in (p.get_attribute('#pl-create-card button[data-tpl="fixed"]', "class") or "").split():
                 pr.append("Switching top kind picker must clear starter template .on highlight")
+            if p.get_attribute('#pl-create-card button[data-tpl="fixed"]', "aria-pressed") != "false":
+                pr.append("Switching top kind picker must reset starter template aria-pressed='false'")
             if p.input_value("#pl-fixed") != "" or p.is_checked("#pl-require-contact") or not p.is_checked("#pl-custom"):
                 pr.append("Switching to Simple must clear untouched fixed price, uncheck require_contact, and check allow_custom")
-            # Now pick Store item and create a rich Store item with photo.
+            if p.evaluate("document.getElementById('pl-store-opts').open"):
+                pr.append("Switching back to Simple with untouched store fields must collapse #pl-store-opts")
+            # Now pick Store item: #pl-store-opts auto-opens and fixed price label swaps to "Price".
             p.click('#pl-create-card [data-pl-kind="store"]'); p.wait_for_timeout(100)
             if not p.is_checked("#pl-require-contact") or p.is_checked("#pl-custom") or not p.is_visible("#pl-kind-note"):
                 pr.append("Picking Store item must check require_contact, uncheck allow_custom, and show early-testing note")
-            if p.evaluate("document.getElementById('pl-store-opts').open"):
-                pr.append("Store item options fold must start collapsed")
-            p.click("#pl-store-opts summary"); p.wait_for_timeout(150)
+            if not p.evaluate("document.getElementById('pl-store-opts').open"):
+                pr.append("Picking Store item must auto-open #pl-store-opts")
+            if p.inner_text('label[for="pl-fixed"]').strip() != "Price":
+                pr.append(f"Store item mode must relabel fixed price as 'Price', got {p.inner_text('label[for=\"pl-fixed\"]')!r}")
             if not p.is_disabled("#pl-allow-qty"):
                 pr.append("allow-quantity must be disabled until a fixed price is entered")
             p.fill("#pl-title", "Bitcoin Mug")
             p.fill("#pl-fixed", "18")
             if p.is_disabled("#pl-allow-qty"):
                 pr.append("allow-quantity must enable once a fixed price is entered")
+            # Past close date must be rejected client-side before POST.
+            p.fill("#pl-closes-at", "2020-01-01T12:00")
+            p.click('#inv-links-body button:text-is("Create pay page")'); p.wait_for_timeout(150)
+            if rich_pl["last_create"] is not None:
+                pr.append("Past close date must be rejected without POSTing")
+            want(pr, "past close date error shown", p.inner_text("#pl-form-msg"), "Close date is in the past")
+            p.fill("#pl-closes-at", "")
             p.check("#pl-allow-qty")
             p.fill("#pl-max-qty", "4")
             p.fill("#pl-stock-limit", "25")
@@ -2847,7 +2896,8 @@ def main():
             if not p.locator('#pl-list-wrap [data-pl-slug="bitcoin-mug"] img.pl-thumb').count():
                 pr.append("newly created item with photo must display thumbnail")
 
-            # 4. Turning Pay Pages off while an open order exists must keep Orders to fulfill visible & actionable.
+            # 4. Turning Pay Pages off while an open order exists must keep Orders to fulfill visible & actionable,
+            #    and resolving the final order while off shows confirmation on #pl-set-msg.
             if not p.evaluate("document.getElementById('fold-handled-pl-orders').open"):
                 p.click("#fold-handled-pl-orders summary"); p.wait_for_timeout(150)
             p.click('[data-pl-reopen="inv_ord_1"]'); p.wait_for_timeout(200)
@@ -2859,6 +2909,7 @@ def main():
             p.click('[data-pl-handle="inv_ord_1"]'); p.wait_for_timeout(250)
             if p.is_visible("#inv-badge"):
                 pr.append("marking last order processed while Pay Pages are off must clear #inv-badge")
+            want(pr, "off-mode final order resolution confirms on #pl-set-msg", p.inner_text("#pl-set-msg"), "Order marked as processed")
 
         ok &= run_case(pw, "Rich Pay Pages store UI: default-to-simple picker, Orders to fulfill checklist (incl. off-mode), #inv-badge, red Oversold pill, Home jump, and in-place photo edits",
                        rich_pl_handler, c_rich_pay_pages_store_ui)

@@ -30,6 +30,7 @@ pub struct Swept {
     pub webhooks: usize,
     pub onchain_seen: usize,
     pub sessions: usize,
+    pub contacts: usize,
 }
 
 pub fn sweep(conn: &Connection) -> Result<Swept, AppError> {
@@ -79,6 +80,14 @@ pub fn sweep_at(conn: &Connection, now: i64) -> Result<Swept, AppError> {
         "DELETE FROM admin_sessions WHERE expires_at <= ?1 OR last_seen <= ?2",
         params![now, now - 12 * 3600],
     )?;
+
+    // Purge abandoned unpaid Pay Page buyer contacts once the 3-hour late window closes,
+    // and enforce the hard 90-day ceiling on all stored buyer contacts.
+    out.contacts += crate::pay_links::purge_expired_unpaid_contacts(conn, now)?;
+    out.contacts += conn.execute(
+        "DELETE FROM invoice_contacts WHERE created_at < ?1",
+        params![now - crate::pay_links::CONTACT_RETENTION_DAYS * DAY],
+    )?;
     Ok(out)
 }
 
@@ -114,6 +123,7 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
         for m in [
+            include_str!("../migrations/0005_unmatched_payments.sql"),
             include_str!("../migrations/0006_webhook_outbox.sql"),
             include_str!("../migrations/0007_audit_log.sql"),
             include_str!("../migrations/0009_admin_login.sql"),
@@ -121,9 +131,20 @@ mod tests {
             db.execute_batch(m).unwrap();
         }
         db.execute_batch(
-            "CREATE TABLE invoices (id TEXT PRIMARY KEY, status TEXT NOT NULL);
+            "CREATE TABLE invoices (
+                id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                paid_sats INTEGER NOT NULL DEFAULT 0,
+                expires_at INTEGER NOT NULL DEFAULT 0
+             );
              CREATE TABLE onchain_seen (invoice_id TEXT, txid TEXT, vout INTEGER, amount_sats INTEGER,
-               first_seen_at INTEGER, confirmations INTEGER);",
+               first_seen_at INTEGER, confirmations INTEGER);
+             CREATE TABLE invoice_contacts (
+               invoice_id TEXT PRIMARY KEY,
+               store_id TEXT NOT NULL,
+               contact_enc TEXT NOT NULL,
+               created_at INTEGER NOT NULL
+             );",
         )
         .unwrap();
         db
@@ -163,8 +184,14 @@ mod tests {
             )
             .unwrap();
         }
-        c.execute_batch("INSERT INTO invoices VALUES ('paid','paid'),('open','pending');")
-            .unwrap();
+        c.execute_batch(
+            "INSERT INTO invoices (id, status, paid_sats, expires_at) VALUES
+                ('paid','paid',1000,0),
+                ('paid_old','paid',1000,0),
+                ('open','pending',0,99999999),
+                ('exp_old','expired',0,100);",
+        )
+        .unwrap();
         for inv in ["paid", "open"] {
             c.execute(
                 "INSERT INTO onchain_seen VALUES (?1,'t',0,1,?2,1)",
@@ -172,11 +199,25 @@ mod tests {
             )
             .unwrap();
         }
+        c.execute(
+            "INSERT INTO invoice_contacts VALUES ('paid','s','enc',?1),('paid_old','s','enc',?2),('exp_old','s','enc',?3)",
+            params![now - 10 * DAY, now - 91 * DAY, now - 4 * 3600],
+        )
+        .unwrap();
 
         let s = sweep_at(&c, now).unwrap();
         assert_eq!(s.audit, 2);
         assert_eq!(s.webhooks, 2);
         assert_eq!(s.onchain_seen, 1);
+        assert_eq!(s.contacts, 2);
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM invoice_contacts"), 1);
+        assert_eq!(
+            count(
+                &c,
+                "SELECT COUNT(*) FROM invoice_contacts WHERE invoice_id = 'paid'"
+            ),
+            1
+        );
         let left: Vec<String> = c
             .prepare("SELECT id FROM audit_log ORDER BY id")
             .unwrap()

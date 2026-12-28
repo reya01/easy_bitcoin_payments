@@ -10767,3 +10767,420 @@ async fn rich_pay_pages_hardening_admin_image_oversold_and_validation() {
     assert_eq!(arr[0]["pay_link_title"], "Limited Print");
     assert_eq!(arr[0]["pay_link_qty"], 2);
 }
+
+#[tokio::test]
+async fn pay_page_buyer_contact_end_to_end_privacy_and_clear() {
+    let (base, state, store_id, shop_api_key) = serve_with_rates(
+        Config::default(),
+        RateService::seeded_for_tests(&[("USD", 100_000.0)]),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+
+    // 1. Enable Pay Pages and create a page with require_contact = true.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/enabled"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "enabled": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let created: serde_json::Value = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "slug": "zine-drop",
+            "title": "Zine Drop",
+            "currency": "USD",
+            "fixed_amount": "15",
+            "allow_custom": false,
+            "require_contact": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["require_contact"], true);
+    let link_id = created["id"].as_str().unwrap().to_string();
+
+    // GET /pay/zine-drop renders the contact fieldset with White Noise npub1 and X @handle instructions.
+    let page_html = client
+        .get(format!("{base}/pay/zine-drop"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page_html.contains("class=\"contact-box\""));
+    assert!(page_html.contains("name=\"contact_email\""));
+    assert!(page_html.contains("name=\"contact_handle\""));
+    assert!(page_html.contains("White Noise chat"));
+
+    // 2. Three valid submissions first (within IP_ATTEMPTS_BEFORE_POW=3):
+    //    (a) email only, (b) valid uppercase NIP-19 npub1 normalized to lowercase, (c) email + X @handle.
+    let valid_npub_lower = "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6";
+    let valid_npub_upper = valid_npub_lower.to_ascii_uppercase();
+
+    let sub_email = client
+        .post(format!("{base}/pay/zine-drop"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[
+            ("contact_email", "alice@example.com"),
+            ("contact_handle", ""),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_email.status(), 303);
+    let inv_email_id = sub_email.headers()["location"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("/i/")
+        .unwrap()
+        .to_string();
+
+    let sub_npub = client
+        .post(format!("{base}/pay/zine-drop"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[
+            ("contact_email", ""),
+            ("contact_handle", valid_npub_upper.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_npub.status(), 303);
+    let inv_npub_id = sub_npub.headers()["location"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("/i/")
+        .unwrap()
+        .to_string();
+
+    let sub_both = client
+        .post(format!("{base}/pay/zine-drop"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[
+            ("contact_email", "bob@example.org"),
+            ("contact_handle", "@satoshi_btc"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_both.status(), 303);
+    let inv_both_id = sub_both.headers()["location"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("/i/")
+        .unwrap()
+        .to_string();
+
+    // 3. Invalid submissions return 400 (validated before PoW) and repopulate entered fields cleanly.
+    let err_empty = client
+        .post(format!("{base}/pay/zine-drop"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("contact_email", ""), ("contact_handle", "")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(err_empty.status(), 400);
+    assert!(err_empty.text().await.unwrap().contains("White Noise chat"));
+
+    let err_email = client
+        .post(format!("{base}/pay/zine-drop"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("contact_email", "not-an-email"), ("contact_handle", "")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(err_email.status(), 400);
+    let err_email_body = err_email.text().await.unwrap();
+    assert!(err_email_body.contains("valid email address"));
+    assert!(err_email_body.contains("value=\"not-an-email\""));
+
+    let err_bare_x = client
+        .post(format!("{base}/pay/zine-drop"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("contact_email", ""), ("contact_handle", "satoshi")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(err_bare_x.status(), 400);
+    assert!(err_bare_x.text().await.unwrap().contains("starting with @"));
+
+    let err_bad_npub = client
+        .post(format!("{base}/pay/zine-drop"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[(
+            "contact_handle",
+            "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6wq",
+        )])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(err_bad_npub.status(), 400);
+    assert!(err_bad_npub
+        .text()
+        .await
+        .unwrap()
+        .contains("valid Nostr npub1"));
+
+    // 4. Owner sees decrypted buyer_contact on GET /api/v1/invoices and GET /api/v1/invoices/{id}.
+    let one_npub: serde_json::Value = client
+        .get(format!("{base}/api/v1/invoices/{inv_npub_id}"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(one_npub["buyer_contact"]["email"], serde_json::Value::Null);
+    assert_eq!(one_npub["buyer_contact"]["handle"], valid_npub_lower);
+
+    let list_owner: serde_json::Value = client
+        .get(format!("{base}/api/v1/invoices"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let both_row = list_owner
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == inv_both_id)
+        .expect("pay_link invoice present in owner list");
+    assert_eq!(both_row["buyer_contact"]["email"], "bob@example.org");
+    assert_eq!(both_row["buyer_contact"]["handle"], "@satoshi_btc");
+
+    // 5. Privacy boundaries:
+    //    (a) Shop API key never sees pay_link invoices or buyer_contact.
+    let shop_get = client
+        .get(format!("{base}/api/v1/invoices/{inv_both_id}"))
+        .header("host", "localhost")
+        .bearer_auth(&shop_api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shop_get.status(), 404);
+
+    //    (b) /api/v1/invoices.csv preserves exact header and never includes buyer contact values.
+    let csv_body = client
+        .get(format!("{base}/api/v1/invoices.csv"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(csv_body.starts_with(
+        "id,order_id,status,amount_sats,paid_sats,fiat_currency,fiat_amount,rate,created_at,paid_at,settled_at,expires_at,invoice_number,customer_name\n"
+    ));
+    assert!(!csv_body.contains("alice@example.com"));
+    assert!(!csv_body.contains("bob@example.org"));
+    assert!(!csv_body.contains("@satoshi_btc"));
+    assert!(!csv_body.contains(valid_npub_lower));
+
+    //    (c) Buyer receipt /r/{token} never leaks buyer contact.
+    let sid_paid = store_id.clone();
+    let inv_both_paid = inv_both_id.clone();
+    let receipt_token = state
+        .db
+        .call(move |c| {
+            let inv = invoice::get(c, &sid_paid, &inv_both_paid)?.unwrap();
+            let _ = invoice::record_payment(
+                c,
+                &invoice::ObservedPayment {
+                    invoice_id: inv.id,
+                    rail: "ark".into(),
+                    amount_sats: inv.amount_sats,
+                    received_sats: Some(inv.amount_sats),
+                    vtxo_id: Some("vtxo_contact_paid".into()),
+                    txid: None,
+                    detected_at: now_unix(),
+                    confirmed_at: Some(now_unix()),
+                },
+            )?;
+            let paid = invoice::get(c, &sid_paid, &inv_both_paid)?.unwrap();
+            easy_bitcoin_payments::receipts::get_or_create_for_paid(c, &paid)
+        })
+        .await
+        .unwrap()
+        .expect("paid invoice receives receipt token");
+    let rcpt_html = client
+        .get(format!("{base}/r/{receipt_token}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!rcpt_html.contains("bob@example.org"));
+    assert!(!rcpt_html.contains("@satoshi_btc"));
+
+    // 6. DELETE /api/v1/admin/invoices/{id}/contact rejects unauth & shop key, clears for owner, and audits.
+    assert_eq!(
+        client
+            .delete(format!(
+                "{base}/api/v1/admin/invoices/{inv_both_id}/contact"
+            ))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .delete(format!(
+                "{base}/api/v1/admin/invoices/{inv_both_id}/contact"
+            ))
+            .header("host", "localhost")
+            .bearer_auth(&shop_api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let cleared: serde_json::Value = client
+        .delete(format!(
+            "{base}/api/v1/admin/invoices/{inv_both_id}/contact"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared["cleared"], true);
+
+    let after_clear: serde_json::Value = client
+        .get(format!("{base}/api/v1/invoices/{inv_both_id}"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(after_clear.get("buyer_contact").is_none());
+
+    let audit_count: i64 = state
+        .db
+        .call(move |c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'invoice.contact_cleared'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .await
+        .unwrap();
+    assert_eq!(audit_count, 1);
+
+    // 7. Late payment on a pay_link invoice with buyer contact surfaces buyer_contact in Alerts API.
+    let sid_unm = store_id.clone();
+    let inv_email_for_unm = inv_email_id.clone();
+    state
+        .db
+        .call(move |c| {
+            let inv = invoice::get(c, &sid_unm, &inv_email_for_unm)?.unwrap();
+            c.execute(
+                "UPDATE invoices SET status = 'expired' WHERE id = ?1",
+                rusqlite::params![inv.id],
+            )?;
+            invoice::record_unmatched(
+                c,
+                &invoice::UnmatchedInput {
+                    address: &inv.ark_address,
+                    rail: "ark",
+                    amount_sats: inv.amount_sats,
+                    vtxo_id: Some("v_contact_late_1"),
+                    txid: None,
+                    detected_at: now_unix(),
+                    reason_override: None,
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let unmatched: serde_json::Value = client
+        .get(format!("{base}/api/v1/unmatched-payments?limit=500"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let unm_arr = unmatched.as_array().unwrap();
+    assert_eq!(unm_arr.len(), 1);
+    assert_eq!(unm_arr[0]["source"], "pay_link");
+    assert_eq!(unm_arr[0]["buyer_contact"]["email"], "alice@example.com");
+
+    // 8. PATCH require_contact = false hides the contact fieldset on GET /pay/zine-drop.
+    assert_eq!(
+        client
+            .patch(format!("{base}/api/v1/admin/pay-links/{link_id}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "require_contact": false }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let page_off = client
+        .get(format!("{base}/pay/zine-drop"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!page_off.contains("class=\"contact-box\""));
+}

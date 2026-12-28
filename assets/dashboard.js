@@ -2164,6 +2164,14 @@ function minPreview() {
 $("min-new").addEventListener("input", function () { clearTimeout(minTimer); $("min-usd").textContent = ""; minTimer = setTimeout(minPreview, 700); });
 // (No preview on "change", for the same reason as the box above.)
 
+function formatBuyerContact(c) {
+  if (!c) return "";
+  var parts = [];
+  if (c.email) parts.push(String(c.email));
+  if (c.handle) parts.push(String(c.handle));
+  return parts.join(" \u00b7 ");
+}
+
 function loadOrders() {
   var g = ++GEN.orders;
   api("GET", "/api/v1/invoices?" + pageQuery("orders")).then(function (list) {
@@ -2173,7 +2181,33 @@ function loadOrders() {
     list.slice(0, PAGE_SIZE.orders).forEach(function (i) {
       var money = i.fiat_amount ? i.fiat_currency + " " + i.fiat_amount : (FIAT ? fmtSats(i.amount_sats).replace(/^.*\(|\)$/g, "") : "");
       var ref = i.receipt_ref ? " \u00b7 " + i.receipt_ref : "";
-      o.appendChild(prow(Number(i.amount_sats).toLocaleString("en-US") + " sats", (money ? money + " \u00b7 " : "") + when(i.created_at) + ref, i.status));
+      var plMeta = (i.metadata && i.metadata.pay_link_title)
+        ? " \u00b7 " + i.metadata.pay_link_title + (i.metadata.pay_link_qty > 1 ? " \u00d7 " + i.metadata.pay_link_qty : "")
+        : "";
+      var r = prow(Number(i.amount_sats).toLocaleString("en-US") + " sats", (money ? money + " \u00b7 " : "") + when(i.created_at) + plMeta + ref, i.status);
+      var contactText = formatBuyerContact(i.buyer_contact);
+      if (contactText) {
+        var left = r.querySelector(".pl");
+        if (left) {
+          var cRow = el("div", "", "ord-contact");
+          cRow.setAttribute("data-ord-contact", i.id);
+          cRow.appendChild(el("span", "Contact: " + contactText));
+          var clrBtn = el("button", "Clear contact", "small");
+          clrBtn.type = "button";
+          clrBtn.setAttribute("data-clear-contact", i.id);
+          var cErr = el("span", "", "bad hidden");
+          clrBtn.addEventListener("click", function () {
+            clrBtn.disabled = true; cErr.classList.add("hidden");
+            api("DELETE", "/api/v1/admin/invoices/" + encodeURIComponent(i.id) + "/contact")
+              .then(function () { cRow.remove(); })
+              .catch(function (err) { clrBtn.disabled = false; cErr.textContent = err.message || "Could not clear contact."; cErr.classList.remove("hidden"); });
+          });
+          cRow.appendChild(clrBtn);
+          cRow.appendChild(cErr);
+          left.appendChild(cRow);
+        }
+      }
+      o.appendChild(r);
     });
     if (!list.length) o.appendChild(el("span", "No payments yet. Try one above to see your checkout.", "muted"));
     pagerFor(o, "orders", list.length, loadOrders);
@@ -2333,6 +2367,8 @@ function renderUnmatchedCard(p) {
   } else if (p.source === "pay_link") {
     var plDesc = "Pay Page" + (p.pay_link_title ? ": " + p.pay_link_title : "") + (p.pay_link_qty > 1 ? " × " + p.pay_link_qty : "");
     c.appendChild(el("div", plDesc, "pd"));
+    var plContact = formatBuyerContact(p.buyer_contact);
+    if (plContact) c.appendChild(el("div", "Contact: " + plContact, "pd"));
     c.appendChild(el("div", "Why: " + (INV_ALERT_WHY[p.reason] || ALERT_WHY[p.reason] || String(p.reason).replace(/_/g, " ")) + " · " + when(p.detected_at), "muted"));
   } else {
     c.appendChild(el("div", "Why: " + (ALERT_WHY[p.reason] || String(p.reason).replace(/_/g, " ")) + " · " + when(p.detected_at) + (p.order_id ? " · order " + p.order_id : ""), "muted"));
@@ -4405,6 +4441,7 @@ function renderPayLinksList() {
 
       var sub = "/pay/" + l.slug + " · " + plPriceSummary(l);
       if (l.allow_quantity && l.fixed_amount) sub += " · Qty up to " + (l.max_quantity || 10);
+      if (l.require_contact) sub += " · Contact required";
       item.appendChild(el("div", sub, "muted"));
       if (l.closes_at !== null && l.closes_at !== undefined) {
         var cLabel = plFormatCloseDate(l.closes_at);
@@ -4485,6 +4522,13 @@ function renderPayLinksList() {
         var eNote = el("input"); eNote.type = "checkbox"; eNote.checked = !!l.allow_note;
         eNoteWrap.appendChild(eNote); eNoteWrap.appendChild(el("span", "Allow visitors to include an optional short note"));
         ebox.appendChild(eNoteWrap);
+
+        var eReqContactWrap = el("label", "", "ack");
+        var eReqContact = el("input"); eReqContact.type = "checkbox"; eReqContact.checked = !!l.require_contact;
+        eReqContact.setAttribute("data-pl-edit-contact", l.slug);
+        eReqContactWrap.appendChild(eReqContact);
+        eReqContactWrap.appendChild(el("span", "Require buyer contact (email, Nostr npub for White Noise chat, or X @handle)"));
+        ebox.appendChild(eReqContactWrap);
 
         var eAllowQty = null;
         var eMaxQty = null;
@@ -4623,6 +4667,7 @@ function renderPayLinksList() {
             description: eDesc.value,
             return_url: eRet.value.trim() || null,
             allow_note: eNote.checked,
+            require_contact: eReqContact.checked,
             stock_limit: stockVal,
             closes_at: closesVal,
             show_in_directory: eShow.checked,
@@ -4933,10 +4978,14 @@ function renderPayLinks() {
     f.appendChild(more);
 
     var storeOpts = el("details", "", "more"); storeOpts.id = "pl-store-opts";
-    storeOpts.appendChild(el("summary", "Store item options (photo, quantity, stock limit, close date, catalog)"));
+    storeOpts.appendChild(el("summary", "Store item options (photo, buyer contact, quantity, stock limit, close date, catalog)"));
 
     var fPhoto = document.createElement("input");
     fPhoto.type = "file"; fPhoto.id = "pl-photo"; fPhoto.accept = "image/png,image/jpeg,image/webp";
+    var fReqContactWrap = el("label", "", "ack");
+    var fReqContact = el("input"); fReqContact.type = "checkbox"; fReqContact.id = "pl-require-contact"; fReqContact.checked = false;
+    fReqContactWrap.appendChild(fReqContact);
+    fReqContactWrap.appendChild(el("span", "Require buyer contact (email, Nostr npub for White Noise chat, or X @handle)"));
     var fAllowQtyWrap = el("label", "", "ack");
     var fAllowQty = el("input"); fAllowQty.type = "checkbox"; fAllowQty.id = "pl-allow-qty";
     fAllowQtyWrap.appendChild(fAllowQty);
@@ -4967,6 +5016,8 @@ function renderPayLinks() {
     storeOpts.appendChild(pLab);
     storeOpts.appendChild(fPhoto);
     storeOpts.appendChild(el("div", "PNG, JPEG or WebP picture (larger ones are shrunk automatically under 250 KB).", "muted"));
+    storeOpts.appendChild(fReqContactWrap);
+    storeOpts.appendChild(el("div", "Asks buyers for at least one: an email address, a Nostr npub1… (White Noise chat), or an X @handle. Encrypted on this server and auto-deleted after 90 days.", "muted"));
     storeOpts.appendChild(fAllowQtyWrap);
     [
       ["Max quantity per order (1–50)", fMaxQty, "Only used when quantity selection is turned on."],
@@ -5030,7 +5081,8 @@ function renderPayLinks() {
         closes_at: closesVal,
         show_in_directory: fShowDir.checked,
         hide_when_sold_out: fHideSold.checked,
-        sort_order: sortVal
+        sort_order: sortVal,
+        require_contact: fReqContact.checked
       };
       var prepPhoto = photoFile
         ? (function () {

@@ -195,6 +195,10 @@ pub struct PaySubmit {
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]
+    pub contact_email: Option<String>,
+    #[serde(default)]
+    pub contact_handle: Option<String>,
+    #[serde(default)]
     pub pow_challenge: Option<String>,
     #[serde(default)]
     pub pow_nonce: Option<String>,
@@ -266,6 +270,8 @@ pub struct CreateLinkRequest {
     pub hide_when_sold_out: bool,
     #[serde(default)]
     pub sort_order: i64,
+    #[serde(default)]
+    pub require_contact: bool,
 }
 
 fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
@@ -300,6 +306,8 @@ pub struct UpdateLinkRequest {
     pub hide_when_sold_out: Option<bool>,
     #[serde(default)]
     pub sort_order: Option<i64>,
+    #[serde(default)]
+    pub require_contact: Option<bool>,
 }
 
 fn default_currency() -> String {
@@ -733,6 +741,7 @@ pub async fn public_link(
             error_msg: None,
             pow: challenge.as_ref(),
             now: Some(now),
+            ..Default::default()
         },
     );
     Ok(html_response(StatusCode::OK, html))
@@ -1003,6 +1012,8 @@ pub async fn public_submit(
                 error_msg: msg,
                 pow: challenge.as_ref(),
                 now: Some(eval_now),
+                contact_email: form.contact_email.as_deref(),
+                contact_handle: form.contact_handle.as_deref(),
             },
         );
         html_response(status, html)
@@ -1037,6 +1048,16 @@ pub async fn public_submit(
             "This payment page has too many open payments right now. Please try again in a few minutes.",
         ));
     }
+
+    let buyer_contact = match pay_links::validate_buyer_contact(
+        link.require_contact,
+        form.contact_email.as_deref(),
+        form.contact_handle.as_deref(),
+    ) {
+        Ok(c) => c,
+        Err(AppError::BadRequest(msg)) => return Ok(render_err(StatusCode::BAD_REQUEST, &msg)),
+        Err(e) => return Err(e),
+    };
 
     let quote = if link.currency == "SATS" {
         None
@@ -1171,14 +1192,15 @@ pub async fn public_submit(
         GlobalPaused,
         Deleted(bool),
         Paused(String, bool),
+        ContactRequired(Box<PayLink>),
         QuantityPolicyChanged(Box<PayLink>),
         Unavailable(Box<PayLink>, pay_links::AvailabilityError),
     }
 
     // Fetch a fresh address and atomically re-check global toggles, link
-    // state, quantity policy, availability, open caps, address uniqueness,
-    // insert, and source tagging inside one SQLite transaction. Retry once if
-    // an address collides concurrently.
+    // state, contact requirement, quantity policy, availability, open caps,
+    // address uniqueness, insert, and source tagging inside one SQLite
+    // transaction. Retry once if an address collides concurrently.
     let mut created_ok = false;
     for attempt in 0..2 {
         let addresses = match fresh_address().await {
@@ -1210,6 +1232,7 @@ pub async fn public_submit(
         let note_for_db = note.clone().or_else(|| Some(default_label.clone()));
         let link_id_for_cap = link.id.clone();
         let qty_for_tx = charge.quantity;
+        let contact_for_tx = buyer_contact.clone();
         let res = state
             .db
             .call(move |conn| {
@@ -1228,6 +1251,9 @@ pub async fn public_submit(
                 if !fresh.active {
                     let other = pay_links::has_any_active_public(&tx, &store_id)?;
                     return Ok(InsertOutcome::Paused(fresh.title, other));
+                }
+                if fresh.require_contact && contact_for_tx.is_none() {
+                    return Ok(InsertOutcome::ContactRequired(Box::new(fresh)));
                 }
                 let qty_allowed = qty_for_tx == 1
                     || (fresh.fixed_amount.is_some()
@@ -1272,6 +1298,17 @@ pub async fn public_submit(
                     &new_invoice.id,
                     note_for_db.as_deref(),
                 )?;
+                if fresh.require_contact {
+                    if let Some(ref contact) = contact_for_tx {
+                        pay_links::store_invoice_contact(
+                            &tx,
+                            &store_id,
+                            &new_invoice.id,
+                            contact,
+                            tx_now,
+                        )?;
+                    }
+                }
                 tx.commit()?;
                 Ok(InsertOutcome::Created)
             })
@@ -1307,6 +1344,7 @@ pub async fn public_submit(
                         error_msg: Some("Payments are paused right now. Please try again later."),
                         pow: None,
                         now: Some(now_unix()),
+                        ..Default::default()
                     },
                 );
                 return Ok(html_response(StatusCode::SERVICE_UNAVAILABLE, html));
@@ -1347,6 +1385,13 @@ pub async fn public_submit(
                         lbl,
                         is_test,
                     ),
+                ));
+            }
+            Ok(InsertOutcome::ContactRequired(fresh)) => {
+                return Ok(render_err_for(
+                    &fresh,
+                    StatusCode::BAD_REQUEST,
+                    Some("Enter an email address, a Nostr npub1… (White Noise chat), or an X @handle so the seller can reach you."),
                 ));
             }
             Ok(InsertOutcome::QuantityPolicyChanged(fresh)) => {
@@ -1502,6 +1547,7 @@ pub async fn admin_create(
         show_in_directory: req.show_in_directory,
         hide_when_sold_out: req.hide_when_sold_out,
         sort_order: req.sort_order,
+        require_contact: req.require_contact,
     };
     let created = state
         .db
@@ -1532,6 +1578,7 @@ pub async fn admin_update(
         show_in_directory: req.show_in_directory,
         hide_when_sold_out: req.hide_when_sold_out,
         sort_order: req.sort_order,
+        require_contact: req.require_contact,
     };
     let updated = state
         .db
@@ -2074,6 +2121,7 @@ mod cross_site_tests {
         assert!(req.show_in_directory);
         assert!(!req.hide_when_sold_out);
         assert_eq!(req.sort_order, 0);
+        assert!(!req.require_contact);
     }
 
     #[test]
@@ -2082,6 +2130,7 @@ mod cross_site_tests {
         assert_eq!(omitted.stock_limit, None);
         assert_eq!(omitted.closes_at, None);
         assert_eq!(omitted.return_url, None);
+        assert_eq!(omitted.require_contact, None);
 
         let cleared: super::UpdateLinkRequest =
             serde_json::from_str(r#"{"stock_limit":null,"closes_at":null,"return_url":null}"#)
@@ -2091,7 +2140,7 @@ mod cross_site_tests {
         assert_eq!(cleared.return_url, Some(None));
 
         let set: super::UpdateLinkRequest = serde_json::from_str(
-            r#"{"stock_limit":25,"closes_at":1800000000,"return_url":"https://example.com/ok","sort_order":-5}"#,
+            r#"{"stock_limit":25,"closes_at":1800000000,"return_url":"https://example.com/ok","sort_order":-5,"require_contact":true}"#,
         )
         .unwrap();
         assert_eq!(set.stock_limit, Some(Some(25)));
@@ -2101,5 +2150,6 @@ mod cross_site_tests {
             Some(Some("https://example.com/ok".to_string()))
         );
         assert_eq!(set.sort_order, Some(-5));
+        assert_eq!(set.require_contact, Some(true));
     }
 }

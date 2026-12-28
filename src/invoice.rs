@@ -534,6 +534,7 @@ pub fn expire_due_excluding(
             expired.push(invoice);
         }
     }
+    let _ = crate::pay_links::purge_expired_unpaid_contacts(conn, now)?;
     Ok(expired)
 }
 

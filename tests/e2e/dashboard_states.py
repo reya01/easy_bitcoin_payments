@@ -241,18 +241,40 @@ def main():
                     {"id": "whd_d", "event": "pay_link.paid", "status": "failed", "attempts": 1, "last_error": "HTTP 404", "created_at": "2026-12-23T09:58:00Z", "endpoint_id": "whe_gone", "endpoint_label": None, "endpoint_active": None},
                 ]
             if path == "/api/v1/invoices":
-                return 200, [{"id": "inv_rcpt1", "order_id": "ORD-9", "status": "paid", "amount_sats": 5000, "paid_sats": 5000, "created_at": "2026-12-23T10:00:00Z", "receipt_ref": "RCPT-ABCDEF12"}]
+                rows = [{"id": "inv_rcpt1", "order_id": "ORD-9", "status": "paid", "amount_sats": 5000, "paid_sats": 5000, "created_at": "2026-12-23T10:00:00Z", "receipt_ref": "RCPT-ABCDEF12"}]
+                pl_row = {
+                    "id": "inv_pl_contact", "order_id": None, "status": "paid",
+                    "amount_sats": 15000, "paid_sats": 15000,
+                    "created_at": "2026-12-23T10:05:00Z",
+                    "metadata": {"pay_link_title": "Zine Drop", "pay_link_qty": 2},
+                }
+                if not getattr(custom_hooks_handler, "contact_cleared", False):
+                    pl_row["buyer_contact"] = {"email": "buyer@example.com", "handle": "@satoshi_btc"}
+                rows.append(pl_row)
+                return 200, rows
+            if path == "/api/v1/admin/invoices/inv_pl_contact/contact" and req.method == "DELETE":
+                custom_hooks_handler.contact_cleared = True
+                return 200, {"cleared": True}
             if path == "/admin/2fa/start":
                 return 200, {"secret": "JBSWY3DPEHPK3PXP", "uri": "otpauth://totp/EBP:admin?secret=JBSWY3DPEHPK3PXP&issuer=EBP"}
             if path == "/admin/2fa/confirm":
                 return 200, {"enabled": True, "recovery_codes": ["AAAA-1111", "BBBB-2222"]}
             return signed_in(path, req, calls)
         custom_hooks_handler.eps = []
+        custom_hooks_handler.contact_cleared = False
 
         def c_custom_hooks(p, pr, calls):
             p.click('#tabs button[data-v="orders"]')
             p.wait_for_timeout(250)
-            want(pr, "Payments row renders buyer receipt_ref", p.inner_text("#orders"), "RCPT-ABCDEF12")
+            ord_txt = p.inner_text("#orders")
+            want(pr, "Payments row renders buyer receipt_ref", ord_txt, "RCPT-ABCDEF12")
+            want(pr, "Payments row renders Pay Page title + qty", ord_txt, "Zine Drop × 2")
+            want(pr, "Payments row renders buyer contact", ord_txt, "Contact: buyer@example.com · @satoshi_btc")
+            p.click('#orders button:text-is("Clear contact")'); p.wait_for_timeout(250)
+            if count(calls, "DELETE", "/api/v1/admin/invoices/inv_pl_contact/contact") != 1:
+                pr.append("Clear contact must call DELETE /api/v1/admin/invoices/{id}/contact once")
+            if "buyer@example.com" in p.inner_text("#orders"):
+                pr.append("buyer contact must disappear immediately after Clear contact")
             p.click('#tabs button[data-v="hooks"]')
             p.wait_for_timeout(300)
             dtxt = p.inner_text("#deliveries")
@@ -2015,7 +2037,9 @@ def main():
                     {"id": "unm_4", "invoice_id": None, "order_id": None, "source": "none", "rail": "onchain", "amount_sats": 6000,
                      "reason": "exit_fees", "detected_at": "2026-11-13T10:00:00Z", "resolved_at": "2026-11-13T10:00:00Z"},
                     {"id": "unm_5", "invoice_id": "inv_pl5", "order_id": None, "source": "pay_link",
-                     "pay_link_title": "Limited Hat", "pay_link_qty": 2, "rail": "ark", "amount_sats": 4200,
+                     "pay_link_title": "Limited Hat", "pay_link_qty": 2,
+                     "buyer_contact": {"email": "hatbuyer@example.com", "handle": "@hatfan"},
+                     "rail": "ark", "amount_sats": 4200,
                      "reason": "invoice_closed", "detected_at": "2026-11-12T10:00:00Z", "resolved_at": "2026-11-12T11:00:00Z"},
                     {"id": "unm_6", "invoice_id": "inv_6", "order_id": "1039", "rail": "ark", "amount_sats": 1100,
                      "reason": "invoice_expired", "detected_at": "2026-11-11T10:00:00Z", "resolved_at": "2026-11-11T11:00:00Z"},
@@ -2051,6 +2075,7 @@ def main():
             want(pr, "and explained", expanded_text, "belongs to no invoice or order")
             want(pr, "the owner's own fee money is named", expanded_text, "Fee money for the emergency withdrawal")
             want(pr, "pay_link unmatched card names the Pay Page and quantity", expanded_text, "Pay Page: Limited Hat × 2")
+            want(pr, "pay_link unmatched card shows buyer contact", expanded_text, "Contact: hatbuyer@example.com · @hatfan")
             want(pr, "handled pager shows Page 1 of 2", expanded_text, "Page 1 of 2")
             p.click('#fold-handled-unmatched .pager button:text-is("Older →")'); p.wait_for_timeout(150)
             page2_text = p.inner_text("#fold-handled-unmatched")
@@ -2566,6 +2591,7 @@ def main():
                         "show_in_directory": b.get("show_in_directory", True),
                         "hide_when_sold_out": b.get("hide_when_sold_out", False),
                         "sort_order": b.get("sort_order", 0),
+                        "require_contact": b.get("require_contact", False),
                         "image_version": None,
                         "active": True, "created_at": 1700000010, "updated_at": 1700000010,
                     }
@@ -2580,7 +2606,7 @@ def main():
                     if l["id"] == "pl_oversold":
                         for k in ("title", "description", "return_url", "allow_note", "allow_quantity",
                                   "max_quantity", "stock_limit", "closes_at", "show_in_directory",
-                                  "hide_when_sold_out", "sort_order"):
+                                  "hide_when_sold_out", "sort_order", "require_contact"):
                             if k in b: l[k] = b[k]
                         return 200, l
                 return 404, {"error": {"message": "not found"}}
@@ -2633,6 +2659,7 @@ def main():
             want(pr, "edit drawer shows sold count hint", p.inner_text('[data-pl-edit-box="zine"]'), "Sold so far: 4")
             p.fill('[data-pl-edit-title="zine"]', "Bitcoin Zine (Restocked)")
             p.fill('[data-pl-edit-stock="zine"]', "10")
+            p.check('[data-pl-edit-contact="zine"]')
             p.click('[data-pl-edit-box="zine"] button:text-is("Remove photo")'); p.wait_for_timeout(300)
             if rich_pl["img_deletes"] != 1:
                 pr.append("Remove photo must call DELETE /api/v1/admin/pay-links/{id}/image")
@@ -2657,10 +2684,11 @@ def main():
             p.set_input_files('[data-pl-edit-photo="zine"]', {"name": "zine-new.png", "mimeType": "image/png", "buffer": PNG_BYTES})
             p.click('[data-pl-edit-box="zine"] button:text-is("Save changes")'); p.wait_for_timeout(450)
             want(pr, "restocked pill clears oversold", p.inner_text("#pl-list-wrap"), "4 / 10 sold")
+            want(pr, "Contact required subtitle rendered after PATCH", p.inner_text('#pl-list-wrap [data-pl-slug="zine"]'), "Contact required")
             if "Oversold" in p.inner_text("#pl-list-wrap"):
                 pr.append("Oversold pill must clear once restocked above sold_count")
-            if not rich_pl["last_patch"] or rich_pl["last_patch"].get("stock_limit") != 10:
-                pr.append(f"PATCH must send stock_limit=10, got {rich_pl['last_patch']!r}")
+            if not rich_pl["last_patch"] or rich_pl["last_patch"].get("stock_limit") != 10 or not rich_pl["last_patch"].get("require_contact"):
+                pr.append(f"PATCH must send stock_limit=10 and require_contact=True, got {rich_pl['last_patch']!r}")
             if rich_pl["img_uploads"] != 1:
                 pr.append("Save changes with a chosen photo file must auto-upload it via POST .../image")
             if not p.locator('#pl-list-wrap [data-pl-slug="zine"] img.pl-thumb').count():
@@ -2691,17 +2719,19 @@ def main():
             p.fill("#pl-stock-limit", "25")
             p.check("#pl-hide-sold")
             p.fill("#pl-sort-order", "-5")
+            p.check("#pl-require-contact")
             p.set_input_files("#pl-photo", {"name": "mug.png", "mimeType": "image/png", "buffer": PNG_BYTES})
             p.click('#inv-links-body button:text-is("Create pay page")'); p.wait_for_timeout(450)
             if not rich_pl["last_create"]:
                 pr.append("Create pay page must POST /api/v1/admin/pay-links")
             else:
                 lc = rich_pl["last_create"]
-                if not lc.get("allow_quantity") or lc.get("max_quantity") != 4 or lc.get("stock_limit") != 25 or not lc.get("hide_when_sold_out") or lc.get("sort_order") != -5:
+                if not lc.get("allow_quantity") or lc.get("max_quantity") != 4 or lc.get("stock_limit") != 25 or not lc.get("hide_when_sold_out") or lc.get("sort_order") != -5 or not lc.get("require_contact"):
                     pr.append(f"Rich store options mismatch in POST body: {lc!r}")
             if rich_pl["img_uploads"] != 2:
                 pr.append("Selecting #pl-photo on create must auto-upload via POST .../image")
             want(pr, "new item shows stock pill", p.inner_text("#pl-list-wrap"), "0 / 25 sold")
+            want(pr, "new item shows Contact required subtitle", p.inner_text('#pl-list-wrap [data-pl-slug="bitcoin-mug"]'), "Contact required")
             if not p.locator('#pl-list-wrap [data-pl-slug="bitcoin-mug"] img.pl-thumb').count():
                 pr.append("newly created item with photo must display thumbnail")
 

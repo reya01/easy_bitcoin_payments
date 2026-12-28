@@ -170,7 +170,7 @@ h1 {
   color: var(--muted);
   margin: 12px 0 6px;
 }
-input[type="text"], select {
+input[type="text"], input[type="email"], select {
   width: 100%;
   padding: 12px 14px;
   font: inherit;
@@ -180,6 +180,28 @@ input[type="text"], select {
   border: 2px solid var(--line);
   border-radius: 12px;
   margin-bottom: 12px;
+}
+.contact-box {
+  margin: 12px 0 14px;
+  padding: 12px 14px 4px;
+  border: 2px solid var(--line);
+  border-radius: 14px;
+  background: var(--card);
+}
+.contact-legend {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--fg);
+  padding: 0 6px;
+}
+.contact-box .lbl:first-of-type {
+  margin-top: 4px;
+}
+.contact-hint {
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--muted);
 }
 .presets {
   display: grid;

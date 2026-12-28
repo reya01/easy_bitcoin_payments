@@ -1230,11 +1230,12 @@ pub const TOPICS: &[Topic] = &[
     },
     Topic {
         id: "rich-pay-pages",
-        title: "Pay Page item photos, stock limits, restocking, and storefront",
+        title: "Pay Page item photos, stock limits, buyer contact, and storefront",
         questions: &[
             "A Pay Page sold more than its stock limit",
             "How do I restock or add a photo to a Pay Page?",
             "How do I let buyers choose a quantity on a Pay Page?",
+            "How do I ask buyers for their email, Nostr npub, or X handle?",
             "How do I set a stock limit or close date on a Pay Page?",
             "How does the /pay storefront catalog work?",
         ],
@@ -1242,16 +1243,19 @@ pub const TOPICS: &[Topic] = &[
             "oversold", "restock", "stock limit", "sold out", "quantity",
             "close date", "item photo", "storefront", "catalog", "micro store",
             "hide when sold out", "unlisted", "edit restock", "pay_link_oversold",
+            "buyer contact", "email", "nostr", "npub", "white noise", "x handle",
+            "clear contact",
         ],
-        cause: "Pay Pages include optional micro-store features: an item photo (PNG, JPEG, or WebP up to 250 KB, stripped of EXIF metadata), buyer quantity selection on fixed-price items, a stock limit, a close date, and a public /pay storefront catalog grid. Stock counts up only when a payment actually settles (so unpaid spam cannot lock up your inventory). If two buyers pay for the final unit at the same moment, both payments are kept safely in your wallet and EBP flags the item as Oversold so you can decide whether to fulfil both or refund one.",
+        cause: "Pay Pages include optional micro-store features: an item photo (PNG, JPEG, or WebP up to 250 KB, stripped of EXIF metadata), buyer quantity selection on fixed-price items, an opt-in buyer contact box (email address, Nostr npub1… for White Noise chat, or X @handle), a stock limit, a close date, and a public /pay storefront catalog grid. Stock counts up only when a payment actually settles (so unpaid spam cannot lock up your inventory). If two buyers pay for the final unit at the same moment, both payments are kept safely in your wallet and EBP flags the item as Oversold so you can decide whether to fulfil both or refund one.",
         steps: &[
             step(SERVER, "Open Get Paid → Pay Pages and expand Store item options when creating a page, or press Edit / Restock on an existing Pay Page card."),
+            step(SERVER, "Tick Require buyer contact if you need to reach buyers after they pay. Visitors must enter a valid email address, a Nostr npub1… reachable via White Noise chat, or an X @handle (or both). Their contact shows only to you on the Payments and Alerts tabs and can be erased any time with Clear contact."),
             step(SERVER, "To fix an Oversold badge or add more inventory, raise the Stock limit above the sold count (or leave it blank for unlimited) and press Save changes. Sold counts come from settled payments and are never erased."),
             step(SERVER, "To add, replace, or remove an item photo, pick a PNG, JPEG, or WebP image (the browser automatically shrinks large photos under 250 KB) and press Save changes or Upload photo."),
             step(SERVER, "Use Show in /pay storefront, Hide when sold out, and Sort order to arrange which items appear on your public /pay catalog page and in what order."),
         ],
-        existing_action: Some("On your payment server: Get Paid → Pay Pages → Edit / Restock."),
-        details: "All quantity multiplication and stock checks happen on the server in Rust. Paused Pay Pages stay hidden from visitors while keeping their thumbnail visible in your dashboard. Custom webhook subscribers for pay_link.paid and pay_link.overpaid also receive pay_link.quantity and pay_link.oversold so automated fulfillment can hold or flag oversold orders.",
+        existing_action: Some("On your payment server: Get Paid → Pay Pages → Edit / Restock, and Payments → Clear contact."),
+        details: "All quantity multiplication, contact validation, and stock checks happen on the server in Rust. Buyer contact details are encrypted at rest, never logged or added to Doctor reports, receipts, or CSV exports, automatically purged when unpaid invoices expire past the late-payment window, and auto-deleted after 90 days. Paused Pay Pages stay hidden from visitors while keeping their thumbnail visible in your dashboard. Custom webhook subscribers for pay_link.paid and pay_link.overpaid also receive pay_link.quantity, pay_link.oversold, and pay_link.contact.",
         related: &["website-button", "custom-webhooks", "payments-needing-you"],
         source: "EBP guide: docs/dev/COMMERCE.md",
     },
@@ -1279,7 +1283,7 @@ pub const AI_PROMPTS: &[(&str, &[AiPrompt])] = &[
         &[
             ai_prompt(
                 "Connect pay_link.paid to Zapier, Make, or n8n (no code)",
-                "I want to connect Easy Bitcoin Payments' custom webhook to [Zapier / Make / n8n / Pipedream] so that whenever someone pays my Pay Page, it automatically [emails a download link / adds a row to Google Sheets / sends a message to Discord or Slack].\n\nEBP sends an HTTPS POST with:\n- Header X-EBP-Signature: t=<unix_seconds>, v1=<hex HMAC-SHA256(secret, \"<t>.<raw_body>\")>\n- JSON body: { \"event\": \"pay_link.paid\", \"invoice_id\", \"store_id\", \"status\", \"amount_sats\", \"paid_sats\", \"fiat_currency\", \"fiat_amount\", \"paid_at\", \"pay_link\": { \"id\", \"slug\", \"title\", \"quantity\", \"oversold\" }, \"note\" }\n\nWalk me click-by-click through:\n1. Creating the HTTPS webhook trigger URL to paste into EBP (Connect → Paid notifications for your own tools).\n2. Testing it with EBP's Test button (event \"webhook.test\") and then a real payment.\n3. Storing my EBP webhook signing secret safely in my tool's environment/credentials (do not ask me to paste my real secret here) and deduplicating by invoice_id.",
+                "I want to connect Easy Bitcoin Payments' custom webhook to [Zapier / Make / n8n / Pipedream] so that whenever someone pays my Pay Page, it automatically [emails a download link / adds a row to Google Sheets / sends a message to Discord or Slack].\n\nEBP sends an HTTPS POST with:\n- Header X-EBP-Signature: t=<unix_seconds>, v1=<hex HMAC-SHA256(secret, \"<t>.<raw_body>\")>\n- JSON body: { \"event\": \"pay_link.paid\", \"invoice_id\", \"store_id\", \"status\", \"amount_sats\", \"paid_sats\", \"fiat_currency\", \"fiat_amount\", \"paid_at\", \"pay_link\": { \"id\", \"slug\", \"title\", \"quantity\", \"oversold\", \"contact\": { \"email\", \"handle\" } }, \"note\" }\n\nWalk me click-by-click through:\n1. Creating the HTTPS webhook trigger URL to paste into EBP (Connect → Paid notifications for your own tools).\n2. Testing it with EBP's Test button (event \"webhook.test\") and then a real payment.\n3. Storing my EBP webhook signing secret safely in my tool's environment/credentials (do not ask me to paste my real secret here) and deduplicating by invoice_id.",
             ),
             ai_prompt(
                 "Write a verified X-EBP-Signature webhook receiver (Node.js, Python, or worker)",

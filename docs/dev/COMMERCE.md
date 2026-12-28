@@ -104,15 +104,21 @@ from the previous release keeps all data.
 
 ## Stage 2 (Tier A, pulled forward ahead of v0.4.0 — built; awaiting mainnet gate): Rich Pay Pages
 
-The Stripe Payment Links / single-page micro-store step — still with zero buyer accounts, zero customer PII, zero cart complexity, and zero breaking changes. Every existing Pay Page, checkout, backup, and API stays untouched.
+The Stripe Payment Links / single-page micro-store step — zero buyer accounts, zero cart complexity, and zero breaking changes (with opt-in, encrypted, auto-expiring buyer contact only when the merchant turns it on per item). Every existing Pay Page, checkout, backup, and API stays untouched.
 
-- **Additive migration (`migrations/0025_pay_links_rich.sql`, built):**
-  - Adds columns with safe defaults to `pay_links`: `allow_quantity INTEGER NOT NULL DEFAULT 0`, `max_quantity INTEGER NOT NULL DEFAULT 10`, `stock_limit INTEGER`, `sold_count INTEGER NOT NULL DEFAULT 0`, `closes_at INTEGER`, `show_in_directory INTEGER NOT NULL DEFAULT 1`, `hide_when_sold_out INTEGER NOT NULL DEFAULT 0`, and `sort_order INTEGER NOT NULL DEFAULT 0`.
-  - Stores optional item photos in a separate `pay_link_images(link_id TEXT PRIMARY KEY REFERENCES pay_links(id) ON DELETE CASCADE, mime TEXT NOT NULL, bytes BLOB NOT NULL, version TEXT NOT NULL)` table so normal `pay_links` queries stay lean and backup size stays bounded.
+- **Additive migrations (`migrations/0025_pay_links_rich.sql`, `migrations/0026_pay_link_contact.sql`, built):**
+  - `0025`: adds columns with safe defaults to `pay_links` (`allow_quantity`, `max_quantity`, `stock_limit`, `sold_count`, `closes_at`, `show_in_directory`, `hide_when_sold_out`, `sort_order`) and stores optional item photos in `pay_link_images(link_id TEXT PRIMARY KEY REFERENCES pay_links(id) ON DELETE CASCADE, mime TEXT NOT NULL, bytes BLOB NOT NULL, version TEXT NOT NULL)` so normal `pay_links` queries stay lean and backup size stays bounded.
+  - `0026`: adds `require_contact INTEGER NOT NULL DEFAULT 0` to `pay_links` and a dedicated `invoice_contacts(invoice_id TEXT PRIMARY KEY REFERENCES invoices(id) ON DELETE CASCADE, store_id TEXT NOT NULL REFERENCES stores(id) ON DELETE CASCADE, contact_enc TEXT NOT NULL, created_at INTEGER NOT NULL)` table so buyer contact details stay encrypted at rest, isolated from `invoices.metadata_json`, and cleanly purgeable without rewriting invoices.
 - **Server-authoritative quantity math (`src/pay_links.rs`, built):**
   - `resolve_charge_with_qty` honours quantity **only** when `fixed_amount.is_some() && allow_quantity` (clamped in Rust to `1..=max_quantity`, hard upper bound `50`); otherwise forced to `1`.
   - Multiplies in Rust with exact checked `i128` minor-unit arithmetic (`unit_minor * qty` before `fiat_to_sats`, or `checked_mul` for sats), still enforcing `MIN_AMOUNT_SATS`, `max_sats`, and `server_max_sats`.
-  - Records `pay_link_qty` in `invoices.metadata_json` (stripped from shop API creates like other reserved keys), includes additive `pay_link.quantity` and `pay_link.oversold` in `pay_link.paid` / `pay_link.overpaid` webhook payloads, and shows `× N` on `/r/{token}` receipts when `qty > 1`.
+  - Records `pay_link_qty` in `invoices.metadata_json` (stripped from shop API creates like other reserved keys), includes additive `pay_link.quantity`, `pay_link.oversold`, and `pay_link.contact` in `pay_link.paid` / `pay_link.overpaid` webhook payloads, and shows `× N` on `/r/{token}` receipts when `qty > 1`.
+- **Opt-in buyer contact for fulfillment (`src/pay_links.rs`, `src/routes/pay_links.rs`, `src/routes/invoices.rs`, `src/routes/unmatched.rs`, `src/retention.rs`, `src/watcher.rs`, built):**
+  - Per-Pay-Page `require_contact` checkbox (off by default) in Store item options and Edit / Restock.
+  - When enabled, `/pay/{slug}` shows two inputs requiring **at least one** (both allowed): an **Email address** (basic format validation) and a **Nostr `npub1…` (contactable via White Noise chat) or X `@handle`** (strict NIP-19 Bech32 checksum validation for `npub1…` normalized to lowercase, or `@` + 1–15 ASCII `[A-Za-z0-9_]` for X handles).
+  - Encrypted at rest with `SecretBox` (ChaCha20-Poly1305) bound to `(store_id, invoice_id)` via AEAD AAD; never written to logs, Doctor reports, `/r/{token}` receipts, `/api/v1/invoices.csv`, or shop API key responses.
+  - Visible only to the signed-in owner in **Payments** (with a one-click **Clear contact** button backed by `DELETE /api/v1/admin/invoices/{id}/contact` + `invoice.contact_cleared` audit entry) and **Alerts** (for late/duplicate `pay_link` unmatched payments), and included as additive `pay_link.contact` in `pay_link.paid` / `pay_link.overpaid` custom webhooks.
+  - Automatically purged for unpaid expired/cancelled invoices once the 3-hour late-payment revival window closes (preserving contacts while an open unmatched payment alert exists) and auto-deleted after 90 days by `src/retention.rs`.
 - **Spam-proof atomic stock cap & close date (`src/pay_links.rs`, `src/invoice.rs`, `src/watcher.rs`, built):**
   - `POST /pay/{slug}` refuses new invoices (pre-quote and atomically inside the creation transaction, HTTP `409 Conflict`) when `closes_at <= now` or `sold_count + qty > stock_limit`.
   - Stock is **never** reserved on `pending` (so unpaid spam cannot lock out buyers); `sold_count` increments atomically inside `invoice::record_payment` when an invoice first transitions to `paid` or `overpaid`.
@@ -121,11 +127,13 @@ The Stripe Payment Links / single-page micro-store step — still with zero buye
   - Reuses `brand::sanitize_logo` (strict PNG/JPEG/WebP allowlist & EXIF/polyglot stripping, max `250 KB`, client-side auto-shrink on upload) and serves at `GET /pay/{slug}/image?v=<version>` from a bounded per-`AppState` cache (`PayLinkImageCache`, invalidated on upload/delete/toggle/disable) with magic-byte `Content-Type`, `ETag`/`304`, `immutable` caching, `X-Content-Type-Options: nosniff`, and `Cross-Origin-Resource-Policy: same-origin`, plus owner-only `GET /api/v1/admin/pay-links/{id}/image` for dashboard thumbnails (including paused Pay Pages).
 - **Mini-store UI (`assets/pay.css`, `assets/pay-qty.js`, `assets/dashboard.js`, `assets/dashboard.css`, built):**
   - Upgrades `/pay` into a responsive catalog card grid showing optional thumbnails, prices, and availability pills (`"3 left"`, `"Only 1 left"`, `"Sold out"`, `"Closed"`).
-  - Shows optional hero photo, quantity selector with progressive-enhancement live total preview (`assets/pay-qty.js`), and sold-out/closed states on `/pay/{slug}`.
-  - Adds a collapsed *"Store item options"* fold in **Get Paid → Pay Pages** plus thumbnails, live `sold / limit` & `Oversold` pills, and an inline **Edit / Restock** drawer (`PATCH /api/v1/admin/pay-links/{id}` + photo upload/remove).
-- **2-PR rollout & tests (both built):**
+  - Shows optional hero photo, quantity selector with progressive-enhancement live total preview (`assets/pay-qty.js`), optional buyer contact fieldset, and sold-out/closed states on `/pay/{slug}`.
+  - Adds a collapsed *"Store item options"* fold in **Get Paid → Pay Pages** plus thumbnails, live `sold / limit` & `Oversold` pills, `"Contact required"` subtitle, and an inline **Edit / Restock** drawer (`PATCH /api/v1/admin/pay-links/{id}` + photo upload/remove).
+- **Rollout & tests (built):**
   - **PR 1 (`#687`, merged):** migration `0025`, `resolve_charge_with_qty` minor-unit math, atomic `sold_count` + oversell alert, `PATCH /api/v1/admin/pay-links/{id}`, webhook/receipt quantity fields, unit + fuzz tests, and 300-task concurrency test.
   - **PR 2 (`#689`, merged):** `pay_link_images` endpoints & bounded cache, `/pay` catalog grid & `/pay/{slug}` hero photo + `pay-qty.js`, dashboard controls, mocked Playwright E2E, HTTP photo/cache tests, and encrypted backup/restore round-trip test.
+  - **PR 3 (`#690`):** pre-`v0.4.0` hardening, admin image route, `public_media` limiter, WebP sanitizer hardening, oversold Home/webhook/Alerts polish, and mutant-gap tests.
+  - **PR 4 (buyer contact):** migration `0026`, `invoice_contacts` encrypted storage, email / White Noise `npub1…` / X `@handle` validation, 90-day + expired-unpaid auto-purge, `DELETE /api/v1/admin/invoices/{id}/contact`, owner Payments/Alerts UI, and `pay_link.contact` webhook field.
 
 *Gate:* a real capped product sells on mainnet without overselling; concurrent test passes; the totals appear correctly in the accounting exports; upgrade and restore drills pass.
 

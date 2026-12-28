@@ -498,6 +498,76 @@ def main():
                        invoice(), [{"status": "paid", "receipt_url": "javascript:alert(1)"}], c_receipt_bad)
         ok &= run_case(pw, "paid: external receipt_url is ignored",
                        invoice(), [{"status": "paid", "receipt_url": "https://evil.example/r/rcpt_" + ("a1" * 32)}], c_receipt_bad)
+
+        # Pay Page checkout UX: item label, contact-honest footer, default no-auto-return,
+        # and custom return_url routing (retry_url while pending/expired, return_url once paid).
+        def c_pay_page_default_paid(a, pr):
+            pg = a["page"]; pg.wait_for_timeout(400)
+            if not pg.is_visible("#item-label") or pg.inner_text("#item-label").strip() != "Bitcoin Zine × 2":
+                pr.append(f"expected item label 'Bitcoin Zine × 2', saw {pg.inner_text('#item-label')!r}")
+            has(a, pr, "contact-honest footer", "auto-deleted after 90 days", pg.inner_text("#checkout-footer"))
+            has(a, pr, "store-order paid copy", "seller has been notified to fulfil your order")
+            if pg.is_visible("#auto-return"):
+                pr.append("default Pay Page without custom return_url must NOT auto-redirect away from Paid/receipt screen")
+            if pg.get_attribute("#back-link", "href") != "/pay/zine":
+                pr.append(f"expected back-link to /pay/zine, saw {pg.get_attribute('#back-link', 'href')!r}")
+            if "Done" in a["back"]():
+                pr.append(f"default Pay Page back-link should say Back to shop, not Done: {a['back']()!r}")
+        ok &= run_case(
+            pw,
+            "pay page (default return): shows item label, contact footer, store-order confirmation, and no auto-redirect",
+            invoice(
+                return_url="https://ebp.test/pay/zine",
+                retry_url="/pay/zine",
+                auto_return=False,
+                item_label="Bitcoin Zine × 2",
+                is_store_order=True,
+                has_contact=True,
+            ),
+            [{"status": "paid", "receipt_url": VALID_RCPT}],
+            c_pay_page_default_paid,
+        )
+
+        def c_pay_page_custom_expired(a, pr):
+            wait_back_link(a)
+            pg = a["page"]
+            if pg.get_attribute("#back-link", "href") != "/pay/zine":
+                pr.append(f"expired Pay Page must link back to /pay/zine, not /thanks: {pg.get_attribute('#back-link', 'href')!r}")
+            has(a, pr, "self-serve expired wording", "Go back to the payment page to start a new one.")
+        ok &= run_case(
+            pw,
+            "pay page (custom return_url): expired links back to /pay/zine, not custom thank-you URL",
+            invoice(
+                return_url="https://shop.example/thanks",
+                retry_url="/pay/zine",
+                auto_return=True,
+                item_label="Bitcoin Zine",
+            ),
+            [{"status": "expired"}],
+            c_pay_page_custom_expired,
+        )
+
+        def c_pay_page_custom_paid(a, pr):
+            pg = a["page"]; pg.wait_for_timeout(400)
+            if pg.get_attribute("#back-link", "href") != "https://shop.example/thanks":
+                pr.append(f"paid Pay Page with custom return_url must link to /thanks, saw {pg.get_attribute('#back-link', 'href')!r}")
+            if not pg.is_visible("#auto-return"):
+                pr.append("paid Pay Page with custom return_url should show gentle auto-return countdown")
+            pg.click("#stay-here"); pg.wait_for_timeout(150)
+            if pg.is_visible("#auto-return"):
+                pr.append("Stay on this page must cancel countdown")
+        ok &= run_case(
+            pw,
+            "pay page (custom return_url): paid switches back-link to custom thank-you URL with auto-return",
+            invoice(
+                return_url="https://shop.example/thanks",
+                retry_url="/pay/zine",
+                auto_return=True,
+                item_label="Bitcoin Zine",
+            ),
+            [{"status": "paid", "receipt_url": VALID_RCPT}],
+            c_pay_page_custom_paid,
+        )
     print(f"SHARD_SUMMARY shard={_SHARD['k']}/{_SHARD['n']} ran={_SHARD['ran']} total={_SHARD['i']}")
     sys.exit(0 if ok else 1)
 

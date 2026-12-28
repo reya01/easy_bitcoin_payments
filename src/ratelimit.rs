@@ -399,14 +399,30 @@ pub async fn limit_smooth_html(
         next.run(req).await
     } else {
         let wait = limiter.retry_after_secs;
+        let path = req.uri().path();
+        let back_href = if path == "/pay"
+            || (path.starts_with("/pay/")
+                && path.len() <= 64
+                && path[5..]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        {
+            path
+        } else {
+            "/pay"
+        };
         let safe_html = format!(
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-             <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+             <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
+             <meta name=\"color-scheme\" content=\"light dark\">\
+             <meta name=\"robots\" content=\"noindex, nofollow\">\
              <title>Please wait a moment</title>\
              <link rel=\"stylesheet\" href=\"/assets/pay.css\"></head>\
-             <body><main class=\"card\"><h1>Too many payment attempts</h1>\
-             <p class=\"lead\">Please wait about {wait} seconds, then go back and try again.</p>\
-             </main></body></html>"
+             <body><main><article class=\"sheet\">\
+             <h2 class=\"title\">Too many payment attempts</h2>\
+             <p class=\"desc\">Please wait about {wait} seconds, then go back and try again.</p>\
+             <p><a class=\"btn\" href=\"{back_href}\">Back to payment page</a></p>\
+             </article></main></body></html>"
         );
         (
             StatusCode::TOO_MANY_REQUESTS,

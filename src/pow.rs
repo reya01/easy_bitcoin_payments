@@ -18,8 +18,10 @@ use sha2::{Digest, Sha256};
 /// Leading zero bits required from the browser solver (~16k SHA-256 hashes on
 /// average, ~300–400 ms in batched browser WebCrypto on a phone).
 pub const DIFFICULTY_BITS: u32 = 14;
-const CHALLENGE_LIFETIME_SECS: i64 = 120;
-const CHALLENGE_FUTURE_SLACK_SECS: i64 = 300;
+/// Give real buyers plenty of time (10 min) to read an item description, copy a
+/// Nostr npub from White Noise, and write a note before submitting.
+const CHALLENGE_LIFETIME_SECS: i64 = 600;
+const CHALLENGE_FUTURE_SLACK_SECS: i64 = 780;
 const MAX_USED_CHALLENGES: usize = 10_000;
 
 /// Start asking for PoW once this many public Pay Page invoices are open
@@ -103,25 +105,39 @@ fn used_challenges() -> &'static Mutex<UsedChallenges> {
     USED.get_or_init(|| Mutex::new(UsedChallenges::default()))
 }
 
+/// Detailed outcome of verifying a Pay Page proof-of-work submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyOutcome {
+    Valid,
+    Expired,
+    Invalid,
+}
+
 /// Check a submitted challenge + nonce and consume the challenge once.
 pub fn verify(slug: &str, token: &str, nonce: &str, now: i64) -> bool {
+    verify_outcome(slug, token, nonce, now) == VerifyOutcome::Valid
+}
+
+/// Like [`verify`], distinguishing an expired challenge from an invalid or
+/// incomplete submission so the UI can show accurate recovery guidance.
+pub fn verify_outcome(slug: &str, token: &str, nonce: &str, now: i64) -> VerifyOutcome {
     let Some((payload_hex, signature_hex)) = token.split_once('.') else {
-        return false;
+        return VerifyOutcome::Invalid;
     };
     if payload_hex.len() > 128 || signature_hex.len() != 64 {
-        return false;
+        return VerifyOutcome::Invalid;
     }
     if nonce.is_empty() || nonce.len() > 20 || !nonce.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return VerifyOutcome::Invalid;
     }
     let Ok(payload) = hex::decode(payload_hex) else {
-        return false;
+        return VerifyOutcome::Invalid;
     };
     if payload.len() != 24 {
-        return false;
+        return VerifyOutcome::Invalid;
     }
     let Ok(signature) = hex::decode(signature_hex) else {
-        return false;
+        return VerifyOutcome::Invalid;
     };
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret());
     let mut msg = Vec::with_capacity(slug.len() + 1 + payload_hex.len());
@@ -129,16 +145,19 @@ pub fn verify(slug: &str, token: &str, nonce: &str, now: i64) -> bool {
     msg.push(b':');
     msg.extend_from_slice(payload_hex.as_bytes());
     if hmac::verify(&key, &msg, &signature).is_err() {
-        return false;
+        return VerifyOutcome::Invalid;
     }
     let expiry = u64::from_be_bytes(payload[..8].try_into().unwrap());
     let now_u64 = now.max(0) as u64;
-    if expiry <= now_u64 || expiry > now_u64.saturating_add(CHALLENGE_FUTURE_SLACK_SECS as u64) {
-        return false;
+    if expiry <= now_u64 {
+        return VerifyOutcome::Expired;
+    }
+    if expiry > now_u64.saturating_add(CHALLENGE_FUTURE_SLACK_SECS as u64) {
+        return VerifyOutcome::Invalid;
     }
     let difficulty = u32::from(u16::from_be_bytes(payload[8..10].try_into().unwrap()));
     if difficulty == 0 || difficulty > 32 {
-        return false;
+        return VerifyOutcome::Invalid;
     }
     let mut input = Vec::with_capacity(token.len() + 1 + nonce.len());
     input.extend_from_slice(token.as_bytes());
@@ -146,7 +165,7 @@ pub fn verify(slug: &str, token: &str, nonce: &str, now: i64) -> bool {
     input.extend_from_slice(nonce.as_bytes());
     let digest = Sha256::digest(&input);
     if !leading_zero_bits_ok(&digest, difficulty) {
-        return false;
+        return VerifyOutcome::Invalid;
     }
 
     let mut used = used_challenges().lock().unwrap_or_else(|e| e.into_inner());
@@ -158,13 +177,13 @@ pub fn verify(slug: &str, token: &str, nonce: &str, now: i64) -> bool {
         used.map.retain(|_, exp| *exp > now_u64);
     }
     if used.map.contains_key(payload_hex) {
-        return false;
+        return VerifyOutcome::Invalid;
     }
     if used.map.len() >= MAX_USED_CHALLENGES {
-        return false;
+        return VerifyOutcome::Invalid;
     }
     used.map.insert(payload_hex.to_string(), expiry);
-    true
+    VerifyOutcome::Valid
 }
 
 fn leading_zero_bits_ok(hash: &[u8], bits: u32) -> bool {
@@ -520,5 +539,26 @@ mod tests {
         assert!(!verify("coffee", &ch_zero.token, "0", now));
         let ch_over = issue_at("coffee", now, 33);
         assert!(!verify("coffee", &ch_over.token, "0", now));
+
+        // verify_outcome distinguishes Expired from Invalid and Valid.
+        let ch_out = issue_at("coffee", now, 4);
+        let nonce_out = solve(&ch_out, 0);
+        assert_eq!(
+            verify_outcome(
+                "coffee",
+                &ch_out.token,
+                &nonce_out,
+                now + CHALLENGE_LIFETIME_SECS
+            ),
+            VerifyOutcome::Expired
+        );
+        assert_eq!(
+            verify_outcome("coffee", &ch_out.token, "bad", now),
+            VerifyOutcome::Invalid
+        );
+        assert_eq!(
+            verify_outcome("coffee", &ch_out.token, &nonce_out, now + 1),
+            VerifyOutcome::Valid
+        );
     }
 }

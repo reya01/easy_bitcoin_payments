@@ -805,6 +805,7 @@ pub async fn create(
             "pay_link_title",
             "pay_link_qty",
             "pay_link_track_order",
+            "pay_link_custom_return",
             "customer_note",
         ] {
             fields.remove(key);

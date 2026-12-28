@@ -12056,3 +12056,216 @@ async fn pay_link_hardening_webhook_contact_hydration_deleted_link_tracking_and_
         "deleted Store item settlement must still queue pay_link_order_paid: {notices2}"
     );
 }
+
+#[tokio::test]
+async fn customer_pay_page_and_checkout_ux_polish() {
+    let (base, state, _api_key) = serve().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (cookie, csrf) = admin_login(&client, &base).await;
+
+    // Enable Pay Pages and create two items: one default-return Store item, one custom-return item.
+    let en = client
+        .put(format!("{base}/api/v1/admin/pay-links/settings"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(en.status(), 200);
+
+    let r1 = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "slug": "zine",
+            "title": "Signed Zine",
+            "currency": "SATS",
+            "fixed_amount": "5000",
+            "allow_custom": false,
+            "allow_quantity": true,
+            "max_quantity": 5,
+            "stock_limit": 5,
+            "allow_note": true,
+            "require_contact": true,
+            "kind": "store"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 201);
+
+    let r2 = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "slug": "poster",
+            "title": "Poster",
+            "currency": "SATS",
+            "fixed_amount": "4000",
+            "allow_custom": false,
+            "return_url": "https://example.org/thanks"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 201);
+
+    // 1. Validation error preserves note, quantity, and contact fields.
+    let bad = client
+        .post(format!("{base}/pay/zine"))
+        .header("host", "localhost")
+        .form(&[
+            ("quantity", "2"),
+            ("note", "Keep this note"),
+            ("contact_email", "not-an-email"),
+            ("contact_handle", ""),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+    let bad_html = bad.text().await.unwrap();
+    assert!(bad_html.contains("value=\"Keep this note\""), "{bad_html}");
+    assert!(
+        bad_html.contains("<option value=\"2\" selected>2</option>"),
+        "{bad_html}"
+    );
+    assert!(bad_html.contains("value=\"not-an-email\""), "{bad_html}");
+    assert!(
+        bad_html.contains("href=\"/pay\">← All items</a>"),
+        "{bad_html}"
+    );
+
+    // 2. Cross-site POST returns styled HTML notice (not raw plain text).
+    let xsite = client
+        .post(format!("{base}/pay/zine"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "cross-site")
+        .form(&[("quantity", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(xsite.status(), 403);
+    let xsite_ct = xsite
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(xsite_ct.starts_with("text/html"), "ct={xsite_ct}");
+    let xsite_html = xsite.text().await.unwrap();
+    assert!(xsite_html.contains("Open payment page"), "{xsite_html}");
+    assert!(xsite_html.contains("href=\"/pay/zine\""), "{xsite_html}");
+
+    // 3. Default-return Store item checkout JSON + SSR metadata.
+    let sub1 = client
+        .post(format!("{base}/pay/zine"))
+        .header("host", "localhost")
+        .form(&[
+            ("quantity", "2"),
+            ("note", "Blue cover"),
+            ("contact_email", "buyer@example.com"),
+            ("contact_handle", "https://x.com/satoshi_fan"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub1.status(), 303);
+    let loc1 = sub1
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let j1: serde_json::Value = client
+        .get(format!("{base}{loc1}/json?qr=0"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(j1["auto_return"], false);
+    assert_eq!(j1["retry_url"], "/pay/zine");
+    assert_eq!(j1["item_label"], "Signed Zine × 2");
+    assert_eq!(j1["is_store_order"], true);
+    assert_eq!(j1["has_contact"], true);
+    let ssr1 = client
+        .get(format!("{base}{loc1}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(ssr1.contains("Signed Zine × 2"), "{ssr1}");
+    assert!(ssr1.contains("auto-deleted after 90 days"), "{ssr1}");
+    assert!(ssr1.contains("href=\"/pay/zine\""), "{ssr1}");
+
+    // 4. Custom return_url item sets auto_return: true while keeping retry_url: /pay/poster.
+    let sub2 = client
+        .post(format!("{base}/pay/poster"))
+        .header("host", "localhost")
+        .form(&[("note", "")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub2.status(), 303);
+    let loc2 = sub2
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let j2: serde_json::Value = client
+        .get(format!("{base}{loc2}/json?qr=0"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(j2["auto_return"], true);
+    assert_eq!(j2["return_url"], "https://example.org/thanks");
+    assert_eq!(j2["retry_url"], "/pay/poster");
+    assert_eq!(j2["item_label"], "Poster");
+    assert_eq!(j2["has_contact"], false);
+
+    // 5. Paused storefront /pay shows clear paused notice banner.
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::shopkey::set_paused(c, true))
+        .await
+        .unwrap();
+    let paused_dir = client
+        .get(format!("{base}/pay"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(paused_dir.status(), 200);
+    let paused_dir_html = paused_dir.text().await.unwrap();
+    assert!(
+        paused_dir_html.contains("Payments are paused right now."),
+        "{paused_dir_html}"
+    );
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::shopkey::set_paused(c, false))
+        .await
+        .unwrap();
+}

@@ -12,6 +12,7 @@
 <main>
 <div class="test-banner hidden" id="test-banner" role="note" title="Signet is a practice version of Bitcoin whose coins have no value.">TEST MODE: play money (signet). Nothing here is real.</div>
 <header><span class="dot" aria-hidden="true"></span><span class="store" id="store-name">Loading…</span></header>
+<div class="item-label hidden" id="item-label"></div>
 <div class="amount" id="amount">—</div>
 <div class="sats" id="sats"></div>
 <div class="countdown" id="countdown" title="Bitcoin's price moves, so the store holds today's price for a short time."></div>
@@ -60,7 +61,7 @@
 <p><b>Technical details.</b> The code is a Lightning invoice (BOLT 11) until you choose "Ark (also fast)", which shows an Ark address instead.</p>
 <p><b>I paid but it still says waiting.</b> Give it a minute. If nothing changes, contact the store and tell them the time you paid.</p>
 </details>
-<footer><p>Bitcoin payments cannot be reversed, so refunds are up to the store. We do not ask for an account or email, and we do not track you.</p></footer>
+<footer><p id="checkout-footer">Bitcoin payments cannot be reversed, so refunds are up to the store. We do not ask for an account or email, and we do not track you.</p></footer>
 </main>
 <script src="/assets/checkout.js"></script>
 </body>

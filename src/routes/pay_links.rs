@@ -272,6 +272,8 @@ pub struct CreateLinkRequest {
     pub sort_order: i64,
     #[serde(default)]
     pub require_contact: bool,
+    #[serde(default = "default_kind")]
+    pub kind: String,
 }
 
 fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
@@ -308,14 +310,40 @@ pub struct UpdateLinkRequest {
     pub sort_order: Option<i64>,
     #[serde(default)]
     pub require_contact: Option<bool>,
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 fn default_currency() -> String {
     "SATS".to_string()
 }
 
+fn default_kind() -> String {
+    pay_links::KIND_SIMPLE.to_string()
+}
+
 fn default_true() -> bool {
     true
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct OrdersQuery {
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminOrdersResponse {
+    pub orders: Vec<pay_links::PayLinkOrder>,
+    pub open_count: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HandleOrderRequest {
+    #[serde(default = "default_true")]
+    pub handled: bool,
+    #[serde(default)]
+    pub clear_contact: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1548,6 +1576,7 @@ pub async fn admin_create(
         hide_when_sold_out: req.hide_when_sold_out,
         sort_order: req.sort_order,
         require_contact: req.require_contact,
+        kind: req.kind,
     };
     let created = state
         .db
@@ -1579,6 +1608,7 @@ pub async fn admin_update(
         hide_when_sold_out: req.hide_when_sold_out,
         sort_order: req.sort_order,
         require_contact: req.require_contact,
+        kind: req.kind,
     };
     let updated = state
         .db
@@ -1588,6 +1618,70 @@ pub async fn admin_update(
         return Err(AppError::NotFound);
     };
     Ok(Json(link))
+}
+
+/// `GET /api/v1/admin/pay-links/orders` — list Store item Pay Page orders
+/// (unprocessed first, then processed newest first) for the owner checklist.
+pub async fn admin_list_orders(
+    State(state): State<AppState>,
+    auth: OwnerAuth,
+    Query(q): Query<OrdersQuery>,
+) -> Result<Json<AdminOrdersResponse>, AppError> {
+    let store_id = auth.store.id.clone();
+    let limit = q.limit.unwrap_or(200);
+    let (orders, open_count) = state
+        .db
+        .call(move |conn| {
+            let orders = pay_links::list_orders(conn, &store_id, limit)?;
+            let open_count = pay_links::count_open_orders(conn, &store_id)?;
+            Ok((orders, open_count))
+        })
+        .await?;
+    Ok(Json(AdminOrdersResponse { orders, open_count }))
+}
+
+/// `POST /api/v1/admin/pay-links/orders/{id}/handle` — mark a Store item order
+/// processed (or reopen it), optionally clearing the buyer's stored contact.
+pub async fn admin_handle_order(
+    State(state): State<AppState>,
+    auth: OwnerAuth,
+    Path(id): Path<String>,
+    Json(req): Json<HandleOrderRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let store_id = auth.store.id.clone();
+    let now = now_unix();
+    let handled = req.handled;
+    let clear_contact = req.clear_contact;
+    let (contact_cleared, open_count) = state
+        .db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            if !pay_links::set_order_handled(&tx, &store_id, &id, handled, now)? {
+                return Err(AppError::NotFound);
+            }
+            let action = if handled {
+                "pay_link.order_handled"
+            } else {
+                "pay_link.order_reopened"
+            };
+            crate::audit::record(&tx, &store_id, action, Some(&id))?;
+            let mut cleared = false;
+            if clear_contact {
+                cleared = pay_links::clear_invoice_contact(&tx, &store_id, &id)?;
+                if cleared {
+                    crate::audit::record(&tx, &store_id, "invoice.contact_cleared", Some(&id))?;
+                }
+            }
+            let open_count = pay_links::count_open_orders(&tx, &store_id)?;
+            tx.commit()?;
+            Ok((cleared, open_count))
+        })
+        .await?;
+    Ok(Json(serde_json::json!({
+        "handled": handled,
+        "contact_cleared": contact_cleared,
+        "open_count": open_count,
+    })))
 }
 
 /// `GET /api/v1/admin/pay-links/{id}/image` — serve a Pay Page's sanitized
@@ -2122,6 +2216,7 @@ mod cross_site_tests {
         assert!(!req.hide_when_sold_out);
         assert_eq!(req.sort_order, 0);
         assert!(!req.require_contact);
+        assert_eq!(req.kind, crate::pay_links::KIND_SIMPLE);
     }
 
     #[test]
@@ -2131,6 +2226,7 @@ mod cross_site_tests {
         assert_eq!(omitted.closes_at, None);
         assert_eq!(omitted.return_url, None);
         assert_eq!(omitted.require_contact, None);
+        assert_eq!(omitted.kind, None);
 
         let cleared: super::UpdateLinkRequest =
             serde_json::from_str(r#"{"stock_limit":null,"closes_at":null,"return_url":null}"#)
@@ -2140,7 +2236,7 @@ mod cross_site_tests {
         assert_eq!(cleared.return_url, Some(None));
 
         let set: super::UpdateLinkRequest = serde_json::from_str(
-            r#"{"stock_limit":25,"closes_at":1800000000,"return_url":"https://example.com/ok","sort_order":-5,"require_contact":true}"#,
+            r#"{"stock_limit":25,"closes_at":1800000000,"return_url":"https://example.com/ok","sort_order":-5,"require_contact":true,"kind":"store"}"#,
         )
         .unwrap();
         assert_eq!(set.stock_limit, Some(Some(25)));
@@ -2151,5 +2247,6 @@ mod cross_site_tests {
         );
         assert_eq!(set.sort_order, Some(-5));
         assert_eq!(set.require_contact, Some(true));
+        assert_eq!(set.kind.as_deref(), Some("store"));
     }
 }

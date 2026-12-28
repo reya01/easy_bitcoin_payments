@@ -1269,7 +1269,7 @@ async fn pay_link_sold_count_credits_once_and_ignores_non_pay_link_invoices() {
 
     let sid_chk3 = store_id.clone();
     let lid_chk3 = link_id.clone();
-    let (sold_final, audit_count) = db
+    let (sold_final, audit_count, open_orders, notices) = db
         .call(move |conn| {
             let link = crate::pay_links::get_by_id(conn, &sid_chk3, &lid_chk3)?.unwrap();
             let audits: i64 = conn.query_row(
@@ -1277,10 +1277,15 @@ async fn pay_link_sold_count_credits_once_and_ignores_non_pay_link_invoices() {
                 [],
                 |r| r.get(0),
             )?;
-            Ok((link.sold_count, audits))
+            let open = crate::pay_links::count_open_orders(conn, &sid_chk3)?;
+            let notices = crate::alerts::take_notices(conn)?;
+            Ok((link.sold_count, audits, open, notices))
         })
         .await
         .unwrap();
     assert_eq!(sold_final, 4);
     assert_eq!(audit_count, 1);
+    assert_eq!(open_orders, 2);
+    assert!(notices.iter().any(|n| n == "pay_link_order_paid"));
+    assert!(notices.iter().any(|n| n == "pay_link_oversold"));
 }

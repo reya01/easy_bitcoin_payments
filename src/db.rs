@@ -33,6 +33,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0024_perf_indexes.sql"),
     include_str!("../migrations/0025_pay_links_rich.sql"),
     include_str!("../migrations/0026_pay_link_contact.sql"),
+    include_str!("../migrations/0027_pay_link_orders.sql"),
 ];
 
 /// The newest schema version this build understands (what `PRAGMA user_version`

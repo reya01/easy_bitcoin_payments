@@ -12272,3 +12272,227 @@ async fn customer_pay_page_and_checkout_ux_polish() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn rich_pay_pages_audit_regressions() {
+    let (base, state, store_id, _key) = serve().await;
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let enable = client
+        .post(format!("{base}/api/v1/admin/pay-links/enabled"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enable.status(), 200);
+
+    // 1. Presets-only Store item with require_contact: radio selection stays sticky across 400.
+    let created: serde_json::Value = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "kind": "store",
+            "slug": "supporter-pack",
+            "title": "Supporter Pack",
+            "currency": "SATS",
+            "presets": ["5000", "10000"],
+            "allow_custom": false,
+            "require_contact": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let link_id = created["id"].as_str().unwrap().to_string();
+
+    // Explicit PATCH kind="simple" while require_contact=true must be refused (no split-brain).
+    let split = client
+        .patch(format!("{base}/api/v1/admin/pay-links/{link_id}"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "kind": "simple" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(split.status(), 400);
+
+    // GET /pay/supporter-pack renders selectable radio pills (not instant submit buttons).
+    let get_page = client
+        .get(format!("{base}/pay/supporter-pack"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        get_page.contains("<input type=\"radio\" name=\"preset\" value=\"10000\">"),
+        "{get_page}"
+    );
+    assert!(!get_page.contains("class=\"sr-only\""), "{get_page}");
+
+    // Bad contact preserves checked radio preset="10000".
+    let bad_sub = client
+        .post(format!("{base}/pay/supporter-pack"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("preset", "10000"), ("contact_email", "bad-email")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sub.status(), 400);
+    let bad_body = bad_sub.text().await.unwrap();
+    assert!(
+        bad_body.contains("<input type=\"radio\" name=\"preset\" value=\"10000\" checked>"),
+        "{bad_body}"
+    );
+
+    // Valid submit succeeds and records pay_link_had_contact=true.
+    let ok_sub = client
+        .post(format!("{base}/pay/supporter-pack"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("preset", "10000"), ("contact_email", "buyer@example.com")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_sub.status(), 303);
+    let loc = ok_sub
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let inv_id = loc.strip_prefix("/i/").unwrap().to_string();
+
+    // 2. Clearing buyer contact must keep checkout has_contact=true (footer never rewrites history).
+    let clr = client
+        .delete(format!("{base}/api/v1/admin/invoices/{inv_id}/contact"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clr.status(), 200);
+
+    let inv_json: serde_json::Value = client
+        .get(format!("{base}/i/{inv_id}/json?qr=0"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inv_json["has_contact"], true);
+    assert_eq!(inv_json["is_store_order"], true);
+    assert_eq!(inv_json["payable"], true);
+
+    let ssr_after_clr = client
+        .get(format!("{base}/i/{inv_id}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        ssr_after_clr.contains("auto-deleted after 90 days"),
+        "{ssr_after_clr}"
+    );
+
+    // 3. Mark invoice paid and verify Store receipt confirms fulfillment without PII.
+    let inv_id_for_pay = inv_id.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE invoices SET status = 'paid', paid_sats = 10000, paid_at = ?1 WHERE id = ?2",
+                rusqlite::params![easy_bitcoin_payments::util::now_unix(), inv_id_for_pay],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let paid_json: serde_json::Value = client
+        .get(format!("{base}/i/{inv_id}/json?qr=0"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(paid_json["payable"], false);
+    let rcpt_path = paid_json["receipt_url"].as_str().unwrap().to_string();
+    let rcpt_html = client
+        .get(format!("{base}{rcpt_path}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(rcpt_html.contains("Order received."), "{rcpt_html}");
+    assert!(
+        rcpt_html.contains("seller has been notified to fulfill your order"),
+        "{rcpt_html}"
+    );
+    assert!(!rcpt_html.contains("buyer@example.com"), "{rcpt_html}");
+
+    // 4. Part-paid expired checkout SSR shows warning + reference and omits "to try again".
+    let part_inv_id = "inv_part_exp_audit".to_string();
+    let part_inv_for_db = part_inv_id.clone();
+    let store_id_for_db = store_id.clone();
+    state
+        .db
+        .call(move |c| {
+            let now = easy_bitcoin_payments::util::now_unix();
+            c.execute(
+                "INSERT INTO invoices (id, store_id, status, amount_sats, paid_sats, ark_address, onchain_address, expires_at, created_at, source, metadata_json)
+                 VALUES (?1, ?2, 'expired', 10000, 4000, 'tark1partexp', '', ?3, ?4, 'pay_link', ?5)",
+                rusqlite::params![
+                    part_inv_for_db,
+                    store_id_for_db,
+                    now - 600,
+                    now - 1500,
+                    r#"{"pay_link_slug":"supporter-pack","pay_link_title":"Supporter Pack","pay_link_track_order":true}"#
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let part_ssr = client
+        .get(format!("{base}/i/{part_inv_id}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        part_ssr.contains("Part of your payment (4,000 sats of 10,000 sats) arrived"),
+        "{part_ssr}"
+    );
+    assert!(part_ssr.contains(&part_inv_id), "{part_ssr}");
+    assert!(!part_ssr.contains("to try again"), "{part_ssr}");
+}

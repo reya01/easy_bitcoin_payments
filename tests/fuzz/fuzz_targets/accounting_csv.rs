@@ -60,6 +60,7 @@ fuzz_target!(|data: &[u8]| {
         paid_at: Some(1_764_000_000),
         created_at: 1_764_000_000,
         item_label: Some(s.to_string()),
+        is_store_order: false,
     };
     let html = render_receipt_html(&view, false, Some(s));
     assert!(!html.to_ascii_lowercase().contains("<script"));

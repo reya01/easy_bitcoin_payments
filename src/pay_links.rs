@@ -255,7 +255,7 @@ impl AvailabilityError {
             Self::Closed => "This payment page is closed and no longer accepting payments.".into(),
             Self::SoldOut => "This item is sold out.".into(),
             Self::InsufficientStock { remaining: 1 } => {
-                "Only 1 left in stock. Choose quantity 1.".into()
+                "Only 1 left in stock — try again to pay for 1.".into()
             }
             Self::InsufficientStock { remaining } => {
                 format!("Only {remaining} left in stock. Choose a smaller quantity.")
@@ -357,7 +357,11 @@ fn valid_ascii_domain(domain: &str) -> bool {
         }
     }
     let tld = labels[labels.len() - 1];
-    tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+    let is_alpha_tld = tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic());
+    let is_punycode_tld = tld.len() >= 6
+        && tld[..4].eq_ignore_ascii_case("xn--")
+        && tld[4..].bytes().all(|b| b.is_ascii_alphanumeric());
+    is_alpha_tld || is_punycode_tld
 }
 
 /// Basic RFC-aligned email format check (single `@`, clean local part, valid
@@ -522,25 +526,27 @@ pub fn validate_contact_handle(raw: &str) -> Result<String, AppError> {
                 .into(),
         ));
     }
-    // Normalize common X / Twitter profile URLs (e.g. from mobile "Share profile").
-    let x_url_tail = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .or_else(|| trimmed.strip_prefix("HTTPS://"))
-        .or_else(|| trimmed.strip_prefix("HTTP://"))
-        .unwrap_or(trimmed);
-    let x_url_lower = x_url_tail.to_ascii_lowercase();
-    let x_path_offset = if x_url_lower.starts_with("www.x.com/") {
-        Some("www.x.com/".len())
-    } else if x_url_lower.starts_with("x.com/") {
-        Some("x.com/".len())
-    } else if x_url_lower.starts_with("www.twitter.com/") {
-        Some("www.twitter.com/".len())
-    } else if x_url_lower.starts_with("twitter.com/") {
-        Some("twitter.com/".len())
+    // Normalize common X / Twitter profile URLs (e.g. from mobile "Share profile"
+    // or iOS auto-capitalized "Https://...").
+    let x_url_tail = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
     } else {
-        None
+        trimmed
     };
+    let x_url_lower = x_url_tail.to_ascii_lowercase();
+    let x_path_offset = [
+        "www.x.com/",
+        "mobile.x.com/",
+        "x.com/",
+        "www.twitter.com/",
+        "mobile.twitter.com/",
+        "twitter.com/",
+    ]
+    .iter()
+    .find(|prefix| x_url_lower.starts_with(**prefix))
+    .map(|prefix| prefix.len());
     if let Some(off) = x_path_offset {
         let rest = x_url_tail[off..]
             .split(['?', '#'])
@@ -1028,11 +1034,28 @@ pub fn check_availability(link: &PayLink, qty: u32, now: i64) -> Result<(), Avai
 
 /// Effective maximum selectable quantity in the public `<select>`, capped by
 /// `link.max_quantity` (within [`MAX_QUANTITY_HARD_CAP`]), remaining stock, and
-/// (for fixed SATS links) `link.max_sats / unit_sats`.
+/// (for fixed SATS links) `min(link.max_sats, server_max_sats) / unit_sats`.
 pub fn effective_max_quantity(link: &PayLink, remaining: Option<i64>) -> u32 {
+    effective_max_quantity_with_cap(link, remaining, None)
+}
+
+/// Same as [`effective_max_quantity`], also honoring the server's configured
+/// `max_invoice_sats` (`EBP_MAX_INVOICE_SATS`) so fixed-SATS `<select>` options
+/// never offer quantities that `POST /pay/{slug}` will reject.
+pub fn effective_max_quantity_with_cap(
+    link: &PayLink,
+    remaining: Option<i64>,
+    server_max_sats: Option<i64>,
+) -> u32 {
     let mut cap = link.max_quantity.clamp(1, MAX_QUANTITY_HARD_CAP);
     if link.currency.eq_ignore_ascii_case("SATS") {
-        if let (Some(max_sats), Some(fixed)) = (link.max_sats, link.fixed_amount.as_deref()) {
+        let effective_sats_cap = match (link.max_sats, server_max_sats) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let (Some(max_sats), Some(fixed)) = (effective_sats_cap, link.fixed_amount.as_deref()) {
             if let Ok(unit) = fixed.trim().parse::<i64>() {
                 if unit > 0 && max_sats > 0 {
                     let by_sats = u32::try_from(max_sats / unit).unwrap_or(u32::MAX).max(1);
@@ -1418,6 +1441,16 @@ pub fn create(
     let stock_limit = validate_stock_limit(input.stock_limit)?;
     let closes_at = validate_closes_at(input.closes_at)?;
     let sort_order = validate_sort_order(input.sort_order)?;
+    // Keep persisted `kind` consistent with `PayLink::is_store_item()` (and
+    // migration 0027): any page with buyer contact, stock cap, or quantity
+    // selection is tracked as a Store item.
+    let kind =
+        if kind == KIND_STORE || input.require_contact || stock_limit.is_some() || allow_quantity {
+            KIND_STORE
+        } else {
+            KIND_SIMPLE
+        }
+        .to_string();
     let min_sats = input
         .min_sats
         .unwrap_or(MIN_AMOUNT_SATS)
@@ -1567,7 +1600,7 @@ pub fn list(conn: &Connection, store_id: &str) -> Result<Vec<PayLink>, AppError>
          FROM pay_links p
          LEFT JOIN pay_link_images img ON img.link_id = p.id
          WHERE p.store_id = ?1
-         ORDER BY p.sort_order ASC, p.created_at DESC",
+         ORDER BY p.sort_order ASC, p.created_at DESC, p.id DESC",
     )?;
     let rows = stmt.query_map(params![store_id], row_to_link)?;
     let mut out = Vec::new();
@@ -1591,7 +1624,7 @@ pub fn list_active_public(conn: &Connection, store_id: &str) -> Result<Vec<PayLi
            AND p.active = 1
            AND p.show_in_directory = 1
            AND NOT (p.hide_when_sold_out = 1 AND p.stock_limit IS NOT NULL AND p.sold_count >= p.stock_limit)
-         ORDER BY p.sort_order ASC, p.created_at ASC",
+         ORDER BY p.sort_order ASC, p.created_at ASC, p.id ASC",
     )?;
     let rows = stmt.query_map(params![store_id], row_to_link)?;
     let mut out = Vec::new();
@@ -1613,6 +1646,29 @@ pub fn has_any_active_public(conn: &Connection, store_id: &str) -> Result<bool, 
                AND NOT (hide_when_sold_out = 1 AND stock_limit IS NOT NULL AND sold_count >= stock_limit)
          )",
         params![store_id],
+        |r| r.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+/// Lightweight check for whether the store has at least one currently buyable
+/// public storefront Pay Page (not closed and not sold out) so unavailable
+/// pages never link visitors into an empty `/pay` dead end.
+pub fn has_any_available_public(
+    conn: &Connection,
+    store_id: &str,
+    now: i64,
+) -> Result<bool, AppError> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM pay_links
+             WHERE store_id = ?1
+               AND active = 1
+               AND show_in_directory = 1
+               AND (closes_at IS NULL OR closes_at > ?2)
+               AND (stock_limit IS NULL OR sold_count < stock_limit)
+         )",
+        params![store_id, now],
         |r| r.get(0),
     )?;
     Ok(exists != 0)
@@ -1760,9 +1816,25 @@ pub fn update(
         None => existing.sort_order,
     };
     let require_contact = patch.require_contact.unwrap_or(existing.require_contact);
+    let has_store_features = require_contact || stock_limit.is_some() || allow_quantity;
     let kind = match patch.kind {
-        Some(raw) => validate_kind(&raw)?,
-        None => existing.kind,
+        Some(raw) => {
+            let k = validate_kind(&raw)?;
+            if k == KIND_SIMPLE && has_store_features {
+                return Err(AppError::BadRequest(
+                    "Turn off buyer contact, stock limit, and quantity selection before switching to a simple pay page."
+                        .into(),
+                ));
+            }
+            k
+        }
+        None => {
+            if has_store_features {
+                KIND_STORE.to_string()
+            } else {
+                existing.kind
+            }
+        }
     };
 
     tx.execute(
@@ -1914,29 +1986,88 @@ pub fn clear_invoice_contact(
 }
 
 /// Purge buyer contacts attached to unpaid invoices that can no longer auto-settle:
-/// - `cancelled` invoices with `paid_sats = 0`, or
-/// - `expired` invoices with `paid_sats = 0` whose 3-hour late-payment window has closed.
+/// `expired` or `cancelled` invoices with `paid_sats = 0` whose 3-hour
+/// late-payment window (`expires_at + LATE_FULL_PAYMENT_SECS`) has closed.
 ///
+/// Driven from `invoice_contacts` via correlated `EXISTS` so the watcher's
+/// 10–30 s tick does zero work when no contacts are stored (and O(active
+/// contacts) otherwise, instead of scanning every historical expired invoice).
 /// Preserves contact info for any invoice that currently has an open unmatched
 /// alert so the owner can still reach a buyer who paid late.
 pub fn purge_expired_unpaid_contacts(conn: &Connection, now: i64) -> Result<usize, AppError> {
+    let empty = std::collections::HashSet::new();
+    purge_expired_unpaid_contacts_excluding(conn, now, &empty)
+}
+
+/// Same as [`purge_expired_unpaid_contacts`], skipping invoices whose Ark or
+/// Lightning payment address is in `skip_addresses` (transient save-error
+/// protection so an in-flight revival payment never loses its buyer contact).
+pub fn purge_expired_unpaid_contacts_excluding(
+    conn: &Connection,
+    now: i64,
+    skip_addresses: &std::collections::HashSet<String>,
+) -> Result<usize, AppError> {
     let late_cutoff = now - crate::credit_rule::LATE_FULL_PAYMENT_SECS;
-    let deleted = conn.execute(
-        "DELETE FROM invoice_contacts
-         WHERE invoice_id IN (
-             SELECT i.id FROM invoices i
-             WHERE i.paid_sats = 0
-               AND (
-                   i.status = 'cancelled'
-                   OR (i.status = 'expired' AND i.expires_at <= ?1)
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM unmatched_payments u
-                   WHERE u.invoice_id = i.id AND u.resolved_at IS NULL
-               )
-         )",
-        params![late_cutoff],
+    if skip_addresses.is_empty() {
+        let deleted = conn.execute(
+            "DELETE FROM invoice_contacts
+             WHERE EXISTS (
+                 SELECT 1 FROM invoices i
+                 WHERE i.id = invoice_contacts.invoice_id
+                   AND i.paid_sats = 0
+                   AND i.status IN ('cancelled', 'expired')
+                   AND i.expires_at <= ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM unmatched_payments u
+                       WHERE u.invoice_id = i.id AND u.resolved_at IS NULL
+                   )
+             )",
+            params![late_cutoff],
+        )?;
+        return Ok(deleted);
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT ic.invoice_id, i.ark_address
+         FROM invoice_contacts ic
+         INNER JOIN invoices i ON i.id = ic.invoice_id
+         WHERE i.paid_sats = 0
+           AND i.status IN ('cancelled', 'expired')
+           AND i.expires_at <= ?1
+           AND NOT EXISTS (
+               SELECT 1 FROM unmatched_payments u
+               WHERE u.invoice_id = i.id AND u.resolved_at IS NULL
+           )",
     )?;
+    let candidates: Vec<(String, String)> = stmt
+        .query_map(params![late_cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut deleted = 0usize;
+    for (invoice_id, ark_address) in candidates {
+        if skip_addresses.contains(&ark_address) {
+            continue;
+        }
+        let mut hstmt = conn.prepare(
+            "SELECT bolt11 FROM ln_invoice_history WHERE invoice_id = ?1
+             UNION
+             SELECT bolt11 FROM ln_invoices WHERE invoice_id = ?1",
+        )?;
+        let mut bolt11_hit = false;
+        for row in hstmt.query_map(params![&invoice_id], |r| r.get::<_, String>(0))? {
+            if skip_addresses.contains(&row?) {
+                bolt11_hit = true;
+                break;
+            }
+        }
+        if bolt11_hit {
+            continue;
+        }
+        deleted += conn.execute(
+            "DELETE FROM invoice_contacts WHERE invoice_id = ?1",
+            params![&invoice_id],
+        )?;
+    }
     Ok(deleted)
 }
 
@@ -2056,6 +2187,24 @@ pub fn record_paid_sale_and_order(
     })
 }
 
+/// Ensure an idempotent expression index exists for [`list_orders`] so reading
+/// the newest 200 orders never performs a full historical join + in-memory temp
+/// B-tree sort on 1 GB VPSs (no schema version bump).
+pub fn ensure_orders_index(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pay_link_fulfillments')",
+        [],
+        |r| Ok(r.get::<_, i64>(0)? != 0),
+    )?;
+    if has_table {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_pay_link_fulfillments_list_order
+             ON pay_link_fulfillments(store_id, handled_at IS NOT NULL, created_at DESC, invoice_id);",
+        )?;
+    }
+    Ok(())
+}
+
 /// Count unsettled/unprocessed Store item orders awaiting owner fulfillment.
 pub fn count_open_orders(conn: &Connection, store_id: &str) -> Result<i64, AppError> {
     let n: i64 = conn.query_row(
@@ -2081,7 +2230,7 @@ pub fn list_orders(
          FROM pay_link_fulfillments f
          INNER JOIN invoices i ON i.id = f.invoice_id AND i.store_id = f.store_id
          WHERE f.store_id = ?1
-         ORDER BY (f.handled_at IS NOT NULL), COALESCE(i.paid_at, f.created_at) DESC, f.invoice_id
+         ORDER BY (f.handled_at IS NOT NULL), f.created_at DESC, f.invoice_id
          LIMIT ?2",
     )?;
     let mut rows = stmt
@@ -2726,8 +2875,13 @@ pub struct RenderLinkOpts<'a> {
     pub note: Option<&'a str>,
     /// Previously submitted custom amount to repopulate on validation error.
     pub amount: Option<&'a str>,
+    /// Previously selected preset amount to preserve on validation error
+    /// (used for radio-selectable presets-only pages).
+    pub preset: Option<&'a str>,
     /// Previously selected quantity to preserve on validation error.
     pub quantity: Option<u32>,
+    /// Server-wide `EBP_MAX_INVOICE_SATS` cap for fixed-SATS quantity dropdowns.
+    pub server_max_sats: Option<i64>,
     /// Optional same-origin storefront link (e.g. `Some("/pay")`) shown as a
     /// back link on paused/closed/sold-out states and as a subtle breadcrumb
     /// when other public items exist.
@@ -2845,15 +2999,15 @@ pub fn render_link_html_with_opts(
     let mut load_qty_script = false;
     let form_html = if opts.paused {
         format!(
-            "<div class=\"err\">Payments are paused right now. Please try again later.</div>{unavail_back_html}"
+            "<div class=\"err\" role=\"alert\">Payments are paused right now. Please try again later.</div>{unavail_back_html}"
         )
     } else if avail == LinkAvailability::Closed {
         format!(
-            "<div class=\"err\">This payment page is closed and no longer accepting payments.</div>{unavail_back_html}"
+            "<div class=\"err\" role=\"alert\">This payment page is closed and no longer accepting payments.</div>{unavail_back_html}"
         )
     } else if avail == LinkAvailability::SoldOut {
         format!(
-            "<div class=\"err\">Sold out. No more units are available right now.</div>{unavail_back_html}"
+            "<div class=\"err\" role=\"alert\">Sold out. No more units are available right now.</div>{unavail_back_html}"
         )
     } else {
         let remaining = match avail {
@@ -2869,23 +3023,32 @@ pub fn render_link_html_with_opts(
             Some(c) => format!(" data-pow-bits=\"{}\"", c.difficulty),
             None => String::new(),
         };
+        // Render submit buttons disabled in SSR whenever PoW is required so a
+        // tap on a slow mobile connection (or with JS off) cannot submit an
+        // empty nonce and burn rate-limit budget before pay-pow.js runs.
+        let pow_disabled = if opts.pow.is_some() { " disabled" } else { "" };
         let mut body = format!("<form method=\"post\" action=\"/pay/{safe_slug}\"{pow_attr}>\n");
         if let Some(c) = opts.pow {
             body.push_str(&format!(
-                "<input type=\"hidden\" name=\"pow_challenge\" value=\"{}\">\n\
-<input type=\"hidden\" name=\"pow_nonce\" id=\"pow-nonce\" value=\"\">\n\
+                "<input type=\"hidden\" name=\"pow_challenge\" value=\"{}\" autocomplete=\"off\">\n\
+<input type=\"hidden\" name=\"pow_nonce\" id=\"pow-nonce\" value=\"\" autocomplete=\"off\">\n\
 <p class=\"muted\" id=\"pow-status\" role=\"status\" aria-live=\"polite\">Quick anti-spam check…</p>\n\
-<noscript><div class=\"err\">This payment page needs JavaScript for a quick anti-spam check. Enable JavaScript and reload.</div></noscript>\n",
+<noscript><div class=\"err\" role=\"alert\">This payment page needs JavaScript for a quick anti-spam check. Enable JavaScript and reload.</div></noscript>\n",
                 escape_html(&c.token)
             ));
         }
-        if link.fixed_amount.is_none() {
+        let presets_only_with_inputs = link.fixed_amount.is_none()
+            && !link.presets.is_empty()
+            && !link.allow_custom
+            && (link.require_contact || link.allow_note);
+        if link.fixed_amount.is_none() && link.allow_custom && !link.presets.is_empty() {
             // HTML forms submit via their first submit button on Enter; put a
-            // visually-hidden default button first so pressing Enter in the
-            // contact, custom amount, or note box never accidentally picks preset #1.
-            body.push_str(
-                "<button class=\"sr-only\" type=\"submit\" tabindex=\"-1\" aria-hidden=\"true\">Continue to Bitcoin checkout</button>\n",
-            );
+            // visually-hidden default button first when both presets and custom
+            // amount exist so pressing Enter in contact/amount/note never
+            // accidentally picks preset #1.
+            body.push_str(&format!(
+                "<button class=\"sr-only\" type=\"submit\" tabindex=\"-1\" aria-hidden=\"true\"{pow_disabled}>Continue to Bitcoin checkout</button>\n"
+            ));
         }
 
         let build_contact_and_note = || -> String {
@@ -2913,9 +3076,9 @@ pub fn render_link_html_with_opts(
                     "<fieldset class=\"contact-box\">\n\
 <legend class=\"contact-legend\">How should the seller reach you? (enter at least one)</legend>\n\
 <label class=\"lbl\" for=\"contact_email\">Email address</label>\n\
-<input id=\"contact_email\" name=\"contact_email\" type=\"email\" maxlength=\"{MAX_CONTACT_EMAIL_LEN}\" autocomplete=\"email\" placeholder=\"you@example.com\"{email_val}>\n\
+<input id=\"contact_email\" name=\"contact_email\" type=\"email\" maxlength=\"{MAX_CONTACT_EMAIL_LEN}\" autocomplete=\"email\" autocapitalize=\"none\" autocorrect=\"off\" placeholder=\"you@example.com\"{email_val}>\n\
 <label class=\"lbl\" for=\"contact_handle\">Nostr npub (White Noise chat) or X @handle</label>\n\
-<input id=\"contact_handle\" name=\"contact_handle\" type=\"text\" maxlength=\"{MAX_CONTACT_HANDLE_LEN}\" autocomplete=\"off\" placeholder=\"npub1… or @yourhandle\"{handle_val}>\n\
+<input id=\"contact_handle\" name=\"contact_handle\" type=\"text\" maxlength=\"{MAX_CONTACT_HANDLE_LEN}\" autocomplete=\"off\" autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" placeholder=\"npub1… or @yourhandle\"{handle_val}>\n\
 <p class=\"contact-hint\">For Nostr, enter your npub1… that can be contacted via White Noise chat. For X, enter your @handle. Used only to fulfil your order and automatically deleted after {CONTACT_RETENTION_DAYS} days.</p>\n\
 </fieldset>\n"
                 ));
@@ -2944,7 +3107,7 @@ pub fn render_link_html_with_opts(
             // followed by the primary Pay button at the bottom.
             let amt_label = escape_html(&format_display_amount(&link.currency, fixed));
             let max_qty = if link.allow_quantity {
-                effective_max_quantity(link, remaining)
+                effective_max_quantity_with_cap(link, remaining, opts.server_max_sats)
             } else {
                 1
             };
@@ -2970,18 +3133,45 @@ pub fn render_link_html_with_opts(
                 body.push_str(&build_contact_and_note());
                 // Neutral SSR label avoids showing a stale 1-unit total when JS is disabled;
                 // pay-qty.js upgrades it to "Pay <total> with Bitcoin" immediately on load.
-                body.push_str(
-                    "<button class=\"btn primary\" id=\"pay-submit-btn\" type=\"submit\">Pay with Bitcoin</button>\n",
-                );
+                body.push_str(&format!(
+                    "<button class=\"btn primary\" id=\"pay-submit-btn\" type=\"submit\"{pow_disabled}>Pay with Bitcoin</button>\n"
+                ));
             } else {
                 body.push_str(&format!(
                     "<div class=\"amt-box\"><div class=\"amt-lbl\">Amount</div><div class=\"amt\">{amt_label}</div>{stock_html}</div>\n"
                 ));
                 body.push_str(&build_contact_and_note());
                 body.push_str(&format!(
-                    "<button class=\"btn primary\" type=\"submit\">Pay {amt_label} with Bitcoin</button>\n"
+                    "<button class=\"btn primary\" type=\"submit\"{pow_disabled}>Pay {amt_label} with Bitcoin</button>\n"
                 ));
             }
+        } else if presets_only_with_inputs {
+            // Presets-only with contact/note fields: render selectable radio
+            // pills before contact/note + a single primary submit button so
+            // picking an amount never triggers an instant contact 400 and
+            // pressing Enter submits the selected preset cleanly (zero JS).
+            if !stock_html.is_empty() {
+                body.push_str(&stock_html);
+                body.push('\n');
+            }
+            let selected_preset = opts.preset.map(str::trim).filter(|s| !s.is_empty());
+            body.push_str("<fieldset class=\"preset-group\">\n<legend class=\"lbl\">Pick an amount</legend>\n<div class=\"presets\">\n");
+            for (idx, p) in link.presets.iter().enumerate() {
+                let safe_p = escape_html(p);
+                let label = escape_html(&format_display_amount(&link.currency, p));
+                let is_checked = selected_preset == Some(p.as_str())
+                    || (selected_preset.is_none() && link.presets.len() == 1 && idx == 0);
+                let chk = if is_checked { " checked" } else { "" };
+                let req = if idx == 0 { " required" } else { "" };
+                body.push_str(&format!(
+                    "<label class=\"preset-opt\"><input type=\"radio\" name=\"preset\" value=\"{safe_p}\"{chk}{req}><span class=\"btn preset\">{label}</span></label>\n"
+                ));
+            }
+            body.push_str("</div>\n</fieldset>\n");
+            body.push_str(&build_contact_and_note());
+            body.push_str(&format!(
+                "<button class=\"btn primary\" type=\"submit\"{pow_disabled}>Continue to Bitcoin checkout</button>\n"
+            ));
         } else {
             if !stock_html.is_empty() {
                 body.push_str(&stock_html);
@@ -2994,7 +3184,7 @@ pub fn render_link_html_with_opts(
                     let safe_p = escape_html(p);
                     let label = escape_html(&format_display_amount(&link.currency, p));
                     body.push_str(&format!(
-                        "<button class=\"btn preset\" type=\"submit\" name=\"preset\" value=\"{safe_p}\">{label}</button>\n"
+                        "<button class=\"btn preset\" type=\"submit\" name=\"preset\" value=\"{safe_p}\"{pow_disabled}>{label}</button>\n"
                     ));
                 }
                 body.push_str("</div>\n");
@@ -3006,13 +3196,13 @@ pub fn render_link_html_with_opts(
                     escape_html(&link.currency)
                 };
                 let ph = if link.currency == "SATS" {
-                    "5000"
+                    link.min_sats.max(5000).to_string()
                 } else if link.currency == "JPY" {
-                    "1000"
+                    "1000".to_string()
                 } else {
-                    "10.00"
+                    "10.00".to_string()
                 };
-                let input_mode = if link.currency == "SATS" {
+                let input_mode = if link.currency == "SATS" || link.currency == "JPY" {
                     "numeric"
                 } else {
                     "decimal"
@@ -3035,7 +3225,7 @@ pub fn render_link_html_with_opts(
                     "<div class=\"custom\">\n\
 <label class=\"lbl\" for=\"amount\">{amt_lbl}</label>\n\
 <input id=\"amount\" name=\"amount\" type=\"text\" inputmode=\"{input_mode}\" autocomplete=\"off\" placeholder=\"{ph}\"{amt_val}>\n\
-<button class=\"btn primary\" type=\"submit\">Continue to Bitcoin checkout</button>\n\
+<button class=\"btn primary\" type=\"submit\"{pow_disabled}>Continue to Bitcoin checkout</button>\n\
 </div>\n"
                 ));
             }
@@ -5366,8 +5556,10 @@ mod tests {
             insert_inv("inv_paid", "paid", 5000, now - late_win - 60)?;
             insert_inv("inv_exp_recent", "expired", 0, now - 60)?;
             insert_inv("inv_exp_old", "expired", 0, now - late_win - 1)?;
+            insert_inv("inv_exp_skipped", "expired", 0, now - late_win - 2)?;
             insert_inv("inv_exp_late_alert", "expired", 0, now - late_win - 10)?;
-            insert_inv("inv_cancelled", "cancelled", 0, now + 600)?;
+            insert_inv("inv_cancelled_recent", "cancelled", 0, now + 600)?;
+            insert_inv("inv_cancelled_old", "cancelled", 0, now - late_win - 1)?;
 
             // Open unmatched alert protects inv_exp_late_alert until handled.
             conn.execute(
@@ -5381,8 +5573,10 @@ mod tests {
                 "inv_paid",
                 "inv_exp_recent",
                 "inv_exp_old",
+                "inv_exp_skipped",
                 "inv_exp_late_alert",
-                "inv_cancelled",
+                "inv_cancelled_recent",
+                "inv_cancelled_old",
             ] {
                 store_invoice_contact(conn, &s.id, id, &c_both, now)?;
             }
@@ -5409,8 +5603,12 @@ mod tests {
             assert_eq!(get_invoice_contact(conn, &s.id, "inv_exp_recent")?, None);
             store_invoice_contact(conn, &s.id, "inv_exp_recent", &c_email, now)?;
 
-            // Unpaid expiry purge removes inv_exp_old and inv_cancelled ONLY.
-            let purged = purge_expired_unpaid_contacts(conn, now)?;
+            // Unpaid expiry purge removes inv_exp_old and inv_cancelled_old ONLY
+            // (preserving inv_cancelled_recent during the 3h grace window and
+            // preserving inv_exp_skipped when its address is in skip_addresses).
+            let mut skip = std::collections::HashSet::new();
+            skip.insert("ark1_inv_exp_skipped".to_string());
+            let purged = purge_expired_unpaid_contacts_excluding(conn, now, &skip)?;
             assert_eq!(purged, 2);
             let batch = get_invoice_contacts_for_invoices(
                 conn,
@@ -5419,15 +5617,23 @@ mod tests {
                     "inv_paid".into(),
                     "inv_exp_recent".into(),
                     "inv_exp_old".into(),
+                    "inv_exp_skipped".into(),
                     "inv_exp_late_alert".into(),
-                    "inv_cancelled".into(),
+                    "inv_cancelled_recent".into(),
+                    "inv_cancelled_old".into(),
                 ],
             )?;
             assert_eq!(batch.get("inv_paid"), Some(&c_both));
             assert_eq!(batch.get("inv_exp_recent"), Some(&c_email));
             assert!(!batch.contains_key("inv_exp_old"));
+            assert_eq!(batch.get("inv_exp_skipped"), Some(&c_both));
             assert_eq!(batch.get("inv_exp_late_alert"), Some(&c_both));
-            assert!(!batch.contains_key("inv_cancelled"));
+            assert_eq!(batch.get("inv_cancelled_recent"), Some(&c_both));
+            assert!(!batch.contains_key("inv_cancelled_old"));
+
+            // Once no longer skipped, inv_exp_skipped is purged via the fast EXISTS path.
+            assert_eq!(purge_expired_unpaid_contacts(conn, now)?, 1);
+            assert_eq!(get_invoice_contact(conn, &s.id, "inv_exp_skipped")?, None);
 
             // Manual clear deletes contact for the owner only.
             assert!(!clear_invoice_contact(conn, &other.id, "inv_paid")?);
@@ -5490,6 +5696,50 @@ mod tests {
             )?;
             assert_eq!(item.kind, KIND_STORE);
             assert!(item.is_store_item());
+
+            // Creating with store features auto-promotes kind to "store", and PATCH rejects
+            // downgrading to "simple" while store features remain enabled.
+            let auto_store = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "auto-store".into(),
+                    title: "Auto Store".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("10".into()),
+                    allow_custom: false,
+                    require_contact: true,
+                    kind: KIND_SIMPLE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            assert_eq!(auto_store.kind, KIND_STORE);
+            assert!(update(
+                conn,
+                &s.id,
+                &auto_store.id,
+                UpdatePayLink {
+                    kind: Some(KIND_SIMPLE.into()),
+                    ..Default::default()
+                },
+                now + 1,
+            )
+            .is_err());
+            let downgraded = update(
+                conn,
+                &s.id,
+                &auto_store.id,
+                UpdatePayLink {
+                    kind: Some(KIND_SIMPLE.into()),
+                    require_contact: Some(false),
+                    ..Default::default()
+                },
+                now + 2,
+            )?
+            .unwrap();
+            assert_eq!(downgraded.kind, KIND_SIMPLE);
+            assert!(!downgraded.is_store_item());
 
             // Paying a simple Pay Page does NOT create an order to fulfill.
             let meta_simple = format!(
@@ -5574,10 +5824,22 @@ mod tests {
             "@Satoshi_BTC"
         );
         assert_eq!(
+            validate_contact_handle("Https://mobile.x.com/Satoshi_BTC/").unwrap(),
+            "@Satoshi_BTC"
+        );
+        assert_eq!(
+            validate_contact_handle("https://mobile.twitter.com/alice").unwrap(),
+            "@alice"
+        );
+        assert_eq!(
             validate_contact_handle("https://www.twitter.com/alice/").unwrap(),
             "@alice"
         );
         assert!(validate_contact_handle("https://x.com/alice/status/123").is_err());
+        assert_eq!(
+            validate_contact_email("buyer@shop.xn--p1ai").unwrap(),
+            "buyer@shop.xn--p1ai"
+        );
     }
 
     #[test]
@@ -5611,15 +5873,21 @@ mod tests {
             require_contact: true,
             kind: KIND_STORE.into(),
         };
-        // Capped by max_sats / unit_sats = 150_000 / 50_000 = 3.
+        // Capped by max_sats / unit_sats = 150_000 / 50_000 = 3, and further by server_max_sats = 100_000 -> 2.
         assert_eq!(effective_max_quantity(&link, Some(8)), 3);
+        assert_eq!(
+            effective_max_quantity_with_cap(&link, Some(8), Some(100_000)),
+            2
+        );
 
+        let pow_c = crate::pow::issue(&link.slug, 1_700_000_000);
         let html = render_link_html_with_opts(
             "Test Store",
             None,
             &link,
             RenderLinkOpts {
                 error_msg: Some("Please check your contact."),
+                pow: Some(&pow_c),
                 note: Some("Blue cover"),
                 quantity: Some(2),
                 storefront_href: Some("/pay"),
@@ -5632,8 +5900,12 @@ mod tests {
         assert!(html.contains("value=\"Blue cover\""));
         assert!(html.contains("<option value=\"2\" selected>2</option>"));
         assert!(!html.contains("<option value=\"4\""));
-        // Neutral SSR button copy when quantity selector is visible.
-        assert!(html.contains(">Pay with Bitcoin</button>"));
+        assert!(html.contains("name=\"pow_challenge\""));
+        assert!(html.contains("autocomplete=\"off\""));
+        assert!(html.contains("autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\""));
+        // Neutral SSR button copy when quantity selector is visible, disabled until PoW finishes.
+        assert!(html
+            .contains("id=\"pay-submit-btn\" type=\"submit\" disabled>Pay with Bitcoin</button>"));
         // Price box & quantity appear before contact fields.
         let pos_amt = html.find("class=\"amt-box\"").unwrap();
         let pos_qty = html.find("id=\"quantity\"").unwrap();
@@ -5649,7 +5921,7 @@ mod tests {
         assert!(!one_left_html.contains("id=\"quantity\""));
         assert!(one_left_html.contains("Pay 50,000 sats with Bitcoin"));
 
-        // Sold-out item offers link back to storefront when other active items exist.
+        // Sold-out item offers link back to storefront when other active items exist, with role="alert".
         link.sold_count = 1;
         let sold_out_html = render_link_html_with_opts(
             "Test Store",
@@ -5661,14 +5933,16 @@ mod tests {
             },
         );
         assert!(sold_out_html.contains("View active payment pages"));
+        assert!(sold_out_html.contains("<div class=\"err\" role=\"alert\">Sold out."));
 
-        // Presets-only link emits sr-only submit button first; custom-only drops "Or ".
+        // Presets-only with note/contact renders selectable radio pills + sticky preset + primary submit (no sr-only loop).
         let presets_only = PayLink {
             fixed_amount: None,
             presets: vec!["5".into(), "10".into()],
             allow_custom: false,
             currency: "USD".into(),
-            require_contact: false,
+            require_contact: true,
+            allow_note: true,
             stock_limit: None,
             sold_count: 0,
             ..link.clone()
@@ -5677,15 +5951,34 @@ mod tests {
             "Test Store",
             None,
             &presets_only,
+            RenderLinkOpts {
+                preset: Some("10"),
+                ..Default::default()
+            },
+        );
+        assert!(!p_html.contains("class=\"sr-only\""));
+        assert!(p_html.contains("<input type=\"radio\" name=\"preset\" value=\"10\" checked>"));
+        assert!(p_html.contains("Continue to Bitcoin checkout</button>"));
+
+        // Presets + custom keeps the sr-only default submit button first.
+        let presets_and_custom = PayLink {
+            allow_custom: true,
+            ..presets_only.clone()
+        };
+        let pc_html = render_link_html_with_opts(
+            "Test Store",
+            None,
+            &presets_and_custom,
             RenderLinkOpts::default(),
         );
-        assert!(p_html.contains("class=\"sr-only\" type=\"submit\""));
+        assert!(pc_html.contains("class=\"sr-only\" type=\"submit\""));
 
-        let custom_only = PayLink {
+        // Custom-only JPY uses inputmode="numeric" and drops "Or "; SATS placeholder respects min_sats.
+        let custom_jpy = PayLink {
             fixed_amount: None,
             presets: vec![],
             allow_custom: true,
-            currency: "USD".into(),
+            currency: "JPY".into(),
             require_contact: false,
             stock_limit: None,
             sold_count: 0,
@@ -5694,15 +5987,29 @@ mod tests {
         let c_html = render_link_html_with_opts(
             "Test Store",
             None,
-            &custom_only,
+            &custom_jpy,
             RenderLinkOpts {
-                amount: Some("12.50"),
+                amount: Some("1500"),
                 ..Default::default()
             },
         );
-        assert!(c_html.contains("Enter an amount (USD)"));
+        assert!(c_html.contains("Enter an amount (JPY)"));
         assert!(!c_html.contains("Or enter an amount"));
-        assert!(c_html.contains("value=\"12.50\""));
+        assert!(c_html.contains("inputmode=\"numeric\""));
+        assert!(c_html.contains("value=\"1500\""));
+
+        let custom_sats_high_min = PayLink {
+            currency: "SATS".into(),
+            min_sats: 12_000,
+            ..custom_jpy
+        };
+        let s_html = render_link_html_with_opts(
+            "Test Store",
+            None,
+            &custom_sats_high_min,
+            RenderLinkOpts::default(),
+        );
+        assert!(s_html.contains("placeholder=\"12000\""));
 
         // Paused storefront directory renders top paused alert & clean empty-state copy.
         let dir_paused = render_directory_html_with_opts(

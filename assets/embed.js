@@ -92,6 +92,10 @@
     return { bg: bg, fg: vsWhite >= vsDark ? "#ffffff" : "#1d1530" };
   }
 
+  function lightBorder(bgHex) {
+    return wcagLum(bgHex) > 0.78 ? "1.5px solid rgba(29, 21, 48, 0.22)" : "0";
+  }
+
   function styleButton(node, colorHex) {
     var cols = buttonColors(colorHex);
     node.style.display = "inline-block";
@@ -103,7 +107,7 @@
     node.style.fontSize = "16px";
     node.style.lineHeight = "1.2";
     node.style.borderRadius = "10px";
-    node.style.border = "0";
+    node.style.border = lightBorder(cols.bg);
     node.style.textDecoration = "none";
     node.style.cursor = "pointer";
   }
@@ -137,6 +141,12 @@
     activeTrigger = trigger || null;
 
     var cols = buttonColors(colorHex);
+    var dark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    var surface = dark ? "#211846" : "#ffffff";
+    var ink = dark ? "#fff8ec" : "#1d1530";
+    var muted = dark ? "#c4bbd8" : "#5c5470";
+    var line = dark ? "#8f80d8" : "#1d1530";
+    var soft = dark ? "#4a3d7a" : "#d0cadb";
     var titleId = "ebp-embed-title-" + (++panelSeq);
     var overlay = document.createElement("div");
     overlay.setAttribute("data-ebp-panel-overlay", "1");
@@ -154,10 +164,10 @@
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
     dialog.setAttribute("aria-labelledby", titleId);
-    dialog.style.background = "#ffffff";
-    dialog.style.color = "#1d1530";
+    dialog.style.background = surface;
+    dialog.style.color = ink;
     dialog.style.borderRadius = "16px";
-    dialog.style.border = "2px solid #1d1530";
+    dialog.style.border = "2px solid " + line;
     dialog.style.boxShadow = "0 18px 48px rgba(0, 0, 0, 0.35)";
     dialog.style.maxWidth = "400px";
     dialog.style.width = "100%";
@@ -179,7 +189,7 @@
     title.id = titleId;
     title.textContent = label;
     title.style.margin = "0";
-    title.style.color = "#1d1530";
+    title.style.color = ink;
     title.style.fontSize = "20px";
     title.style.lineHeight = "1.25";
     title.style.fontWeight = "700";
@@ -190,8 +200,8 @@
     closeBtn.textContent = "\u00d7";
     closeBtn.setAttribute("aria-label", "Close");
     closeBtn.style.background = "transparent";
-    closeBtn.style.color = "#1d1530";
-    closeBtn.style.border = "1.5px solid #d0cadb";
+    closeBtn.style.color = ink;
+    closeBtn.style.border = "1.5px solid " + soft;
     closeBtn.style.borderRadius = "8px";
     closeBtn.style.width = "44px";
     closeBtn.style.height = "44px";
@@ -211,7 +221,7 @@
     var hostLine = document.createElement("p");
     hostLine.textContent = "Opens directly on " + ORIGIN_HOST + " (Lightning or Ark).";
     hostLine.style.margin = "0 0 8px";
-    hostLine.style.color = "#1d1530";
+    hostLine.style.color = ink;
     hostLine.style.fontSize = "15px";
     hostLine.style.lineHeight = "1.45";
     hostLine.style.fontWeight = "600";
@@ -223,7 +233,7 @@
     note.style.margin = "0 0 18px";
     note.style.fontSize = "14px";
     note.style.lineHeight = "1.45";
-    note.style.color = "#5c5470";
+    note.style.color = muted;
     dialog.appendChild(note);
 
     var actions = document.createElement("div");
@@ -240,8 +250,12 @@
     go.style.alignItems = "center";
     go.style.justifyContent = "center";
     go.style.minHeight = "44px";
-    go.style.padding = "0 18px";
+    go.style.padding = "10px 18px";
+    go.style.boxSizing = "border-box";
+    go.style.textAlign = "center";
+    go.style.lineHeight = "1.25";
     go.style.borderRadius = "10px";
+    go.style.border = lightBorder(cols.bg);
     go.style.background = cols.bg;
     go.style.color = cols.fg;
     go.style.fontWeight = "700";
@@ -260,9 +274,9 @@
     cancel.style.margin = "0";
     cancel.style.fontFamily = "inherit";
     cancel.style.borderRadius = "10px";
-    cancel.style.border = "1.5px solid #d0cadb";
-    cancel.style.background = "#ffffff";
-    cancel.style.color = "#1d1530";
+    cancel.style.border = "1.5px solid " + soft;
+    cancel.style.background = surface;
+    cancel.style.color = ink;
     cancel.style.fontWeight = "600";
     cancel.style.fontSize = "15px";
     cancel.style.cursor = "pointer";

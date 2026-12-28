@@ -318,39 +318,43 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             pay_links::stamp_client_ip,
         ))
-        .layer(middleware::from_fn_with_state(
-            limiter,
-            crate::ratelimit::limit_smooth,
-        ))
+        // Axum applies layers outside-in (last `.layer` runs first): enforce
+        // per-IP caps outside global caps so one noisy IP cannot drain the
+        // global bucket for every legitimate visitor.
         .layer(middleware::from_fn_with_state(
             Arc::new(crate::ratelimit::RateLimiter::new_global(
                 crate::ratelimit::PUBLIC_CHECKOUT_GLOBAL_PER_MINUTE,
             )),
             crate::ratelimit::limit,
+        ))
+        .layer(middleware::from_fn_with_state(
+            limiter,
+            crate::ratelimit::limit_smooth,
         ));
 
     // Public static media (shop logo + Pay Page item photos) gets its own
     // SmoothLimiter budgets so a 50-item `/pay` storefront fan-out can never
-    // starve live `/i/{id}` checkouts.
+    // starve live `/i/{id}` checkouts. Per-IP runs outside global.
     let public_media = Router::new()
         .route("/brand/logo", get(brand::logo))
         .route("/pay/{slug}/image", get(pay_links::public_link_image))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::SmoothLimiter::new_global(
+                crate::ratelimit::PUBLIC_MEDIA_GLOBAL_PER_MINUTE,
+            )),
+            crate::ratelimit::limit_smooth,
+        ))
         .layer(middleware::from_fn_with_state(
             Arc::new(crate::ratelimit::SmoothLimiter::new(
                 crate::ratelimit::PUBLIC_MEDIA_PER_IP_PER_MINUTE,
                 state.config.trust_proxy_headers,
             )),
             crate::ratelimit::limit_smooth,
-        ))
-        .layer(middleware::from_fn_with_state(
-            Arc::new(crate::ratelimit::SmoothLimiter::new_global(
-                crate::ratelimit::PUBLIC_MEDIA_GLOBAL_PER_MINUTE,
-            )),
-            crate::ratelimit::limit_smooth,
         ));
 
     // Public probes: health and own-domain verification. Cache-friendly health
     // plus per-client/global caps keeps a flood away from barkd and SQLite.
+    // Per-IP runs outside global.
     let probes = Router::new()
         .route("/api/v1/health", get(health::health))
         .route(
@@ -358,26 +362,36 @@ pub fn router(state: AppState) -> Router {
             get(own_domain::check_page),
         )
         .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::RateLimiter::new_global(
+                crate::ratelimit::PROBE_GLOBAL_PER_MINUTE,
+            )),
+            crate::ratelimit::limit,
+        ))
+        .layer(middleware::from_fn_with_state(
             Arc::new(crate::ratelimit::RateLimiter::new(
                 crate::ratelimit::PROBE_PER_IP_PER_MINUTE,
                 state.config.trust_proxy_headers,
             )),
             crate::ratelimit::limit,
-        ))
-        .layer(middleware::from_fn_with_state(
-            Arc::new(crate::ratelimit::RateLimiter::new_global(
-                crate::ratelimit::PROBE_GLOBAL_PER_MINUTE,
-            )),
-            crate::ratelimit::limit,
         ));
 
     // Public Payment Link invoice creation (POST /pay/{slug}): reject
-    // cross-site POSTs FIRST (outermost layer, before rate limiters so a
-    // third-party site cannot burn our global or per-IP quota), then enforce
-    // global + per-IP caps with friendly HTML 429 responses.
+    // cross-site POSTs FIRST (outermost layer), then enforce per-IP caps
+    // BEFORE the global cap so one IP cannot exhaust CREATE_GLOBAL_PER_MINUTE
+    // for all legitimate buyers, with friendly HTML 429 responses.
     let public_pay_submit = Router::new()
         .route("/pay/{slug}", post(pay_links::public_submit))
         .layer(DefaultBodyLimit::max(4 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            pay_links::stamp_client_ip,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::SmoothLimiter::new_global(
+                crate::pay_links::CREATE_GLOBAL_PER_MINUTE,
+            )),
+            crate::ratelimit::limit_smooth_html,
+        ))
         .layer(middleware::from_fn_with_state(
             Arc::new(crate::ratelimit::SmoothLimiter::with_window(
                 crate::pay_links::CREATE_PER_IP_PER_HOUR,
@@ -400,16 +414,6 @@ pub fn router(state: AppState) -> Router {
                 state.config.trust_proxy_headers,
             )),
             crate::ratelimit::limit_smooth_html,
-        ))
-        .layer(middleware::from_fn_with_state(
-            Arc::new(crate::ratelimit::SmoothLimiter::new_global(
-                crate::pay_links::CREATE_GLOBAL_PER_MINUTE,
-            )),
-            crate::ratelimit::limit_smooth_html,
-        ))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            pay_links::stamp_client_ip,
         ))
         .layer(middleware::from_fn_with_state(
             state.clone(),

@@ -126,6 +126,7 @@ impl Db {
         migrate(&mut conn)?;
         crate::settings::ensure_table(&conn)?;
         crate::webhook_outbox::ensure_outbox_index(&conn)?;
+        crate::pay_links::ensure_orders_index(&conn)?;
         let file_path = conn
             .path()
             .filter(|p| !p.is_empty() && *p != ":memory:")

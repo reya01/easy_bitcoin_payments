@@ -524,6 +524,16 @@ impl PollingWatcher {
             .await?;
         for invoice in expired {
             tracing::info!(invoice_id = %invoice.id, "invoice expired");
+            crate::wake::invoice_changed_for(&invoice.id);
+            if invoice.paid_sats > 0 {
+                if let Err(err) = self
+                    .db
+                    .call(|c| crate::alerts::queue_notice(c, "part_paid_expired"))
+                    .await
+                {
+                    tracing::warn!(error = %err, "could not queue part-paid expiry alert");
+                }
+            }
             self.emit_invoice_event(&invoice.store_id, &invoice, InvoiceStatus::Expired, false)
                 .await;
         }
@@ -2628,6 +2638,11 @@ mod tests {
         assert_eq!(
             count(&db, "SELECT COUNT(*) FROM unmatched_payments").await,
             0
+        );
+        assert_eq!(
+            queued_notices(&db).await,
+            "part_paid_expired",
+            "expiring a part-paid invoice alerts the owner"
         );
     }
 

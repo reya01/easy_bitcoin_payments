@@ -35,8 +35,10 @@ const PUBLIC_CREATE_SLOTS: usize = 4;
 static CREATE_SLOTS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(PUBLIC_CREATE_SLOTS)));
 
-/// Bounded in-memory cache cap for `GET /pay/{slug}/image` (max 64 × 250 KB).
+/// Bounded in-memory cache cap for `GET /pay/{slug}/image`: at most 64 items
+/// AND at most 8 MiB total bytes so item photos stay lean on 1 GB RAM VPSs.
 const MAX_CACHED_IMAGES: usize = 64;
+const MAX_CACHED_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const FALLBACK_IMAGE_CACHE: &str = "public, max-age=3600";
 const ADMIN_IMMUTABLE_IMAGE_CACHE: &str = "private, max-age=31536000, immutable";
 const ADMIN_FALLBACK_IMAGE_CACHE: &str = "private, max-age=3600";
@@ -99,6 +101,7 @@ struct PayLinkImageCacheInner {
     active_photo_slugs: Option<HashSet<String>>,
     entries: HashMap<String, Arc<CachedPayLinkImage>>,
     order: VecDeque<String>,
+    total_bytes: usize,
 }
 
 /// Per-`AppState` bounded cache for active Pay Page item photos.
@@ -142,6 +145,7 @@ impl PayLinkImageCache {
             guard.active_photo_slugs = None;
             guard.entries.clear();
             guard.order.clear();
+            guard.total_bytes = 0;
         }
     }
 
@@ -158,16 +162,25 @@ impl PayLinkImageCache {
         guard.enabled = Some(true);
         guard.active_photo_slugs = Some(active_slugs);
         if let Some((slug, img)) = loaded {
-            if !guard.entries.contains_key(&slug) {
-                while guard.entries.len() >= MAX_CACHED_IMAGES {
-                    if let Some(evicted) = guard.order.pop_front() {
-                        guard.entries.remove(&evicted);
-                    } else {
-                        break;
-                    }
-                }
-                guard.order.push_back(slug.clone());
+            let new_len = img.bytes.len();
+            if let Some(prev) = guard.entries.remove(&slug) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(prev.bytes.len());
+                guard.order.retain(|k| k != &slug);
             }
+            while !guard.entries.is_empty()
+                && (guard.entries.len() >= MAX_CACHED_IMAGES
+                    || guard.total_bytes.saturating_add(new_len) > MAX_CACHED_IMAGE_BYTES)
+            {
+                if let Some(evicted) = guard.order.pop_front() {
+                    if let Some(old) = guard.entries.remove(&evicted) {
+                        guard.total_bytes = guard.total_bytes.saturating_sub(old.bytes.len());
+                    }
+                } else {
+                    break;
+                }
+            }
+            guard.order.push_back(slug.clone());
+            guard.total_bytes = guard.total_bytes.saturating_add(new_len);
             guard.entries.insert(slug, img);
         }
     }
@@ -181,6 +194,7 @@ impl PayLinkImageCache {
         guard.active_photo_slugs = None;
         guard.entries.clear();
         guard.order.clear();
+        guard.total_bytes = 0;
     }
 }
 
@@ -679,23 +693,33 @@ pub async fn public_link(
                     Some(l) => pay_links::count_open_invoices_for_link(conn, &l.id, now)?,
                     None => 0,
                 };
-                let has_other_active = match (&s, &link) {
-                    (Some(st), None) => pay_links::has_any_active_public(conn, &st.id)?,
-                    (Some(st), Some(l)) => {
-                        let pub_links = pay_links::list_active_public(conn, &st.id)?;
-                        if !l.active
-                            || paused
-                            || !matches!(
-                                pay_links::availability(l, now),
-                                pay_links::LinkAvailability::Available { .. }
-                            )
-                        {
-                            pub_links.iter().any(|other| other.id != l.id)
-                        } else {
-                            l.show_in_directory && pub_links.len() > 1
+                let has_other_active = if paused {
+                    false
+                } else {
+                    match (&s, &link) {
+                        (Some(st), None) => pay_links::has_any_available_public(conn, &st.id, now)?,
+                        (Some(st), Some(l)) => {
+                            let pub_links = pay_links::list_active_public(conn, &st.id)?;
+                            let other_avail = pub_links.iter().any(|other| {
+                                other.id != l.id
+                                    && matches!(
+                                        pay_links::availability(other, now),
+                                        pay_links::LinkAvailability::Available { .. }
+                                    )
+                            });
+                            if !l.active
+                                || !matches!(
+                                    pay_links::availability(l, now),
+                                    pay_links::LinkAvailability::Available { .. }
+                                )
+                            {
+                                other_avail
+                            } else {
+                                l.show_in_directory && other_avail
+                            }
                         }
+                        _ => false,
                     }
-                    _ => false,
                 };
                 Ok((
                     true,
@@ -794,11 +818,16 @@ pub async fn public_link(
             error_msg: None,
             pow: challenge.as_ref(),
             now: Some(now),
+            server_max_sats: Some(state.config.max_invoice_sats),
             storefront_href: has_other_active.then_some("/pay"),
             ..Default::default()
         },
     );
-    Ok(html_response(StatusCode::OK, html))
+    if challenge.is_some() {
+        Ok(html_no_store_response(StatusCode::OK, html))
+    } else {
+        Ok(html_response(StatusCode::OK, html))
+    }
 }
 
 /// Block drive-by cross-site POSTs (e.g. a hidden form on an attacker's page
@@ -968,23 +997,33 @@ pub async fn public_submit(
                     Some(l) => pay_links::count_open_invoices_for_link(conn, &l.id, now)?,
                     None => 0,
                 };
-                let has_other_active = match (&s, &link) {
-                    (Some(st), None) => pay_links::has_any_active_public(conn, &st.id)?,
-                    (Some(st), Some(l)) => {
-                        let pub_links = pay_links::list_active_public(conn, &st.id)?;
-                        if !l.active
-                            || paused
-                            || !matches!(
-                                pay_links::availability(l, now),
-                                pay_links::LinkAvailability::Available { .. }
-                            )
-                        {
-                            pub_links.iter().any(|other| other.id != l.id)
-                        } else {
-                            l.show_in_directory && pub_links.len() > 1
+                let has_other_active = if paused {
+                    false
+                } else {
+                    match (&s, &link) {
+                        (Some(st), None) => pay_links::has_any_available_public(conn, &st.id, now)?,
+                        (Some(st), Some(l)) => {
+                            let pub_links = pay_links::list_active_public(conn, &st.id)?;
+                            let other_avail = pub_links.iter().any(|other| {
+                                other.id != l.id
+                                    && matches!(
+                                        pay_links::availability(other, now),
+                                        pay_links::LinkAvailability::Available { .. }
+                                    )
+                            });
+                            if !l.active
+                                || !matches!(
+                                    pay_links::availability(l, now),
+                                    pay_links::LinkAvailability::Available { .. }
+                                )
+                            {
+                                other_avail
+                            } else {
+                                l.show_in_directory && other_avail
+                            }
                         }
+                        _ => false,
                     }
-                    _ => false,
                 };
                 Ok((
                     true,
@@ -1000,7 +1039,7 @@ pub async fn public_submit(
             .await?;
 
     if !enabled {
-        return Ok(html_response(
+        return Ok(html_no_store_response(
             StatusCode::NOT_FOUND,
             pay_links::render_notice_html(
                 None,
@@ -1020,7 +1059,7 @@ pub async fn public_submit(
     };
     let store_name = store_opt.as_ref().map(|s| s.name.as_str());
     let Some(link) = link_opt else {
-        return Ok(html_response(
+        return Ok(html_no_store_response(
             StatusCode::NOT_FOUND,
             pay_links::render_notice_html(
                 store_name,
@@ -1034,7 +1073,7 @@ pub async fn public_submit(
         ));
     };
     if !link.active {
-        return Ok(html_response(
+        return Ok(html_no_store_response(
             StatusCode::NOT_FOUND,
             pay_links::render_notice_html(
                 store_name,
@@ -1048,7 +1087,7 @@ pub async fn public_submit(
         ));
     }
     let Some(s) = store_opt else {
-        return Ok(html_response(
+        return Ok(html_no_store_response(
             StatusCode::NOT_FOUND,
             pay_links::render_notice_html(
                 None,
@@ -1101,11 +1140,20 @@ pub async fn public_submit(
                 contact_handle: form.contact_handle.as_deref(),
                 note: form.note.as_deref(),
                 amount: form.amount.as_deref(),
+                preset: form.preset.as_deref(),
                 quantity: submitted_qty,
+                server_max_sats: Some(state.config.max_invoice_sats),
                 storefront_href: has_other_active.then_some("/pay"),
             },
         );
-        html_no_store_response(status, html)
+        let mut resp = html_no_store_response(status, html);
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                HeaderValue::from_static("60"),
+            );
+        }
+        resp
     };
     let render_err = |status: StatusCode, msg: &str| render_err_for(&link, status, Some(msg));
     let render_avail_err = |current: &PayLink, err: pay_links::AvailabilityError| {
@@ -1313,11 +1361,11 @@ pub async fn public_submit(
                     return Ok(InsertOutcome::GlobalPaused);
                 }
                 let Some(fresh) = pay_links::get_by_id(&tx, &store_id, &link_id_for_cap)? else {
-                    let other = pay_links::has_any_active_public(&tx, &store_id)?;
+                    let other = pay_links::has_any_available_public(&tx, &store_id, tx_now)?;
                     return Ok(InsertOutcome::Deleted(other));
                 };
                 if !fresh.active {
-                    let other = pay_links::has_any_active_public(&tx, &store_id)?;
+                    let other = pay_links::has_any_available_public(&tx, &store_id, tx_now)?;
                     return Ok(InsertOutcome::Paused(fresh.title, other));
                 }
                 if fresh.require_contact && contact_for_tx.is_none() {
@@ -1375,6 +1423,9 @@ pub async fn public_submit(
                 );
                 if fresh.is_store_item() {
                     metadata.insert("pay_link_track_order".into(), serde_json::Value::Bool(true));
+                }
+                if fresh.require_contact && contact_for_tx.is_some() {
+                    metadata.insert("pay_link_had_contact".into(), serde_json::Value::Bool(true));
                 }
                 let has_custom_return = fresh.return_url.is_some();
                 let ret_url = fresh
@@ -1440,7 +1491,7 @@ pub async fn public_submit(
                 break;
             }
             Ok(InsertOutcome::Disabled) => {
-                return Ok(html_response(
+                return Ok(html_no_store_response(
                     StatusCode::NOT_FOUND,
                     pay_links::render_notice_html(
                         None,
@@ -1464,7 +1515,7 @@ pub async fn public_submit(
                         error_msg: None,
                         pow: None,
                         now: Some(now_unix()),
-                        storefront_href: has_other_active.then_some("/pay"),
+                        storefront_href: None,
                         ..Default::default()
                     },
                 );
@@ -1479,7 +1530,7 @@ pub async fn public_submit(
                 } else {
                     (None, None)
                 };
-                return Ok(html_response(
+                return Ok(html_no_store_response(
                     StatusCode::NOT_FOUND,
                     pay_links::render_notice_html(
                         Some(&s.name),
@@ -1498,7 +1549,7 @@ pub async fn public_submit(
                 } else {
                     (None, None)
                 };
-                return Ok(html_response(
+                return Ok(html_no_store_response(
                     StatusCode::NOT_FOUND,
                     pay_links::render_notice_html(
                         Some(&s.name),
@@ -1519,11 +1570,12 @@ pub async fn public_submit(
                 ));
             }
             Ok(InsertOutcome::QuantityPolicyChanged(fresh)) => {
-                return Ok(render_err_for(
-                    &fresh,
-                    StatusCode::CONFLICT,
-                    Some("This page's quantity limit changed. Please choose a quantity and try again."),
-                ));
+                let msg = if fresh.allow_quantity {
+                    "This page's quantity limit changed. Please choose a quantity and try again."
+                } else {
+                    "This page now accepts 1 unit per checkout. Please try again."
+                };
+                return Ok(render_err_for(&fresh, StatusCode::CONFLICT, Some(msg)));
             }
             Ok(InsertOutcome::Unavailable(fresh, err)) => {
                 return Ok(render_avail_err(&fresh, err));

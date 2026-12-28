@@ -287,7 +287,11 @@ struct CheckoutMeta {
     is_store_order: bool,
 }
 
-fn parse_checkout_meta(inv: &crate::models::Invoice, has_contact: bool) -> CheckoutMeta {
+fn parse_checkout_meta(
+    inv: &crate::models::Invoice,
+    is_pay_link: bool,
+    has_contact: bool,
+) -> CheckoutMeta {
     let meta = serde_json::from_str::<serde_json::Value>(&inv.metadata_json).ok();
     let fee = meta
         .as_ref()
@@ -299,7 +303,6 @@ fn parse_checkout_meta(inv: &crate::models::Invoice, has_contact: bool) -> Check
                 .and_then(|v| v.as_str().map(str::to_owned))
         })
         .filter(|u| crate::routes::invoices::valid_return_url(u));
-    let is_pay_link = inv.source == "pay_link";
     let retry_url = if is_pay_link {
         meta.as_ref()
             .and_then(|m| m.get("pay_link_slug").and_then(|v| v.as_str()))
@@ -357,15 +360,18 @@ fn parse_checkout_meta(inv: &crate::models::Invoice, has_contact: bool) -> Check
     }
 }
 
-fn invoice_has_contact(
+fn invoice_checkout_flags(
     conn: &rusqlite::Connection,
     invoice_id: &str,
     store_id: &str,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<(bool, bool)> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM invoice_contacts WHERE invoice_id = ?1 AND store_id = ?2)",
+        "SELECT COALESCE(i.source, '') = 'pay_link',
+                EXISTS(SELECT 1 FROM invoice_contacts WHERE invoice_id = i.id AND store_id = i.store_id)
+         FROM invoices i
+         WHERE i.id = ?1 AND i.store_id = ?2",
         rusqlite::params![invoice_id, store_id],
-        |r| Ok(r.get::<_, i64>(0)? != 0),
+        |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? != 0)),
     )
 }
 
@@ -394,23 +400,25 @@ pub async fn page(
                 false
             };
             let receipt_url = best_effort_receipt_url(c, &inv);
-            let has_contact = invoice_has_contact(c, &inv.id, &inv.store_id)?;
+            let (is_pay_link, has_contact) = invoice_checkout_flags(c, &inv.id, &inv.store_id)?;
             Ok(Some((
                 inv,
                 store_name,
                 bolt11,
                 topup_open,
                 receipt_url,
+                is_pay_link,
                 has_contact,
             )))
         })
         .await
         .ok()
         .flatten();
-    let Some((inv, store_name, bolt11, topup_open, receipt_url, has_contact)) = found else {
+    let Some((inv, store_name, bolt11, topup_open, receipt_url, is_pay_link, has_contact)) = found
+    else {
         return CHECKOUT_HTML.respond(&headers);
     };
-    let meta = parse_checkout_meta(&inv, has_contact);
+    let meta = parse_checkout_meta(&inv, is_pay_link, has_contact);
 
     let mut html = include_str!("../../assets/checkout.html").to_string();
     html = html.replacen(
@@ -809,7 +817,7 @@ pub async fn invoice_json(
     use axum::http::header::CACHE_CONTROL;
     use axum::response::IntoResponse;
     let now = crate::util::now_unix();
-    let (inv, store_name, bolt11, topup_open, brand, receipt_url, has_contact) = app
+    let (inv, store_name, bolt11, topup_open, brand, receipt_url, is_pay_link, has_contact) = app
         .db
         .call(move |c| {
             let Some((inv, store_name)) = invoice::get_public(c, &id)? else {
@@ -824,7 +832,7 @@ pub async fn invoice_json(
             };
             let brand = crate::brand::view(c)?;
             let receipt_url = best_effort_receipt_url(c, &inv);
-            let has_contact = invoice_has_contact(c, &inv.id, &inv.store_id)?;
+            let (is_pay_link, has_contact) = invoice_checkout_flags(c, &inv.id, &inv.store_id)?;
             Ok(Some((
                 inv,
                 store_name,
@@ -832,13 +840,14 @@ pub async fn invoice_json(
                 topup_open,
                 brand,
                 receipt_url,
+                is_pay_link,
                 has_contact,
             )))
         })
         .await?
         .ok_or(AppError::NotFound)?;
 
-    let meta = parse_checkout_meta(&inv, has_contact);
+    let meta = parse_checkout_meta(&inv, is_pay_link, has_contact);
     let usd_per_btc = app.usd_per_btc();
 
     let is_underpaid = inv.status == crate::models::InvoiceStatus::Underpaid;

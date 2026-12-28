@@ -10337,6 +10337,7 @@ async fn rich_pay_pages_encrypted_backup_and_restore_round_trip() {
             let meta = format!(r#"{{"pay_link_id":"{}","pay_link_qty":2}}"#, link.id);
             assert!(!easy_bitcoin_payments::pay_links::record_paid_sale(
                 conn,
+                &s.id,
                 &meta,
                 1_700_000_010
             )?);
@@ -10394,4 +10395,375 @@ async fn rich_pay_pages_encrypted_backup_and_restore_round_trip() {
     assert_eq!(restored_img.mime, "image/png");
     assert_eq!(restored_img.bytes, PNG_1X1);
     assert_eq!(restored_img.version, expected_ver);
+}
+
+#[tokio::test]
+async fn rich_pay_pages_hardening_admin_image_oversold_and_validation() {
+    fn large_valid_png(total_len: usize) -> Vec<u8> {
+        const PNG_1X1: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0,
+            0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89, 0, 0, 0, 10, b'I', b'D',
+            b'A', b'T', 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A,
+            0x2D, 0xB4, 0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        let idat_len = total_len - 57;
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&PNG_1X1[..33]);
+        out.extend_from_slice(&(idat_len as u32).to_be_bytes());
+        let idat_start = out.len();
+        out.extend_from_slice(b"IDAT");
+        out.resize(out.len() + idat_len, 0u8);
+        let crc = crc32(&out[idat_start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out.extend_from_slice(&PNG_1X1[PNG_1X1.len() - 12..]);
+        assert_eq!(out.len(), total_len);
+        out
+    }
+
+    let (base, state, store_id, shop_api_key) = serve_with_rates(
+        Config::default(),
+        RateService::seeded_for_tests(&[("USD", 100_000.0)]),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+
+    // 1. Missing /brand/logo and disabled /pay/{slug}/image both return 404 with Cache-Control: no-store.
+    let logo_404 = client
+        .get(format!("{base}/brand/logo"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logo_404.status(), 404);
+    assert_eq!(logo_404.headers()["cache-control"], "no-store");
+
+    let pub_disabled_404 = client
+        .get(format!("{base}/pay/nonexistent/image"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub_disabled_404.status(), 404);
+    assert_eq!(pub_disabled_404.headers()["cache-control"], "no-store");
+
+    // 2. Enable Pay Pages and reject allow_quantity=true without fixed_amount.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/enabled"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "enabled": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({
+                "slug": "bad-var-qty",
+                "title": "Bad Var Qty",
+                "currency": "USD",
+                "allow_custom": true,
+                "allow_quantity": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+
+    // 3. Create fixed-price capped link and upload a ~100 KB (>64 KB) valid PNG photo.
+    let created: serde_json::Value = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "slug": "limited-print",
+            "title": "Limited Print",
+            "currency": "USD",
+            "fixed_amount": "20",
+            "allow_custom": false,
+            "allow_quantity": true,
+            "max_quantity": 4,
+            "stock_limit": 2
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let link_id = created["id"].as_str().unwrap().to_string();
+
+    // Unauth & shop API key rejected on GET /api/v1/admin/pay-links/{id}/image.
+    assert_eq!(
+        client
+            .get(format!("{base}/api/v1/admin/pay-links/{link_id}/image"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/api/v1/admin/pay-links/{link_id}/image"))
+            .header("host", "localhost")
+            .bearer_auth(&shop_api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // Owner GET before upload returns 404 with Cache-Control: no-store.
+    let admin_404 = client
+        .get(format!("{base}/api/v1/admin/pay-links/{link_id}/image"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_404.status(), 404);
+    assert_eq!(admin_404.headers()["cache-control"], "no-store");
+
+    let png_100kb = large_valid_png(100 * 1024);
+    let up_res = client
+        .post(format!("{base}/api/v1/admin/pay-links/{link_id}/image"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .body(png_100kb.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_res.status(), 200);
+    let up_json: serde_json::Value = up_res.json().await.unwrap();
+    let ver = up_json["image_version"].as_str().unwrap().to_string();
+
+    // 4. Pause the Pay Page: public image returns 404 (no-store), admin image STILL returns 200 + private immutable + 304.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/{link_id}/toggle"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "active": false }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let pub_paused = client
+        .get(format!("{base}/pay/limited-print/image?v={ver}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub_paused.status(), 404);
+    assert_eq!(pub_paused.headers()["cache-control"], "no-store");
+
+    let adm_ok = client
+        .get(format!(
+            "{base}/api/v1/admin/pay-links/{link_id}/image?v={ver}"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(adm_ok.status(), 200);
+    assert_eq!(adm_ok.headers()["content-type"], "image/png");
+    assert_eq!(
+        adm_ok.headers()["cache-control"],
+        "private, max-age=31536000, immutable"
+    );
+    assert_eq!(adm_ok.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(
+        adm_ok.headers()["cross-origin-resource-policy"],
+        "same-origin"
+    );
+    let etag = adm_ok.headers()["etag"].to_str().unwrap().to_string();
+    assert_eq!(adm_ok.bytes().await.unwrap().as_ref(), png_100kb.as_slice());
+
+    let adm_304 = client
+        .get(format!(
+            "{base}/api/v1/admin/pay-links/{link_id}/image?v={ver}"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(adm_304.status(), 304);
+
+    // 5. Simulate oversell (sold_count=3 > stock_limit=2) and verify status counter + PATCH stock guard + unmatched pay_link fields.
+    let sid_for_db = store_id.clone();
+    let lid_for_db = link_id.clone();
+    state
+        .db
+        .call(move |conn| {
+            let meta = format!(r#"{{"pay_link_id":"{lid_for_db}","pay_link_title":"Limited Print","pay_link_qty":3}}"#);
+            assert!(easy_bitcoin_payments::pay_links::record_paid_sale(
+                conn,
+                &sid_for_db,
+                &meta,
+                now_unix()
+            )?);
+            // Also record an unmatched payment on a closed pay_link invoice.
+            let inv = easy_bitcoin_payments::invoice::NewInvoice {
+                id: "inv_pl_late".into(),
+                store_id: sid_for_db.clone(),
+                order_id: None,
+                amount_sats: 20_000,
+                fiat_currency: Some("USD".into()),
+                fiat_amount: Some("20.00".into()),
+                rate: Some("100000.00".into()),
+                rate_source: Some("test".into()),
+                rate_locked_at: Some(now_unix()),
+                ark_address: "ark1qpl_late_addr".into(),
+                expires_at: now_unix() - 3600,
+                confs_required: 1,
+                metadata_json: format!(
+                    r#"{{"pay_link_id":"{lid_for_db}","pay_link_title":"Limited Print","pay_link_qty":2}}"#
+                ),
+            };
+            easy_bitcoin_payments::invoice::insert(conn, &inv)?;
+            easy_bitcoin_payments::pay_links::finish_new_invoice(
+                conn,
+                &sid_for_db,
+                "inv_pl_late",
+                Some("Limited Print × 2"),
+            )?;
+            conn.execute(
+                "UPDATE invoices SET status = 'expired' WHERE id = 'inv_pl_late'",
+                [],
+            )?;
+            easy_bitcoin_payments::invoice::record_unmatched(
+                conn,
+                &easy_bitcoin_payments::invoice::UnmatchedInput {
+                    address: "ark1qpl_late_addr",
+                    rail: "ark",
+                    amount_sats: 20_000,
+                    vtxo_id: Some("v_pl_late_1"),
+                    txid: None,
+                    detected_at: now_unix(),
+                    reason_override: None,
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let status_before: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/status"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_before["counters"]["oversold_pay_links"], 1);
+
+    // Lowering stock_limit to a new value < sold_count (1 < 3) is refused with 400.
+    assert_eq!(
+        client
+            .patch(format!("{base}/api/v1/admin/pay-links/{link_id}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "stock_limit": 1 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+
+    // Editing title while keeping unchanged stock_limit=2 succeeds, then restocking to 5 clears oversold_pay_links.
+    assert_eq!(
+        client
+            .patch(format!("{base}/api/v1/admin/pay-links/{link_id}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "title": "Limited Print v2", "stock_limit": 2 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .patch(format!("{base}/api/v1/admin/pay-links/{link_id}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "stock_limit": 5 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let status_after: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/status"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_after["counters"]["oversold_pay_links"], 0);
+
+    // Unmatched payments endpoint exposes pay_link_title and pay_link_qty for source='pay_link'.
+    let unmatched: serde_json::Value = client
+        .get(format!("{base}/api/v1/unmatched-payments?limit=500"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let arr = unmatched.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["source"], "pay_link");
+    assert_eq!(arr[0]["pay_link_title"], "Limited Print");
+    assert_eq!(arr[0]["pay_link_qty"], 2);
 }

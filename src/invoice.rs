@@ -1150,7 +1150,12 @@ pub fn record_payment(
             |r| r.get(0),
         )?;
         if source == "pay_link"
-            && crate::pay_links::record_paid_sale(&tx, &updated.metadata_json, now_unix())?
+            && crate::pay_links::record_paid_sale(
+                &tx,
+                &updated.store_id,
+                &updated.metadata_json,
+                now_unix(),
+            )?
         {
             oversold_pay_link = true;
             crate::audit::record(

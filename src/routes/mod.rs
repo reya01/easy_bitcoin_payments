@@ -208,7 +208,8 @@ fn request_timeout(path: &str) -> Duration {
             | "/admin/backup/check"
             | "/admin/payout/pool/upload"
             | "/admin/brand/logo"
-    ) {
+    ) || (path.starts_with("/api/v1/admin/pay-links/") && path.ends_with("/image"))
+    {
         UPLOAD_REQUEST_TIMEOUT
     } else {
         DEFAULT_REQUEST_TIMEOUT
@@ -310,12 +311,9 @@ pub fn router(state: AppState) -> Router {
         .route("/i/{id}/rails", get(checkout_rails::rails))
         // Permanent unguessable buyer receipt page (paid invoices only).
         .route("/r/{token}", get(checkout::receipt))
-        // The shop's logo on the checkout page, served from here (no outside site).
-        .route("/brand/logo", get(brand::logo))
-        // Opt-in public Payment Links (read-only pages and sanitized item photos).
+        // Opt-in public Payment Links (read-only pages).
         .route("/pay", get(pay_links::public_directory))
         .route("/pay/{slug}", get(pay_links::public_link))
-        .route("/pay/{slug}/image", get(pay_links::public_link_image))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             pay_links::stamp_client_ip,
@@ -329,6 +327,26 @@ pub fn router(state: AppState) -> Router {
                 crate::ratelimit::PUBLIC_CHECKOUT_GLOBAL_PER_MINUTE,
             )),
             crate::ratelimit::limit,
+        ));
+
+    // Public static media (shop logo + Pay Page item photos) gets its own
+    // SmoothLimiter budgets so a 50-item `/pay` storefront fan-out can never
+    // starve live `/i/{id}` checkouts.
+    let public_media = Router::new()
+        .route("/brand/logo", get(brand::logo))
+        .route("/pay/{slug}/image", get(pay_links::public_link_image))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::SmoothLimiter::new(
+                crate::ratelimit::PUBLIC_MEDIA_PER_IP_PER_MINUTE,
+                state.config.trust_proxy_headers,
+            )),
+            crate::ratelimit::limit_smooth,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::SmoothLimiter::new_global(
+                crate::ratelimit::PUBLIC_MEDIA_GLOBAL_PER_MINUTE,
+            )),
+            crate::ratelimit::limit_smooth,
         ));
 
     // Public probes: health and own-domain verification. Cache-friendly health
@@ -401,6 +419,7 @@ pub fn router(state: AppState) -> Router {
     // Invoice API + the rate-limited checkout routes sit behind the setup gate.
     let gated = Router::new()
         .merge(public_checkout)
+        .merge(public_media)
         .merge(public_pay_submit)
         .route(
             "/api/v1/invoices",
@@ -474,7 +493,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/admin/pay-links/{id}/image",
-            post(pay_links::admin_set_image)
+            get(pay_links::admin_get_image)
+                .post(pay_links::admin_set_image)
                 .delete(pay_links::admin_delete_image)
                 .layer(DefaultBodyLimit::max(
                     crate::pay_links::MAX_IMAGE_BYTES + 1024,

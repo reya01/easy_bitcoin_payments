@@ -137,10 +137,11 @@ open the emergency-exit page.
 
 Needs a real-money check or an answer from someone else:
 
-- Finish the **5 remaining real-money invoice drill checks** for the `v0.4.0` gate
-  (`1.5`, `3.1+3.2`, `4.1–4.3`, `5.1`, `10a+10d`; see [INVOICE_DRILL.md](INVOICE_DRILL.md) and
-  [INVOICE_DRILL_COVERAGE.md](INVOICE_DRILL_COVERAGE.md)). The 30-day soak and 1,000,000-sat
-  volume gate are already complete.
+- Finish the **1 remaining real-money Day 2 invoice drill check** for the `v0.4.0` gate
+  (`10a+10d`: multi-day expired invoice + next-day reconciliation; `1.5`, `3.1+3.2`, `4.1–4.3`,
+  and `5.1` were completed on `v0.3.10-rc1` mainnet on 27 December 2026; see
+  [INVOICE_DRILL.md](INVOICE_DRILL.md) and [INVOICE_DRILL_COVERAGE.md](INVOICE_DRILL_COVERAGE.md)).
+  The 30-day soak and 1,000,000-sat volume gate are already complete.
 - Observe one native `barkd 0.9.1` scheduled delegated renewal on mainnet (now
   that EBP's hand-rolled renewal scheduler is retired).
 - Confirm one fresh restore from a `v0.3.7+` `.ebpbackup` (verifying Pay Pages,

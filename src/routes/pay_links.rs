@@ -1,15 +1,15 @@
 //! HTTP routes for opt-in public Payment Links (`/pay`, `/pay/{slug}`) and
 //! their owner-authenticated admin API (`/api/v1/admin/pay-links/...`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Form, Path, Query, Request, State};
 use axum::http::{
-    header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, REFERRER_POLICY},
-    HeaderMap, HeaderValue, Method, StatusCode,
+    header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS},
+    HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
 };
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -38,6 +38,8 @@ static CREATE_SLOTS: LazyLock<Arc<Semaphore>> =
 /// Bounded in-memory cache cap for `GET /pay/{slug}/image` (max 64 × 250 KB).
 const MAX_CACHED_IMAGES: usize = 64;
 const FALLBACK_IMAGE_CACHE: &str = "public, max-age=3600";
+const ADMIN_IMMUTABLE_IMAGE_CACHE: &str = "private, max-age=31536000, immutable";
+const ADMIN_FALLBACK_IMAGE_CACHE: &str = "private, max-age=3600";
 
 /// Decoded Pay Page item photo cached in memory so `/pay/{slug}/image` serves
 /// repeat storefront visitors without acquiring the SQLite mutex or re-hashing.
@@ -50,8 +52,17 @@ pub struct CachedPayLinkImage {
 }
 
 impl CachedPayLinkImage {
-    fn new(content_type: &'static str, bytes: Vec<u8>, version: String) -> Self {
+    fn new(content_type: &'static str, bytes: Vec<u8>) -> Self {
         let etag = etag_header(&bytes);
+        // `etag_header` is `"<24-char-hex>"` (first 12 bytes of SHA-256); its
+        // first 12 hex chars (6 bytes) match `pay_links::sanitize_item_image`.
+        let version = etag
+            .to_str()
+            .expect("hex etag is ASCII")
+            .trim_matches('"')
+            .chars()
+            .take(12)
+            .collect();
         Self {
             content_type,
             bytes: Bytes::from(bytes),
@@ -72,16 +83,28 @@ impl CachedPayLinkImage {
     }
 }
 
+enum ImageCacheLookup {
+    Hit(Arc<CachedPayLinkImage>),
+    NotFound,
+    Miss(u64),
+}
+
 #[derive(Default)]
 struct PayLinkImageCacheInner {
     generation: u64,
+    enabled: Option<bool>,
+    /// Bounded set (≤ 50 slugs) of active links that currently have a photo.
+    /// Allows arbitrary 404 slug probes to be rejected without hitting SQLite
+    /// and without storing attacker-supplied strings in memory.
+    active_photo_slugs: Option<HashSet<String>>,
     entries: HashMap<String, Arc<CachedPayLinkImage>>,
     order: VecDeque<String>,
 }
 
 /// Per-`AppState` bounded cache for active Pay Page item photos.
-/// Only caches verified active images (never negative 404s) so arbitrary
-/// attacker slug probes cannot evict real catalog photos.
+/// Tracks the global enabled flag and the bounded set of active photo slugs
+/// (≤ 50 entries) so disabled/missing probes never touch SQLite and never
+/// evict real catalog photos.
 #[derive(Clone, Default)]
 pub struct PayLinkImageCache {
     inner: Arc<RwLock<PayLinkImageCacheInner>>,
@@ -92,37 +115,70 @@ impl PayLinkImageCache {
         Self::default()
     }
 
-    fn get_cached(&self, slug: &str) -> Result<Arc<CachedPayLinkImage>, u64> {
+    fn lookup(&self, slug: &str) -> ImageCacheLookup {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        match guard.entries.get(slug) {
-            Some(img) => Ok(img.clone()),
-            None => Err(guard.generation),
+        if guard.enabled == Some(false) {
+            return ImageCacheLookup::NotFound;
+        }
+        if guard.enabled == Some(true) {
+            if let Some(img) = guard.entries.get(slug) {
+                return ImageCacheLookup::Hit(img.clone());
+            }
+            if guard
+                .active_photo_slugs
+                .as_ref()
+                .is_some_and(|set| !set.contains(slug))
+            {
+                return ImageCacheLookup::NotFound;
+            }
+        }
+        ImageCacheLookup::Miss(guard.generation)
+    }
+
+    fn populate_disabled_if_unchanged(&self, generation: u64) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if guard.generation == generation {
+            guard.enabled = Some(false);
+            guard.active_photo_slugs = None;
+            guard.entries.clear();
+            guard.order.clear();
         }
     }
 
-    fn populate_if_unchanged(&self, generation: u64, slug: String, img: Arc<CachedPayLinkImage>) {
+    fn populate_if_unchanged(
+        &self,
+        generation: u64,
+        active_slugs: HashSet<String>,
+        loaded: Option<(String, Arc<CachedPayLinkImage>)>,
+    ) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if guard.generation != generation {
             return;
         }
-        if !guard.entries.contains_key(&slug) {
-            while guard.entries.len() >= MAX_CACHED_IMAGES {
-                if let Some(evicted) = guard.order.pop_front() {
-                    guard.entries.remove(&evicted);
-                } else {
-                    break;
+        guard.enabled = Some(true);
+        guard.active_photo_slugs = Some(active_slugs);
+        if let Some((slug, img)) = loaded {
+            if !guard.entries.contains_key(&slug) {
+                while guard.entries.len() >= MAX_CACHED_IMAGES {
+                    if let Some(evicted) = guard.order.pop_front() {
+                        guard.entries.remove(&evicted);
+                    } else {
+                        break;
+                    }
                 }
+                guard.order.push_back(slug.clone());
             }
-            guard.order.push_back(slug.clone());
+            guard.entries.insert(slug, img);
         }
-        guard.entries.insert(slug, img);
     }
 
-    /// Clear all cached photos and bump the generation counter so any in-flight
-    /// cold read cannot repopulate stale bytes after a write/toggle/delete.
+    /// Clear all cached photos and metadata and bump the generation counter so
+    /// any in-flight cold read cannot repopulate stale bytes after a mutation.
     pub fn invalidate_all(&self) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.generation = guard.generation.wrapping_add(1);
+        guard.enabled = None;
+        guard.active_photo_slugs = None;
         guard.entries.clear();
         guard.order.clear();
     }
@@ -332,6 +388,13 @@ pub async fn public_directory(State(state): State<AppState>) -> Result<Response,
     Ok(html_response(StatusCode::OK, html))
 }
 
+fn not_found_no_store() -> Response {
+    let mut resp = AppError::NotFound.into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 /// `GET /pay/{slug}/image` — serve the sanitized PNG/JPEG/WebP item photo for
 /// an active public Pay Page (404 when Pay Pages are disabled, the link is
 /// paused/missing, or no photo is set).
@@ -342,11 +405,12 @@ pub async fn public_link_image(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let Ok(clean_slug) = pay_links::validate_slug(&slug) else {
-        return Err(AppError::NotFound);
+        return Ok(not_found_no_store());
     };
-    let cached = match state.pay_link_image_cache.get_cached(&clean_slug) {
-        Ok(img) => img,
-        Err(generation) => {
+    let cached = match state.pay_link_image_cache.lookup(&clean_slug) {
+        ImageCacheLookup::Hit(img) => img,
+        ImageCacheLookup::NotFound => return Ok(not_found_no_store()),
+        ImageCacheLookup::Miss(generation) => {
             let slug_for_db = clean_slug.clone();
             let loaded = state
                 .db
@@ -354,16 +418,31 @@ pub async fn public_link_image(
                     if !pay_links::is_enabled(conn)? {
                         return Ok(None);
                     }
-                    pay_links::get_image_by_slug(conn, &slug_for_db)
+                    let active_slugs = pay_links::list_active_photo_slugs(conn)?;
+                    let img = if active_slugs.contains(&slug_for_db) {
+                        pay_links::get_image_by_slug(conn, &slug_for_db)?
+                    } else {
+                        None
+                    };
+                    Ok(Some((active_slugs, img)))
                 })
-                .await?
-                .map(|img| Arc::new(CachedPayLinkImage::new(img.mime, img.bytes, img.version)));
-            let Some(img) = loaded else {
-                return Err(AppError::NotFound);
+                .await?;
+            let Some((active_slugs, img_opt)) = loaded else {
+                state
+                    .pay_link_image_cache
+                    .populate_disabled_if_unchanged(generation);
+                return Ok(not_found_no_store());
             };
-            state
-                .pay_link_image_cache
-                .populate_if_unchanged(generation, clean_slug, img.clone());
+            let cached_opt =
+                img_opt.map(|img| Arc::new(CachedPayLinkImage::new(img.mime, img.bytes)));
+            state.pay_link_image_cache.populate_if_unchanged(
+                generation,
+                active_slugs,
+                cached_opt.clone().map(|img| (clean_slug, img)),
+            );
+            let Some(img) = cached_opt else {
+                return Ok(not_found_no_store());
+            };
             img
         }
     };
@@ -550,9 +629,12 @@ pub async fn public_link(
                     Some(l) => pay_links::count_open_invoices_for_link(conn, &l.id, now)?,
                     None => 0,
                 };
-                let has_other_active = match &s {
-                    Some(st) => !pay_links::list_active_public(conn, &st.id)?.is_empty(),
-                    None => false,
+                let has_other_active = match (&s, &link) {
+                    (Some(st), None) => pay_links::has_any_active_public(conn, &st.id)?,
+                    (Some(st), Some(l)) if !l.active => {
+                        pay_links::has_any_active_public(conn, &st.id)?
+                    }
+                    _ => false,
                 };
                 Ok((
                     true,
@@ -807,9 +889,12 @@ pub async fn public_submit(
                     Some(l) => pay_links::count_open_invoices_for_link(conn, &l.id, now)?,
                     None => 0,
                 };
-                let has_other_active = match &s {
-                    Some(st) => !pay_links::list_active_public(conn, &st.id)?.is_empty(),
-                    None => false,
+                let has_other_active = match (&s, &link) {
+                    (Some(st), None) => pay_links::has_any_active_public(conn, &st.id)?,
+                    (Some(st), Some(l)) if !l.active => {
+                        pay_links::has_any_active_public(conn, &st.id)?
+                    }
+                    _ => false,
                 };
                 Ok((
                     true,
@@ -899,14 +984,15 @@ pub async fn public_submit(
     state.pow.note_attempt(&ip, now);
 
     let render_err_for = |current: &PayLink, status: StatusCode, msg: Option<&str>| {
-        let avail_cur = pay_links::availability(current, now);
+        let eval_now = now_unix();
+        let avail_cur = pay_links::availability(current, eval_now);
         let next_pow_required = !paused
             && matches!(avail_cur, pay_links::LinkAvailability::Available { .. })
             && !plain_lan
             && state
                 .pow
-                .needs_challenge_for_link(&ip, open_count, open_for_link, now);
-        let challenge = next_pow_required.then(|| crate::pow::issue(&current.slug, now));
+                .needs_challenge_for_link(&ip, open_count, open_for_link, eval_now);
+        let challenge = next_pow_required.then(|| crate::pow::issue(&current.slug, eval_now));
         let html = pay_links::render_link_html_with_opts(
             &s.name,
             brand["logo"].as_str(),
@@ -916,7 +1002,7 @@ pub async fn public_submit(
                 paused,
                 error_msg: msg,
                 pow: challenge.as_ref(),
-                now: Some(now),
+                now: Some(eval_now),
             },
         );
         html_response(status, html)
@@ -1081,13 +1167,18 @@ pub async fn public_submit(
     enum InsertOutcome {
         Created,
         AddressInUse,
-        Paused,
+        Disabled,
+        GlobalPaused,
+        Deleted(bool),
+        Paused(String, bool),
+        QuantityPolicyChanged(Box<PayLink>),
         Unavailable(Box<PayLink>, pay_links::AvailabilityError),
     }
 
-    // Fetch a fresh address and atomically re-check link availability + open
-    // caps + address uniqueness + insert + source tagging inside one SQLite
-    // transaction. Retry once if an address collides concurrently.
+    // Fetch a fresh address and atomically re-check global toggles, link
+    // state, quantity policy, availability, open caps, address uniqueness,
+    // insert, and source tagging inside one SQLite transaction. Retry once if
+    // an address collides concurrently.
     let mut created_ok = false;
     for attempt in 0..2 {
         let addresses = match fresh_address().await {
@@ -1100,7 +1191,7 @@ pub async fn public_submit(
                 ));
             }
         };
-        let new_invoice = NewInvoice {
+        let mut new_invoice = NewInvoice {
             id: invoice_id.clone(),
             store_id: s.id.clone(),
             order_id: None,
@@ -1123,22 +1214,41 @@ pub async fn public_submit(
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
+                let tx_now = now_unix();
+                if !pay_links::is_enabled(&tx)? {
+                    return Ok(InsertOutcome::Disabled);
+                }
+                if crate::shopkey::is_paused(&tx)? {
+                    return Ok(InsertOutcome::GlobalPaused);
+                }
                 let Some(fresh) = pay_links::get_by_id(&tx, &store_id, &link_id_for_cap)? else {
-                    return Ok(InsertOutcome::Paused);
+                    let other = pay_links::has_any_active_public(&tx, &store_id)?;
+                    return Ok(InsertOutcome::Deleted(other));
                 };
                 if !fresh.active {
-                    return Ok(InsertOutcome::Paused);
+                    let other = pay_links::has_any_active_public(&tx, &store_id)?;
+                    return Ok(InsertOutcome::Paused(fresh.title, other));
                 }
-                if let Err(err) = pay_links::check_availability(&fresh, qty_for_tx, now) {
+                let qty_allowed = qty_for_tx == 1
+                    || (fresh.fixed_amount.is_some()
+                        && fresh.allow_quantity
+                        && qty_for_tx
+                            <= fresh
+                                .max_quantity
+                                .clamp(1, pay_links::MAX_QUANTITY_HARD_CAP));
+                if !qty_allowed {
+                    return Ok(InsertOutcome::QuantityPolicyChanged(Box::new(fresh)));
+                }
+                if let Err(err) = pay_links::check_availability(&fresh, qty_for_tx, tx_now) {
                     return Ok(InsertOutcome::Unavailable(Box::new(fresh), err));
                 }
-                if pay_links::count_open_invoices(&tx, now)? >= pay_links::MAX_OPEN_INVOICES {
+                if pay_links::count_open_invoices(&tx, tx_now)? >= pay_links::MAX_OPEN_INVOICES {
                     return Err(AppError::TooManyRequests(
                         "Too many open payments right now. Please try again in a few minutes."
                             .into(),
                     ));
                 }
-                if pay_links::count_open_invoices_for_link(&tx, &link_id_for_cap, now)?
+                if pay_links::count_open_invoices_for_link(&tx, &link_id_for_cap, tx_now)?
                     >= pay_links::MAX_OPEN_INVOICES_PER_LINK
                 {
                     return Err(AppError::TooManyRequests(
@@ -1149,6 +1259,7 @@ pub async fn public_submit(
                 if invoice::ark_address_in_use(&tx, &new_invoice.ark_address)? {
                     return Ok(InsertOutcome::AddressInUse);
                 }
+                new_invoice.expires_at = tx_now + pay_links::OPEN_SECS;
                 invoice::insert_with_cap(
                     &tx,
                     &new_invoice,
@@ -1171,18 +1282,78 @@ pub async fn public_submit(
                 created_ok = true;
                 break;
             }
-            Ok(InsertOutcome::Paused) => {
+            Ok(InsertOutcome::Disabled) => {
+                return Ok(html_response(
+                    StatusCode::NOT_FOUND,
+                    pay_links::render_notice_html(
+                        None,
+                        None,
+                        "Payment pages are not enabled",
+                        "This server is not accepting payments through public pay pages right now.",
+                        None,
+                        None,
+                        is_test,
+                    ),
+                ));
+            }
+            Ok(InsertOutcome::GlobalPaused) => {
+                let html = pay_links::render_link_html_with_opts(
+                    &s.name,
+                    brand["logo"].as_str(),
+                    &link,
+                    pay_links::RenderLinkOpts {
+                        is_test_mode: is_test,
+                        paused: true,
+                        error_msg: Some("Payments are paused right now. Please try again later."),
+                        pow: None,
+                        now: Some(now_unix()),
+                    },
+                );
+                return Ok(html_response(StatusCode::SERVICE_UNAVAILABLE, html));
+            }
+            Ok(InsertOutcome::Deleted(other_active)) => {
+                let (href, lbl) = if other_active {
+                    (Some("/pay"), Some("View active payment pages"))
+                } else {
+                    (None, None)
+                };
                 return Ok(html_response(
                     StatusCode::NOT_FOUND,
                     pay_links::render_notice_html(
                         Some(&s.name),
                         brand["logo"].as_str(),
-                        &format!("{} is paused", link.title),
-                        "This payment page is paused right now. Please check back later.",
-                        action_href,
-                        action_label,
+                        "Payment page not found",
+                        "We couldn't find that payment page. It may have been removed or the link may have a typo.",
+                        href,
+                        lbl,
                         is_test,
                     ),
+                ));
+            }
+            Ok(InsertOutcome::Paused(title, other_active)) => {
+                let (href, lbl) = if other_active {
+                    (Some("/pay"), Some("View active payment pages"))
+                } else {
+                    (None, None)
+                };
+                return Ok(html_response(
+                    StatusCode::NOT_FOUND,
+                    pay_links::render_notice_html(
+                        Some(&s.name),
+                        brand["logo"].as_str(),
+                        &format!("{title} is paused"),
+                        "This payment page is paused right now. Please check back later.",
+                        href,
+                        lbl,
+                        is_test,
+                    ),
+                ));
+            }
+            Ok(InsertOutcome::QuantityPolicyChanged(fresh)) => {
+                return Ok(render_err_for(
+                    &fresh,
+                    StatusCode::CONFLICT,
+                    Some("This page's quantity limit changed. Please choose a quantity and try again."),
                 ));
             }
             Ok(InsertOutcome::Unavailable(fresh, err)) => {
@@ -1370,6 +1541,57 @@ pub async fn admin_update(
         return Err(AppError::NotFound);
     };
     Ok(Json(link))
+}
+
+/// `GET /api/v1/admin/pay-links/{id}/image` — serve a Pay Page's sanitized
+/// item photo to the signed-in owner dashboard (including paused Pay Pages or
+/// while public Pay Pages are turned off).
+pub async fn admin_get_image(
+    State(state): State<AppState>,
+    auth: OwnerAuth,
+    Path(id): Path<String>,
+    Query(q): Query<VersionQuery>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let store_id = auth.store.id.clone();
+    let Some(img) = state
+        .db
+        .call(move |conn| pay_links::get_image_by_id(conn, &store_id, &id))
+        .await?
+    else {
+        return Ok(not_found_no_store());
+    };
+    let cached = CachedPayLinkImage::new(img.mime, img.bytes);
+    let cache_control = if cached.matches_version(q.v.as_deref()) {
+        ADMIN_IMMUTABLE_IMAGE_CACHE
+    } else {
+        ADMIN_FALLBACK_IMAGE_CACHE
+    };
+    let corp = HeaderName::from_static("cross-origin-resource-policy");
+    let etag_str = cached.etag.to_str().unwrap_or("");
+    if if_none_match(&headers, etag_str) {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
+                (ETAG, cached.etag),
+                (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+                (corp, HeaderValue::from_static("same-origin")),
+            ],
+        )
+            .into_response());
+    }
+    Ok((
+        [
+            (CONTENT_TYPE, HeaderValue::from_static(cached.content_type)),
+            (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
+            (ETAG, cached.etag),
+            (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (corp, HeaderValue::from_static("same-origin")),
+        ],
+        cached.bytes,
+    )
+        .into_response())
 }
 
 /// `POST /api/v1/admin/pay-links/{id}/image` — upload or replace a Pay Page item

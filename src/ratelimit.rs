@@ -61,6 +61,11 @@ pub const PROBE_GLOBAL_PER_MINUTE: u32 = 120;
 pub const SETUP_GLOBAL_PER_MINUTE: u32 = 120;
 /// All public checkout/pay pages together, on top of the per-client limit.
 pub const PUBLIC_CHECKOUT_GLOBAL_PER_MINUTE: u32 = 600;
+/// Public static media routes (`/brand/logo`, `/pay/{slug}/image`): separate
+/// from `/i/*` checkouts so storefront grids with up to 50 item photos never
+/// exhaust live checkout rate limits.
+pub const PUBLIC_MEDIA_PER_IP_PER_MINUTE: u32 = 600;
+pub const PUBLIC_MEDIA_GLOBAL_PER_MINUTE: u32 = 3_000;
 /// Non-braked admin and API routes: protects the single SQLite connection from
 /// fake-key/fake-cookie floods while staying well above normal owner and shop-burst use.
 pub const ADMIN_API_PER_IP_PER_MINUTE: u32 = 1_200;

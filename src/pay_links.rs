@@ -609,14 +609,20 @@ pub fn parse_quantity(link: &PayLink, raw: Option<&str>) -> Result<u32, AppError
     Ok(qty)
 }
 
+fn parse_quantity_from_meta(meta: &serde_json::Value) -> u32 {
+    meta.get("pay_link_qty")
+        .and_then(|q| q.as_u64())
+        .filter(|&n| (1..=u64::from(MAX_QUANTITY_HARD_CAP)).contains(&n))
+        .map(|n| n as u32)
+        .unwrap_or(1)
+}
+
 /// Read the validated `pay_link_qty` stored inside an invoice's `metadata_json`,
 /// defaulting safely to `1` for legacy invoices or missing/invalid values.
 pub fn parse_metadata_quantity(metadata_json: &str) -> u32 {
     serde_json::from_str::<serde_json::Value>(metadata_json)
         .ok()
-        .and_then(|v| v.get("pay_link_qty").and_then(|q| q.as_u64()))
-        .filter(|&n| (1..=u64::from(MAX_QUANTITY_HARD_CAP)).contains(&n))
-        .map(|n| n as u32)
+        .map(|v| parse_quantity_from_meta(&v))
         .unwrap_or(1)
 }
 
@@ -654,8 +660,9 @@ pub fn check_availability(link: &PayLink, qty: u32, now: i64) -> Result<(), Avai
 pub fn effective_max_quantity(link: &PayLink, remaining: Option<i64>) -> u32 {
     let cap = link.max_quantity.clamp(1, MAX_QUANTITY_HARD_CAP);
     match remaining {
-        Some(rem) if rem > 0 => cap.min(u32::try_from(rem).unwrap_or(u32::MAX)),
-        _ => cap,
+        Some(rem) if rem <= 0 => 0,
+        Some(rem) => cap.min(u32::try_from(rem).unwrap_or(u32::MAX)),
+        None => cap,
     }
 }
 
@@ -1009,8 +1016,13 @@ pub fn create(
         }
     }
 
+    if fixed_amount.is_none() && input.allow_quantity {
+        return Err(AppError::BadRequest(
+            "Quantity selection is only available on fixed-price payment pages.".into(),
+        ));
+    }
     let allow_custom = fixed_amount.is_none() && input.allow_custom;
-    let allow_quantity = fixed_amount.is_some() && input.allow_quantity;
+    let allow_quantity = input.allow_quantity;
     let max_quantity = validate_max_quantity(input.max_quantity)?;
     let stock_limit = validate_stock_limit(input.stock_limit)?;
     let closes_at = validate_closes_at(input.closes_at)?;
@@ -1054,6 +1066,13 @@ pub fn create(
         }
         for preset in &presets {
             check_sats(preset)?;
+        }
+    } else {
+        if let Some(fixed) = fixed_amount.as_deref() {
+            multiply_fiat_amount(&currency, fixed, 1)?;
+        }
+        for preset in &presets {
+            multiply_fiat_amount(&currency, preset, 1)?;
         }
     }
 
@@ -1185,6 +1204,47 @@ pub fn list_active_public(conn: &Connection, store_id: &str) -> Result<Vec<PayLi
     Ok(out)
 }
 
+/// Lightweight check for whether the store has at least one public storefront
+/// Pay Page (used for notice pages without loading every row).
+pub fn has_any_active_public(conn: &Connection, store_id: &str) -> Result<bool, AppError> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM pay_links
+             WHERE store_id = ?1
+               AND active = 1
+               AND show_in_directory = 1
+               AND NOT (hide_when_sold_out = 1 AND stock_limit IS NOT NULL AND sold_count >= stock_limit)
+         )",
+        params![store_id],
+        |r| r.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+/// Count Pay Pages for `store_id` whose `sold_count` currently exceeds their
+/// configured `stock_limit`.
+pub fn count_oversold(conn: &Connection, store_id: &str) -> Result<i64, AppError> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pay_links
+         WHERE store_id = ?1 AND stock_limit IS NOT NULL AND sold_count > stock_limit",
+        params![store_id],
+        |r| r.get(0),
+    )?;
+    Ok(n)
+}
+
+/// True when the specified Pay Page currently has `sold_count > stock_limit`.
+pub fn is_oversold_by_id(conn: &Connection, store_id: &str, id: &str) -> Result<bool, AppError> {
+    let row: Option<(Option<i64>, i64)> = conn
+        .query_row(
+            "SELECT stock_limit, sold_count FROM pay_links WHERE id = ?1 AND store_id = ?2",
+            params![id, store_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.is_some_and(|(cap, sold)| cap.is_some_and(|c| sold > c)))
+}
+
 pub fn get_by_slug(conn: &Connection, slug: &str) -> Result<Option<PayLink>, AppError> {
     let Ok(clean) = validate_slug(slug) else {
         return Ok(None);
@@ -1236,7 +1296,8 @@ pub fn update(
     patch: UpdatePayLink,
     now: i64,
 ) -> Result<Option<PayLink>, AppError> {
-    let Some(existing) = get_by_id(conn, store_id, id)? else {
+    let tx = conn.unchecked_transaction()?;
+    let Some(existing) = get_by_id(&tx, store_id, id)? else {
         return Ok(None);
     };
 
@@ -1273,7 +1334,18 @@ pub fn update(
         None => existing.max_quantity,
     };
     let stock_limit = match patch.stock_limit {
-        Some(opt) => validate_stock_limit(opt)?,
+        Some(opt) => {
+            let validated = validate_stock_limit(opt)?;
+            if let Some(cap) = validated {
+                if validated != existing.stock_limit && cap < existing.sold_count {
+                    return Err(AppError::BadRequest(format!(
+                        "Stock limit cannot be below {} (already sold). Raise the limit or leave blank for unlimited.",
+                        existing.sold_count
+                    )));
+                }
+            }
+            validated
+        }
         None => existing.stock_limit,
     };
     let closes_at = match patch.closes_at {
@@ -1291,7 +1363,7 @@ pub fn update(
         None => existing.sort_order,
     };
 
-    conn.execute(
+    tx.execute(
         "UPDATE pay_links
          SET title = ?1,
              description = ?2,
@@ -1324,7 +1396,9 @@ pub fn update(
         ],
     )?;
 
-    get_by_id(conn, store_id, id)
+    let updated = get_by_id(&tx, store_id, id)?;
+    tx.commit()?;
+    Ok(updated)
 }
 
 /// Atomically credit a settled Pay Page invoice's units into `pay_links.sold_count`
@@ -1335,6 +1409,7 @@ pub fn update(
 /// is never refused — funds are always accounted for and the owner is alerted.
 pub fn record_paid_sale(
     conn: &Connection,
+    store_id: &str,
     metadata_json: &str,
     now: i64,
 ) -> Result<bool, AppError> {
@@ -1348,19 +1423,19 @@ pub fn record_paid_sale(
     else {
         return Ok(false);
     };
-    let qty = i64::from(parse_metadata_quantity(metadata_json));
+    let qty = i64::from(parse_quantity_from_meta(&meta));
     let changed = conn.execute(
         "UPDATE pay_links
          SET sold_count = sold_count + ?1, updated_at = ?2
-         WHERE id = ?3",
-        params![qty, now, link_id],
+         WHERE id = ?3 AND store_id = ?4",
+        params![qty, now, link_id, store_id],
     )?;
     if changed == 0 {
         return Ok(false);
     }
     let (stock_limit, sold_count): (Option<i64>, i64) = conn.query_row(
-        "SELECT stock_limit, sold_count FROM pay_links WHERE id = ?1",
-        params![link_id],
+        "SELECT stock_limit, sold_count FROM pay_links WHERE id = ?1 AND store_id = ?2",
+        params![link_id, store_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok(stock_limit.is_some_and(|cap| sold_count > cap))
@@ -1437,9 +1512,6 @@ pub fn store_sanitized_image(
     image: &PayLinkImage,
     now: i64,
 ) -> Result<Option<PayLink>, AppError> {
-    if get_by_id(conn, store_id, id)?.is_none() {
-        return Ok(None);
-    }
     if image.bytes.is_empty()
         || image.bytes.len() > MAX_IMAGE_BYTES
         || crate::brand::logo_type(&image.bytes) != Some(image.mime)
@@ -1448,7 +1520,11 @@ pub fn store_sanitized_image(
             "Use a PNG, JPEG or WebP picture under 250 KB.".into(),
         ));
     }
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    if get_by_id(&tx, store_id, id)?.is_none() {
+        return Ok(None);
+    }
+    tx.execute(
         "INSERT INTO pay_link_images (link_id, mime, bytes, version)
          VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(link_id) DO UPDATE
@@ -1457,11 +1533,13 @@ pub fn store_sanitized_image(
              version = excluded.version",
         params![id, image.mime, &image.bytes, &image.version],
     )?;
-    conn.execute(
+    tx.execute(
         "UPDATE pay_links SET updated_at = ?1 WHERE id = ?2 AND store_id = ?3",
         params![now, id, store_id],
     )?;
-    get_by_id(conn, store_id, id)
+    let updated = get_by_id(&tx, store_id, id)?;
+    tx.commit()?;
+    Ok(updated)
 }
 
 /// Store or replace a sanitized item photo for one Pay Page.
@@ -1485,18 +1563,33 @@ pub fn delete_image(
     id: &str,
     now: i64,
 ) -> Result<Option<PayLink>, AppError> {
-    if get_by_id(conn, store_id, id)?.is_none() {
+    let tx = conn.unchecked_transaction()?;
+    if get_by_id(&tx, store_id, id)?.is_none() {
         return Ok(None);
     }
-    conn.execute(
+    tx.execute(
         "DELETE FROM pay_link_images WHERE link_id = ?1",
         params![id],
     )?;
-    conn.execute(
+    tx.execute(
         "UPDATE pay_links SET updated_at = ?1 WHERE id = ?2 AND store_id = ?3",
         params![now, id, store_id],
     )?;
-    get_by_id(conn, store_id, id)
+    let updated = get_by_id(&tx, store_id, id)?;
+    tx.commit()?;
+    Ok(updated)
+}
+
+fn validate_loaded_image(bytes: Vec<u8>, version: String) -> Option<PayLinkImage> {
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mime = crate::brand::logo_type(&bytes)?;
+    Some(PayLinkImage {
+        mime,
+        bytes,
+        version,
+    })
 }
 
 /// Load a public Pay Page's item photo by slug (active links only).
@@ -1516,20 +1609,47 @@ pub fn get_image_by_slug(conn: &Connection, slug: &str) -> Result<Option<PayLink
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((bytes, version)) = row else {
-        return Ok(None);
-    };
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
-        return Ok(None);
+    Ok(row.and_then(|(bytes, version)| validate_loaded_image(bytes, version)))
+}
+
+/// Load a Pay Page's item photo by store + link ID for the authenticated owner
+/// dashboard (including paused Pay Pages so thumbnails stay visible in admin).
+pub fn get_image_by_id(
+    conn: &Connection,
+    store_id: &str,
+    id: &str,
+) -> Result<Option<PayLinkImage>, AppError> {
+    let row: Option<(Vec<u8>, String)> = conn
+        .query_row(
+            "SELECT img.bytes, img.version
+             FROM pay_link_images img
+             JOIN pay_links p ON p.id = img.link_id
+             WHERE p.id = ?1 AND p.store_id = ?2",
+            params![id, store_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.and_then(|(bytes, version)| validate_loaded_image(bytes, version)))
+}
+
+/// Return the set of active Pay Page slugs that currently have a stored item
+/// photo (bounded by `MAX_LINKS_PER_STORE` = 50), allowing the HTTP image cache
+/// to answer negative 404 probes without hitting SQLite.
+pub fn list_active_photo_slugs(
+    conn: &Connection,
+) -> Result<std::collections::HashSet<String>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT p.slug
+         FROM pay_link_images img
+         JOIN pay_links p ON p.id = img.link_id
+         WHERE p.active = 1",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut out = std::collections::HashSet::new();
+    for r in rows {
+        out.insert(r?);
     }
-    let Some(mime) = crate::brand::logo_type(&bytes) else {
-        return Ok(None);
-    };
-    Ok(Some(PayLinkImage {
-        mime,
-        bytes,
-        version,
-    }))
+    Ok(out)
 }
 
 fn escape_html(s: &str) -> String {
@@ -1647,6 +1767,14 @@ fn format_sats(n: i64) -> String {
 pub fn format_fiat_amount(currency: &str, amt: &str) -> String {
     let t = amt.trim();
     if currency.eq_ignore_ascii_case("JPY") {
+        if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+            let trimmed = t.trim_start_matches('0');
+            return if trimmed.is_empty() {
+                "0".to_string()
+            } else {
+                trimmed.to_string()
+            };
+        }
         return t.to_string();
     }
     let mut parts = t.split('.');
@@ -1734,7 +1862,7 @@ pub fn render_directory_html_at(
     } else {
         ""
     };
-    let main_open = if links.is_empty() {
+    let main_open = if links.len() <= 1 {
         "<main>"
     } else {
         "<main class=\"store-main\">"
@@ -3447,31 +3575,74 @@ mod tests {
 
             // Record paid sales atomically and verify stock / oversold detection.
             let meta_q3 = format!(r#"{{"pay_link_id":"{}","pay_link_qty":3}}"#, first.id);
-            assert!(!record_paid_sale(conn, &meta_q3, 1_700_000_010)?);
+            // Cross-store sale does not affect another store's link.
+            assert!(!record_paid_sale(
+                conn,
+                "st_other",
+                &meta_q3,
+                1_700_000_009
+            )?);
+            assert_eq!(get_by_id(conn, &s.id, &first.id)?.unwrap().sold_count, 0);
+
+            assert!(!record_paid_sale(conn, &s.id, &meta_q3, 1_700_000_010)?);
             let after3 = get_by_id(conn, &s.id, &first.id)?.unwrap();
             assert_eq!(after3.sold_count, 3);
             assert!(!after3.is_oversold());
             assert_eq!(after3.remaining_stock(), Some(2));
+            assert_eq!(count_oversold(conn, &s.id)?, 0);
+            assert!(!is_oversold_by_id(conn, &s.id, &first.id)?);
 
             // Reaching exact limit (3 + 2 = 5) is sold out, NOT oversold; hide_when_sold_out hides it from /pay.
             let meta_q2 = format!(r#"{{"pay_link_id":"{}","pay_link_qty":2}}"#, first.id);
-            assert!(!record_paid_sale(conn, &meta_q2, 1_700_000_011)?);
+            assert!(!record_paid_sale(conn, &s.id, &meta_q2, 1_700_000_011)?);
             let after5 = get_by_id(conn, &s.id, &first.id)?.unwrap();
             assert_eq!(after5.sold_count, 5);
             assert!(!after5.is_oversold());
             assert_eq!(list_active_public(conn, &s.id)?.len(), 1);
+            assert!(has_any_active_public(conn, &s.id)?);
 
             // Simultaneous extra unit (5 + 1 = 6 > 5) returns oversold=true.
             let meta_q1 = format!(r#"{{"pay_link_id":"{}","pay_link_qty":1}}"#, first.id);
-            assert!(record_paid_sale(conn, &meta_q1, 1_700_000_012)?);
+            assert!(record_paid_sale(conn, &s.id, &meta_q1, 1_700_000_012)?);
             let after6 = get_by_id(conn, &s.id, &first.id)?.unwrap();
             assert_eq!(after6.sold_count, 6);
             assert!(after6.is_oversold());
+            assert_eq!(count_oversold(conn, &s.id)?, 1);
+            assert!(is_oversold_by_id(conn, &s.id, &first.id)?);
+
+            // Lowering stock_limit to a NEW cap below sold_count=6 is rejected,
+            // while keeping the unchanged oversold cap (5) on an unrelated title edit succeeds.
+            assert!(update(
+                conn,
+                &s.id,
+                &first.id,
+                UpdatePayLink {
+                    stock_limit: Some(Some(4)),
+                    ..Default::default()
+                },
+                1_700_000_015,
+            )
+            .is_err());
+            let still_oversold = update(
+                conn,
+                &s.id,
+                &first.id,
+                UpdatePayLink {
+                    title: Some("Shirt (Temp)".into()),
+                    stock_limit: Some(Some(5)),
+                    ..Default::default()
+                },
+                1_700_000_016,
+            )?
+            .unwrap();
+            assert_eq!(still_oversold.title, "Shirt (Temp)");
+            assert_eq!(still_oversold.stock_limit, Some(5));
 
             // Missing or deleted link IDs are harmless no-ops.
-            assert!(!record_paid_sale(conn, "{}", 1_700_000_013)?);
+            assert!(!record_paid_sale(conn, &s.id, "{}", 1_700_000_013)?);
             assert!(!record_paid_sale(
                 conn,
+                &s.id,
                 r#"{"pay_link_id":"pl_deleted","pay_link_qty":2}"#,
                 1_700_000_013
             )?);
@@ -3799,5 +3970,342 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn png_of_exact_size(total_len: usize) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        // 8 (sig) + 25 (IHDR) + 12 (IDAT framing) + 12 (IEND) = 57 bytes overhead.
+        assert!(total_len >= 57);
+        let idat_len = total_len - 57;
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&TEST_PNG_1X1[..33]); // signature + IHDR
+        out.extend_from_slice(&(idat_len as u32).to_be_bytes());
+        let idat_start = out.len();
+        out.extend_from_slice(b"IDAT");
+        out.resize(out.len() + idat_len, 0u8);
+        let crc = crc32(&out[idat_start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out.extend_from_slice(&TEST_PNG_1X1[TEST_PNG_1X1.len() - 12..]); // IEND
+        assert_eq!(out.len(), total_len);
+        out
+    }
+
+    #[tokio::test]
+    async fn image_boundaries_tamper_guards_and_admin_image_queries() {
+        assert_eq!(MAX_IMAGE_BYTES, 250 * 1024);
+
+        // Exact MAX_IMAGE_BYTES valid PNG succeeds; MAX_IMAGE_BYTES + 1 fails.
+        let exact = png_of_exact_size(MAX_IMAGE_BYTES);
+        let img_exact = sanitize_item_image(&exact).unwrap();
+        assert_eq!(img_exact.mime, "image/png");
+        assert_eq!(img_exact.bytes.len(), MAX_IMAGE_BYTES);
+
+        let over = png_of_exact_size(MAX_IMAGE_BYTES + 1);
+        assert!(sanitize_item_image(&over).is_err());
+
+        let db = Db::open(":memory:").unwrap();
+        db.call(move |conn| {
+            let (s, _, _) = store::create(conn, "Boundary Shop", None)?;
+            let (other, _, _) = store::create(conn, "Other Shop", None)?;
+            let link = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "exact-img".into(),
+                    title: "Exact Img".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("5".into()),
+                    allow_custom: false,
+                    ..Default::default()
+                },
+                1_700_000_000,
+            )?;
+            let no_img = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "no-img".into(),
+                    title: "No Img".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("5".into()),
+                    allow_custom: false,
+                    ..Default::default()
+                },
+                1_700_000_001,
+            )?;
+
+            // store_sanitized_image rejects empty, oversized, and mismatched-mime images.
+            let empty_img = PayLinkImage {
+                mime: "image/png",
+                bytes: vec![],
+                version: "000000000000".into(),
+            };
+            assert!(
+                store_sanitized_image(conn, &s.id, &link.id, &empty_img, 1_700_000_002).is_err()
+            );
+            let over_img = PayLinkImage {
+                mime: "image/png",
+                bytes: over.clone(),
+                version: "000000000000".into(),
+            };
+            assert!(
+                store_sanitized_image(conn, &s.id, &link.id, &over_img, 1_700_000_002).is_err()
+            );
+            let wrong_mime = PayLinkImage {
+                mime: "image/jpeg",
+                bytes: TEST_PNG_1X1.to_vec(),
+                version: "000000000000".into(),
+            };
+            assert!(
+                store_sanitized_image(conn, &s.id, &link.id, &wrong_mime, 1_700_000_002).is_err()
+            );
+
+            // Exact MAX_IMAGE_BYTES stores cleanly and reads back via both public and admin queries.
+            let saved = store_sanitized_image(conn, &s.id, &link.id, &img_exact, 1_700_000_003)?
+                .expect("stored");
+            assert_eq!(
+                saved.image_version.as_deref(),
+                Some(img_exact.version.as_str())
+            );
+            assert_eq!(
+                get_image_by_slug(conn, "exact-img")?.unwrap().bytes.len(),
+                MAX_IMAGE_BYTES
+            );
+            assert_eq!(
+                get_image_by_id(conn, &s.id, &link.id)?.unwrap().bytes.len(),
+                MAX_IMAGE_BYTES
+            );
+            assert!(get_image_by_id(conn, &other.id, &link.id)?.is_none());
+            assert!(get_image_by_id(conn, &s.id, &no_img.id)?.is_none());
+
+            // Active photo slug list includes only active links with photos.
+            let slugs = list_active_photo_slugs(conn)?;
+            assert!(slugs.contains("exact-img"));
+            assert!(!slugs.contains("no-img"));
+
+            // Pausing hides from public slug query & active photo slug list, but admin get_image_by_id still serves it.
+            assert!(set_active(conn, &s.id, &link.id, false, 1_700_000_004)?);
+            assert!(get_image_by_slug(conn, "exact-img")?.is_none());
+            assert!(!list_active_photo_slugs(conn)?.contains("exact-img"));
+            assert!(get_image_by_id(conn, &s.id, &link.id)?.is_some());
+            assert!(set_active(conn, &s.id, &link.id, true, 1_700_000_005)?);
+
+            // Direct SQLite tampering (empty, >MAX_IMAGE_BYTES, or invalid magic bytes) fails closed to None.
+            conn.execute(
+                "UPDATE pay_link_images SET bytes = ?1 WHERE link_id = ?2",
+                params![Vec::<u8>::new(), link.id],
+            )?;
+            assert!(get_image_by_slug(conn, "exact-img")?.is_none());
+            assert!(get_image_by_id(conn, &s.id, &link.id)?.is_none());
+
+            conn.execute(
+                "UPDATE pay_link_images SET bytes = ?1 WHERE link_id = ?2",
+                params![over, link.id],
+            )?;
+            assert!(get_image_by_slug(conn, "exact-img")?.is_none());
+            assert!(get_image_by_id(conn, &s.id, &link.id)?.is_none());
+
+            conn.execute(
+                "UPDATE pay_link_images SET bytes = ?1 WHERE link_id = ?2",
+                params![b"<svg></svg>".as_slice(), link.id],
+            )?;
+            assert!(get_image_by_slug(conn, "exact-img")?.is_none());
+            assert!(get_image_by_id(conn, &s.id, &link.id)?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rich_pay_pages_hardening_and_mutant_boundaries() {
+        // effective_max_quantity returns 0 when remaining stock is 0 or negative.
+        let mut stock_link = sample_link();
+        stock_link.max_quantity = 5;
+        assert_eq!(effective_max_quantity(&stock_link, Some(0)), 0);
+        assert_eq!(effective_max_quantity(&stock_link, Some(-2)), 0);
+        assert_eq!(effective_max_quantity(&stock_link, Some(1)), 1);
+
+        // multiply_fiat_amount boundary checks: qty 0, > hard cap, exact MAX_SCALED_FIAT_MINOR, overflow.
+        assert!(multiply_fiat_amount("USD", "10.00", 0).is_err());
+        assert!(multiply_fiat_amount("USD", "10.00", MAX_QUANTITY_HARD_CAP + 1).is_err());
+        assert_eq!(
+            multiply_fiat_amount("JPY", "900000000000000", 1).unwrap().0,
+            "900000000000000"
+        );
+        assert!(multiply_fiat_amount("JPY", "900000000000001", 1).is_err());
+        assert_eq!(
+            multiply_fiat_amount("USD", "9000000000000.00", 1)
+                .unwrap()
+                .0,
+            "9000000000000.00"
+        );
+        assert!(multiply_fiat_amount("USD", "9000000000000.01", 1).is_err());
+        assert_eq!(multiply_fiat_amount("USD", "1.5", 3).unwrap().0, "4.50");
+
+        // JPY leading-zero normalization in format_fiat_amount.
+        assert_eq!(format_fiat_amount("JPY", "00500"), "500");
+        assert_eq!(format_fiat_amount("JPY", "000"), "0");
+
+        // Single-item directory uses compact <main>, 2+ items uses <main class="store-main">.
+        let one = PayLink {
+            slug: "one".into(),
+            title: "One".into(),
+            currency: "USD".into(),
+            fixed_amount: Some("5".into()),
+            ..sample_link()
+        };
+        let dir_one = render_directory_html_at("Shop", None, &[one.clone()], false, Some(100));
+        assert!(dir_one.contains("<main>\n"));
+        assert!(!dir_one.contains("store-main"));
+        let dir_two = render_directory_html_at("Shop", None, &[one.clone(), one], false, Some(100));
+        assert!(dir_two.contains("<main class=\"store-main\">"));
+
+        // Paused link with PoW + quantity suppresses both pay-pow.js and pay-qty.js.
+        let fixed_qty = PayLink {
+            slug: "paused-qty".into(),
+            title: "Paused Qty".into(),
+            currency: "USD".into(),
+            fixed_amount: Some("10".into()),
+            allow_quantity: true,
+            ..sample_link()
+        };
+        let pow = crate::pow::issue("paused-qty", 1_700_000_000);
+        let paused_html = render_link_html_with_opts(
+            "Shop",
+            None,
+            &fixed_qty,
+            RenderLinkOpts {
+                paused: true,
+                pow: Some(&pow),
+                now: Some(1_700_000_000),
+                ..Default::default()
+            },
+        );
+        assert!(!paused_html.contains("pay-pow.js"));
+        assert!(!paused_html.contains("pay-qty.js"));
+
+        // Variable-price link with stock_limit renders stock-note.
+        let var_stock = PayLink {
+            slug: "tip-jar".into(),
+            title: "Tip Jar".into(),
+            currency: "USD".into(),
+            fixed_amount: None,
+            allow_custom: true,
+            stock_limit: Some(5),
+            sold_count: 2,
+            ..sample_link()
+        };
+        let var_html = render_link_html_with_opts(
+            "Shop",
+            None,
+            &var_stock,
+            RenderLinkOpts {
+                now: Some(1_700_000_000),
+                ..Default::default()
+            },
+        );
+        assert!(var_html.contains("<div class=\"stock-note\">3 left</div>"));
+
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Hardening Shop", None)?;
+            // create rejects allow_quantity=true without fixed_amount.
+            assert!(create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "bad-qty".into(),
+                    title: "Bad Qty".into(),
+                    currency: "USD".into(),
+                    fixed_amount: None,
+                    allow_custom: true,
+                    allow_quantity: true,
+                    ..Default::default()
+                },
+                1_700_000_000,
+            )
+            .is_err());
+
+            // create rejects astronomical fiat amount above MAX_SCALED_FIAT_MINOR.
+            assert!(create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "huge-fiat".into(),
+                    title: "Huge".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("9999999999999.00".into()),
+                    allow_custom: false,
+                    ..Default::default()
+                },
+                1_700_000_000,
+            )
+            .is_err());
+
+            // Round-trip row_to_link booleans (show_in_directory=false, hide_when_sold_out=true).
+            let fixed = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "toggle-qty".into(),
+                    title: "Toggle Qty".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("12.00".into()),
+                    allow_custom: false,
+                    allow_quantity: false,
+                    show_in_directory: false,
+                    hide_when_sold_out: true,
+                    ..Default::default()
+                },
+                1_700_000_000,
+            )?;
+            let loaded = get_by_id(conn, &s.id, &fixed.id)?.unwrap();
+            assert!(!loaded.show_in_directory);
+            assert!(loaded.hide_when_sold_out);
+            assert!(!loaded.allow_quantity);
+
+            // update allows toggling allow_quantity=true on a fixed-price link, and back to false.
+            let qty_on = update(
+                conn,
+                &s.id,
+                &fixed.id,
+                UpdatePayLink {
+                    allow_quantity: Some(true),
+                    max_quantity: Some(7),
+                    ..Default::default()
+                },
+                1_700_000_001,
+            )?
+            .unwrap();
+            assert!(qty_on.allow_quantity);
+            assert_eq!(qty_on.max_quantity, 7);
+
+            let qty_off = update(
+                conn,
+                &s.id,
+                &fixed.id,
+                UpdatePayLink {
+                    allow_quantity: Some(false),
+                    ..Default::default()
+                },
+                1_700_000_002,
+            )?
+            .unwrap();
+            assert!(!qty_off.allow_quantity);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

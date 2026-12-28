@@ -130,7 +130,7 @@ pub async fn logo(
     Query(q): Query<VersionQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let cached = match state.logo_cache.get_cached() {
+    let Some(cached) = (match state.logo_cache.get_cached() {
         Ok(val) => val,
         Err(generation) => {
             let loaded = state
@@ -143,8 +143,12 @@ pub async fn logo(
                 .populate_if_unchanged(generation, loaded.clone());
             loaded
         }
-    }
-    .ok_or(AppError::NotFound)?;
+    }) else {
+        let mut resp = AppError::NotFound.into_response();
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(resp);
+    };
 
     let cache_control = if cached.matches_version(q.v.as_deref()) {
         IMMUTABLE_CACHE
@@ -341,15 +345,16 @@ mod tests {
     async fn logo_route_caches_absence_hits_invalidation_and_immutable_headers() {
         let state = test_state();
 
-        // Cold absent -> 404, and caches verified absence (`Ok(None)`).
-        let err = logo(
+        // Cold absent -> 404 with Cache-Control: no-store, and caches verified absence (`Ok(None)`).
+        let absent = logo(
             State(state.clone()),
             Query(VersionQuery::default()),
             HeaderMap::new(),
         )
         .await
-        .unwrap_err();
-        assert!(matches!(err, AppError::NotFound));
+        .unwrap();
+        assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+        assert_eq!(absent.headers()[CACHE_CONTROL], "no-store");
         assert!(state.logo_cache.get_cached().unwrap().is_none());
 
         // Write logo to DB + invalidate cache -> next GET populates cache.
@@ -415,7 +420,7 @@ mod tests {
         assert_eq!(stale.status(), StatusCode::OK);
         assert_eq!(stale.headers()[CACHE_CONTROL], FALLBACK_LOGO_CACHE);
 
-        // Invalidating after DB clear immediately restores 404.
+        // Invalidating after DB clear immediately restores 404 with no-store.
         state.logo_cache.invalidate();
         let gone = logo(
             State(state),
@@ -423,7 +428,8 @@ mod tests {
             HeaderMap::new(),
         )
         .await
-        .unwrap_err();
-        assert!(matches!(gone, AppError::NotFound));
+        .unwrap();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+        assert_eq!(gone.headers()[CACHE_CONTROL], "no-store");
     }
 }

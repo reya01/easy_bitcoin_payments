@@ -13,6 +13,8 @@
   var currency = (box.getAttribute("data-currency") || "").trim().toUpperCase();
   if (!unit || !currency) return;
 
+  var MAX_FIAT_MINOR = 900000000000000;
+
   function formatSats(n) {
     return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",") + " sats";
   }
@@ -20,23 +22,30 @@
   function computeLabel(qty) {
     if (currency === "SATS") {
       if (!/^\d+$/.test(unit)) return null;
-      var sats = parseInt(unit, 10) * qty;
-      if (!isFinite(sats) || sats <= 0) return null;
+      var unitSats = Number(unit);
+      if (!Number.isSafeInteger(unitSats) || unitSats <= 0) return null;
+      var sats = unitSats * qty;
+      if (!Number.isSafeInteger(sats) || sats <= 0) return null;
       return formatSats(sats);
     }
     if (currency === "JPY") {
       if (!/^\d+$/.test(unit)) return null;
-      var yen = parseInt(unit, 10) * qty;
-      if (!isFinite(yen) || yen <= 0) return null;
+      var unitYen = Number(unit);
+      if (!Number.isSafeInteger(unitYen) || unitYen <= 0) return null;
+      var yen = unitYen * qty;
+      if (!Number.isSafeInteger(yen) || yen <= 0 || yen > MAX_FIAT_MINOR) return null;
       return "JPY " + String(yen);
     }
     var m = /^(\d+)(?:\.(\d{1,2}))?$/.exec(unit);
     if (!m) return null;
-    var whole = parseInt(m[1], 10);
+    var whole = Number(m[1]);
+    if (!Number.isSafeInteger(whole)) return null;
     var fracStr = m[2] || "";
     var frac = fracStr.length === 1 ? parseInt(fracStr, 10) * 10 : fracStr.length === 2 ? parseInt(fracStr, 10) : 0;
-    var minor = (whole * 100 + frac) * qty;
-    if (!isFinite(minor) || minor <= 0) return null;
+    var unitMinor = whole * 100 + frac;
+    if (!Number.isSafeInteger(unitMinor) || unitMinor <= 0) return null;
+    var minor = unitMinor * qty;
+    if (!Number.isSafeInteger(minor) || minor <= 0 || minor > MAX_FIAT_MINOR) return null;
     var maj = Math.floor(minor / 100);
     var rem = minor % 100;
     return currency + " " + String(maj) + "." + (rem < 10 ? "0" : "") + String(rem);
@@ -54,5 +63,7 @@
   }
 
   sel.addEventListener("change", update);
+  sel.addEventListener("input", update);
+  window.addEventListener("pageshow", update);
   update();
 })();

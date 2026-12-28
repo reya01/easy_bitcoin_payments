@@ -350,6 +350,89 @@ fn strip_jpeg_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
 /// - Drops `EXIF`, `XMP `, `ICCP`, and all unknown chunks (`JUNK`, `INFO`, etc.).
 /// - Accepts a valid odd-sized final chunk (emitting an even-aligned pad byte)
 ///   and discards any trailing bytes past the RIFF container.
+/// Verify a VP8 lossy WebP bitstream starts with a valid RFC 6386 keyframe
+/// header (`frame_tag` bit 0 == 0 and 3-byte sync code `0x9D 0x01 0x2A`).
+fn valid_vp8_frame(data: &[u8]) -> bool {
+    data.len() >= 10 && (data[0] & 1) == 0 && data[3..6] == [0x9D, 0x01, 0x2A]
+}
+
+/// Strictly parse and sanitize nested sub-chunks inside a WebP `ANMF` chunk
+/// (16-byte frame header followed by RIFF sub-chunks). Keeps only `ALPH`,
+/// `VP8 `, and `VP8L`, stripping any nested metadata (`EXIF`, `XMP `, `ICCP`,
+/// unknown chunks) and requiring at least one valid frame image sub-chunk.
+fn sanitize_anmf_chunk(chunk_data: &[u8]) -> Option<Vec<u8>> {
+    if chunk_data.len() < 16 {
+        return None;
+    }
+    let mut sub_payload = Vec::with_capacity(chunk_data.len() - 16);
+    let mut pos = 16usize;
+    let mut saw_frame_image = false;
+
+    while pos < chunk_data.len() {
+        let fourcc: [u8; 4] = chunk_data.get(pos..pos.checked_add(4)?)?.try_into().ok()?;
+        let sub_len =
+            u32::from_le_bytes(chunk_data.get(pos + 4..pos + 8)?.try_into().ok()?) as usize;
+        let raw_end = pos.checked_add(8)?.checked_add(sub_len)?;
+        if raw_end > chunk_data.len() {
+            return None;
+        }
+        let is_odd = (sub_len & 1) == 1;
+        let next_pos = if is_odd && raw_end < chunk_data.len() {
+            raw_end + 1
+        } else {
+            raw_end
+        };
+        let sub_data = &chunk_data[pos + 8..raw_end];
+        match &fourcc {
+            b"ALPH" => {
+                if sub_len == 0 {
+                    return None;
+                }
+                sub_payload.extend_from_slice(&chunk_data[pos..raw_end]);
+                if is_odd {
+                    sub_payload.push(0);
+                }
+            }
+            b"VP8 " => {
+                if !valid_vp8_frame(sub_data) {
+                    return None;
+                }
+                saw_frame_image = true;
+                sub_payload.extend_from_slice(&chunk_data[pos..raw_end]);
+                if is_odd {
+                    sub_payload.push(0);
+                }
+            }
+            b"VP8L" => {
+                if sub_len < 5 || sub_data.first() != Some(&0x2F) {
+                    return None;
+                }
+                saw_frame_image = true;
+                sub_payload.extend_from_slice(&chunk_data[pos..raw_end]);
+                if is_odd {
+                    sub_payload.push(0);
+                }
+            }
+            _ => {}
+        }
+        pos = next_pos;
+    }
+
+    if !saw_frame_image {
+        return None;
+    }
+    let new_len = u32::try_from(16usize.checked_add(sub_payload.len())?).ok()?;
+    let mut out = Vec::with_capacity(8 + 16 + sub_payload.len() + 1);
+    out.extend_from_slice(b"ANMF");
+    out.extend_from_slice(&new_len.to_le_bytes());
+    out.extend_from_slice(&chunk_data[..16]);
+    out.extend_from_slice(&sub_payload);
+    if (new_len & 1) == 1 {
+        out.push(0);
+    }
+    Some(out)
+}
+
 fn strip_webp_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() < 20 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return None;
@@ -362,6 +445,8 @@ fn strip_webp_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
 
     let mut payload = Vec::with_capacity(container_end.saturating_sub(12));
     let mut pos = 12usize;
+    let mut saw_vp8x = false;
+    let mut saw_anim = false;
     let mut saw_image = false;
 
     while pos < container_end {
@@ -384,26 +469,26 @@ fn strip_webp_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
                 if pos != 12 || chunk_len != 10 {
                     return None;
                 }
+                saw_vp8x = true;
                 let mut chunk = bytes[pos..raw_end].to_vec();
                 // Clear ICCP (0x20), EXIF (0x08), and XMP (0x04) feature flags.
                 chunk[8] &= !(0x20 | 0x08 | 0x04);
                 payload.extend_from_slice(&chunk);
             }
             b"ANIM" => {
-                if chunk_len != 6 {
+                if !saw_vp8x || chunk_len != 6 {
                     return None;
                 }
+                saw_anim = true;
                 payload.extend_from_slice(&bytes[pos..raw_end]);
             }
             b"ANMF" => {
-                if chunk_len < 16 {
+                if !saw_vp8x || !saw_anim {
                     return None;
                 }
+                let cleaned_anmf = sanitize_anmf_chunk(chunk_data)?;
                 saw_image = true;
-                payload.extend_from_slice(&bytes[pos..raw_end]);
-                if is_odd {
-                    payload.push(0);
-                }
+                payload.extend_from_slice(&cleaned_anmf);
             }
             b"ALPH" => {
                 if chunk_len == 0 {
@@ -415,7 +500,7 @@ fn strip_webp_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
                 }
             }
             b"VP8 " => {
-                if chunk_len < 10 {
+                if !valid_vp8_frame(chunk_data) {
                     return None;
                 }
                 saw_image = true;
@@ -1235,5 +1320,66 @@ mod tests {
         assert_eq!(luminance("#a9f0e9"), Some(0.88));
         assert!(!is_very_light("#a9f0e9"));
         assert!(is_very_light("#aaf0e9"));
+    }
+
+    #[test]
+    fn webp_anmf_nested_metadata_and_vp8_sync_are_enforced() {
+        let wrap_riff = |chunks: &[u8]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&((4 + chunks.len()) as u32).to_le_bytes());
+            out.extend_from_slice(b"WEBP");
+            out.extend_from_slice(chunks);
+            out
+        };
+
+        // Bare ANMF without VP8X + ANIM is rejected.
+        let mut bare_anmf = Vec::new();
+        bare_anmf.extend_from_slice(b"ANMF");
+        bare_anmf.extend_from_slice(&20u32.to_le_bytes());
+        bare_anmf.extend_from_slice(&[0u8; 16]);
+        bare_anmf.extend_from_slice(b"EVIL");
+        assert!(sanitize_logo(&wrap_riff(&bare_anmf)).is_err());
+
+        // Valid animated WebP with nested EXIF inside ANMF keeps VP8L and strips EXIF.
+        let mut anmf_body = vec![0u8; 16];
+        anmf_body.extend_from_slice(b"VP8L");
+        anmf_body.extend_from_slice(&5u32.to_le_bytes());
+        anmf_body.extend_from_slice(&[0x2F, 1, 2, 3, 4, 0]);
+        anmf_body.extend_from_slice(b"EXIF");
+        anmf_body.extend_from_slice(&4u32.to_le_bytes());
+        anmf_body.extend_from_slice(b"GPS!");
+
+        let mut anim_chunks = Vec::new();
+        anim_chunks.extend_from_slice(b"VP8X");
+        anim_chunks.extend_from_slice(&10u32.to_le_bytes());
+        anim_chunks.extend_from_slice(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        anim_chunks.extend_from_slice(b"ANIM");
+        anim_chunks.extend_from_slice(&6u32.to_le_bytes());
+        anim_chunks.extend_from_slice(&[0u8; 6]);
+        anim_chunks.extend_from_slice(b"ANMF");
+        anim_chunks.extend_from_slice(&(anmf_body.len() as u32).to_le_bytes());
+        anim_chunks.extend_from_slice(&anmf_body);
+
+        let cleaned = sanitize_logo(&wrap_riff(&anim_chunks)).unwrap();
+        assert!(!cleaned.windows(4).any(|w| w == b"EXIF"));
+        assert!(!cleaned.windows(4).any(|w| w == b"GPS!"));
+        assert!(cleaned.windows(4).any(|w| w == b"VP8L"));
+        // Sanitization is idempotent.
+        assert_eq!(sanitize_logo(&cleaned).unwrap(), cleaned);
+
+        // VP8 lossy chunk without RFC 6386 keyframe sync bytes (0x9D 0x01 0x2A) is rejected.
+        let mut bad_vp8 = Vec::new();
+        bad_vp8.extend_from_slice(b"VP8 ");
+        bad_vp8.extend_from_slice(&10u32.to_le_bytes());
+        bad_vp8.extend_from_slice(&[0u8; 10]);
+        assert!(sanitize_logo(&wrap_riff(&bad_vp8)).is_err());
+
+        // Valid VP8 lossy keyframe header passes.
+        let mut ok_vp8 = Vec::new();
+        ok_vp8.extend_from_slice(b"VP8 ");
+        ok_vp8.extend_from_slice(&10u32.to_le_bytes());
+        ok_vp8.extend_from_slice(&[0x00, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x01, 0x00, 0x01, 0x00]);
+        assert!(sanitize_logo(&wrap_riff(&ok_vp8)).is_ok());
     }
 }

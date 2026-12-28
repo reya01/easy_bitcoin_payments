@@ -238,7 +238,11 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
         )),
         "invoice_paid_late" => Some((
             "A closed invoice received money",
-            "Money arrived for an invoice that was already paid, cancelled, or expired. It is in your wallet. Open your dashboard, Get Paid or Alerts, to see which one.",
+            "Money arrived for an invoice that was already paid, cancelled, or expired. It is in your wallet. Open your dashboard, Alerts, to see Payments that need you.",
+        )),
+        "part_paid_expired" => Some((
+            "A part-paid payment expired",
+            "Part of a payment arrived, then the payment window ran out. The money is in your wallet. Open your dashboard, Payments, to see it and follow up with your buyer.",
         )),
         "exit_started" => Some((
             "An emergency withdrawal was started",
@@ -380,7 +384,7 @@ fn rules(o: &Observation) -> Vec<Rule> {
             key: "unmatched",
             active: o.unresolved_payments > 0,
             title: "A payment needs your attention",
-            body: "A payment arrived that could not be matched to an open order. Open your dashboard, Payments that need you.",
+            body: "A payment arrived that could not be matched to an open order. Open your dashboard, Alerts, to see Payments that need you.",
             good: "No payments are waiting for you any more.",
         },
     ]
@@ -839,20 +843,26 @@ pub async fn run(db: Db, wallet: Arc<dyn WalletAdapter>) {
 }
 
 /// Send the queued one-off notices now: only that part of the check, with no wallet questions in
-/// the way. Does nothing unless alerts are on (the full check drops notices while they are off).
+/// the way. Drops queued notices immediately while alerts are off so turning alerts on soon after
+/// does not send stale notices.
 async fn send_notices_now(db: &Db) -> Result<(), AppError> {
     if db.call(|c| state(c)).await? != State::On {
+        db.call(|c| take_notices(c)).await?;
         return Ok(());
     }
     let (server, topic) = db
         .call(|c| Ok((validate_server(&server(c)?)?, topic(c)?)))
         .await?;
     let Some(topic) = topic else { return Ok(()) };
-    flush_notices(db, &server, &topic).await
+    flush_notices(db, &server, &topic).await?;
+    Ok(())
 }
 
 /// Take every queued notice and send it. A failed send is queued again for the next full check.
-async fn flush_notices(db: &Db, server: &str, topic: &str) -> Result<(), AppError> {
+/// Returns `true` when `invoice_paid_late` was delivered in this batch so a concurrent full tick
+/// does not immediately follow it with a duplicate high-priority `unmatched` alert.
+async fn flush_notices(db: &Db, server: &str, topic: &str) -> Result<bool, AppError> {
+    let mut sent_late = false;
     for name in db.call(|c| take_notices(c)).await? {
         let Some((title, body)) = notice_text(&name) else {
             continue;
@@ -860,9 +870,26 @@ async fn flush_notices(db: &Db, server: &str, topic: &str) -> Result<(), AppErro
         if let Err(e) = send(server, topic, title, body, !notice_is_good_news(&name)).await {
             tracing::warn!(error = %e, "could not send a phone notice");
             db.call(move |c| store_notice(c, &name)).await?;
+        } else if name == "invoice_paid_late" {
+            sent_late = true;
+            let now = now_unix();
+            // Late/duplicate payments already sent a high-priority notice. Stamp
+            // `unmatched` announced if unset so the periodic check does not buzz
+            // twice for the same payment, while keeping 24h repeats and recovery.
+            let _ = db
+                .call(move |c| {
+                    let cur = settings::get(c, "alert.active.unmatched")?
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    if cur <= 0 {
+                        settings::set(c, "alert.active.unmatched", &now.to_string())?;
+                    }
+                    Ok(())
+                })
+                .await;
         }
     }
-    Ok(())
+    Ok(sent_late)
 }
 
 async fn tick(
@@ -939,9 +966,12 @@ async fn tick(
 
     // One-off notices (a payout address change). A failed send is queued
     // again for the next check.
-    flush_notices(db, &server, &topic).await?;
+    let sent_late = flush_notices(db, &server, &topic).await?;
 
     for d in decisions {
+        if sent_late && d.key == "unmatched" && d.kind == Kind::New {
+            continue;
+        }
         match send(&server, &topic, &d.title, &d.body, d.urgent).await {
             Ok(()) => {
                 let value = if d.kind == Kind::Recovered { 0 } else { now };
@@ -1552,6 +1582,7 @@ mod tests {
             "own_address_backup_retired",
             "milestone",
             "invoice_paid_late",
+            "part_paid_expired",
             "exit_started",
             "exit_claimed",
             "exit_claimed_new_address",
@@ -1567,6 +1598,24 @@ mod tests {
             assert!(!body.trim().is_empty(), "{name}: empty body");
             assert!(titles.insert(title), "{name}: duplicate title {title:?}");
         }
+        assert!(!notice_is_good_news("part_paid_expired"));
         assert_eq!(notice_text("unknown_notice_kind"), None);
+    }
+
+    #[tokio::test]
+    async fn send_notices_now_drains_queued_notices_while_alerts_are_off() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        db.call(|c| {
+            store_notice(c, "pay_link_order_paid")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        send_notices_now(&db).await.unwrap();
+        let remaining = db.call(|c| take_notices(c)).await.unwrap();
+        assert!(
+            remaining.is_empty(),
+            "notices queued while alerts are off must not linger until enabled"
+        );
     }
 }

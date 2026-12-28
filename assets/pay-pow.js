@@ -13,7 +13,7 @@
   var submitting = false;
   window.addEventListener("pageshow", function (e) {
     if (e && e.persisted) {
-      window.location.reload();
+      window.location.replace(window.location.href);
       return;
     }
     submitting = false;
@@ -21,7 +21,9 @@
 
   var rawBits = parseInt(form.getAttribute("data-pow-bits") || "14", 10);
   var bits = isFinite(rawBits) ? Math.max(1, Math.min(32, rawBits)) : 14;
-  var challenge = challengeInput.value || "";
+  var challenge = challengeInput.defaultValue || challengeInput.value || "";
+  challengeInput.value = challenge;
+  nonceInput.value = "";
   function setBusy(busy) {
     for (var i = 0; i < buttons.length; i++) buttons[i].disabled = busy;
   }

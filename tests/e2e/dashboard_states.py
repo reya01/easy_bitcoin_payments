@@ -2914,6 +2914,130 @@ def main():
         ok &= run_case(pw, "Rich Pay Pages store UI: default-to-simple picker, Orders to fulfill checklist (incl. off-mode), #inv-badge, red Oversold pill, Home jump, and in-place photo edits",
                        rich_pl_handler, c_rich_pay_pages_store_ui)
 
+        # ---- Audit regressions: failed Pay Links recovery, Alerts pagination Clear contact, Edit past close, template->Store slug reset, Payments part-paid expired, off-mode Payments hint ----
+        audit_state = {
+            "enabled": True,
+            "fail_pl": True,
+            "patch_called": False,
+            "cleared_contacts": [],
+            "orders": [{
+                "invoice_id": "inv_off_contact", "pay_link_title": "Bitcoin Hoodie", "quantity": 1,
+                "status": "paid", "amount_sats": 10000, "paid_sats": 10000,
+                "fiat_currency": "USD", "fiat_amount": "50.00",
+                "paid_at": "2026-12-28T00:00:00Z", "handled_at": None,
+                "receipt_ref": "RCPT-OFF12345",
+                "buyer_contact": {"email": "offbuyer@example.com", "handle": None},
+                "note": "",
+            }],
+            "links": [{
+                "id": "pl_a1", "slug": "hoodie", "title": "Bitcoin Hoodie", "kind": "store",
+                "description": "", "currency": "USD", "fixed_amount": "50.00", "presets": [],
+                "allow_custom": False, "allow_note": False, "require_contact": True, "min_sats": 1000,
+                "return_url": None, "active": True, "allow_quantity": False, "max_quantity": 10,
+                "stock_limit": 5, "sold_count": 1, "closes_at": None, "show_in_directory": True,
+                "hide_when_sold_out": False, "sort_order": 0, "image_version": None,
+                "created_at": 1700000000, "updated_at": 1700000000,
+            }],
+        }
+        def audit_reg_handler(path, req, calls):
+            base = path.split("?")[0]
+            m = req.method
+            if base == "/api/v1/admin/pay-links/enabled" and m == "POST":
+                b = json.loads(req.post_data or "{}")
+                audit_state["enabled"] = bool(b.get("enabled", False))
+                return 200, {"enabled": audit_state["enabled"]}
+            if base == "/api/v1/admin/pay-links" and m == "GET":
+                if audit_state["fail_pl"]:
+                    return 500, {"error": {"message": "temporary database error"}}
+                return 200, {"enabled": audit_state["enabled"], "public_base": "https://pay.test", "accent": "#ff8a00", "links": audit_state["links"]}
+            if base == "/api/v1/admin/pay-links/orders" and m == "GET":
+                open_n = sum(1 for o in audit_state["orders"] if not o.get("handled_at"))
+                return 200, {"orders": audit_state["orders"], "open_count": open_n}
+            if base == "/api/v1/admin/pay-links/orders/inv_off_contact/handle" and m == "POST":
+                b = json.loads(req.post_data or "{}")
+                audit_state["orders"][0]["handled_at"] = "2026-12-28T02:00:00Z" if b.get("handled") else None
+                open_n = sum(1 for o in audit_state["orders"] if not o.get("handled_at"))
+                return 200, {"ok": True, "open_count": open_n}
+            if base.startswith("/api/v1/admin/pay-links/") and m == "PATCH":
+                audit_state["patch_called"] = True
+                return 200, audit_state["links"][0]
+            if base == "/api/v1/invoices" and m == "GET":
+                return 200, [{
+                    "id": "inv_part_exp", "status": "expired", "amount_sats": 10000, "paid_sats": 4000,
+                    "created_at": "2026-12-28T00:00:00Z", "metadata": {"pay_link_title": "Bitcoin Hoodie"},
+                }]
+            if base == "/api/v1/unmatched-payments" and m == "GET":
+                rows = []
+                for idx in range(6):
+                    inv_ref = f"inv_uh_{idx}"
+                    rows.append({
+                        "id": f"uh_{idx}", "invoice_id": inv_ref, "source": "pay_link",
+                        "pay_link_title": f"Hoodie #{idx}", "pay_link_qty": 1,
+                        "amount_sats": 5000, "rail": "ark", "reason": "invoice_closed",
+                        "detected_at": "2026-12-28T00:00:00Z",
+                        "resolved_at": "2026-12-28T01:00:00Z",
+                        "buyer_contact": None if inv_ref in audit_state["cleared_contacts"] else {"email": f"buyer{idx}@example.com", "handle": None},
+                    })
+                return 200, rows
+            if base.startswith("/api/v1/admin/invoices/") and base.endswith("/contact") and m == "DELETE":
+                inv_ref = base.split("/")[-2]
+                audit_state["cleared_contacts"].append(inv_ref)
+                return 200, {"cleared": True}
+            return signed_in(path, req, calls)
+
+        def c_rich_pay_pages_audit_regressions(p, pr, calls):
+            # 1. Initial Pay Links 500 surfaces retry card cleanly (no "Off until you turn it on") and recovers.
+            p.click('[data-v="inv"]'); p.wait_for_timeout(300)
+            if not p.is_visible("#pl-load-err"):
+                pr.append("initial Pay Links 500 must render #pl-load-err retry card")
+            if "Off until you turn it on" in p.inner_text("#pay-links-card"):
+                pr.append("Pay Pages settings card must not claim 'Off until you turn it on' during a load error")
+            audit_state["fail_pl"] = False
+            p.click('#pl-load-err button:text-is("Try again")'); p.wait_for_timeout(350)
+            want(pr, "retry recovers Pay Pages list", p.inner_text("#pl-list-wrap"), "Bitcoin Hoodie")
+
+            # 2. Edit / Restock rejects newly chosen past close date without PATCHing.
+            p.click('#pl-list-wrap button:text-is("Edit / Restock")'); p.wait_for_timeout(150)
+            p.fill('[data-pl-edit-closes="hoodie"]', "2020-01-01T12:00")
+            p.click('[data-pl-edit-box="hoodie"] button:text-is("Save changes")'); p.wait_for_timeout(150)
+            if audit_state["patch_called"]:
+                pr.append("Edit / Restock must reject a newly chosen past close date without PATCHing")
+            want(pr, "Edit past close date error", p.inner_text('[data-pl-edit-msg="hoodie"]'), "Close date is in the past")
+            p.click('[data-pl-edit-box="hoodie"] button:text-is("Cancel")'); p.wait_for_timeout(100)
+
+            # 3. Create form: picking Tip / Coffee template then switching to Store item clears untouched coffee slug.
+            p.click('#inv-links-body button:text-is("+ New pay page")'); p.wait_for_timeout(150)
+            p.click('#pl-create-card button[data-tpl="coffee"]'); p.wait_for_timeout(100)
+            if p.input_value("#pl-slug") != "coffee":
+                pr.append(f"Tip / Coffee template should fill slug coffee, saw {p.input_value('#pl-slug')!r}")
+            p.click('#pl-create-card [data-pl-kind="store"]'); p.wait_for_timeout(100)
+            if p.input_value("#pl-slug") != "" or p.input_value("#pl-title") != "":
+                pr.append(f"Switching template -> Store item must clear untouched template title/slug, saw title={p.input_value('#pl-title')!r} slug={p.input_value('#pl-slug')!r}")
+
+            # 4. Turning Pay Pages off and resolving the final order with buyer contact points to Payments tab.
+            p.click('#pay-links-card button:text-is("Turn Pay Pages off")'); p.wait_for_timeout(300)
+            p.click('[data-pl-handle="inv_off_contact"]'); p.wait_for_timeout(250)
+            want(pr, "off-mode last order with contact points to Payments tab", p.inner_text("#pl-set-msg"), "on the Payments tab")
+
+            # 5. Payments tab shows received of expected sats on expired part-paid invoice.
+            p.click('[data-v="orders"]'); p.wait_for_timeout(300)
+            want(pr, "Payments tab shows part-paid expired sats", p.inner_text("#orders"), "4,000 of 10,000 sats (part paid)")
+
+            # 6. Alerts tab: Clear contact in paginated Past handled payments survives Older -> Newer.
+            p.click('[data-v="alerts"]'); p.wait_for_timeout(300)
+            p.click("#fold-handled-unmatched summary"); p.wait_for_timeout(150)
+            p.click('[data-alert-clear-contact="inv_uh_0"]'); p.wait_for_timeout(100)
+            p.click('#dlg-back button:text-is("Delete contact")'); p.wait_for_timeout(200)
+            if p.locator('[data-alert-contact="inv_uh_0"]').count() != 0:
+                pr.append("Clear contact in Alerts must remove contact row immediately")
+            p.click('#fold-handled-unmatched button:text-is("Older →")'); p.wait_for_timeout(100)
+            p.click('#fold-handled-unmatched button:text-is("← Newer")'); p.wait_for_timeout(100)
+            if p.locator('[data-alert-contact="inv_uh_0"]').count() != 0:
+                pr.append("Cleared contact in Alerts must NOT reappear after Older -> Newer pagination")
+
+        ok &= run_case(pw, "Rich Pay Pages audit regressions: load retry, Edit past close, template-to-Store reset, off-mode Payments hint, Payments part-paid expired, and Alerts Clear contact pagination",
+                       audit_reg_handler, c_rich_pay_pages_audit_regressions)
+
         # ---- Public Pay Page live quantity preview under strict CSP ----
         def run_pay_qty_csp_case(b):
             idx = _SHARD["i"]

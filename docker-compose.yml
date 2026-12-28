@@ -97,6 +97,9 @@ services:
       # The main address plus any backup address (see docker/Caddyfile). Older
       # setups only have EBP_DOMAIN, which still works on its own.
       EBP_SITE_NAMES: ${EBP_SITE_NAMES:-${EBP_DOMAIN:-localhost}}
+      # Keep Caddy's Go GC well below its 256m container limit so 1 GB RAM
+      # droplets retain comfortable headroom for EBP and barkd.
+      GOMEMLIMIT: "128MiB"
     ports:
       - "80:80"
       - "443:443"

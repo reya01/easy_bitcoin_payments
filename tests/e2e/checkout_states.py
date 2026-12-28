@@ -262,7 +262,8 @@ def main():
         def c_usd_sats(a, pr):
             pg = a["page"]
             has(a, pr, "amount shows dollars", "1,000 sats ($0.40)", pg.inner_text("#amount"))
-            has(a, pr, "sats line shows dollars", "1,000 sats ($0.40)", pg.inner_text("#sats"))
+            if pg.inner_text("#sats").strip() != "":
+                pr.append(f"sats-only checkout should not duplicate amount in #sats, saw {pg.inner_text('#sats')!r}")
             has(a, pr, "fee note shows dollars", "3 sats (<$0.01)", pg.inner_text("#ln-fee"))
 
         def c_usd_shop_in_dollars(a, pr):
@@ -567,6 +568,79 @@ def main():
             ),
             [{"status": "paid", "receipt_url": VALID_RCPT}],
             c_pay_page_custom_paid,
+        )
+
+        def c_part_paid_expired(a, pr):
+            pg = a["page"]; pg.wait_for_timeout(300)
+            if a["card"]():
+                pr.append("part-paid expired must hide the payment card")
+            st_cls = pg.get_attribute("#status", "class") or ""
+            if "warn" not in st_cls:
+                pr.append(f"part-paid expired should use warn style, saw {st_cls!r}")
+            has(a, pr, "part-paid expired amount", "400 sats of 1,500 sats")
+            has(a, pr, "part-paid expired reference", "quote reference inv_test")
+            if "try again" in a["back"]().lower():
+                pr.append(f"part-paid expired should not urge customer to try again and double-pay: {a['back']()!r}")
+        ok &= run_case(
+            pw,
+            "part-paid expired: warns with received sats + reference and does not prompt retry",
+            invoice(
+                amount_sats=1500,
+                return_url="https://shop.example/thanks",
+                retry_url="/pay/zine",
+                auto_return=True,
+            ),
+            [{"status": "expired", "received_sats": 400}],
+            c_part_paid_expired,
+        )
+
+        def c_store_order_15s_auto_ret(a, pr):
+            pg = a["page"]; pg.wait_for_timeout(300)
+            if not pg.is_visible("#auto-return"):
+                pr.append("store order with custom return_url should show gentle auto-return")
+                return
+            txt = pg.inner_text("#auto-return")
+            if "15 second" not in txt and "14 second" not in txt:
+                pr.append(f"store order auto-return should start at 15s, saw {txt!r}")
+        ok &= run_case(
+            pw,
+            "pay page store order (custom return_url): uses gentler 15s auto-return countdown",
+            invoice(
+                return_url="https://shop.example/thanks",
+                retry_url="/pay/zine",
+                auto_return=True,
+                is_store_order=True,
+            ),
+            [{"status": "paid", "receipt_url": VALID_RCPT}],
+            c_store_order_15s_auto_ret,
+        )
+
+        def c_pay_page_cancelled(a, pr):
+            wait_back_link(a)
+            has(a, pr, "self-serve cancelled wording", "Go back to the payment page and start a new payment.")
+        ok &= run_case(
+            pw,
+            "pay page cancelled: tells buyer to return to the payment page",
+            invoice(
+                return_url="https://shop.example/thanks",
+                retry_url="/pay/zine",
+                auto_return=True,
+            ),
+            [{"status": "cancelled"}],
+            c_pay_page_cancelled,
+        )
+
+        def c_closed_underpaid_payable_false(a, pr):
+            pg = a["page"]; pg.wait_for_timeout(300)
+            if a["card"]():
+                pr.append("closed underpaid (payable: false) must never open the pay card")
+            has(a, pr, "closed underpaid notice", "didn't come in time")
+        ok &= run_case(
+            pw,
+            "closed underpaid (payable: false): never flashes pay card on load",
+            invoice(status="underpaid", payable=False, amount_sats=1500),
+            [{"status": "underpaid", "amount_sats": 1500, "received_sats": 600, "remaining_sats": 900, "topup_window_open": False}],
+            c_closed_underpaid_payable_false,
         )
     print(f"SHARD_SUMMARY shard={_SHARD['k']}/{_SHARD['n']} ran={_SHARD['ran']} total={_SHARD['i']}")
     sys.exit(0 if ok else 1)

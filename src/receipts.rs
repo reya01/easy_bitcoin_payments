@@ -146,6 +146,9 @@ pub struct BuyerReceiptView {
     pub created_at: i64,
     /// Public item/page label or non-PII description, if any.
     pub item_label: Option<String>,
+    /// True for Pay Page Store orders (tracks fulfillment / buyer contact) so
+    /// the receipt confirms the seller was notified to fulfill the order.
+    pub is_store_order: bool,
 }
 
 /// Non-capability human reference printed on buyer receipts (`RCPT-XXXXXXXX`)
@@ -214,7 +217,9 @@ pub fn lookup_by_token(
         .query_row(
             "SELECT r.id, i.id, i.invoice_number, s.name, i.status, i.amount_sats, i.paid_sats,
                     i.fiat_currency, i.fiat_amount, i.paid_at, i.created_at,
-                    i.source, i.note, i.metadata_json
+                    i.source, i.note, i.metadata_json,
+                    (EXISTS(SELECT 1 FROM pay_link_fulfillments WHERE invoice_id = i.id)
+                     OR EXISTS(SELECT 1 FROM invoice_contacts WHERE invoice_id = i.id))
              FROM buyer_receipts r
              JOIN invoices i ON i.id = r.invoice_id
              JOIN stores s ON s.id = i.store_id
@@ -239,6 +244,7 @@ pub fn lookup_by_token(
                     r.get::<_, String>(11)?,
                     r.get::<_, Option<String>>(12)?,
                     r.get::<_, String>(13)?,
+                    r.get::<_, i64>(14)? != 0,
                 ))
             },
         )
@@ -259,6 +265,7 @@ pub fn lookup_by_token(
         source,
         note,
         metadata_json,
+        has_store_order_rows,
     )) = row
     else {
         return Ok(None);
@@ -271,15 +278,19 @@ pub fn lookup_by_token(
         return Ok(None);
     }
 
-    let pay_link_title = serde_json::from_str::<serde_json::Value>(&metadata_json)
-        .ok()
-        .and_then(|m| {
-            m.get("pay_link_title")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
+    let parsed_meta = serde_json::from_str::<serde_json::Value>(&metadata_json).ok();
+    let pay_link_title = parsed_meta.as_ref().and_then(|m| {
+        m.get("pay_link_title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    let pay_link_track_order = parsed_meta
+        .as_ref()
+        .and_then(|m| m.get("pay_link_track_order").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    let is_store_order = source == "pay_link" && (pay_link_track_order || has_store_order_rows);
     let pay_link_qty = crate::pay_links::parse_metadata_quantity(&metadata_json);
     let clean_note = note
         .as_deref()
@@ -327,6 +338,7 @@ pub fn lookup_by_token(
         paid_at,
         created_at,
         item_label,
+        is_store_order,
     }))
 }
 
@@ -410,10 +422,17 @@ pub fn render_receipt_html(
     } else {
         "Amount paid"
     };
-    let ok_msg = if v.status == InvoiceStatus::Overpaid {
-        "<strong>Payment complete (overpaid).</strong> If you sent extra by mistake, please contact the store with your reference above."
-    } else {
-        "<strong>Payment complete.</strong> Thank you!"
+    let ok_msg = match (v.status, v.is_store_order) {
+        (InvoiceStatus::Overpaid, true) => {
+            "<strong>Order received (overpaid).</strong> The seller has been notified to fulfill your order. Keep your reference above — and please contact the store about the extra amount you sent."
+        }
+        (InvoiceStatus::Overpaid, false) => {
+            "<strong>Payment complete (overpaid).</strong> If you sent extra by mistake, please contact the store with your reference above."
+        }
+        (_, true) => {
+            "<strong>Order received.</strong> The seller has been notified to fulfill your order. Save this receipt and keep your reference above in case you need to contact the store."
+        }
+        (_, false) => "<strong>Payment complete.</strong> Thank you!",
     };
     let overpaid_row = if v.status == InvoiceStatus::Overpaid {
         format!(
@@ -658,6 +677,7 @@ mod tests {
                 paid_at: Some(1_700_000_000),
                 created_at: 1_700_000_000,
                 item_label,
+                is_store_order: rng.below(2) == 0,
             };
             let html = render_receipt_html(&v, rng.below(2) == 0, Some(&logo));
             let lower = html.to_ascii_lowercase();
@@ -696,6 +716,7 @@ mod tests {
             paid_at: Some(1_764_000_000),
             created_at: 1_764_000_000,
             item_label: Some("Matcha".to_string()),
+            is_store_order: false,
         };
         assert_eq!(amount_label(&view), "USD 1.00 (1,000 sats)");
 
@@ -718,6 +739,15 @@ mod tests {
         assert!(paid_html.contains("✓ Paid in full"));
         assert!(paid_html.contains("Amount paid"));
         assert!(!paid_html.contains("Amount received"));
+
+        view.is_store_order = true;
+        let store_paid_html = render_receipt_html(&view, false, None);
+        assert!(store_paid_html.contains("Order received."));
+        assert!(store_paid_html.contains("seller has been notified to fulfill your order"));
+        view.status = InvoiceStatus::Overpaid;
+        let store_overpaid_html = render_receipt_html(&view, false, None);
+        assert!(store_overpaid_html.contains("Order received (overpaid)."));
+        assert!(store_overpaid_html.contains("seller has been notified to fulfill your order"));
     }
 
     #[tokio::test]
@@ -743,12 +773,14 @@ mod tests {
             let v1 = lookup_by_token(conn, &t1)?.unwrap();
             assert_eq!(v1.reference, "INV-99");
             assert_eq!(v1.item_label.as_deref(), Some("Design work"));
+            assert!(!v1.is_store_order);
 
             let i2 = crate::invoice::get(conn, &s.id, "inv_man2")?.unwrap();
             let t2 = get_or_create_for_paid(conn, &i2)?.unwrap();
             let v2 = lookup_by_token(conn, &t2)?.unwrap();
             assert!(v2.reference.starts_with("RCPT-"));
             assert_eq!(v2.item_label, None);
+            assert!(!v2.is_store_order);
             Ok(())
         })
         .await
@@ -773,7 +805,7 @@ mod tests {
             let inv_three = sample_invoice(
                 &s.id,
                 "inv_pl_q3",
-                r#"{"pay_link_title":"Espresso Bag","pay_link_qty":3}"#,
+                r#"{"pay_link_title":"Espresso Bag","pay_link_qty":3,"pay_link_track_order":true}"#,
             );
             insert(conn, &inv_three)?;
             conn.execute(
@@ -785,13 +817,16 @@ mod tests {
             let t1 = get_or_create_for_paid(conn, &i1)?.unwrap();
             let v1 = lookup_by_token(conn, &t1)?.unwrap();
             assert_eq!(v1.item_label.as_deref(), Some("Espresso Bag"));
+            assert!(!v1.is_store_order);
 
             let i3 = crate::invoice::get(conn, &s.id, "inv_pl_q3")?.unwrap();
             let t3 = get_or_create_for_paid(conn, &i3)?.unwrap();
             let v3 = lookup_by_token(conn, &t3)?.unwrap();
             assert_eq!(v3.item_label.as_deref(), Some("Espresso Bag × 3"));
+            assert!(v3.is_store_order);
             let html = render_receipt_html(&v3, false, None);
             assert!(html.contains("Espresso Bag × 3"));
+            assert!(html.contains("Order received."));
             Ok(())
         })
         .await

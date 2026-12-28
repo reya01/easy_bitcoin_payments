@@ -144,7 +144,7 @@ details.more>summary::-webkit-details-marker{display:none}details.more>summary::
 
 /* Settings groups and row icons */
 .sgroup{font-size:13px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:22px 0 4px}
-#v-set details.fold>summary::before,#v-inv details.fold>summary::before,#v-hooks details.fold>summary::before{content:"";flex:none;width:22px;height:22px;background:currentColor;-webkit-mask:var(--ic) center/contain no-repeat;mask:var(--ic) center/contain no-repeat}
+#v-set>details.fold>summary::before,#v-inv>details.fold>summary::before,#v-hooks>details.fold>summary::before{content:"";flex:none;width:22px;height:22px;background:currentColor;-webkit-mask:var(--ic) center/contain no-repeat;mask:var(--ic) center/contain no-repeat}
 #ex-box>summary::before{background:var(--bad)}
 #fold-currency{--ic:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 6v12M15 9.5a2.5 2.5 0 0 0-2.5-2h-1a2 2 0 0 0 0 4h1a2 2 0 0 1 0 4h-1a2.5 2.5 0 0 1-2.5-2'/%3E%3C/svg%3E")}
 #fold-sources{--ic:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 17l6-6 4 4 8-8'/%3E%3Cpath d='M15 7h6v6'/%3E%3C/svg%3E")}
@@ -256,6 +256,7 @@ button.linkish{background:none;border:none;box-shadow:none;padding:4px 0;color:v
 .pl-item .btns{margin-top:8px}
 .pl-btn-box,.pl-edit-box{margin-top:10px;padding:12px;border:1.5px solid var(--soft);border-radius:12px;background:var(--bg);display:flex;flex-direction:column;gap:8px}
 .pl-edit-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.pl-edit-full{grid-column:1/-1}
 @media(max-width:520px){.pl-edit-grid{grid-template-columns:1fr}}
 .pl-edit-box label{margin-top:2px}
 .pl-edit-box input:not([type="checkbox"]),.pl-edit-box select{font-size:16px;margin-top:4px;max-width:100%}

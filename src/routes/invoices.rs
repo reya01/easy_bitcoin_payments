@@ -1249,6 +1249,7 @@ pub async fn cancel(
         .db
         .call(move |conn| invoice::cancel_scoped(conn, &store_id, &id, shop_only))
         .await?;
+    crate::wake::invoice_changed_for(&invoice.id);
 
     Ok(Json(to_response(&invoice, &state.config, None)))
 }

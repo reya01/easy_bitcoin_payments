@@ -285,12 +285,13 @@ struct CheckoutMeta {
     auto_return: bool,
     item_label: Option<String>,
     is_store_order: bool,
+    had_contact: bool,
 }
 
 fn parse_checkout_meta(
     inv: &crate::models::Invoice,
     is_pay_link: bool,
-    has_contact: bool,
+    db_has_contact: bool,
 ) -> CheckoutMeta {
     let meta = serde_json::from_str::<serde_json::Value>(&inv.metadata_json).ok();
     let fee = meta
@@ -349,7 +350,12 @@ fn parse_checkout_meta(
         .as_ref()
         .and_then(|m| m.get("pay_link_track_order").and_then(|v| v.as_bool()))
         .unwrap_or(false);
-    let is_store_order = is_pay_link && (track_order || has_contact);
+    let meta_had_contact = meta
+        .as_ref()
+        .and_then(|m| m.get("pay_link_had_contact").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    let had_contact = db_has_contact || meta_had_contact;
+    let is_store_order = is_pay_link && (track_order || had_contact);
     CheckoutMeta {
         fee,
         return_url,
@@ -357,6 +363,7 @@ fn parse_checkout_meta(
         auto_return,
         item_label,
         is_store_order,
+        had_contact,
     }
 }
 
@@ -414,11 +421,12 @@ pub async fn page(
         .await
         .ok()
         .flatten();
-    let Some((inv, store_name, bolt11, topup_open, receipt_url, is_pay_link, has_contact)) = found
+    let Some((inv, store_name, bolt11, topup_open, receipt_url, is_pay_link, db_has_contact)) =
+        found
     else {
         return CHECKOUT_HTML.respond(&headers);
     };
-    let meta = parse_checkout_meta(&inv, is_pay_link, has_contact);
+    let meta = parse_checkout_meta(&inv, is_pay_link, db_has_contact);
 
     let mut html = include_str!("../../assets/checkout.html").to_string();
     html = html.replacen(
@@ -462,20 +470,34 @@ pub async fn page(
             1,
         );
     }
-    if has_contact {
+    if meta.had_contact {
         html = html.replacen(
             "<p id=\"checkout-footer\">Bitcoin payments cannot be reversed, so refunds are up to the store. We do not ask for an account or email, and we do not track you.</p>",
             "<p id=\"checkout-footer\">Bitcoin payments cannot be reversed, so refunds are up to the store. Your contact info is used only to fulfil your order and auto-deleted after 90 days. We do not track you.</p>",
             1,
         );
     }
+    let is_underpaid = inv.status == crate::models::InvoiceStatus::Underpaid;
+    let remaining_sats = (inv.amount_sats - inv.paid_sats).max(0);
+    let payable = inv.status == crate::models::InvoiceStatus::Pending
+        || (is_underpaid && topup_open && remaining_sats > 0);
     let sats_label = format_sats_plain(inv.amount_sats);
-    let (big_amount, sub_sats) = match (inv.fiat_currency.as_deref(), inv.fiat_amount.as_deref()) {
-        (Some(cur), Some(amt)) => (
-            format!("{} {}", escape_html(cur), escape_html(amt)),
-            format!("about {sats_label}"),
-        ),
-        _ => (sats_label, String::new()),
+    let (big_amount, sub_sats) = if payable && is_underpaid {
+        (
+            format!("{} to go", format_sats_plain(remaining_sats)),
+            format!(
+                "{} of {sats_label} received",
+                format_sats_plain(inv.paid_sats)
+            ),
+        )
+    } else {
+        match (inv.fiat_currency.as_deref(), inv.fiat_amount.as_deref()) {
+            (Some(cur), Some(amt)) => (
+                format!("{} {}", escape_html(cur), escape_html(amt)),
+                format!("about {sats_label}"),
+            ),
+            _ => (sats_label, String::new()),
+        }
     };
     html = html.replacen(
         "<div class=\"amount\" id=\"amount\">—</div>",
@@ -487,10 +509,6 @@ pub async fn page(
         &format!("<div class=\"sats\" id=\"sats\">{sub_sats}</div>"),
         1,
     );
-    let is_underpaid = inv.status == crate::models::InvoiceStatus::Underpaid;
-    let remaining_sats = (inv.amount_sats - inv.paid_sats).max(0);
-    let payable = inv.status == crate::models::InvoiceStatus::Pending
-        || (is_underpaid && topup_open && remaining_sats > 0);
     let mut ssr_back: Option<(&str, String, bool)> = None;
     if payable {
         if let Some(href) = meta.retry_url.as_deref().or(meta.return_url.as_deref()) {
@@ -511,6 +529,16 @@ pub async fn page(
                 "<div class=\"status\" id=\"status\" role=\"status\" aria-live=\"polite\">Waiting for your payment. This page updates by itself.</div>",
                 &format!(
                     "<div class=\"status warn\" id=\"status\" role=\"status\" aria-live=\"polite\">Part paid: {rem_label} to go. Send the rest with Ark before the timer runs out.</div>"
+                ),
+                1,
+            );
+        }
+        if rail_file == "ln.svg" && !shown_code.is_empty() {
+            html = html.replacen(
+                "<a class=\"btn primary hidden\" id=\"open-wallet\" href=\"#\">Open in my wallet app</a>",
+                &format!(
+                    "<a class=\"btn primary\" id=\"open-wallet\" href=\"lightning:{}\">Open in my wallet app</a>",
+                    escape_html(shown_code)
                 ),
                 1,
             );
@@ -555,7 +583,7 @@ pub async fn page(
             );
         }
     } else {
-        let (status_cls, status_msg) = match inv.status {
+        let (status_cls, status_msg): (&str, String) = match inv.status {
             crate::models::InvoiceStatus::Paid | crate::models::InvoiceStatus::Overpaid => {
                 if meta.auto_return {
                     if let Some(href) = meta.return_url.as_deref() {
@@ -565,41 +593,75 @@ pub async fn page(
                 {
                     ssr_back = Some((href, format!("Back to {store_name}"), false));
                 }
-                if meta.is_store_order {
-                    (
-                        " ok",
-                        "Payment received. Thank you! The seller has been notified to fulfil your order — save your receipt below for your records.",
-                    )
-                } else {
-                    (" ok", "Payment received. Thank you!")
-                }
+                let is_overpaid = inv.status == crate::models::InvoiceStatus::Overpaid;
+                let msg = match (is_overpaid, meta.is_store_order) {
+                    (true, true) => {
+                        "Payment received (you sent a little extra — please contact the store about the difference). The seller has been notified to fulfil your order — save your receipt below for your records."
+                    }
+                    (true, false) => {
+                        "Payment received (you sent a little extra — please contact the store about the difference)."
+                    }
+                    (false, true) => {
+                        "Payment received. Thank you! The seller has been notified to fulfil your order — save your receipt below for your records."
+                    }
+                    (false, false) => "Payment received. Thank you!",
+                };
+                (" ok", msg.to_string())
             }
             crate::models::InvoiceStatus::Expired => {
-                if let Some(href) = meta.retry_url.as_deref().or(meta.return_url.as_deref()) {
-                    ssr_back = Some((href, format!("Back to {store_name} to try again"), false));
-                }
-                if meta.retry_url.is_some() {
+                if inv.paid_sats > 0 {
+                    if let Some(href) = meta.retry_url.as_deref().or(meta.return_url.as_deref()) {
+                        ssr_back = Some((href, format!("Back to {store_name}"), false));
+                    }
                     (
-                        " err",
-                        "This payment request expired. Go back to the payment page to start a new one.",
+                        " warn",
+                        format!(
+                            "Part of your payment ({} of {}) arrived, but the payment window ran out before the rest arrived. Don't send more money here — contact the store and quote reference {} so they can refund what you sent or take it off your order.",
+                            format_sats_plain(inv.paid_sats),
+                            format_sats_plain(inv.amount_sats),
+                            escape_html(&inv.id),
+                        ),
                     )
                 } else {
-                    (
-                        " err",
-                        "This payment request expired. Please start a new payment from the shop.",
-                    )
+                    if let Some(href) = meta.retry_url.as_deref().or(meta.return_url.as_deref()) {
+                        ssr_back =
+                            Some((href, format!("Back to {store_name} to try again"), false));
+                    }
+                    if meta.retry_url.is_some() {
+                        (
+                            " err",
+                            "This payment request expired. Go back to the payment page to start a new one."
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            " err",
+                            "This payment request expired. Please start a new payment from the shop."
+                                .to_string(),
+                        )
+                    }
                 }
             }
             crate::models::InvoiceStatus::Cancelled => {
                 if let Some(href) = meta.retry_url.as_deref().or(meta.return_url.as_deref()) {
                     ssr_back = Some((href, format!("Back to {store_name} to try again"), false));
                 }
-                (" err", "This payment was cancelled.")
+                (" err", "This payment was cancelled.".to_string())
             }
-            crate::models::InvoiceStatus::Underpaid => (
-                " warn",
-                "Part of your payment arrived, but the rest did not arrive in time. Contact the store.",
-            ),
+            crate::models::InvoiceStatus::Underpaid => {
+                if let Some(href) = meta.retry_url.as_deref().or(meta.return_url.as_deref()) {
+                    ssr_back = Some((href, format!("Back to {store_name}"), false));
+                }
+                (
+                    " warn",
+                    format!(
+                        "Part of your payment ({} of {}) arrived, but the rest did not arrive in time. Contact the store and quote reference {}. They can refund what you sent or take it off your order.",
+                        format_sats_plain(inv.paid_sats),
+                        format_sats_plain(inv.amount_sats),
+                        escape_html(&inv.id),
+                    ),
+                )
+            }
             crate::models::InvoiceStatus::Pending => unreachable!(),
         };
         html = html.replacen(
@@ -817,37 +879,37 @@ pub async fn invoice_json(
     use axum::http::header::CACHE_CONTROL;
     use axum::response::IntoResponse;
     let now = crate::util::now_unix();
-    let (inv, store_name, bolt11, topup_open, brand, receipt_url, is_pay_link, has_contact) = app
-        .db
-        .call(move |c| {
-            let Some((inv, store_name)) = invoice::get_public(c, &id)? else {
-                return Ok(None);
-            };
-            let inv = invoice::with_display_expiry(inv, now);
-            let bolt11 = ln_bolt11(c, &inv.id)?;
-            let topup_open = if inv.status == crate::models::InvoiceStatus::Underpaid {
-                invoice::topup_closes_at(c, &inv)?.is_some_and(|t| now <= t)
-            } else {
-                false
-            };
-            let brand = crate::brand::view(c)?;
-            let receipt_url = best_effort_receipt_url(c, &inv);
-            let (is_pay_link, has_contact) = invoice_checkout_flags(c, &inv.id, &inv.store_id)?;
-            Ok(Some((
-                inv,
-                store_name,
-                bolt11,
-                topup_open,
-                brand,
-                receipt_url,
-                is_pay_link,
-                has_contact,
-            )))
-        })
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let (inv, store_name, bolt11, topup_open, brand, receipt_url, is_pay_link, db_has_contact) =
+        app.db
+            .call(move |c| {
+                let Some((inv, store_name)) = invoice::get_public(c, &id)? else {
+                    return Ok(None);
+                };
+                let inv = invoice::with_display_expiry(inv, now);
+                let bolt11 = ln_bolt11(c, &inv.id)?;
+                let topup_open = if inv.status == crate::models::InvoiceStatus::Underpaid {
+                    invoice::topup_closes_at(c, &inv)?.is_some_and(|t| now <= t)
+                } else {
+                    false
+                };
+                let brand = crate::brand::view(c)?;
+                let receipt_url = best_effort_receipt_url(c, &inv);
+                let (is_pay_link, has_contact) = invoice_checkout_flags(c, &inv.id, &inv.store_id)?;
+                Ok(Some((
+                    inv,
+                    store_name,
+                    bolt11,
+                    topup_open,
+                    brand,
+                    receipt_url,
+                    is_pay_link,
+                    has_contact,
+                )))
+            })
+            .await?
+            .ok_or(AppError::NotFound)?;
 
-    let meta = parse_checkout_meta(&inv, is_pay_link, has_contact);
+    let meta = parse_checkout_meta(&inv, is_pay_link, db_has_contact);
     let usd_per_btc = app.usd_per_btc();
 
     let is_underpaid = inv.status == crate::models::InvoiceStatus::Underpaid;
@@ -895,7 +957,8 @@ pub async fn invoice_json(
             "retry_url": meta.retry_url,
             "item_label": meta.item_label,
             "is_store_order": meta.is_store_order,
-            "has_contact": has_contact,
+            "has_contact": meta.had_contact,
+            "payable": payable,
             "store_name": store_name, "status": inv.status.as_str(), "amount_sats": inv.amount_sats,
             "fiat_currency": inv.fiat_currency, "fiat_amount": inv.fiat_amount,
             "ark_address": ark_address,

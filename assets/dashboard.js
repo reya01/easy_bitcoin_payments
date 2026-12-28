@@ -581,7 +581,7 @@ function signedOut() {
   csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null;
   if (typeof CHEER !== "undefined") { CHEER.busy = false; CHEER.fails = 0; CHEER.nextAt = 0; }
   if (typeof decoratePasskeyInputs === "function") decoratePasskeyInputs();
-  INV.enabled = false; PL.enabled = false; PL.links = []; PL.orders = []; PL.ordersOpenCount = 0; PL.ordersHandledPage = 0; PL.ordersHandledOpen = false; PL.createKind = "simple"; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.editingFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false; invRequestedFold = null;
+  INV.enabled = false; PL.enabled = false; PL.links = []; PL.orders = []; PL.loadErr = ""; PL.ordersErr = ""; PL.ordMsg = ""; PL.ordersOpenCount = 0; PL.ordersHandledPage = 0; PL.ordersHandledOpen = false; PL.createKind = "simple"; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.editingFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false; invRequestedFold = null;
   if ($("inv-badge")) { $("inv-badge").textContent = "0"; $("inv-badge").classList.add("hidden"); }
   $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden");
   applyLoginPasskeyFirst(); show("login");
@@ -2001,8 +2001,8 @@ function loadHome() {
     if (asec) asec.classList.toggle("hidden", n === 0 && pendingOrders === 0);
     var b = $("alert-badge"); var open = c.unmatched_payments_open || 0; b.textContent = String(open); b.classList.toggle("hidden", !open);
     var openPlOrders = Number(c.pay_link_orders_open || 0);
-    var hasOversoldHome = Number(c.oversold_pay_links || 0) > 0;
-    if (openPlOrders !== PL.ordersOpenCount || hasOversoldHome !== plHasOversoldLink()) {
+    var oversoldHome = Number(c.oversold_pay_links || 0);
+    if (openPlOrders !== PL.ordersOpenCount || oversoldHome !== plOversoldCount()) {
       delete FRESH.payLinks;
     }
     updateInvBadge(openPlOrders);
@@ -2202,7 +2202,9 @@ function loadOrders() {
       var paidSats = Number(i.paid_sats || 0), expSats = Number(i.amount_sats || 0);
       var satsHead = (i.status === "overpaid" && paidSats > expSats)
         ? paidSats.toLocaleString("en-US") + " sats (expected " + expSats.toLocaleString("en-US") + ")"
-        : expSats.toLocaleString("en-US") + " sats";
+        : (i.status === "expired" && paidSats > 0)
+          ? paidSats.toLocaleString("en-US") + " of " + expSats.toLocaleString("en-US") + " sats (part paid)"
+          : expSats.toLocaleString("en-US") + " sats";
       var r = prow(satsHead, (money ? money + " \u00b7 " : "") + when(i.created_at) + plMeta + ref, i.status);
       var contactText = formatBuyerContact(i.buyer_contact);
       if (contactText) {
@@ -2225,7 +2227,7 @@ function loadOrders() {
               if (!yes) return;
               clrBtn.disabled = true; cErr.classList.add("hidden");
               api("DELETE", "/api/v1/admin/invoices/" + encodeURIComponent(i.id) + "/contact")
-                .then(function () { cRow.remove(); delete FRESH.payLinks; })
+                .then(function () { cRow.remove(); delete FRESH.payLinks; delete FRESH.alerts; })
                 .catch(function (err) { clrBtn.disabled = false; cErr.textContent = err.message || "Could not clear contact."; cErr.classList.remove("hidden"); });
             });
           });
@@ -2391,7 +2393,7 @@ var OTHER_WHY = {
 
 var UNMATCHED_HANDLED_PAGE = 5;
 
-function renderUnmatchedCard(p) {
+function renderUnmatchedCard(p, allRows) {
   var c = el("div", "", "card");
   c.appendChild(row(fmtSats(p.amount_sats) + " · " + ({ ark: "Ark", onchain: "regular Bitcoin", lightning: "Lightning" }[p.rail] || p.rail), p.resolved_at ? "handled" : "open", p.resolved_at ? "ok" : "bad"));
   if (p.source === "none") {
@@ -2442,7 +2444,24 @@ function renderUnmatchedCard(p) {
             if (!yes) return;
             clrBtn.disabled = true; cErr.classList.add("hidden");
             api("DELETE", "/api/v1/admin/invoices/" + encodeURIComponent(p.invoice_id) + "/contact")
-              .then(function () { cRow.remove(); delete FRESH.payLinks; })
+              .then(function () {
+                p.buyer_contact = null;
+                if (Array.isArray(allRows)) {
+                  allRows.forEach(function (rowItem) {
+                    if (rowItem && rowItem.invoice_id === p.invoice_id) rowItem.buyer_contact = null;
+                  });
+                }
+                var uBox = $("unmatched");
+                if (uBox) {
+                  uBox.querySelectorAll("[data-alert-contact]").forEach(function (node) {
+                    if (node.getAttribute("data-alert-contact") === p.invoice_id) node.remove();
+                  });
+                } else {
+                  cRow.remove();
+                }
+                delete FRESH.payLinks;
+                delete FRESH.orders;
+              })
               .catch(function (err) { clrBtn.disabled = false; cErr.textContent = err.message || "Could not clear contact."; cErr.classList.remove("hidden"); });
           });
         });
@@ -2483,7 +2502,7 @@ function loadAlerts() {
       else open.push(p);
     });
     if (open.length) {
-      open.forEach(function (p) { u.appendChild(renderUnmatchedCard(p)); });
+      open.forEach(function (p) { u.appendChild(renderUnmatchedCard(p, list)); });
     } else {
       u.appendChild(el("div", "Nothing here — good.", "card muted"));
     }
@@ -2504,7 +2523,7 @@ function loadAlerts() {
         clear(body);
         var start = page * UNMATCHED_HANDLED_PAGE;
         handled.slice(start, start + UNMATCHED_HANDLED_PAGE).forEach(function (p) {
-          body.appendChild(renderUnmatchedCard(p));
+          body.appendChild(renderUnmatchedCard(p, list));
         });
         if (totalPages > 1) {
           var bar = el("div", "", "pager");
@@ -4100,15 +4119,21 @@ var INV_STATUS = { pending: "Open", paid: "Paid", overpaid: "Paid (a little extr
 
 var invDualMode = false;
 var invRequestedFold = null;
-function plHasOversoldLink() {
-  return !!(PL && PL.links && PL.links.some(function (l) {
+function plOversoldCount() {
+  if (!PL || !PL.links) return 0;
+  return PL.links.filter(function (l) {
     return l && l.stock_limit !== null && l.stock_limit !== undefined && (l.sold_count || 0) > l.stock_limit;
-  }));
+  }).length;
+}
+function plHasOversoldLink() {
+  return plOversoldCount() > 0;
 }
 function plNeedsAttentionWhenOff() {
   return !!(PL && ((PL.ordersOpenCount || 0) > 0
     || (PL.orders && PL.orders.some(function (o) { return o && !o.handled_at; }))
-    || plHasOversoldLink()));
+    || plHasOversoldLink()
+    || !!PL.ordersErr
+    || !!PL.loadErr));
 }
 function updateInvTab() {
   var plShow = PL.enabled || plNeedsAttentionWhenOff();
@@ -4123,7 +4148,9 @@ function updateInvTab() {
           : (PL.enabled
               ? "Shareable pages for tips, donations, or simple one-page store items. Drop a link on any website or social bio."
               : (plShow
-                  ? "Pay Pages are currently off, but you still have store orders or oversold items to resolve below."
+                  ? (PL.loadErr
+                      ? "Could not load Pay Pages right now — try again below."
+                      : "Pay Pages are currently off, but you still have store orders or oversold items to resolve below.")
                   : "Make a one-time invoice for a customer, or share a pay page for tips, donations, or simple store items. Turn on either one below.")));
   }
   if ($("v-inv")) $("v-inv").classList.toggle("single-view", single);
@@ -4131,7 +4158,7 @@ function updateInvTab() {
   if ($("pl-fold-sub")) {
     var attnParts = [];
     if (PL.ordersOpenCount > 0) attnParts.push(PL.ordersOpenCount + (PL.ordersOpenCount === 1 ? " order to fulfill" : " orders to fulfill"));
-    var oversoldN = PL.links.filter(function (l) { return l && l.stock_limit !== null && l.stock_limit !== undefined && (l.sold_count || 0) > l.stock_limit; }).length;
+    var oversoldN = plOversoldCount();
     if (oversoldN > 0) attnParts.push(oversoldN + " oversold");
     $("pl-fold-sub").textContent = attnParts.length
       ? attnParts.join(" \u00b7 ") + " \u2014 tap to review."
@@ -4148,6 +4175,7 @@ function updateInvTab() {
     if ((single && plShow) || (plShow && invRequestedFold === "fold-inv-links") || (both && !invDualMode && !invRequestedFold && plAttention)) fl.open = true;
     else if (!plShow || (both && !invDualMode && invRequestedFold !== "fold-inv-links")) fl.open = false;
   }
+  invRequestedFold = null;
   invDualMode = both;
   renderInvSettings();
   renderPayLinksSettings();
@@ -4193,7 +4221,7 @@ function renderInvSettings() {
   var m = el("p", "", "msg hidden"); m.id = "inv-set-msg"; box.appendChild(m);
 }
 
-var PL = { enabled: false, base: "", accent: null, links: [], orders: [], ordersErr: "", ordersOpenCount: 0, ordersHandledPage: 0, ordersHandledOpen: false, createKind: "simple", creating: false, tpl: null, buttonFor: null, editingFor: null, buttonLabels: {}, msg: "", msgErr: false };
+var PL = { enabled: false, base: "", accent: null, links: [], orders: [], loadErr: "", ordersErr: "", ordMsg: "", ordersOpenCount: 0, ordersHandledPage: 0, ordersHandledOpen: false, createKind: "simple", creating: false, tpl: null, buttonFor: null, editingFor: null, buttonLabels: {}, msg: "", msgErr: false };
 function updateInvBadge(n) {
   var count = Number(n || 0);
   if (!isFinite(count) || count < 0) count = 0;
@@ -4480,6 +4508,11 @@ function renderPayLinksSettings() {
   if (!sbox) return;
   clear(sbox);
   sbox.appendChild(el("h3", "Pay Pages"));
+  if (!PL.enabled && PL.loadErr) {
+    sbox.appendChild(el("p", "Could not check whether Pay Pages are on right now. Use Try again below to retry.", "muted"));
+    var em = el("p", "", "msg hidden"); em.id = "pl-set-msg"; sbox.appendChild(em);
+    return;
+  }
   sbox.appendChild(el("p", PL.enabled
     ? "Pay Pages are on. Turning this off makes /pay pages stop working right away."
     : "Create shareable pages for tips, donations, or fixed prices (like /pay/coffee) that you can paste into any website, button, or social bio — no shop plugin needed. Off until you turn it on.", "muted"));
@@ -4506,6 +4539,7 @@ function loadPayLinks(force) {
   return Promise.all([api("GET", "/api/v1/admin/pay-links"), ordersReq]).then(function (pair) {
     if (g !== GEN.payLinks) return;
     var r = pair[0], ordWrap = pair[1];
+    PL.loadErr = "";
     PL.enabled = !!r.enabled;
     PL.base = (r.public_base || location.origin).replace(/\/$/, "");
     PL.accent = (r.accent && /^#[0-9a-f]{6}$/i.test(r.accent)) ? r.accent.toLowerCase() : null;
@@ -4519,6 +4553,7 @@ function loadPayLinks(force) {
       updateInvBadge(PL.ordersOpenCount);
     } else if (ordWrap && !ordWrap.ok) {
       PL.ordersErr = ordWrap.err;
+      delete FRESH.payLinks;
     }
     if (PL.buttonFor && !PL.links.some(function (x) { return x.id === PL.buttonFor && x.active; })) {
       PL.buttonFor = null;
@@ -4536,7 +4571,11 @@ function loadPayLinks(force) {
       if ($("pl-orders-wrap")) renderPayLinksOrders();
       if (force || (!PL.buttonFor && !PL.editingFor)) {
         renderPayLinksList();
-        if (PL.msg) say("pl-msg", PL.msg, PL.msgErr);
+        if (PL.msg) {
+          var cm = PL.msg, cme = PL.msgErr;
+          PL.msg = ""; PL.msgErr = false;
+          say("pl-msg", cm, cme);
+        }
       }
     } else if (!force && (PL.enabled || plNeedsAttentionWhenOff()) && (PL.buttonFor || PL.editingFor) && $("pl-list-wrap")) {
       if ($("pl-orders-wrap")) renderPayLinksOrders();
@@ -4549,11 +4588,13 @@ function loadPayLinks(force) {
   }).catch(function (err) {
     if (g !== GEN.payLinks) return;
     delete FRESH.payLinks;
+    PL.loadErr = (err && err.message) || "Could not load Pay Pages right now.";
+    updateInvTab();
     var box = $("inv-links-body");
-    if (box && !box.childNodes.length && (PL.enabled || plNeedsAttentionWhenOff())) {
-      var errBox = el("div", "", "card");
-      retryCard(errBox, (err && err.message) || "Could not load Pay Pages right now.", function () { loadPayLinks(true); });
-      box.appendChild(errBox);
+    if (box && !box.childNodes.length) {
+      renderPayLinks();
+    } else if ($("pl-msg")) {
+      say("pl-msg", PL.loadErr, true);
     }
   });
 }
@@ -4633,16 +4674,24 @@ function plBuildOrderCard(o, isHandled) {
           delete FRESH.payLinks;
           delete FRESH.home;
           updateInvTab();
+          var offDone = !PL.enabled && !plNeedsAttentionWhenOff();
           var doneMsg = contactText
-            ? "Order marked as processed. Buyer contact auto-deletes after 90 days (or clear it in Processed orders)."
+            ? (offDone
+                ? "Order marked as processed. Buyer contact auto-deletes after 90 days (or clear it on the Payments tab)."
+                : "Order marked as processed. Buyer contact auto-deletes after 90 days (or clear it in Processed orders).")
             : "Order marked as processed.";
-          if (!PL.enabled && !plNeedsAttentionWhenOff()) {
+          if (offDone) {
             renderPayLinks();
             if ($("pl-set-msg")) say("pl-set-msg", doneMsg);
             return;
           }
-          renderPayLinksOrders(doneMsg);
-          if (PL.ordersOpenCount > localOpen) loadPayLinks(true);
+          if (PL.ordersOpenCount > localOpen) {
+            PL.ordMsg = doneMsg;
+            renderPayLinksOrders(doneMsg);
+            loadPayLinks(true);
+          } else {
+            renderPayLinksOrders(doneMsg);
+          }
         })
         .catch(function (err) { btn.disabled = false; say("pl-ord-msg", err.message || "Could not update order.", true); });
     }, "small primary");
@@ -4686,6 +4735,8 @@ function plBuildOrderCard(o, isHandled) {
             var live = plFindOrder(o.invoice_id) || o;
             live.buyer_contact = null;
             delete FRESH.payLinks;
+            delete FRESH.orders;
+            delete FRESH.alerts;
             renderPayLinksOrders("Buyer contact deleted.");
           })
           .catch(function (err) { btn.disabled = false; say("pl-ord-msg", err.message || "Could not clear contact.", true); });
@@ -4719,11 +4770,13 @@ function renderPayLinksOrders(flashMsg) {
     else openOrders.push(o);
   });
   var totalOpen = Math.max(openOrders.length, PL.ordersOpenCount || 0);
+  var msgText = flashMsg || PL.ordMsg || "";
+  PL.ordMsg = "";
 
   wrap.appendChild(el("h3", totalOpen ? ("Orders to fulfill (" + totalOpen + ")") : "Orders to fulfill"));
-  var ordMsg = el("p", flashMsg || "", "msg" + (flashMsg ? " ok" : " hidden"));
+  var ordMsg = el("p", msgText, "msg" + (msgText ? " ok" : " hidden"));
   ordMsg.id = "pl-ord-msg";
-  if (flashMsg) ordMsg.setAttribute("role", "status");
+  if (msgText) ordMsg.setAttribute("role", "status");
   wrap.appendChild(ordMsg);
 
   var openCard = el("div", "", "card");
@@ -4791,6 +4844,15 @@ function renderPayLinksOrders(flashMsg) {
     }
     drawHandled();
     wrap.appendChild(fold);
+  }
+  if (PL.orders.length >= 200) {
+    wrap.appendChild(el("p", "Showing the 200 most recent store orders — older history is on the Payments tab.", "muted"));
+  }
+  if (msgText) {
+    try {
+      var rect = ordMsg.getBoundingClientRect();
+      if (rect && rect.top < 0) ordMsg.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (e) {}
   }
 }
 function renderPayLinksList() {
@@ -4874,7 +4936,9 @@ function renderPayLinksList() {
           plShareUrl(l.title, l.title + " — " + plPriceSummary(l), url, btn);
         }, "small primary"));
       }
-      acts.appendChild(button("Copy link", function (btn) { plCopyUrl(url, btn); }, "small"));
+      if (PL.enabled) {
+        acts.appendChild(button("Copy link", function (btn) { plCopyUrl(url, btn); }, "small"));
+      }
       if (PL.enabled && l.active) {
         var openBtn = plOpenLink(url, "Open");
         if (openBtn) acts.appendChild(openBtn);
@@ -5027,7 +5091,7 @@ function renderPayLinksList() {
         var initialCloseVal = plEpochToLocalInput(l.closes_at);
         eClose.value = initialCloseVal;
         eClose.setAttribute("data-pl-edit-closes", l.slug);
-        var eCloseWrap = el("div");
+        var eCloseWrap = el("div", "", "pl-edit-full");
         var eCloseL = el("label", "Close date (optional)"); eCloseL.appendChild(eClose); eCloseWrap.appendChild(eCloseL);
         eCloseWrap.appendChild(el("div", "Leave blank to stay open indefinitely. Uses your device\u2019s local time.", "muted"));
         eGrid.appendChild(eCloseWrap);
@@ -5061,6 +5125,13 @@ function renderPayLinksList() {
           ePhotoMsg.className = "msg " + (isErr ? "bad" : "ok");
           ePhotoMsg.setAttribute("role", isErr ? "alert" : "status");
         }
+        var ePhotoClearBtn = button("Clear file", function () {
+          ePhotoInput.value = "";
+          ePhotoClearBtn.classList.add("hidden");
+        }, "small hidden");
+        ePhotoInput.addEventListener("change", function () {
+          ePhotoClearBtn.classList.toggle("hidden", !(ePhotoInput.files && ePhotoInput.files.length));
+        });
         var ePhotoUploadBtn = button(l.image_version ? "Replace photo" : "Upload photo", function (btn) {
           var pf = ePhotoInput.files && ePhotoInput.files[0];
           if (!pf) { showEditMsg("Choose a picture first.", true); return; }
@@ -5073,10 +5144,16 @@ function renderPayLinksList() {
               ePhotoUploadBtn.textContent = l.image_version ? "Replace photo" : "Upload photo";
               ePhotoRemoveBtn.classList.toggle("hidden", !l.image_version);
               ePhotoInput.value = "";
+              ePhotoClearBtn.classList.add("hidden");
               delete FRESH.payLinks;
+              if ($("pl-msg")) $("pl-msg").classList.add("hidden");
               showEditMsg("Item photo saved.", false);
             })
-            .catch(function (err) { showEditMsg(err.message, true); })
+            .catch(function (err) {
+              ePhotoInput.value = "";
+              ePhotoClearBtn.classList.add("hidden");
+              showEditMsg(err.message, true);
+            })
             .then(function () { btn.disabled = false; });
         }, "small");
         var ePhotoRemoveBtn = button("Remove photo", function (btn) {
@@ -5087,13 +5164,16 @@ function renderPayLinksList() {
               ePhotoUploadBtn.textContent = "Upload photo";
               ePhotoRemoveBtn.classList.add("hidden");
               ePhotoInput.value = "";
+              ePhotoClearBtn.classList.add("hidden");
               delete FRESH.payLinks;
+              if ($("pl-msg")) $("pl-msg").classList.add("hidden");
               showEditMsg("Item photo removed.", false);
             })
             .catch(function (err) { showEditMsg(err.message, true); })
             .then(function () { btn.disabled = false; });
         }, "small" + (l.image_version ? "" : " hidden"));
         ePhotoSection.appendChild(ePhotoUploadBtn);
+        ePhotoSection.appendChild(ePhotoClearBtn);
         ePhotoSection.appendChild(ePhotoRemoveBtn);
         ebox.appendChild(ePhotoSection);
         ebox.appendChild(ePhotoMsg);
@@ -5113,6 +5193,10 @@ function renderPayLinksList() {
           var closesVal = plParseCloseInput(eClose, initialCloseVal, l.closes_at);
           if (typeof closesVal === "number" && isNaN(closesVal)) {
             showEditMsg("Enter a valid close date and time, or leave it blank.", true);
+            return;
+          }
+          if (closesVal !== null && eClose.value !== initialCloseVal && closesVal <= Math.floor(Date.now() / 1000)) {
+            showEditMsg("Close date is in the past. Pick a future date and time, or leave it blank.", true);
             return;
           }
           var patch = {
@@ -5144,7 +5228,11 @@ function renderPayLinksList() {
           var prepPhoto = pendingPhoto
             ? (function () {
                 if (pendingPhoto.size > MAX_PAY_LINK_IMAGE_BYTES) showEditMsg("Shrinking picture\u2026", false);
-                return shrinkPayLinkPhoto(pendingPhoto);
+                return shrinkPayLinkPhoto(pendingPhoto).catch(function (err) {
+                  ePhotoInput.value = "";
+                  ePhotoClearBtn.classList.add("hidden");
+                  throw err;
+                });
               })()
             : Promise.resolve(null);
           prepPhoto
@@ -5241,7 +5329,9 @@ function renderPayLinksList() {
         var embFold = document.createElement("details");
         embFold.className = "fold";
         var embSum = document.createElement("summary");
-        embSum.textContent = "Optional: checkout panel script (embed.js)";
+        var embFx = el("span", "", "fx");
+        embFx.appendChild(el("span", "Optional: checkout panel script (embed.js)", "ft"));
+        embSum.appendChild(embFx);
         embFold.appendChild(embSum);
         embFold.appendChild(el("p", "Optional, served from your own server with no third-party code. Shows a quick confirmation panel before opening your Pay Page, and still works as a plain button if scripts are blocked. If you paste multiple buttons on one page, you only need the <script> line once.", "muted"));
         if (plIsPlainHttpNonLoopback(PL.base)) {
@@ -5338,13 +5428,24 @@ function renderPayLinks() {
   var box = $("inv-links-body");
   if (!box) return;
   clear(box);
+  var topMsg = PL.msg || "";
+  var topMsgErr = PL.msgErr;
+  PL.msg = "";
+  PL.msgErr = false;
   if (!PL.enabled) {
+    if (PL.loadErr) {
+      var errBox = el("div", "", "card");
+      errBox.id = "pl-load-err";
+      retryCard(errBox, PL.loadErr, function () { loadPayLinks(true); });
+      box.appendChild(errBox);
+      return;
+    }
     if (!plNeedsAttentionWhenOff()) return;
     var offCard = el("div", "", "card");
     offCard.id = "pl-off-attention";
     offCard.appendChild(el("strong", "Pay Pages are currently off"));
     offCard.appendChild(el("p", "Visitors cannot open /pay links right now, but you can still fulfill open store orders and resolve oversold items below.", "muted"));
-    var offMsg = el("p", PL.msg || "", "msg" + (PL.msg ? (PL.msgErr ? " bad" : " ok") : " hidden"));
+    var offMsg = el("p", topMsg, "msg" + (topMsg ? (topMsgErr ? " bad" : " ok") : " hidden"));
     offMsg.id = "pl-msg";
     offCard.appendChild(offMsg);
     box.appendChild(offCard);
@@ -5387,7 +5488,7 @@ function renderPayLinks() {
   dirRow.appendChild(button("Copy main link", function (btn) { plCopyUrl(dirUrl, btn); }, "small"));
   dirRow.appendChild(button("How Store items work", function () { openHelpTopic("rich-pay-pages"); }, "small"));
   intro.appendChild(dirRow);
-  var msg = el("p", PL.msg || "", "msg" + (PL.msg ? (PL.msgErr ? " bad" : " ok") : " hidden"));
+  var msg = el("p", topMsg, "msg" + (topMsg ? (topMsgErr ? " bad" : " ok") : " hidden"));
   msg.id = "pl-msg";
   intro.appendChild(msg);
   box.appendChild(intro);
@@ -5434,6 +5535,15 @@ function renderPayLinks() {
     var fShowDir = null;
     var fHideSold = null;
     var fSort = null;
+    function isStoreOptsUntouched() {
+      return (!fAllowQty || !fAllowQty.checked)
+        && (!fStock || !fStock.value.trim())
+        && (!fCloses || !fCloses.value.trim())
+        && (!fPhoto || !(fPhoto.files && fPhoto.files.length))
+        && (!fShowDir || fShowDir.checked)
+        && (!fHideSold || !fHideSold.checked)
+        && (!fSort || fSort.value === "0");
+    }
     var kindNote = el("div", "", "muted");
     kindNote.id = "pl-kind-note";
     if (LAST_PHONE && LAST_PHONE.state === "on") {
@@ -5459,7 +5569,7 @@ function renderPayLinks() {
       kindNote.classList.toggle("hidden", !isStoreMode);
       fFixedLabel.textContent = isStoreMode ? "Price" : "Fixed price (optional)";
       fFixedHint.textContent = isStoreMode
-        ? "Set the price for this item (or leave blank to let buyers pick an amount)."
+        ? "Set a price for this item (or add quick-pick buttons / check custom amount below)."
         : "Leave blank to let visitors pick a button or enter their own amount.";
       fFixed.placeholder = isStoreMode ? plFixedPlaceholder(fCur.value) : "Leave blank for tips & donations";
       fTitle.placeholder = isStoreMode ? "Signed poster" : "Buy me a coffee";
@@ -5468,23 +5578,27 @@ function renderPayLinks() {
       if (storeOpts) {
         if (isStoreMode) {
           storeOpts.open = true;
-        } else if (!keepFields) {
-          var untouchedStore = (!fAllowQty || !fAllowQty.checked)
-            && (!fStock || !fStock.value.trim())
-            && (!fCloses || !fCloses.value.trim())
-            && (!fPhoto || !(fPhoto.files && fPhoto.files.length))
-            && (!fShowDir || fShowDir.checked)
-            && (!fHideSold || !fHideSold.checked)
-            && (!fSort || fSort.value === "0");
-          if (untouchedStore) storeOpts.open = false;
+        } else if (!keepFields && isStoreOptsUntouched()) {
+          storeOpts.open = false;
         }
       }
       if (!keepFields) {
+        var hadTpl = !!PL.tpl;
         PL.tpl = null;
         Object.keys(tplBtns).forEach(function (k) {
           tplBtns[k].classList.remove("on");
           tplBtns[k].setAttribute("aria-pressed", "false");
         });
+        if (hadTpl) {
+          if (!fTitle.dataset.edited) fTitle.value = "";
+          if (fSlug.dataset.fromTpl === "1") {
+            fSlug.value = fTitle.value ? plSlugify(fTitle.value) : "";
+            fSlug.dataset.edited = "";
+            fSlug.dataset.fromTpl = "";
+            updateSlugPreview();
+          }
+          if (!fNote.dataset.edited) fNote.checked = false;
+        }
         fReqContact.checked = isStoreMode;
         fCustom.checked = !isStoreMode;
         if (!isStoreMode && !fFixed.dataset.edited) fFixed.value = "";
@@ -5500,14 +5614,17 @@ function renderPayLinks() {
       fSlugHint.textContent = "Visitors open " + PL.base + "/pay/" + slug;
     }
     fTitle.addEventListener("input", function () {
+      fTitle.dataset.edited = fTitle.value.trim() ? "1" : "";
       if (!fSlug.dataset.edited) { fSlug.value = plSlugify(fTitle.value); updateSlugPreview(); }
     });
     fSlug.addEventListener("input", function () {
       fSlug.dataset.edited = fSlug.value ? "1" : "";
+      fSlug.dataset.fromTpl = "";
       updateSlugPreview();
     });
-    fPresets.addEventListener("input", function () { fPresets.dataset.edited = "1"; });
-    fFixed.addEventListener("input", function () { fFixed.dataset.edited = "1"; });
+    fNote.addEventListener("change", function () { fNote.dataset.edited = "1"; });
+    fPresets.addEventListener("input", function () { fPresets.dataset.edited = fPresets.value.trim() ? "1" : ""; });
+    fFixed.addEventListener("input", function () { fFixed.dataset.edited = fFixed.value.trim() ? "1" : ""; });
     fCur.addEventListener("change", function () {
       fPresets.placeholder = plPresetsPlaceholder(fCur.value);
       if (PL.createKind === "store") fFixed.placeholder = plFixedPlaceholder(fCur.value);
@@ -5522,7 +5639,11 @@ function renderPayLinks() {
     var tplGrid = el("div", "", "pl-tpls");
     function applyTemplate(tpl) {
       PL.tpl = tpl.id;
-      applyCreateKind(tpl.kind || "simple", true);
+      var tplKind = tpl.kind || "simple";
+      applyCreateKind(tplKind, true);
+      if (tplKind === "simple" && storeOpts && isStoreOptsUntouched()) {
+        storeOpts.open = false;
+      }
       Object.keys(tplBtns).forEach(function (k) {
         var on = k === tpl.id;
         tplBtns[k].classList.toggle("on", on);
@@ -5530,8 +5651,10 @@ function renderPayLinks() {
       });
       var amts = plTemplateAmounts(tpl.id, fCur.value);
       fTitle.value = tpl.title;
+      fTitle.dataset.edited = "";
       fSlug.value = tpl.slug;
       fSlug.dataset.edited = tpl.slug ? "1" : "";
+      fSlug.dataset.fromTpl = tpl.slug ? "1" : "";
       fFixed.value = amts.fixed;
       fPresets.value = amts.presets;
       fPresets.placeholder = plPresetsPlaceholder(fCur.value);
@@ -5539,6 +5662,7 @@ function renderPayLinks() {
       fPresets.dataset.edited = "";
       fCustom.checked = tpl.custom;
       fNote.checked = tpl.note;
+      fNote.dataset.edited = "";
       fReqContact.checked = (tpl.kind === "store");
       updateSlugPreview();
     }

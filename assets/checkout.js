@@ -258,7 +258,8 @@ function applyBackForState(status) {
     if (allowAuto) {
       els.backLink.classList.add("done");
       goBackLabel("Done: return to " + shop);
-      startAutoReturn(shop, status === "overpaid" ? 10 : 6);
+      var autoDelay = (s.data && s.data.is_store_order) ? 15 : (status === "overpaid" ? 10 : 6);
+      startAutoReturn(shop, autoDelay);
     } else {
       els.backLink.classList.remove("done");
       goBackLabel("Back to " + shop);
@@ -287,6 +288,17 @@ function showReceipt(url) {
   if (!wrap || !link) return;
   link.href = url;
   wrap.classList.remove("hidden");
+}
+// Cancel any auto-return countdown if the customer clicks the receipt link,
+// even when clicking an SSR-rendered receipt link before loadInvoice finishes.
+var bootRcpt = $("receipt-link");
+if (bootRcpt) {
+  bootRcpt.addEventListener("click", function () {
+    try { if (window.sessionStorage) window.sessionStorage.setItem("ebp_auto_ret_" + id, "1"); } catch (e) {}
+    if (s.autoRetTimer) { clearInterval(s.autoRetTimer); s.autoRetTimer = null; }
+    var box = $("auto-return");
+    if (box) box.classList.add("hidden");
+  });
 }
 // After a paid (or overpaid) order, gently count down before returning to the shop,
 // with a Stay button so the customer is always in control. Never re-fire when the
@@ -329,8 +341,6 @@ function startAutoReturn(shop, delaySecs) {
     try { if (window.sessionStorage) window.sessionStorage.setItem(retKey, "1"); } catch (e) {}
   }
   stay.addEventListener("click", cancel);
-  var rcpt = $("receipt-link");
-  if (rcpt) rcpt.addEventListener("click", cancel, { once: true });
 }
 // The big amount: the whole price, or (while part-paid) only what is still missing.
 function setTotals() {
@@ -340,7 +350,7 @@ function setTotals() {
     els.sats.textContent = fmtSats(s.part.received) + " of " + fmtSats(d.amount_sats) + " received";
   } else {
     els.amount.textContent = d.fiat_amount ? d.fiat_currency + " " + d.fiat_amount : fmtSats(d.amount_sats);
-    els.sats.textContent = (d.fiat_amount ? "about " : "") + fmtSats(d.amount_sats);
+    els.sats.textContent = d.fiat_amount ? "about " + fmtSats(d.amount_sats) : "";
   }
 }
 // The shop's own look, if the owner set one: an accent colour (checked by the server to be a plain
@@ -390,7 +400,7 @@ function loadInvoice() {
         return;
       }
       s.data = d;
-      var open = d.status === "pending" || d.status === "underpaid";
+      var open = d.payable !== undefined ? !!d.payable : (d.status === "pending" || d.status === "underpaid");
       if (!s.done && open) {
         s.deadline = d.expires_at_unix || 0;
       }
@@ -420,12 +430,15 @@ function loadInvoice() {
       }
       applyBrand(d.brand);
       var effectiveStatus = (s.last && s.last.status) || d.status;
-      applyBackForState(effectiveStatus);
+      var lastReceived = Number(s.last && s.last.received_sats) || 0;
+      applyBackForState(effectiveStatus === "expired" && lastReceived > 0 ? "underpaid" : effectiveStatus);
       if (s.done && s.last) {
         if (s.last.status === "paid" || s.last.status === "overpaid") {
           setPaidStatus(s.last.status);
         } else if (s.last.status === "expired") {
-          setExpiredStatus();
+          setExpiredStatus(lastReceived);
+        } else if (s.last.status === "cancelled") {
+          setCancelledStatus();
         }
       }
       var satTip = "sats are tiny pieces of a bitcoin: 100 million sats make one bitcoin.";
@@ -462,9 +475,27 @@ function loadInvoice() {
 loadInvoice();
 var EXPIRED_TEXT = "This payment request expired. Don't send money to it: anything sent now won't pay this order. The store can make a new one if you still want your items.";
 var EXPIRED_PAY_PAGE_TEXT = "This payment request expired. Don't send money to it: anything sent now won't pay this order. Go back to the payment page to start a new one.";
-function setExpiredStatus() {
+function setExpiredStatus(receivedSats) {
+  var got = Number(receivedSats) || 0;
+  if (got > 0) {
+    var total = s.data ? " of " + fmtSats(s.data.amount_sats) : "";
+    setStatusRich(
+      "Part of your payment (" + fmtSats(got) + total + ") arrived, but the payment window ran out.",
+      " Don't send more money here \u2014 contact the store and quote reference " + id + " so they can refund what you sent or take it off your order.",
+      "",
+      "warn"
+    );
+    return;
+  }
   var selfServe = !!(s.data && safeRetryUrl(s.data.retry_url));
   setStatus((selfServe ? EXPIRED_PAY_PAGE_TEXT : EXPIRED_TEXT) + " If you already paid, contact the store.", "err");
+}
+function setCancelledStatus() {
+  var selfServe = !!(s.data && safeRetryUrl(s.data.retry_url));
+  var tail = selfServe
+    ? "Go back to the payment page and start a new payment."
+    : "Go back to the shop and start a new payment.";
+  setStatus("This payment request was cancelled, so please do not send money to it. " + tail + " If you already paid, contact the store.", "err");
 }
 function expiredOffline() {
   s.offExp = true;
@@ -473,6 +504,7 @@ function expiredOffline() {
     ? " Don't send money to it: anything sent now won't pay this order. Go back to the payment page to start a new one."
     : " Don't send money to it: anything sent now won't pay this order. The store can make a new one if you still want your items.";
   setStatusRich("This payment request expired.", tail, "", "err");
+  applyBackForState("expired");
 }
 setInterval(function () {
   if (s.done || !s.deadline) return;
@@ -636,15 +668,16 @@ function poll() {
         return again();
       }
       if (b.status === "expired") {
+        var got = Number(b.received_sats) || 0;
         s.part = null; setTotals();
-        setExpiredStatus();
-        applyBackForState("expired");
+        setExpiredStatus(got);
+        applyBackForState(got > 0 ? "underpaid" : "expired");
         closeCard();
         return stop();
       }
       if (b.status === "cancelled") {
         s.part = null; setTotals();
-        setStatus("This payment request was cancelled, so please do not send money to it. Go back to the shop and start a new payment. If you already paid, contact the store.", "err");
+        setCancelledStatus();
         applyBackForState("cancelled");
         closeCard();
         return stop();

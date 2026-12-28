@@ -5571,8 +5571,8 @@ mod tests {
             "unexpected nprofile error: {nprofile_err}"
         );
         assert_eq!(
-            validate_contact_handle("https://x.com/Satoshi_Nakamoto?s=20").unwrap(),
-            "@Satoshi_Nakamoto"
+            validate_contact_handle("https://x.com/Satoshi_BTC?s=20").unwrap(),
+            "@Satoshi_BTC"
         );
         assert_eq!(
             validate_contact_handle("https://www.twitter.com/alice/").unwrap(),

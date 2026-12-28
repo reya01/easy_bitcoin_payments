@@ -11479,7 +11479,7 @@ async fn pay_page_store_item_orders_alert_and_fulfillment_flow() {
             .await
             .unwrap()
             .status(),
-        403
+        401
     );
 
     // Owner fetches orders checklist.

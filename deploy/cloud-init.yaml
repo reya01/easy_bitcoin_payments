@@ -2,6 +2,11 @@
 # Paste this whole file into your hosting provider's "user data" /
 # "initialization script" box when you create the server (Ubuntu 24.04).
 # Step-by-step: docs/START_HERE.md
+# Add swap early (before package_upgrade and docker install) so 1 GB RAM
+# droplets have a safety buffer from first boot. vps-setup.sh skips creating
+# swap if it is already active.
+bootcmd:
+  - [ sh, -c, "if ! swapon --show | grep -q .; then (fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048) && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile && (grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab); fi" ]
 package_update: true
 package_upgrade: true
 packages:

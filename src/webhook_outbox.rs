@@ -137,6 +137,7 @@ pub fn enqueue_for_endpoint(
 struct Due {
     id: String,
     store_id: String,
+    invoice_id: String,
     endpoint_id: Option<String>,
     event: String,
     idempotency_key: String,
@@ -190,7 +191,7 @@ fn claim_due(conn: &Connection, now: i64) -> Result<Vec<Due>, AppError> {
     }
 
     let mut per_target_stmt = conn.prepare(
-        "SELECT id, store_id, endpoint_id, event, idempotency_key, payload_json, attempts, next_attempt_at
+        "SELECT id, store_id, invoice_id, endpoint_id, event, idempotency_key, payload_json, attempts, next_attempt_at
          FROM webhook_deliveries
          WHERE status = 'pending' AND COALESCE(endpoint_id, '') = ?1 AND next_attempt_at <= ?2
          ORDER BY next_attempt_at ASC, id ASC
@@ -204,12 +205,13 @@ fn claim_due(conn: &Connection, now: i64) -> Result<Vec<Due>, AppError> {
                 Ok(Due {
                     id: row.get(0)?,
                     store_id: row.get(1)?,
-                    endpoint_id: row.get(2)?,
-                    event: row.get(3)?,
-                    idempotency_key: row.get(4)?,
-                    payload_json: row.get(5)?,
-                    attempts: row.get(6)?,
-                    next_attempt_at: row.get(7)?,
+                    invoice_id: row.get(2)?,
+                    endpoint_id: row.get(3)?,
+                    event: row.get(4)?,
+                    idempotency_key: row.get(5)?,
+                    payload_json: row.get(6)?,
+                    attempts: row.get(7)?,
+                    next_attempt_at: row.get(8)?,
                 })
             })?
             .collect::<Result<VecDeque<_>, _>>()?;
@@ -347,6 +349,48 @@ fn classify_webhook_error(err: WebhookError, is_custom: bool) -> DeliveryFailure
     }
 }
 
+fn is_pay_link_payment_event(event: &str) -> bool {
+    matches!(event, "pay_link.paid" | "pay_link.overpaid")
+}
+
+fn apply_pay_link_contact(
+    payload: &mut serde_json::Value,
+    contact: Option<&crate::pay_links::BuyerContact>,
+) {
+    if let Some(pl) = payload.get_mut("pay_link").and_then(|v| v.as_object_mut()) {
+        let val = contact
+            .and_then(|c| serde_json::to_value(c).ok())
+            .unwrap_or(serde_json::Value::Null);
+        pl.insert("contact".to_string(), val);
+    }
+}
+
+/// Populate `pay_link.contact` on a `pay_link.paid` / `pay_link.overpaid`
+/// webhook payload from encrypted `invoice_contacts` immediately before
+/// delivery. Plaintext buyer contact is never stored in `webhook_deliveries`,
+/// so `Clear contact` and the 90-day retention sweep take effect immediately
+/// even for resends and paused endpoints.
+#[cfg(test)]
+pub(crate) fn hydrate_pay_link_contact(
+    conn: &Connection,
+    store_id: &str,
+    invoice_id: &str,
+    event: &str,
+    payload: &mut serde_json::Value,
+) {
+    if !is_pay_link_payment_event(event) {
+        return;
+    }
+    let contact = if invoice_id.is_empty() {
+        None
+    } else {
+        crate::pay_links::get_invoice_contact(conn, store_id, invoice_id)
+            .ok()
+            .flatten()
+    };
+    apply_pay_link_contact(payload, contact.as_ref());
+}
+
 enum DeliverOutcome {
     Delivered,
     Failed { throttle: bool },
@@ -360,22 +404,45 @@ async fn deliver_one(
     item: Due,
 ) -> Result<DeliverOutcome, AppError> {
     let is_custom = item.endpoint_id.is_some();
+    let wants_pay_link_contact = is_custom && is_pay_link_payment_event(&item.event);
+    let mut hydrated_contact: Option<crate::pay_links::BuyerContact> = None;
     // Resolve delivery target: either a custom webhook endpoint (`endpoint_id = Some`)
-    // or the store's legacy shop webhook (`endpoint_id = None`).
+    // or the store's legacy shop webhook (`endpoint_id = None`). For custom
+    // `pay_link.paid` / `pay_link.overpaid` deliveries, also read the live
+    // encrypted buyer contact inside the same DB call so plaintext PII is never
+    // persisted in `webhook_deliveries.payload_json`.
     let target: Result<(String, zeroize::Zeroizing<String>), DeliveryFailure> = if let Some(ep_id) =
         item.endpoint_id.clone()
     {
+        let store_id = item.store_id.clone();
+        let invoice_id = item.invoice_id.clone();
         match db
-            .call(move |conn| crate::webhook_endpoints::get_target(conn, &ep_id))
+            .call(move |conn| {
+                let tgt = crate::webhook_endpoints::get_target(conn, &ep_id)?;
+                let contact = if wants_pay_link_contact
+                    && !invoice_id.is_empty()
+                    && matches!(tgt, Some((_, _, true)))
+                {
+                    crate::pay_links::get_invoice_contact(conn, &store_id, &invoice_id)
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                Ok((tgt, contact))
+            })
             .await
         {
-            Ok(Some((url, secret, true))) => Ok((url, secret)),
-            Ok(Some((_, _, false))) => {
+            Ok((Some((url, secret, true)), contact)) => {
+                hydrated_contact = contact;
+                Ok((url, secret))
+            }
+            Ok((Some((_, _, false)), _)) => {
                 // Paused between `claim_due` and delivery: leave the row pending
                 // so resuming the endpoint sends it cleanly without losing it.
                 return Ok(DeliverOutcome::SkippedPaused);
             }
-            Ok(None) => Err(DeliveryFailure {
+            Ok((None, _)) => Err(DeliveryFailure {
                 message: "webhook endpoint was deleted".to_string(),
                 permanent: true,
                 retry_after_secs: None,
@@ -439,8 +506,11 @@ async fn deliver_one(
                     false,
                 ),
                 Ok(()) => {
-                    let payload: serde_json::Value =
+                    let mut payload: serde_json::Value =
                         serde_json::from_str(&item.payload_json).unwrap_or(serde_json::Value::Null);
+                    if wants_pay_link_contact {
+                        apply_pay_link_contact(&mut payload, hydrated_contact.as_ref());
+                    }
                     let res = if is_custom {
                         emitter
                             .emit_custom(
@@ -1438,6 +1508,7 @@ mod tests {
         let make_due = |id: &str, ep: Option<&str>| Due {
             id: id.to_string(),
             store_id: "s".to_string(),
+            invoice_id: String::new(),
             endpoint_id: ep.map(str::to_string),
             event: "invoice.paid".to_string(),
             idempotency_key: id.to_string(),

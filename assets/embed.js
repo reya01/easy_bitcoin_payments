@@ -219,7 +219,7 @@
     dialog.appendChild(hostLine);
 
     var note = document.createElement("p");
-    note.textContent = "No account, no email, and no tracking. Check the browser address bar after opening.";
+    note.textContent = "No account and no tracking. Check the browser address bar after opening.";
     note.style.margin = "0 0 18px";
     note.style.fontSize = "14px";
     note.style.lineHeight = "1.45";

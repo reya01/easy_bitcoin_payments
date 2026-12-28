@@ -79,6 +79,11 @@ services:
     # it on the 1-vCPU DigitalOcean droplet we recommend for beginners.
     mem_limit: 1536m
     pids_limit: 512
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
   # Automatic https. Only runs when ./scripts/start.sh --https (or --domain)
@@ -111,6 +116,11 @@ services:
     mem_limit: 256m
     cpus: 0.5
     pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
 volumes:

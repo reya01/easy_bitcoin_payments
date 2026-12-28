@@ -851,11 +851,14 @@ fn build_pay_link_payload(
     event: &str,
     note: Option<&str>,
     oversold: bool,
-    contact: Option<&crate::pay_links::BuyerContact>,
 ) -> serde_json::Value {
     let meta = serde_json::from_str::<serde_json::Value>(&invoice.metadata_json)
         .unwrap_or(serde_json::Value::Null);
     let quantity = crate::pay_links::parse_metadata_quantity(&invoice.metadata_json);
+    // `pay_link.contact` is intentionally stored as `null` in `webhook_deliveries`
+    // and hydrated dynamically from encrypted `invoice_contacts` at delivery time
+    // inside `webhook_outbox::deliver_one`, preserving at-rest encryption, immediate
+    // `Clear contact` erasure (including on resend), and the 90-day retention cap.
     serde_json::json!({
         "event": event,
         "invoice_id": invoice.id,
@@ -872,7 +875,7 @@ fn build_pay_link_payload(
             "title": meta.get("pay_link_title").and_then(|v| v.as_str()),
             "quantity": quantity,
             "oversold": oversold,
-            "contact": contact,
+            "contact": serde_json::Value::Null,
         },
         "note": note,
     })
@@ -952,11 +955,7 @@ fn emit_invoice_event_conn(
             return;
         };
         let oversold = pay_link_is_oversold(conn, invoice);
-        let contact = crate::pay_links::get_invoice_contact(conn, &invoice.store_id, &invoice.id)
-            .ok()
-            .flatten();
-        let payload =
-            build_pay_link_payload(invoice, event, note.as_deref(), oversold, contact.as_ref());
+        let payload = build_pay_link_payload(invoice, event, note.as_deref(), oversold);
         let event_ts = invoice.paid_at.unwrap_or(invoice.created_at);
         let res: Result<(), AppError> = (|| {
             let endpoints = crate::webhook_endpoints::matching_for_event(
@@ -1182,17 +1181,7 @@ fn gap_fill_recent_events(conn: &Connection, window_secs: i64, limit: i64) -> Re
                 if !exists {
                     let body = payload.get_or_insert_with(|| {
                         let oversold = pay_link_is_oversold(conn, &inv);
-                        let contact =
-                            crate::pay_links::get_invoice_contact(conn, &inv.store_id, &inv.id)
-                                .ok()
-                                .flatten();
-                        build_pay_link_payload(
-                            &inv,
-                            event,
-                            note.as_deref(),
-                            oversold,
-                            contact.as_ref(),
-                        )
+                        build_pay_link_payload(&inv, event, note.as_deref(), oversold)
                     });
                     if let Err(err) = crate::webhook_outbox::enqueue_for_endpoint(
                         conn,
@@ -3738,11 +3727,37 @@ mod tests {
                     params![ep.id],
                     |r| r.get(0),
                 )?;
-                let over_body: serde_json::Value = serde_json::from_str(&over_body_raw).unwrap();
+                assert!(
+                    !over_body_raw.contains("buyer@example.com")
+                        && !over_body_raw.contains("@buyer_btc"),
+                    "webhook_deliveries.payload_json must never store plaintext buyer contact"
+                );
+                let mut over_body: serde_json::Value = serde_json::from_str(&over_body_raw).unwrap();
                 assert_eq!(over_body["pay_link"]["oversold"], true);
                 assert_eq!(over_body["pay_link"]["quantity"], 2);
+                assert!(over_body["pay_link"]["contact"].is_null());
+
+                // At delivery time, webhook_outbox dynamically hydrates encrypted contact.
+                crate::webhook_outbox::hydrate_pay_link_contact(
+                    conn,
+                    &store.id,
+                    "inv_pl_over",
+                    "pay_link.paid",
+                    &mut over_body,
+                );
                 assert_eq!(over_body["pay_link"]["contact"]["email"], "buyer@example.com");
                 assert_eq!(over_body["pay_link"]["contact"]["handle"], "@buyer_btc");
+
+                // Once cleared, hydration overwrites contact back to null (preventing resend leaks).
+                assert!(crate::pay_links::clear_invoice_contact(conn, &store.id, "inv_pl_over")?);
+                crate::webhook_outbox::hydrate_pay_link_contact(
+                    conn,
+                    &store.id,
+                    "inv_pl_over",
+                    "pay_link.paid",
+                    &mut over_body,
+                );
+                assert!(over_body["pay_link"]["contact"].is_null());
                 Ok(store.id)
             })
             .await

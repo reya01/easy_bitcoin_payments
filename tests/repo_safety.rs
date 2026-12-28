@@ -796,4 +796,16 @@ fn caddyfile_overwrites_client_x_forwarded_for() {
         "every `reverse_proxy ebp:8080` in docker/Caddyfile must explicitly set \
          `header_up X-Forwarded-For {{remote_host}}` so client-supplied XFF lines are overwritten"
     );
+    assert!(
+        caddyfile.contains("@pay_link_images path /api/v1/admin/pay-links/*/image"),
+        "docker/Caddyfile must allow Pay Page photo uploads up to 250 KiB (above the 64 KiB default cap)"
+    );
+    let not_uploads_line = caddyfile
+        .lines()
+        .find(|l| l.contains("@not_uploads"))
+        .expect("missing @not_uploads matcher in docker/Caddyfile");
+    assert!(
+        not_uploads_line.contains("/api/v1/admin/pay-links/*/image"),
+        "docker/Caddyfile @not_uploads must exclude /api/v1/admin/pay-links/*/image"
+    );
 }

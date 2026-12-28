@@ -559,4 +559,71 @@ mod tests {
         assert!(has_images, "missing pay_link_images table");
         assert!(has_idx, "missing idx_pay_links_directory index");
     }
+
+    #[tokio::test]
+    async fn migration_0025_to_0027_preserves_legacy_pay_links_with_safe_defaults() {
+        // Simulate a real v0.3.10-rc1 (schema v24) database with an existing tip jar
+        // pay_links row, then run Db::from_connection() to migrate v24 -> v27.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for (idx, sql) in MIGRATIONS.iter().take(24).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (idx + 1) as i64)
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO stores (id, name, created_at) VALUES ('st_legacy', 'Legacy Shop', 1700000000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pay_links (
+                 id, store_id, slug, title, description, currency, fixed_amount,
+                 presets_json, allow_custom, min_sats, max_sats, allow_note,
+                 active, created_at, updated_at, return_url
+             ) VALUES (
+                 'pl_legacy', 'st_legacy', 'coffee', 'Buy me a coffee', '', 'USD', NULL,
+                 '[\"5\"]', 1, 1000, NULL, 1,
+                 1, 1700000000, 1700000000, NULL
+             )",
+            [],
+        )
+        .unwrap();
+
+        let db = Db::from_connection(conn).unwrap();
+        db.call(|c| {
+            let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(version, MIGRATIONS.len() as i64);
+
+            let link = crate::pay_links::get_by_id(c, "st_legacy", "pl_legacy")?
+                .expect("legacy pay link must survive v24 -> v27 migration");
+            assert_eq!(link.kind, crate::pay_links::KIND_SIMPLE);
+            assert!(!link.require_contact);
+            assert!(!link.allow_quantity);
+            assert_eq!(link.max_quantity, 10);
+            assert_eq!(link.stock_limit, None);
+            assert_eq!(link.sold_count, 0);
+            assert_eq!(link.closes_at, None);
+            assert!(link.show_in_directory);
+            assert!(!link.hide_when_sold_out);
+            assert_eq!(link.sort_order, 0);
+            assert!(!link.is_store_item());
+
+            for tbl in [
+                "pay_link_images",
+                "invoice_contacts",
+                "pay_link_fulfillments",
+            ] {
+                let exists: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    [tbl],
+                    |r| r.get(0),
+                )?;
+                assert!(exists, "missing migrated table {tbl}");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 }

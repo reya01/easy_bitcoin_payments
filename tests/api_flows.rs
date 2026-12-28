@@ -11617,3 +11617,442 @@ async fn pay_page_store_item_orders_alert_and_fulfillment_flow() {
         .unwrap();
     assert_eq!(promoted["kind"], "store");
 }
+
+#[tokio::test]
+async fn pay_link_hardening_webhook_contact_hydration_deleted_link_tracking_and_validation() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let (base, state, store_id, _shop_key) = serve().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+
+    // 1. Start a loopback custom webhook sink.
+    type CapturedReq = (Vec<(String, String)>, Vec<u8>);
+    type CapturedLog = Arc<Mutex<Vec<CapturedReq>>>;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(false).unwrap();
+    let received: CapturedLog = Arc::new(Mutex::new(Vec::new()));
+    let rec_bg = Arc::clone(&received);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let mut body = buf[header_end + 4..].to_vec();
+            let mut headers = Vec::new();
+            let mut cl = 0usize;
+            for line in head.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    let kl = k.trim().to_ascii_lowercase();
+                    let vt = v.trim().to_string();
+                    if kl == "content-length" {
+                        cl = vt.parse().unwrap_or(0);
+                    }
+                    headers.push((kl, vt));
+                }
+            }
+            while body.len() < cl {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => body.extend_from_slice(&chunk[..n]),
+                }
+            }
+            body.truncate(cl);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+            );
+            rec_bg.lock().unwrap().push((headers, body));
+        }
+    });
+    let hook_url = format!("http://127.0.0.1:{port}/hook");
+    let sid_ep = store_id.clone();
+    let url_db = hook_url.clone();
+    let (_ep, ep_secret) = state
+        .db
+        .call(move |c| {
+            easy_bitcoin_payments::webhook_endpoints::create(
+                c,
+                &sid_ep,
+                "PrivacyTestHook",
+                &url_db,
+                None,
+                true,
+                now_unix(),
+            )
+        })
+        .await
+        .unwrap();
+
+    // Enable Pay Pages and create a Store item requiring buyer contact.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/enabled"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "enabled": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let store_link_resp = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "kind": "store",
+            "slug": "privacy-zine",
+            "title": "Privacy Zine",
+            "currency": "SATS",
+            "fixed_amount": "5000",
+            "allow_custom": false,
+            "require_contact": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(store_link_resp.status(), 201);
+
+    // 2. Sticky-contact validation error must return 400 with Cache-Control: no-store.
+    let bad_sub = client
+        .post(format!("{base}/pay/privacy-zine"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("contact_email", "not-an-email")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sub.status(), 400);
+    assert_eq!(
+        bad_sub
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    // 3. Valid Store item submit + settle via PollingWatcher so webhook_deliveries is queued.
+    let ok_sub = client
+        .post(format!("{base}/pay/privacy-zine"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[
+            ("contact_email", "priv@example.com"),
+            ("contact_handle", "@privbuyer"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_sub.status(), 303);
+    let inv_id = ok_sub.headers()["location"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("/i/")
+        .unwrap()
+        .to_string();
+
+    let inv_lookup = inv_id.clone();
+    let sid_lookup = store_id.clone();
+    let ark_addr = state
+        .db
+        .call(move |c| {
+            Ok(invoice::get(c, &sid_lookup, &inv_lookup)?
+                .unwrap()
+                .ark_address)
+        })
+        .await
+        .unwrap();
+
+    struct OnePaymentWallet(String);
+    impl easy_bitcoin_payments::wallet::WalletAdapter for OnePaymentWallet {
+        fn receive_addresses(
+            &self,
+            _invoice_id: &str,
+        ) -> Result<
+            easy_bitcoin_payments::wallet::ReceiveAddresses,
+            easy_bitcoin_payments::wallet::WalletError,
+        > {
+            unreachable!()
+        }
+        fn balance_sats(&self) -> Result<i64, easy_bitcoin_payments::wallet::WalletError> {
+            Ok(5_000)
+        }
+        fn poll_payments(
+            &self,
+            _since: i64,
+        ) -> Result<
+            Vec<easy_bitcoin_payments::wallet::WalletPayment>,
+            easy_bitcoin_payments::wallet::WalletError,
+        > {
+            Ok(vec![easy_bitcoin_payments::wallet::WalletPayment {
+                address: self.0.clone(),
+                rail: easy_bitcoin_payments::models::Rail::Ark,
+                amount_sats: 5_000,
+                vtxo_id: Some("vtxo_priv_hook_1".into()),
+                txid: None,
+                detected_at: now_unix(),
+                confirmed_at: Some(now_unix()),
+            }])
+        }
+        fn health(&self) -> easy_bitcoin_payments::wallet::WalletHealth {
+            easy_bitcoin_payments::wallet::WalletHealth {
+                reachable: true,
+                balance_sats: Some(5_000),
+                asp: easy_bitcoin_payments::wallet::AspStatus::Ok,
+                detail: "test".into(),
+            }
+        }
+    }
+
+    let emitter = Arc::new(easy_bitcoin_payments::webhook::WebhookEmitter::new(5));
+    let watcher = easy_bitcoin_payments::watcher::PollingWatcher::new(
+        Arc::new(OnePaymentWallet(ark_addr)),
+        state.db.clone(),
+        Arc::clone(&emitter),
+        std::time::Duration::from_secs(10),
+        604_800,
+    );
+    watcher.tick().await.unwrap();
+
+    // Verify zero plaintext buyer contact stored in webhook_deliveries.payload_json at rest.
+    let (deliv_id, stored_payload): (String, String) = state
+        .db
+        .call(|c| {
+            let mut stmt = c.prepare("SELECT id, payload_json FROM webhook_deliveries")?;
+            let row = stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(row)
+        })
+        .await
+        .unwrap();
+    assert!(
+        !stored_payload.contains("priv@example.com") && !stored_payload.contains("@privbuyer"),
+        "webhook_deliveries must never persist plaintext buyer contact: {stored_payload}"
+    );
+    let stored_json: serde_json::Value = serde_json::from_str(&stored_payload).unwrap();
+    assert!(stored_json["pay_link"]["contact"].is_null());
+
+    // First delivery dynamically hydrates encrypted contact and signs the hydrated body.
+    assert_eq!(
+        easy_bitcoin_payments::webhook_outbox::dispatch_due(&state.db, &emitter, true)
+            .await
+            .unwrap(),
+        1
+    );
+    {
+        let recs = received.lock().unwrap();
+        assert_eq!(recs.len(), 1);
+        let (ref hdrs, ref body) = recs[0];
+        let sig = hdrs
+            .iter()
+            .find(|(k, _)| k == "x-ebp-signature")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(easy_bitcoin_payments::webhook::verify_signature(
+            &ep_secret,
+            sig,
+            body,
+            now_unix(),
+            300,
+        ));
+        let payload: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(payload["pay_link"]["contact"]["email"], "priv@example.com");
+        assert_eq!(payload["pay_link"]["contact"]["handle"], "@privbuyer");
+    }
+
+    // 4. Reject clear_contact=true with handled=false (400 Bad Request).
+    let bad_handle = client
+        .post(format!(
+            "{base}/api/v1/admin/pay-links/orders/{inv_id}/handle"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "handled": false, "clear_contact": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_handle.status(), 400);
+
+    // 5. Clear contact, then resend the webhook delivery -> resent payload MUST omit buyer contact.
+    assert_eq!(
+        client
+            .delete(format!("{base}/api/v1/admin/invoices/{inv_id}/contact"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/api/v1/webhook-deliveries/{deliv_id}/resend"
+            ))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        easy_bitcoin_payments::webhook_outbox::dispatch_due(&state.db, &emitter, true)
+            .await
+            .unwrap(),
+        1
+    );
+    {
+        let recs = received.lock().unwrap();
+        assert_eq!(recs.len(), 2);
+        let (ref hdrs, ref body) = recs[1];
+        let sig = hdrs
+            .iter()
+            .find(|(k, _)| k == "x-ebp-signature")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(easy_bitcoin_payments::webhook::verify_signature(
+            &ep_secret,
+            sig,
+            body,
+            now_unix(),
+            300,
+        ));
+        let payload: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert!(
+            payload["pay_link"]["contact"].is_null(),
+            "cleared buyer contact must stay null on webhook resend: {payload}"
+        );
+    }
+
+    // 6. Store item deleted mid-checkout (even without contact/stock/qty) still tracks fulfillment & alert via pay_link_track_order snapshot.
+    let del_link: serde_json::Value = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "kind": "store",
+            "slug": "ephemeral-drop",
+            "title": "Ephemeral Drop",
+            "currency": "SATS",
+            "fixed_amount": "5000",
+            "allow_custom": false,
+            "require_contact": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del_link_id = del_link["id"].as_str().unwrap().to_string();
+
+    let sub2 = client
+        .post(format!("{base}/pay/ephemeral-drop"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("note", "paid after delete")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub2.status(), 303);
+    let inv2_id = sub2.headers()["location"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("/i/")
+        .unwrap()
+        .to_string();
+
+    // Delete the Store item Pay Page BEFORE the buyer's invoice settles.
+    assert_eq!(
+        client
+            .delete(format!("{base}/api/v1/admin/pay-links/{del_link_id}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let sid2 = store_id.clone();
+    let inv2_pay = inv2_id.clone();
+    state
+        .db
+        .call(move |c| {
+            easy_bitcoin_payments::settings::set(c, "alert_notices", "")?;
+            let inv = invoice::get(c, &sid2, &inv2_pay)?.unwrap();
+            let _ = invoice::record_payment(
+                c,
+                &invoice::ObservedPayment {
+                    invoice_id: inv.id,
+                    rail: "ark".into(),
+                    amount_sats: inv.amount_sats,
+                    received_sats: Some(inv.amount_sats),
+                    vtxo_id: Some("vtxo_deleted_store_1".into()),
+                    txid: None,
+                    detected_at: now_unix(),
+                    confirmed_at: Some(now_unix()),
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let orders_after: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/pay-links/orders"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(orders_after["open_count"], 2);
+    assert!(
+        orders_after["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["invoice_id"] == inv2_id && o["pay_link_title"] == "Ephemeral Drop"),
+        "in-flight Store item deleted mid-checkout must still record fulfillment: {orders_after}"
+    );
+    let notices2: String = state
+        .db
+        .call(|c| Ok(easy_bitcoin_payments::settings::get(c, "alert_notices")?.unwrap_or_default()))
+        .await
+        .unwrap();
+    assert!(
+        notices2.split(',').any(|n| n == "pay_link_order_paid"),
+        "deleted Store item settlement must still queue pay_link_order_paid: {notices2}"
+    );
+}

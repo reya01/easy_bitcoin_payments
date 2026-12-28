@@ -367,6 +367,18 @@ fn html_response(status: StatusCode, html: String) -> Response {
         .into_response()
 }
 
+fn html_no_store_response(status: StatusCode, html: String) -> Response {
+    (
+        status,
+        [
+            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (REFERRER_POLICY, HeaderValue::from_static("same-origin")),
+        ],
+        Html(html),
+    )
+        .into_response()
+}
+
 /// `GET /pay` — public directory of active payment links for this server's store.
 pub async fn public_directory(State(state): State<AppState>) -> Result<Response, AppError> {
     let is_test = state.config.mode == "test";
@@ -1044,7 +1056,7 @@ pub async fn public_submit(
                 contact_handle: form.contact_handle.as_deref(),
             },
         );
-        html_response(status, html)
+        html_no_store_response(status, html)
     };
     let render_err = |status: StatusCode, msg: &str| render_err_for(&link, status, Some(msg));
     let render_avail_err = |current: &PayLink, err: pay_links::AvailabilityError| {
@@ -1056,10 +1068,8 @@ pub async fn public_submit(
     };
 
     if paused {
-        return Ok(render_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Payments are paused right now. Please try again later.",
-        ));
+        // `render_link_html_with_opts` already renders the paused `.err` box when `paused: true`.
+        return Ok(render_err_for(&link, StatusCode::SERVICE_UNAVAILABLE, None));
     }
     if let Err(err) = pay_links::check_availability(&link, 1, now) {
         return Ok(render_avail_err(&link, err));
@@ -1134,58 +1144,19 @@ pub async fn public_submit(
         }
     }
 
-    let note = pay_links::clean_note(&link, form.note.as_deref());
-    let default_label = if charge.quantity > 1 {
-        format!("{} × {}", link.title, charge.quantity)
-    } else {
-        link.title.clone()
-    };
     let invoice_id = new_id("inv");
-
-    let mut metadata = serde_json::Map::new();
-    metadata.insert(
-        "pay_link_id".into(),
-        serde_json::Value::String(link.id.clone()),
-    );
-    metadata.insert(
-        "pay_link_slug".into(),
-        serde_json::Value::String(link.slug.clone()),
-    );
-    metadata.insert(
-        "pay_link_title".into(),
-        serde_json::Value::String(link.title.clone()),
-    );
-    metadata.insert(
-        "pay_link_qty".into(),
-        serde_json::Value::Number(serde_json::Number::from(charge.quantity)),
-    );
-    let return_url = link.return_url.clone().unwrap_or_else(|| {
-        format!(
-            "{}/pay/{}",
-            state.config.public_base_url.trim_end_matches('/'),
-            link.slug
-        )
-    });
-    if crate::routes::invoices::valid_return_url(&return_url) {
-        metadata.insert("return_url".into(), serde_json::Value::String(return_url));
-    }
-    if is_test {
-        metadata.insert("test".into(), serde_json::Value::Bool(true));
-    }
-    if charge.fiat_currency.is_none() {
-        if let Ok(q) = state.rates.quote("USD") {
-            metadata.insert(
-                "est_price".into(),
-                serde_json::json!({
-                    "currency": "USD",
-                    "rate": format!("{:.2}", q.fiat_per_btc),
-                    "source": q.source,
-                    "at": q.quoted_at,
-                }),
-            );
-        }
-    }
-    let metadata_json = serde_json::Value::Object(metadata).to_string();
+    let est_price_meta: Option<serde_json::Value> = if charge.fiat_currency.is_none() {
+        state.rates.quote("USD").ok().map(|q| {
+            serde_json::json!({
+                "currency": "USD",
+                "rate": format!("{:.2}", q.fiat_per_btc),
+                "source": q.source,
+                "at": q.quoted_at,
+            })
+        })
+    } else {
+        None
+    };
 
     let _slot = match tokio::time::timeout(
         Duration::from_millis(500),
@@ -1230,6 +1201,11 @@ pub async fn public_submit(
     // address uniqueness, insert, and source tagging inside one SQLite
     // transaction. Retry once if an address collides concurrently.
     let mut created_ok = false;
+    let public_base_trimmed = state
+        .config
+        .public_base_url
+        .trim_end_matches('/')
+        .to_string();
     for attempt in 0..2 {
         let addresses = match fresh_address().await {
             Ok(a) => a,
@@ -1254,13 +1230,15 @@ pub async fn public_submit(
             ark_address: addresses.ark_address,
             expires_at: now + pay_links::OPEN_SECS,
             confs_required: 1,
-            metadata_json: metadata_json.clone(),
+            metadata_json: "{}".to_string(),
         };
         let store_id = s.id.clone();
-        let note_for_db = note.clone().or_else(|| Some(default_label.clone()));
+        let raw_note_for_tx = form.note.clone();
         let link_id_for_cap = link.id.clone();
         let qty_for_tx = charge.quantity;
         let contact_for_tx = buyer_contact.clone();
+        let est_price_for_tx = est_price_meta.clone();
+        let public_base_for_tx = public_base_trimmed.clone();
         let res = state
             .db
             .call(move |conn| {
@@ -1313,6 +1291,51 @@ pub async fn public_submit(
                 if invoice::ark_address_in_use(&tx, &new_invoice.ark_address)? {
                     return Ok(InsertOutcome::AddressInUse);
                 }
+                // Build invoice metadata and note from the freshly read PayLink so
+                // concurrent title/return_url/allow_note edits or later Pay Page
+                // deletions cannot desync checkout metadata or drop order tracking.
+                let mut metadata = serde_json::Map::new();
+                metadata.insert(
+                    "pay_link_id".into(),
+                    serde_json::Value::String(fresh.id.clone()),
+                );
+                metadata.insert(
+                    "pay_link_slug".into(),
+                    serde_json::Value::String(fresh.slug.clone()),
+                );
+                metadata.insert(
+                    "pay_link_title".into(),
+                    serde_json::Value::String(fresh.title.clone()),
+                );
+                metadata.insert(
+                    "pay_link_qty".into(),
+                    serde_json::Value::Number(serde_json::Number::from(qty_for_tx)),
+                );
+                if fresh.is_store_item() {
+                    metadata.insert("pay_link_track_order".into(), serde_json::Value::Bool(true));
+                }
+                let ret_url = fresh
+                    .return_url
+                    .clone()
+                    .unwrap_or_else(|| format!("{public_base_for_tx}/pay/{}", fresh.slug));
+                if crate::routes::invoices::valid_return_url(&ret_url) {
+                    metadata.insert("return_url".into(), serde_json::Value::String(ret_url));
+                }
+                if is_test {
+                    metadata.insert("test".into(), serde_json::Value::Bool(true));
+                }
+                if let Some(ep) = est_price_for_tx {
+                    metadata.insert("est_price".into(), ep);
+                }
+                new_invoice.metadata_json = serde_json::Value::Object(metadata).to_string();
+                let default_label = if qty_for_tx > 1 {
+                    format!("{} × {}", fresh.title, qty_for_tx)
+                } else {
+                    fresh.title.clone()
+                };
+                let note_for_db = pay_links::clean_note(&fresh, raw_note_for_tx.as_deref())
+                    .or(Some(default_label));
+
                 new_invoice.expires_at = tx_now + pay_links::OPEN_SECS;
                 invoice::insert_with_cap(
                     &tx,
@@ -1369,13 +1392,16 @@ pub async fn public_submit(
                     pay_links::RenderLinkOpts {
                         is_test_mode: is_test,
                         paused: true,
-                        error_msg: Some("Payments are paused right now. Please try again later."),
+                        error_msg: None,
                         pow: None,
                         now: Some(now_unix()),
                         ..Default::default()
                     },
                 );
-                return Ok(html_response(StatusCode::SERVICE_UNAVAILABLE, html));
+                return Ok(html_no_store_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    html,
+                ));
             }
             Ok(InsertOutcome::Deleted(other_active)) => {
                 let (href, lbl) = if other_active {
@@ -1652,6 +1678,12 @@ pub async fn admin_handle_order(
     let now = now_unix();
     let handled = req.handled;
     let clear_contact = req.clear_contact;
+    if clear_contact && !handled {
+        return Err(AppError::BadRequest(
+            "Mark the order as processed before clearing buyer contact, or clear the contact directly."
+                .into(),
+        ));
+    }
     let (contact_cleared, open_count) = state
         .db
         .call(move |conn| {

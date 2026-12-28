@@ -35,7 +35,11 @@
 	request_body @uploads {
 		max_size 260MiB
 	}
-	@not_uploads not path /setup/restore-backup /admin/backup/check /admin/payout/pool/upload /admin/brand/logo
+	@pay_link_images path /api/v1/admin/pay-links/*/image
+	request_body @pay_link_images {
+		max_size 300KiB
+	}
+	@not_uploads not path /setup/restore-backup /admin/backup/check /admin/payout/pool/upload /admin/brand/logo /api/v1/admin/pay-links/*/image
 	request_body @not_uploads {
 		max_size 64KiB
 	}

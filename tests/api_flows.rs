@@ -12123,6 +12123,7 @@ async fn customer_pay_page_and_checkout_ux_polish() {
     let bad = client
         .post(format!("{base}/pay/zine"))
         .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
         .form(&[
             ("quantity", "2"),
             ("note", "Keep this note"),
@@ -12170,6 +12171,7 @@ async fn customer_pay_page_and_checkout_ux_polish() {
     let sub1 = client
         .post(format!("{base}/pay/zine"))
         .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
         .form(&[
             ("quantity", "2"),
             ("note", "Blue cover"),
@@ -12218,6 +12220,7 @@ async fn customer_pay_page_and_checkout_ux_polish() {
     let sub2 = client
         .post(format!("{base}/pay/poster"))
         .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
         .form(&[("note", "")])
         .send()
         .await

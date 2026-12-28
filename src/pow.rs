@@ -324,7 +324,12 @@ mod tests {
         let other = issue_at("coffee", now, 8);
         let nonce2 = solve(&other, 0);
         assert!(!verify("tea", &other.token, &nonce2, now), "wrong slug");
-        assert!(!verify("coffee", &other.token, &nonce2, now + 121));
+        assert!(!verify(
+            "coffee",
+            &other.token,
+            &nonce2,
+            now + CHALLENGE_LIFETIME_SECS + 1
+        ));
         assert!(!verify("coffee", "bad.token", &nonce2, now));
         assert!(!verify("coffee", &other.token, "", now));
     }

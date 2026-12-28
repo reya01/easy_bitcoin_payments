@@ -479,7 +479,24 @@ pub fn validate_contact_handle(raw: &str) -> Result<String, AppError> {
         ));
     }
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_CONTACT_HANDLE_LEN {
+    if trimmed.is_empty() {
+        return Err(AppError::BadRequest(
+            "Enter a Nostr npub1… (for White Noise chat) or an X @handle (for example, @satoshi)."
+                .into(),
+        ));
+    }
+    let head = trimmed
+        .chars()
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if head.starts_with("nprofile") || head.starts_with("nostr:nprofile") {
+        return Err(AppError::BadRequest(
+            "Please paste your Nostr npub1… public key (not an nprofile1… link) so the seller can reach you on White Noise chat."
+                .into(),
+        ));
+    }
+    if trimmed.len() > MAX_CONTACT_HANDLE_LEN {
         return Err(AppError::BadRequest(
             "Enter a Nostr npub1… (for White Noise chat) or an X @handle (for example, @satoshi)."
                 .into(),
@@ -496,12 +513,6 @@ pub fn validate_contact_handle(raw: &str) -> Result<String, AppError> {
     }
     let lower = trimmed.to_ascii_lowercase();
     let nostr_candidate = lower.strip_prefix("nostr:").unwrap_or(&lower);
-    if nostr_candidate.starts_with("nprofile") {
-        return Err(AppError::BadRequest(
-            "Please paste your Nostr npub1… public key (not an nprofile1… link) so the seller can reach you on White Noise chat."
-                .into(),
-        ));
-    }
     if nostr_candidate.starts_with("npub") {
         if valid_bech32_npub(nostr_candidate) {
             return Ok(nostr_candidate.to_string());
@@ -2949,7 +2960,11 @@ pub fn render_link_html_with_opts(
 <select id=\"quantity\" name=\"quantity\">\n"
                 ));
                 for q in 1..=max_qty {
-                    let sel = if q == selected_qty { " selected" } else { "" };
+                    let sel = if selected_qty > 1 && q == selected_qty {
+                        " selected"
+                    } else {
+                        ""
+                    };
                     body.push_str(&format!("<option value=\"{q}\"{sel}>{q}</option>\n"));
                 }
                 body.push_str("</select>\n");
@@ -5538,8 +5553,8 @@ mod tests {
 
     #[test]
     fn contact_handle_normalizes_nostr_uri_x_urls_and_guides_nprofile() {
-        // Known-valid NIP-19 npub (all-zero 32-byte pubkey).
-        let npub = "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsutm29e";
+        // Known-valid NIP-19 npub test vector.
+        let npub = "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6";
         assert_eq!(
             validate_contact_handle(&format!("nostr:{npub}")).unwrap(),
             npub

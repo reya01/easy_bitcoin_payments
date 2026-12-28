@@ -10771,7 +10771,10 @@ async fn rich_pay_pages_hardening_admin_image_oversold_and_validation() {
 #[tokio::test]
 async fn pay_page_buyer_contact_end_to_end_privacy_and_clear() {
     let (base, state, store_id, shop_api_key) = serve_with_rates(
-        Config::default(),
+        Config {
+            trust_proxy_headers: true,
+            ..Config::default()
+        },
         RateService::seeded_for_tests(&[("USD", 100_000.0)]),
     )
     .await;
@@ -10832,7 +10835,7 @@ async fn pay_page_buyer_contact_end_to_end_privacy_and_clear() {
     assert!(page_html.contains("name=\"contact_handle\""));
     assert!(page_html.contains("White Noise chat"));
 
-    // 2. Three valid submissions first (within IP_ATTEMPTS_BEFORE_POW=3):
+    // 2. Three valid submissions from separate visitors:
     //    (a) email only, (b) valid uppercase NIP-19 npub1 normalized to lowercase, (c) email + X @handle.
     let valid_npub_lower = "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6";
     let valid_npub_upper = valid_npub_lower.to_ascii_uppercase();
@@ -10840,6 +10843,7 @@ async fn pay_page_buyer_contact_end_to_end_privacy_and_clear() {
     let sub_email = client
         .post(format!("{base}/pay/zine-drop"))
         .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.100.1")
         .header("sec-fetch-site", "same-origin")
         .form(&[
             ("contact_email", "alice@example.com"),
@@ -10859,6 +10863,7 @@ async fn pay_page_buyer_contact_end_to_end_privacy_and_clear() {
     let sub_npub = client
         .post(format!("{base}/pay/zine-drop"))
         .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.100.2")
         .header("sec-fetch-site", "same-origin")
         .form(&[
             ("contact_email", ""),
@@ -10878,6 +10883,7 @@ async fn pay_page_buyer_contact_end_to_end_privacy_and_clear() {
     let sub_both = client
         .post(format!("{base}/pay/zine-drop"))
         .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.100.3")
         .header("sec-fetch-site", "same-origin")
         .form(&[
             ("contact_email", "bob@example.org"),
@@ -10894,10 +10900,11 @@ async fn pay_page_buyer_contact_end_to_end_privacy_and_clear() {
         .unwrap()
         .to_string();
 
-    // 3. Invalid submissions return 400 (validated before PoW) and repopulate entered fields cleanly.
+    // 3. Invalid submissions return 400 and repopulate entered fields cleanly.
     let err_empty = client
         .post(format!("{base}/pay/zine-drop"))
         .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.100.4")
         .header("sec-fetch-site", "same-origin")
         .form(&[("contact_email", ""), ("contact_handle", "")])
         .send()
@@ -10909,6 +10916,7 @@ async fn pay_page_buyer_contact_end_to_end_privacy_and_clear() {
     let err_email = client
         .post(format!("{base}/pay/zine-drop"))
         .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.100.5")
         .header("sec-fetch-site", "same-origin")
         .form(&[("contact_email", "not-an-email"), ("contact_handle", "")])
         .send()
@@ -10922,6 +10930,7 @@ async fn pay_page_buyer_contact_end_to_end_privacy_and_clear() {
     let err_bare_x = client
         .post(format!("{base}/pay/zine-drop"))
         .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.100.6")
         .header("sec-fetch-site", "same-origin")
         .form(&[("contact_email", ""), ("contact_handle", "satoshi")])
         .send()
@@ -10933,6 +10942,7 @@ async fn pay_page_buyer_contact_end_to_end_privacy_and_clear() {
     let err_bad_npub = client
         .post(format!("{base}/pay/zine-drop"))
         .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.100.7")
         .header("sec-fetch-site", "same-origin")
         .form(&[(
             "contact_handle",

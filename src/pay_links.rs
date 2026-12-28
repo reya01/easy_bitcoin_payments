@@ -1749,7 +1749,7 @@ pub fn clear_invoice_contact(
 /// while preserving contact info for any invoice that currently has an open unmatched
 /// alert so the owner can still reach a buyer who paid late.
 pub fn purge_expired_unpaid_contacts(conn: &Connection, now: i64) -> Result<usize, AppError> {
-    let late_cutoff = now - crate::credit_rule::LATE_WINDOW_SECS;
+    let late_cutoff = now - crate::credit_rule::LATE_FULL_PAYMENT_SECS;
     let deleted = conn.execute(
         "DELETE FROM invoice_contacts
          WHERE invoice_id IN (
@@ -4880,7 +4880,7 @@ mod tests {
                 )?;
                 Ok(())
             };
-            let late_win = crate::credit_rule::LATE_WINDOW_SECS;
+            let late_win = crate::credit_rule::LATE_FULL_PAYMENT_SECS;
             insert_inv("inv_paid", "paid", 5000, now - late_win - 60)?;
             insert_inv("inv_exp_recent", "expired", 0, now - 60)?;
             insert_inv("inv_exp_old", "expired", 0, now - late_win - 1)?;

@@ -27,7 +27,7 @@ it is to make the common small-shop case need nothing else.
 
 - **Pay Pages, Website button & Rich Pay Pages micro-store** (`src/pay_links.rs`,
   `src/routes/pay_links.rs`, `assets/embed.js`, `assets/pay-qty.js`, `src/routes/page_assets.rs`,
-  migrations 0018 and 0025): opt-in public `/pay` storefront catalog grid and `/pay/{slug}` pages,
+  migrations 0018, 0019, and 0025): opt-in public `/pay` storefront catalog grid and `/pay/{slug}` pages,
   fresh single-use invoices with a 15-minute expiry, strict per-IP, per-link and global caps,
   WebCrypto SHA-256 PoW, optional return page, copy-paste HTML/Markdown buttons, optional
   self-hosted display-only `/assets/embed.js`, server-authoritative quantity multiplication,
@@ -112,20 +112,20 @@ The Stripe Payment Links / single-page micro-store step — still with zero buye
 - **Server-authoritative quantity math (`src/pay_links.rs`, built):**
   - `resolve_charge_with_qty` honours quantity **only** when `fixed_amount.is_some() && allow_quantity` (clamped in Rust to `1..=max_quantity`, hard upper bound `50`); otherwise forced to `1`.
   - Multiplies in Rust with exact checked `i128` minor-unit arithmetic (`unit_minor * qty` before `fiat_to_sats`, or `checked_mul` for sats), still enforcing `MIN_AMOUNT_SATS`, `max_sats`, and `server_max_sats`.
-  - Records `pay_link_qty` in `invoices.metadata_json` (stripped from shop API creates like other reserved keys), includes additive `"quantity"` in `pay_link.paid` / `pay_link.overpaid` webhook payloads, and shows `× N` on `/r/{token}` receipts when `qty > 1`.
+  - Records `pay_link_qty` in `invoices.metadata_json` (stripped from shop API creates like other reserved keys), includes additive `pay_link.quantity` and `pay_link.oversold` in `pay_link.paid` / `pay_link.overpaid` webhook payloads, and shows `× N` on `/r/{token}` receipts when `qty > 1`.
 - **Spam-proof atomic stock cap & close date (`src/pay_links.rs`, `src/invoice.rs`, `src/watcher.rs`, built):**
   - `POST /pay/{slug}` refuses new invoices (pre-quote and atomically inside the creation transaction, HTTP `409 Conflict`) when `closes_at <= now` or `sold_count + qty > stock_limit`.
   - Stock is **never** reserved on `pending` (so unpaid spam cannot lock out buyers); `sold_count` increments atomically inside `invoice::record_payment` when an invoice first transitions to `paid` or `overpaid`.
   - If two buyers simultaneously pay for the last unit, both payments still credit and sweep safely (never lose money), and `sold_count > stock_limit` records a `pay_link.oversold` audit row and queues a `pay_link_oversold` phone alert.
 - **Item photos (`src/pay_links.rs`, `src/routes/pay_links.rs`, built):**
-  - Reuses `brand::sanitize_logo` (strict PNG/JPEG/WebP allowlist & EXIF/polyglot stripping, max `250 KB`, client-side auto-shrink on upload) and serves at `GET /pay/{slug}/image?v=<version>` from a bounded per-`AppState` cache (`PayLinkImageCache`, invalidated on upload/delete/toggle/disable) with magic-byte `Content-Type`, `ETag`/`304`, `immutable` caching, `X-Content-Type-Options: nosniff`, and `Cross-Origin-Resource-Policy: same-origin`.
+  - Reuses `brand::sanitize_logo` (strict PNG/JPEG/WebP allowlist & EXIF/polyglot stripping, max `250 KB`, client-side auto-shrink on upload) and serves at `GET /pay/{slug}/image?v=<version>` from a bounded per-`AppState` cache (`PayLinkImageCache`, invalidated on upload/delete/toggle/disable) with magic-byte `Content-Type`, `ETag`/`304`, `immutable` caching, `X-Content-Type-Options: nosniff`, and `Cross-Origin-Resource-Policy: same-origin`, plus owner-only `GET /api/v1/admin/pay-links/{id}/image` for dashboard thumbnails (including paused Pay Pages).
 - **Mini-store UI (`assets/pay.css`, `assets/pay-qty.js`, `assets/dashboard.js`, `assets/dashboard.css`, built):**
   - Upgrades `/pay` into a responsive catalog card grid showing optional thumbnails, prices, and availability pills (`"3 left"`, `"Only 1 left"`, `"Sold out"`, `"Closed"`).
   - Shows optional hero photo, quantity selector with progressive-enhancement live total preview (`assets/pay-qty.js`), and sold-out/closed states on `/pay/{slug}`.
   - Adds a collapsed *"Store item options"* fold in **Get Paid → Pay Pages** plus thumbnails, live `sold / limit` & `Oversold` pills, and an inline **Edit / Restock** drawer (`PATCH /api/v1/admin/pay-links/{id}` + photo upload/remove).
 - **2-PR rollout & tests (both built):**
   - **PR 1 (`#687`, merged):** migration `0025`, `resolve_charge_with_qty` minor-unit math, atomic `sold_count` + oversell alert, `PATCH /api/v1/admin/pay-links/{id}`, webhook/receipt quantity fields, unit + fuzz tests, and 300-task concurrency test.
-  - **PR 2:** `pay_link_images` endpoints & bounded cache, `/pay` catalog grid & `/pay/{slug}` hero photo + `pay-qty.js`, dashboard controls, mocked Playwright E2E, HTTP photo/cache tests, and encrypted backup/restore round-trip test.
+  - **PR 2 (`#689`, merged):** `pay_link_images` endpoints & bounded cache, `/pay` catalog grid & `/pay/{slug}` hero photo + `pay-qty.js`, dashboard controls, mocked Playwright E2E, HTTP photo/cache tests, and encrypted backup/restore round-trip test.
 
 *Gate:* a real capped product sells on mainnet without overselling; concurrent test passes; the totals appear correctly in the accounting exports; upgrade and restore drills pass.
 

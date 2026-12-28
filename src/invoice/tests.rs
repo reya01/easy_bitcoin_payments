@@ -1154,3 +1154,133 @@ async fn record_unmatched_matches_ark_legacy_onchain_bolt11_newest_first_and_ign
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn pay_link_sold_count_credits_once_and_ignores_non_pay_link_invoices() {
+    let (db, store_id) = setup().await;
+    let sid = store_id.clone();
+
+    let link_id = db
+        .call(move |conn| {
+            let link = crate::pay_links::create(
+                conn,
+                &sid,
+                crate::pay_links::CreatePayLink {
+                    slug: "limited-hat".into(),
+                    title: "Limited Hat".into(),
+                    currency: "SATS".into(),
+                    fixed_amount: Some("5000".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(5),
+                    stock_limit: Some(3),
+                    ..Default::default()
+                },
+                now_unix(),
+            )?;
+
+            // 1. A shop invoice whose metadata happens to mention pay_link_id must NOT credit sold_count.
+            let mut shop_inv = new_invoice(&sid, "inv_shop_spoof", 5_000);
+            shop_inv.metadata_json = format!(r#"{{"pay_link_id":"{}","pay_link_qty":2}}"#, link.id);
+            insert(conn, &shop_inv)?;
+
+            // 2. A real pay_link invoice for qty=2.
+            let mut pl_inv_1 = new_invoice(&sid, "inv_pl_1", 10_000);
+            pl_inv_1.metadata_json = format!(r#"{{"pay_link_id":"{}","pay_link_qty":2}}"#, link.id);
+            insert(conn, &pl_inv_1)?;
+            crate::pay_links::finish_new_invoice(conn, &sid, "inv_pl_1", Some("Hat x2"))?;
+
+            // 3. A second pay_link invoice for qty=2 (will oversell 2 + 2 = 4 > 3).
+            let mut pl_inv_2 = new_invoice(&sid, "inv_pl_2", 10_000);
+            pl_inv_2.metadata_json = format!(r#"{{"pay_link_id":"{}","pay_link_qty":2}}"#, link.id);
+            insert(conn, &pl_inv_2)?;
+            crate::pay_links::finish_new_invoice(conn, &sid, "inv_pl_2", Some("Hat x2"))?;
+
+            Ok(link.id)
+        })
+        .await
+        .unwrap();
+
+    // Settling the shop invoice must leave sold_count at 0.
+    let p_shop = obs("inv_shop_spoof", "ark", 5_000, Some("v_shop_spoof"));
+    db.call(move |conn| record_payment(conn, &p_shop))
+        .await
+        .unwrap()
+        .expect("shop settled");
+
+    // Underpaying inv_pl_1 must leave sold_count at 0 (not yet settled).
+    let p_part = obs("inv_pl_1", "ark", 4_000, Some("v_pl_part"));
+    let (_, st_part) = db
+        .call(move |conn| record_payment(conn, &p_part))
+        .await
+        .unwrap()
+        .expect("underpaid");
+    assert_eq!(st_part, InvoiceStatus::Underpaid);
+
+    let sid_chk = store_id.clone();
+    let lid_chk = link_id.clone();
+    let sold_before = db
+        .call(move |conn| {
+            Ok(crate::pay_links::get_by_id(conn, &sid_chk, &lid_chk)?
+                .unwrap()
+                .sold_count)
+        })
+        .await
+        .unwrap();
+    assert_eq!(sold_before, 0);
+
+    // Completing inv_pl_1 (Underpaid -> Paid) credits sold_count = 2.
+    let p_rest = obs("inv_pl_1", "ark", 6_000, Some("v_pl_rest"));
+    let (_, st_paid) = db
+        .call(move |conn| record_payment(conn, &p_rest))
+        .await
+        .unwrap()
+        .expect("paid");
+    assert_eq!(st_paid, InvoiceStatus::Paid);
+
+    // Extra payment arriving on an already-settled invoice returns Ok(None) and must NOT double-credit sold_count.
+    let p_extra = obs("inv_pl_1", "ark", 2_000, Some("v_pl_extra"));
+    assert!(db
+        .call(move |conn| record_payment(conn, &p_extra))
+        .await
+        .unwrap()
+        .is_none());
+
+    let sid_chk2 = store_id.clone();
+    let lid_chk2 = link_id.clone();
+    let sold_after_one = db
+        .call(move |conn| {
+            Ok(crate::pay_links::get_by_id(conn, &sid_chk2, &lid_chk2)?
+                .unwrap()
+                .sold_count)
+        })
+        .await
+        .unwrap();
+    assert_eq!(sold_after_one, 2);
+
+    // Settling inv_pl_2 (Pending -> Overpaid) pushes sold_count to 4 > stock_limit 3 and records pay_link.oversold.
+    let p_two = obs("inv_pl_2", "ark", 12_000, Some("v_pl_2"));
+    let (_, st_over) = db
+        .call(move |conn| record_payment(conn, &p_two))
+        .await
+        .unwrap()
+        .expect("second settled as overpaid");
+    assert_eq!(st_over, InvoiceStatus::Overpaid);
+
+    let sid_chk3 = store_id.clone();
+    let lid_chk3 = link_id.clone();
+    let (sold_final, audit_count) = db
+        .call(move |conn| {
+            let link = crate::pay_links::get_by_id(conn, &sid_chk3, &lid_chk3)?.unwrap();
+            let audits: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'pay_link.oversold'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((link.sold_count, audits))
+        })
+        .await
+        .unwrap();
+    assert_eq!(sold_final, 4);
+    assert_eq!(audit_count, 1);
+}

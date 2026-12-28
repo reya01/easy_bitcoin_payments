@@ -2014,6 +2014,13 @@ def main():
                      "reason": "unknown_address", "detected_at": "2026-11-14T10:00:00Z", "resolved_at": "2026-11-14T11:00:00Z"},
                     {"id": "unm_4", "invoice_id": None, "order_id": None, "source": "none", "rail": "onchain", "amount_sats": 6000,
                      "reason": "exit_fees", "detected_at": "2026-11-13T10:00:00Z", "resolved_at": "2026-11-13T10:00:00Z"},
+                    {"id": "unm_5", "invoice_id": "inv_pl5", "order_id": None, "source": "pay_link",
+                     "pay_link_title": "Limited Hat", "pay_link_qty": 2, "rail": "ark", "amount_sats": 4200,
+                     "reason": "invoice_closed", "detected_at": "2026-11-12T10:00:00Z", "resolved_at": "2026-11-12T11:00:00Z"},
+                    {"id": "unm_6", "invoice_id": "inv_6", "order_id": "1039", "rail": "ark", "amount_sats": 1100,
+                     "reason": "invoice_expired", "detected_at": "2026-11-11T10:00:00Z", "resolved_at": "2026-11-11T11:00:00Z"},
+                    {"id": "unm_7", "invoice_id": "inv_7", "order_id": "1038", "rail": "ark", "amount_sats": 1200,
+                     "reason": "invoice_expired", "detected_at": "2026-11-10T10:00:00Z", "resolved_at": "2026-11-10T11:00:00Z"},
                 ]
             if path == "/api/v1/unmatched-payments/unm_1/resolve":
                 state["handled"] = True
@@ -2033,16 +2040,24 @@ def main():
             want(pr, "rail shown", text, "Lightning")
             want(pr, "order shown", text, "order 1042")
             want(pr, "reason explained", text, "after the payment window closed")
-            want(pr, "handled items start collapsed under Past handled payments", text, "Past handled payments (3)")
+            want(pr, "handled items start collapsed under Past handled payments", text, "Past handled payments (6)")
             if p.evaluate("document.getElementById('fold-handled-unmatched').open"):
                 pr.append("Past handled payments fold should start closed")
-            # Expand the collapsed fold to inspect past handled records.
+            # Expand the collapsed fold to inspect past handled records and pagination (>5 rows).
             p.click("#fold-handled-unmatched > summary"); p.wait_for_timeout(200)
             expanded_text = p.inner_text("#unmatched")
             want(pr, "the other payment is shown as handled", expanded_text, "handled")
             want(pr, "money at an address of no order is named", expanded_text, "Money from elsewhere")
             want(pr, "and explained", expanded_text, "belongs to no invoice or order")
             want(pr, "the owner's own fee money is named", expanded_text, "Fee money for the emergency withdrawal")
+            want(pr, "pay_link unmatched card names the Pay Page and quantity", expanded_text, "Pay Page: Limited Hat × 2")
+            want(pr, "handled pager shows Page 1 of 2", expanded_text, "Page 1 of 2")
+            p.click('#fold-handled-unmatched .pager button:text-is("Older →")'); p.wait_for_timeout(150)
+            page2_text = p.inner_text("#fold-handled-unmatched")
+            want(pr, "handled pager advances to Page 2 of 2", page2_text, "Page 2 of 2")
+            want(pr, "older row shown on page 2", page2_text, "order 1038")
+            p.click('#fold-handled-unmatched .pager button:text-is("← Newer")'); p.wait_for_timeout(150)
+            want(pr, "handled pager returns to Page 1 of 2", p.inner_text("#fold-handled-unmatched"), "Page 1 of 2")
             buttons = p.query_selector_all("#unmatched button:text-is(\"Mark as handled\")")
             if len(buttons) != 1: pr.append(f"only the open payment gets a Mark as handled button, saw {len(buttons)}")
             if count(calls, "POST", "/api/v1/unmatched-payments/unm_1/resolve"): pr.append("nothing may be marked handled before the click")
@@ -2051,7 +2066,7 @@ def main():
             if p.query_selector_all("#unmatched button:text-is(\"Mark as handled\")"): pr.append("no button should be left once everything is handled")
             after_text = p.inner_text("#unmatched")
             want(pr, "quiet empty state returns once all open alerts are handled", after_text, "Nothing here — good.")
-            want(pr, "all 4 handled items now live inside the collapsed fold", after_text, "Past handled payments (4)")
+            want(pr, "all 7 handled items now live inside the collapsed fold", after_text, "Past handled payments (7)")
 
         ok &= run_case(pw, "late payments: counted on Home, listed and explained in Alerts, can be marked handled", unmatched_handler, c_unmatched)
         # --- the second step: a code is only ever asked for while two-step
@@ -2506,18 +2521,33 @@ def main():
                     "closes_at": None, "show_in_directory": True, "hide_when_sold_out": False,
                     "sort_order": -2, "image_version": "0123456789ab",
                     "active": True, "created_at": 1700000000, "updated_at": 1700000000,
-                }
+                },
+                {
+                    "id": "pl_paused", "store_id": "st_1",
+                    "slug": "paused-pin", "title": "Paused Pin", "description": "Limited enamel pin",
+                    "currency": "USD", "fixed_amount": "10", "presets": [], "allow_custom": False,
+                    "min_sats": 1000, "max_sats": None, "allow_note": False, "return_url": None,
+                    "allow_quantity": False, "max_quantity": 10, "stock_limit": None, "sold_count": 0,
+                    "closes_at": None, "show_in_directory": True, "hide_when_sold_out": False,
+                    "sort_order": 0, "image_version": "fedcba987654",
+                    "active": False, "created_at": 1700000001, "updated_at": 1700000001,
+                },
             ],
             "last_create": None,
             "last_patch": None,
+            "patch_count": 0,
             "img_uploads": 0,
             "img_deletes": 0,
         }
         def rich_pl_handler(path, req, calls):
+            if path == "/api/v1/admin/status":
+                oversold_n = sum(
+                    1 for l in rich_pl["links"]
+                    if l.get("stock_limit") is not None and (l.get("sold_count") or 0) > l["stock_limit"]
+                )
+                return 200, {"checks": [], "counters": {"oversold_pay_links": oversold_n}, "wallet": {}, "mode": "test", "usd_per_btc": 67000}
             if path == "/api/v1/admin/invoices/settings":
                 return 200, {"enabled": False, "currencies": ["USD"], "next_number": "1", "customer_names": []}
-            if path.startswith("/pay/") and path.endswith("/image"):
-                return 200, PNG_BYTES
             if path == "/api/v1/admin/pay-links":
                 if req.method == "POST":
                     b = json.loads(req.post_data or "{}")
@@ -2545,6 +2575,7 @@ def main():
             if path == "/api/v1/admin/pay-links/pl_oversold" and req.method == "PATCH":
                 b = json.loads(req.post_data or "{}")
                 rich_pl["last_patch"] = b
+                rich_pl["patch_count"] += 1
                 for l in rich_pl["links"]:
                     if l["id"] == "pl_oversold":
                         for k in ("title", "description", "return_url", "allow_note", "allow_quantity",
@@ -2555,11 +2586,16 @@ def main():
                 return 404, {"error": {"message": "not found"}}
             if path.startswith("/api/v1/admin/pay-links/") and path.endswith("/image"):
                 lid = path.split("/")[5]
+                if req.method == "GET":
+                    for l in rich_pl["links"]:
+                        if l["id"] == lid and l.get("image_version"):
+                            return 200, PNG_BYTES
+                    return 404, {"error": {"message": "not found"}}
                 if req.method == "POST":
                     rich_pl["img_uploads"] += 1
                     for l in rich_pl["links"]:
                         if l["id"] == lid:
-                            l["image_version"] = "abcdef123456"
+                            l["image_version"] = f"abcdef{rich_pl['img_uploads']:06x}"
                             return 200, l
                 if req.method == "DELETE":
                     rich_pl["img_deletes"] += 1
@@ -2571,27 +2607,74 @@ def main():
             return signed_in(path, req, calls)
 
         def c_rich_pay_pages_store_ui(p, pr, calls):
-            p.click("#tab-inv"); p.wait_for_timeout(400)
-            # 1. Existing oversold item renders thumbnail and red Oversold pill.
+            p.wait_for_timeout(300)
+            # 0. Home's Needs attention card surfaces Oversold pay pages even without ntfy.
+            want(pr, "Home surfaces oversold pay pages", p.inner_text("#attention"), "Oversold pay pages")
+            p.click("#tab-inv"); p.wait_for_timeout(450)
+            # 1. Existing oversold item renders red .st.st-bad pill and admin thumbnail; paused item also loads thumbnail cleanly.
             want(pr, "oversold pill rendered", p.inner_text("#pl-list-wrap"), "Oversold (4 / 3)")
-            if not p.locator('#pl-list-wrap img.pl-thumb[src="/pay/zine/image?v=0123456789ab"]').count():
-                pr.append("item thumbnail must render for pay page with image_version")
-            # 2. Edit / Restock drawer raises stock_limit to 10 -> clears Oversold to 4 / 10 sold, then removes photo.
+            bad_bg = p.evaluate("""(() => {
+                var el = document.querySelector('#pl-list-wrap .st.st-bad');
+                return el ? getComputedStyle(el).backgroundColor : '';
+            })()""")
+            if bad_bg != "rgb(163, 29, 51)":
+                pr.append(f".st.st-bad must render in red var(--bad) rgb(163, 29, 51), got {bad_bg!r}")
+            if not p.locator('#pl-list-wrap img.pl-thumb[src="/api/v1/admin/pay-links/pl_oversold/image?v=0123456789ab"]').count():
+                pr.append("item thumbnail must use admin image endpoint")
+            paused_thumb_w = p.evaluate("""(() => {
+                var img = document.querySelector('#pl-list-wrap [data-pl-slug="paused-pin"] img.pl-thumb');
+                return img ? img.naturalWidth : 0;
+            })()""")
+            if paused_thumb_w <= 0:
+                pr.append(f"paused item thumbnail must load cleanly via admin image route, got naturalWidth={paused_thumb_w}")
+
+            # 2. Edit / Restock drawer preserves unsaved input across Remove photo / Upload photo, rejects 1e3 / 5.5, and auto-uploads chosen photo on Save changes.
             p.click('#pl-list-wrap [data-pl-slug="zine"] button:text-is("Edit / Restock")'); p.wait_for_timeout(200)
             want(pr, "edit drawer shows sold count hint", p.inner_text('[data-pl-edit-box="zine"]'), "Sold so far: 4")
+            p.fill('[data-pl-edit-title="zine"]', "Bitcoin Zine (Restocked)")
             p.fill('[data-pl-edit-stock="zine"]', "10")
-            p.click('[data-pl-edit-box="zine"] button:text-is("Save changes")'); p.wait_for_timeout(350)
+            p.click('[data-pl-edit-box="zine"] button:text-is("Remove photo")'); p.wait_for_timeout(300)
+            if rich_pl["img_deletes"] != 1:
+                pr.append("Remove photo must call DELETE /api/v1/admin/pay-links/{id}/image")
+            if p.locator('#pl-list-wrap [data-pl-slug="zine"] img.pl-thumb').count():
+                pr.append("thumbnail must disappear in-place after photo removal")
+            if p.input_value('[data-pl-edit-title="zine"]') != "Bitcoin Zine (Restocked)" or p.input_value('[data-pl-edit-stock="zine"]') != "10":
+                pr.append("Remove photo must NOT wipe unsaved edits inside the open Edit / Restock drawer")
+
+            # Invalid numeric strings (1e3, 5.5) must be blocked client-side before PATCH.
+            for bad_stock in ("1e3", "5.5"):
+                p.evaluate("""(val) => {
+                    var inp = document.querySelector('[data-pl-edit-stock="zine"]');
+                    inp.value = val;
+                }""", bad_stock)
+                p.click('[data-pl-edit-box="zine"] button:text-is("Save changes")'); p.wait_for_timeout(150)
+                if rich_pl["patch_count"] != 0:
+                    pr.append(f"bad stock {bad_stock!r} must be rejected without sending PATCH")
+                want(pr, f"error shown for bad stock {bad_stock}", p.inner_text('[data-pl-edit-msg="zine"]'), "whole number")
+
+            # Choose a new photo and click Save changes directly (no separate Upload click): must PATCH AND upload photo!
+            p.fill('[data-pl-edit-stock="zine"]', "10")
+            p.set_input_files('[data-pl-edit-photo="zine"]', {"name": "zine-new.png", "mimeType": "image/png", "buffer": PNG_BYTES})
+            p.click('[data-pl-edit-box="zine"] button:text-is("Save changes")'); p.wait_for_timeout(450)
             want(pr, "restocked pill clears oversold", p.inner_text("#pl-list-wrap"), "4 / 10 sold")
             if "Oversold" in p.inner_text("#pl-list-wrap"):
                 pr.append("Oversold pill must clear once restocked above sold_count")
             if not rich_pl["last_patch"] or rich_pl["last_patch"].get("stock_limit") != 10:
                 pr.append(f"PATCH must send stock_limit=10, got {rich_pl['last_patch']!r}")
-            p.click('#pl-list-wrap [data-pl-slug="zine"] button:text-is("Edit / Restock")'); p.wait_for_timeout(200)
-            p.click('[data-pl-edit-box="zine"] button:text-is("Remove photo")'); p.wait_for_timeout(350)
-            if rich_pl["img_deletes"] != 1:
-                pr.append("Remove photo must call DELETE /api/v1/admin/pay-links/{id}/image")
-            if p.locator('#pl-list-wrap [data-pl-slug="zine"] img.pl-thumb').count():
-                pr.append("thumbnail must disappear after photo removal")
+            if rich_pl["img_uploads"] != 1:
+                pr.append("Save changes with a chosen photo file must auto-upload it via POST .../image")
+            if not p.locator('#pl-list-wrap [data-pl-slug="zine"] img.pl-thumb').count():
+                pr.append("thumbnail must render after Save changes auto-uploads the chosen photo")
+
+            # Tab-switch must close an open Edit / Restock drawer cleanly.
+            p.click('#pl-list-wrap [data-pl-slug="zine"] button:text-is("Edit / Restock")'); p.wait_for_timeout(150)
+            if not p.locator('[data-pl-edit-box="zine"]').count():
+                pr.append("edit drawer should open")
+            p.click('#tabs button[data-v="home"]'); p.wait_for_timeout(250)
+            p.click("#tab-inv"); p.wait_for_timeout(300)
+            if p.locator('[data-pl-edit-box="zine"]').count():
+                pr.append("leaving the Get Paid tab must clear PL.editingFor so the edit drawer closes")
+
             # 3. Create form: Store item options starts collapsed, disables quantity until fixed price set, creates rich item with photo.
             p.click('#inv-links-body button:text-is("+ New pay page")'); p.wait_for_timeout(200)
             if p.evaluate("document.getElementById('pl-store-opts').open"):
@@ -2616,14 +2699,63 @@ def main():
                 lc = rich_pl["last_create"]
                 if not lc.get("allow_quantity") or lc.get("max_quantity") != 4 or lc.get("stock_limit") != 25 or not lc.get("hide_when_sold_out") or lc.get("sort_order") != -5:
                     pr.append(f"Rich store options mismatch in POST body: {lc!r}")
-            if rich_pl["img_uploads"] != 1:
+            if rich_pl["img_uploads"] != 2:
                 pr.append("Selecting #pl-photo on create must auto-upload via POST .../image")
             want(pr, "new item shows stock pill", p.inner_text("#pl-list-wrap"), "0 / 25 sold")
             if not p.locator('#pl-list-wrap [data-pl-slug="bitcoin-mug"] img.pl-thumb').count():
                 pr.append("newly created item with photo must display thumbnail")
 
-        ok &= run_case(pw, "Rich Pay Pages store UI: thumbnails, Oversold/stock pills, Edit/Restock PATCH, photo upload/remove, and collapsed store options",
+        ok &= run_case(pw, "Rich Pay Pages store UI: red Oversold pill, Home attention row, paused admin thumb, in-place photo edits, strict validation, and tab-switch reset",
                        rich_pl_handler, c_rich_pay_pages_store_ui)
+
+        # ---- Public Pay Page live quantity preview under strict CSP ----
+        def run_pay_qty_csp_case(b):
+            idx = _SHARD["i"]
+            _SHARD["i"] = idx + 1
+            if idx % _SHARD["n"] != _SHARD["k"] - 1:
+                return True
+            _SHARD["ran"] += 1
+            ctx = b.new_context(viewport={"width": 390, "height": 844})
+            p = ctx.new_page()
+            errs = []
+            p.on("pageerror", lambda e: errs.append(str(e)))
+            watch_csp(p, errs)
+            pay_html = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<link rel="stylesheet" href="/assets/pay.css"></head><body><main><article class="sheet">
+<form method="post" action="/pay/mug">
+<div class="amt-box" data-unit="15.50" data-currency="USD"><div class="amt-lbl">Price each</div>
+<div class="amt">USD 15.50</div><div class="amt-total" id="qty-total" aria-live="polite"></div></div>
+<select id="quantity" name="quantity"><option value="1">1</option><option value="3">3</option></select>
+<button class="btn primary" id="pay-submit-btn" type="submit">Pay USD 15.50 with Bitcoin</button>
+</form></article></main><script src="/assets/pay-qty.js" defer></script></body></html>"""
+            def handle(route):
+                path = route.request.url[len(ORIGIN):].split("?")[0]
+                if path == "/pay/mug":
+                    return route.fulfill(status=200, content_type="text/html", body=pay_html, headers=HEADERS)
+                if serve_asset(route, path):
+                    return
+                route.fulfill(status=404, body="")
+            p.route(ORIGIN + "/**", handle)
+            p.goto(ORIGIN + "/pay/mug")
+            p.wait_for_timeout(200)
+            problems = []
+            if p.inner_text("#qty-total").strip() != "":
+                problems.append(f"qty=1 should keep #qty-total blank, saw {p.inner_text('#qty-total')!r}")
+            p.select_option("#quantity", "3"); p.wait_for_timeout(100)
+            want(problems, "qty=3 live total", p.inner_text("#qty-total"), "Total for 3: USD 46.50")
+            want(problems, "qty=3 submit label", p.inner_text("#pay-submit-btn"), "Pay USD 46.50 with Bitcoin")
+            p.select_option("#quantity", "1"); p.wait_for_timeout(100)
+            if p.inner_text("#qty-total").strip() != "":
+                problems.append("returning to qty=1 should clear #qty-total")
+            want(problems, "qty=1 submit label", p.inner_text("#pay-submit-btn"), "Pay USD 15.50 with Bitcoin")
+            if errs:
+                problems.append(f"CSP/script errors: {errs}")
+            ctx.close()
+            name = "public Pay Page: assets/pay-qty.js live quantity preview works cleanly under strict CSP"
+            print(("FAIL  " if problems else "PASS  ") + name + ("  -> " + "; ".join(problems) if problems else ""))
+            return not problems
+
+        ok &= run_pay_qty_csp_case(pw)
     print(f"SHARD_SUMMARY shard={_SHARD['k']}/{_SHARD['n']} ran={_SHARD['ran']} total={_SHARD['i']}")
     sys.exit(0 if ok else 1)
 

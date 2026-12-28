@@ -34,8 +34,8 @@ use crate::webhook::WebhookEmitter;
 /// watcher is visible to monitoring (beta hardening).
 pub static LAST_TICK_UNIX: AtomicI64 = AtomicI64::new(0);
 
-/// Did the late payment just written for `address` belong to an invoice made
-/// on the Invoices tab?
+/// Did the late payment just written for `address` belong to a manual invoice
+/// or Pay Page invoice (so the owner gets the immediate late-payment notice)?
 fn late_payment_is_for_manual_invoice(
     conn: &rusqlite::Connection,
     address: &str,
@@ -46,7 +46,7 @@ fn late_payment_is_for_manual_invoice(
         "SELECT EXISTS(SELECT 1 FROM unmatched_payments u
                          JOIN invoices i ON i.id = u.invoice_id
                         WHERE u.address = ?1 AND u.amount_sats = ?2
-                          AND u.detected_at = ?3 AND i.source = 'manual')",
+                          AND u.detected_at = ?3 AND i.source IN ('manual', 'pay_link'))",
         rusqlite::params![address, amount_sats, detected_at],
         |r| r.get(0),
     )?)
@@ -831,10 +831,26 @@ fn invoice_event_name(status: InvoiceStatus) -> Option<&'static str> {
     }
 }
 
+fn pay_link_is_oversold(conn: &Connection, invoice: &crate::models::Invoice) -> bool {
+    let Ok(meta) = serde_json::from_str::<serde_json::Value>(&invoice.metadata_json) else {
+        return false;
+    };
+    let Some(link_id) = meta
+        .get("pay_link_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    crate::pay_links::is_oversold_by_id(conn, &invoice.store_id, link_id).unwrap_or(false)
+}
+
 fn build_pay_link_payload(
     invoice: &crate::models::Invoice,
     event: &str,
     note: Option<&str>,
+    oversold: bool,
 ) -> serde_json::Value {
     let meta = serde_json::from_str::<serde_json::Value>(&invoice.metadata_json)
         .unwrap_or(serde_json::Value::Null);
@@ -854,6 +870,7 @@ fn build_pay_link_payload(
             "slug": meta.get("pay_link_slug").and_then(|v| v.as_str()),
             "title": meta.get("pay_link_title").and_then(|v| v.as_str()),
             "quantity": quantity,
+            "oversold": oversold,
         },
         "note": note,
     })
@@ -932,7 +949,8 @@ fn emit_invoice_event_conn(
         let Some(event) = pay_link_event_name(status) else {
             return;
         };
-        let payload = build_pay_link_payload(invoice, event, note.as_deref());
+        let oversold = pay_link_is_oversold(conn, invoice);
+        let payload = build_pay_link_payload(invoice, event, note.as_deref(), oversold);
         let event_ts = invoice.paid_at.unwrap_or(invoice.created_at);
         let res: Result<(), AppError> = (|| {
             let endpoints = crate::webhook_endpoints::matching_for_event(
@@ -1157,7 +1175,8 @@ fn gap_fill_recent_events(conn: &Connection, window_secs: i64, limit: i64) -> Re
                 let exists: bool = has_key_stmt.query_row(params![key], |r| r.get(0))?;
                 if !exists {
                     let body = payload.get_or_insert_with(|| {
-                        build_pay_link_payload(&inv, event, note.as_deref())
+                        let oversold = pay_link_is_oversold(conn, &inv);
+                        build_pay_link_payload(&inv, event, note.as_deref(), oversold)
                     });
                     if let Err(err) = crate::webhook_outbox::enqueue_for_endpoint(
                         conn,
@@ -3644,6 +3663,56 @@ mod tests {
                     |r| r.get(0),
                 )?;
                 assert_eq!(pl_shop, 0);
+
+                // Verify additive pay_link.oversold field (false by default, true when sold_count > stock_limit).
+                let pl_body_raw: String = conn.query_row(
+                    "SELECT payload_json FROM webhook_deliveries WHERE invoice_id = 'inv_pl' AND endpoint_id = ?1",
+                    params![ep.id],
+                    |r| r.get(0),
+                )?;
+                let pl_body: serde_json::Value = serde_json::from_str(&pl_body_raw).unwrap();
+                assert_eq!(pl_body["pay_link"]["oversold"], false);
+
+                let oversold_link = crate::pay_links::create(
+                    conn,
+                    &store.id,
+                    crate::pay_links::CreatePayLink {
+                        slug: "oversold-cap".into(),
+                        title: "Oversold Cap".into(),
+                        currency: "SATS".into(),
+                        fixed_amount: Some("3000".into()),
+                        allow_custom: false,
+                        stock_limit: Some(1),
+                        ..Default::default()
+                    },
+                    now - 100,
+                )?;
+                let meta_over = format!(
+                    r#"{{"pay_link_id":"{}","pay_link_slug":"oversold-cap","pay_link_title":"Oversold Cap","pay_link_qty":2}}"#,
+                    oversold_link.id
+                );
+                assert!(crate::pay_links::record_paid_sale(
+                    conn,
+                    &store.id,
+                    &meta_over,
+                    now - 20
+                )?);
+                conn.execute(
+                    "INSERT INTO invoices
+                        (id, store_id, status, amount_sats, paid_sats, ark_address, onchain_address,
+                         expires_at, created_at, paid_at, source, metadata_json)
+                     VALUES ('inv_pl_over', ?1, 'paid', 6000, 6000, 'ark1pl_over', '', ?2, ?3, ?4, 'pay_link', ?5)",
+                    params![store.id, now + 600, now - 40, now - 5, meta_over],
+                )?;
+                gap_fill_recent_events(conn, 2 * 86_400, 200)?;
+                let over_body_raw: String = conn.query_row(
+                    "SELECT payload_json FROM webhook_deliveries WHERE invoice_id = 'inv_pl_over' AND endpoint_id = ?1",
+                    params![ep.id],
+                    |r| r.get(0),
+                )?;
+                let over_body: serde_json::Value = serde_json::from_str(&over_body_raw).unwrap();
+                assert_eq!(over_body["pay_link"]["oversold"], true);
+                assert_eq!(over_body["pay_link"]["quantity"], 2);
                 Ok(store.id)
             })
             .await

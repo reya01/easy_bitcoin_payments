@@ -11999,7 +11999,7 @@ async fn pay_link_hardening_webhook_contact_hydration_deleted_link_tracking_and_
             .await
             .unwrap()
             .status(),
-        200
+        204
     );
 
     let sid2 = store_id.clone();

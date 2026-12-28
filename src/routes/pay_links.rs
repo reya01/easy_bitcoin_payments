@@ -2216,7 +2216,7 @@ mod cross_site_tests {
         assert!(!req.hide_when_sold_out);
         assert_eq!(req.sort_order, 0);
         assert!(!req.require_contact);
-        assert_eq!(req.kind, pay_links::KIND_SIMPLE);
+        assert_eq!(req.kind, crate::pay_links::KIND_SIMPLE);
     }
 
     #[test]

@@ -343,13 +343,6 @@ fn strip_jpeg_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// Strictly validate and sanitize a WebP upload using a chunk allowlist:
-/// - Keeps only `VP8X` (only as the first chunk at offset 12, exact 10-byte
-///   payload, clearing EXIF/XMP/ICCP flag bits), `ANIM`, `ANMF`, `ALPH`,
-///   `VP8 `, and `VP8L` (validating the `0x2F` signature byte).
-/// - Drops `EXIF`, `XMP `, `ICCP`, and all unknown chunks (`JUNK`, `INFO`, etc.).
-/// - Accepts a valid odd-sized final chunk (emitting an even-aligned pad byte)
-///   and discards any trailing bytes past the RIFF container.
 /// Verify a VP8 lossy WebP bitstream starts with a valid RFC 6386 keyframe
 /// header (`frame_tag` bit 0 == 0 and 3-byte sync code `0x9D 0x01 0x2A`).
 fn valid_vp8_frame(data: &[u8]) -> bool {
@@ -433,6 +426,15 @@ fn sanitize_anmf_chunk(chunk_data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Strictly validate and sanitize a WebP upload using a chunk allowlist:
+/// - Keeps only `VP8X` (only as the first chunk at offset 12, exact 10-byte
+///   payload, clearing EXIF/XMP/ICCP flag bits), `ANIM`, `ANMF`, `ALPH`,
+///   `VP8 ` (verifying the RFC 6386 keyframe sync code), and `VP8L`
+///   (validating the `0x2F` signature byte).
+/// - Drops `EXIF`, `XMP `, `ICCP`, and all unknown chunks (`JUNK`, `INFO`, etc.),
+///   including nested metadata inside `ANMF` frames.
+/// - Accepts a valid odd-sized final chunk (emitting an even-aligned pad byte)
+///   and discards any trailing bytes past the RIFF container.
 fn strip_webp_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() < 20 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return None;

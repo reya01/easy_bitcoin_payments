@@ -4165,7 +4165,8 @@ mod tests {
             fixed_amount: Some("5".into()),
             ..sample_link()
         };
-        let dir_one = render_directory_html_at("Shop", None, &[one.clone()], false, Some(100));
+        let dir_one =
+            render_directory_html_at("Shop", None, std::slice::from_ref(&one), false, Some(100));
         assert!(dir_one.contains("<main>\n"));
         assert!(!dir_one.contains("store-main"));
         let dir_two = render_directory_html_at("Shop", None, &[one.clone(), one], false, Some(100));

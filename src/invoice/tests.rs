@@ -1238,14 +1238,13 @@ async fn pay_link_sold_count_credits_once_and_ignores_non_pay_link_invoices() {
         .expect("paid");
     assert_eq!(st_paid, InvoiceStatus::Paid);
 
-    // Paying extra onto an already-settled invoice (Paid -> Overpaid) must NOT double-credit sold_count.
+    // Extra payment arriving on an already-settled invoice returns Ok(None) and must NOT double-credit sold_count.
     let p_extra = obs("inv_pl_1", "ark", 2_000, Some("v_pl_extra"));
-    let (_, st_over) = db
+    assert!(db
         .call(move |conn| record_payment(conn, &p_extra))
         .await
         .unwrap()
-        .expect("overpaid");
-    assert_eq!(st_over, InvoiceStatus::Overpaid);
+        .is_none());
 
     let sid_chk2 = store_id.clone();
     let lid_chk2 = link_id.clone();
@@ -1259,12 +1258,14 @@ async fn pay_link_sold_count_credits_once_and_ignores_non_pay_link_invoices() {
         .unwrap();
     assert_eq!(sold_after_one, 2);
 
-    // Settling inv_pl_2 pushes sold_count to 4 > stock_limit 3 and records pay_link.oversold.
-    let p_two = obs("inv_pl_2", "ark", 10_000, Some("v_pl_2"));
-    db.call(move |conn| record_payment(conn, &p_two))
+    // Settling inv_pl_2 (Pending -> Overpaid) pushes sold_count to 4 > stock_limit 3 and records pay_link.oversold.
+    let p_two = obs("inv_pl_2", "ark", 12_000, Some("v_pl_2"));
+    let (_, st_over) = db
+        .call(move |conn| record_payment(conn, &p_two))
         .await
         .unwrap()
-        .expect("second paid");
+        .expect("second settled as overpaid");
+    assert_eq!(st_over, InvoiceStatus::Overpaid);
 
     let sid_chk3 = store_id.clone();
     let lid_chk3 = link_id.clone();

@@ -467,6 +467,10 @@ fn valid_bech32_npub(lower: &str) -> bool {
 
 /// Validate a Nostr `npub1…` (contactable via White Noise chat) or an X `@handle`
 /// (`@` followed by 1–15 letters, numbers, or underscores).
+///
+/// Friendly normalization: strips a leading `nostr:` URI prefix before `npub1…`
+/// and converts `https://x.com/<handle>` / `x.com/<handle>` / `twitter.com/<handle>`
+/// profile URLs into `@<handle>`.
 pub fn validate_contact_handle(raw: &str) -> Result<String, AppError> {
     if raw.chars().any(char::is_control) {
         return Err(AppError::BadRequest(
@@ -475,7 +479,24 @@ pub fn validate_contact_handle(raw: &str) -> Result<String, AppError> {
         ));
     }
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_CONTACT_HANDLE_LEN {
+    if trimmed.is_empty() {
+        return Err(AppError::BadRequest(
+            "Enter a Nostr npub1… (for White Noise chat) or an X @handle (for example, @satoshi)."
+                .into(),
+        ));
+    }
+    let head = trimmed
+        .chars()
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if head.starts_with("nprofile") || head.starts_with("nostr:nprofile") {
+        return Err(AppError::BadRequest(
+            "Please paste your Nostr npub1… public key (not an nprofile1… link) so the seller can reach you on White Noise chat."
+                .into(),
+        ));
+    }
+    if trimmed.len() > MAX_CONTACT_HANDLE_LEN {
         return Err(AppError::BadRequest(
             "Enter a Nostr npub1… (for White Noise chat) or an X @handle (for example, @satoshi)."
                 .into(),
@@ -491,12 +512,50 @@ pub fn validate_contact_handle(raw: &str) -> Result<String, AppError> {
         ));
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("npub") {
-        if valid_bech32_npub(&lower) {
-            return Ok(lower);
+    let nostr_candidate = lower.strip_prefix("nostr:").unwrap_or(&lower);
+    if nostr_candidate.starts_with("npub") {
+        if valid_bech32_npub(nostr_candidate) {
+            return Ok(nostr_candidate.to_string());
         }
         return Err(AppError::BadRequest(
             "That does not look like a valid Nostr npub1… (check for typos or missing characters)."
+                .into(),
+        ));
+    }
+    // Normalize common X / Twitter profile URLs (e.g. from mobile "Share profile").
+    let x_url_tail = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+        .unwrap_or(trimmed);
+    let x_url_lower = x_url_tail.to_ascii_lowercase();
+    let x_path_offset = if x_url_lower.starts_with("www.x.com/") {
+        Some("www.x.com/".len())
+    } else if x_url_lower.starts_with("x.com/") {
+        Some("x.com/".len())
+    } else if x_url_lower.starts_with("www.twitter.com/") {
+        Some("www.twitter.com/".len())
+    } else if x_url_lower.starts_with("twitter.com/") {
+        Some("twitter.com/".len())
+    } else {
+        None
+    };
+    if let Some(off) = x_path_offset {
+        let rest = x_url_tail[off..]
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/');
+        let bare = rest.strip_prefix('@').unwrap_or(rest);
+        if !bare.is_empty()
+            && bare.len() <= 15
+            && bare.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Ok(format!("@{bare}"));
+        }
+        return Err(AppError::BadRequest(
+            "Enter a valid X handle starting with @ (1–15 letters, numbers, or underscores)."
                 .into(),
         ));
     }
@@ -968,9 +1027,20 @@ pub fn check_availability(link: &PayLink, qty: u32, now: i64) -> Result<(), Avai
 }
 
 /// Effective maximum selectable quantity in the public `<select>`, capped by
-/// both `link.max_quantity` (within [`MAX_QUANTITY_HARD_CAP`]) and remaining stock.
+/// `link.max_quantity` (within [`MAX_QUANTITY_HARD_CAP`]), remaining stock, and
+/// (for fixed SATS links) `link.max_sats / unit_sats`.
 pub fn effective_max_quantity(link: &PayLink, remaining: Option<i64>) -> u32 {
-    let cap = link.max_quantity.clamp(1, MAX_QUANTITY_HARD_CAP);
+    let mut cap = link.max_quantity.clamp(1, MAX_QUANTITY_HARD_CAP);
+    if link.currency.eq_ignore_ascii_case("SATS") {
+        if let (Some(max_sats), Some(fixed)) = (link.max_sats, link.fixed_amount.as_deref()) {
+            if let Ok(unit) = fixed.trim().parse::<i64>() {
+                if unit > 0 && max_sats > 0 {
+                    let by_sats = u32::try_from(max_sats / unit).unwrap_or(u32::MAX).max(1);
+                    cap = cap.min(by_sats);
+                }
+            }
+        }
+    }
     match remaining {
         Some(rem) if rem <= 0 => 0,
         Some(rem) => cap.min(u32::try_from(rem).unwrap_or(u32::MAX)),
@@ -2519,10 +2589,29 @@ pub fn render_directory_html_at(
     is_test_mode: bool,
     now: Option<i64>,
 ) -> String {
+    render_directory_html_with_opts(store_name, logo_url, links, is_test_mode, false, now)
+}
+
+/// Server-side rendered storefront catalog grid for `GET /pay` with full runtime
+/// options (including global pause state and availability clock).
+/// Strict CSP-compliant: zero inline `<style>`, `<script>`, or `style=""`.
+pub fn render_directory_html_with_opts(
+    store_name: &str,
+    logo_url: Option<&str>,
+    links: &[PayLink],
+    is_test_mode: bool,
+    paused: bool,
+    now: Option<i64>,
+) -> String {
     let safe_store = escape_html(store_name);
     let logo = logo_markup(logo_url);
     let test_banner = if is_test_mode {
         "<div class=\"banner\">TEST MODE: play money (signet). Nothing here is real.</div>\n"
+    } else {
+        ""
+    };
+    let paused_html = if paused {
+        "<div class=\"err\" role=\"alert\">Payments are paused right now. Please try again later.</div>\n"
     } else {
         ""
     };
@@ -2532,7 +2621,7 @@ pub fn render_directory_html_at(
         "<main class=\"store-main\">"
     };
     let items_html = if links.is_empty() {
-        "<p class=\"muted\">No payment links are active right now.</p>".to_string()
+        "<p class=\"muted\">No payment pages are active right now.</p>".to_string()
     } else {
         let mut buf = String::from("<div class=\"catalog-grid\">\n");
         let clock = now.unwrap_or(0);
@@ -2599,7 +2688,8 @@ pub fn render_directory_html_at(
 <html lang=\"en\">\n\
 <head>\n\
 <meta charset=\"utf-8\">\n\
-<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n\
+<meta name=\"color-scheme\" content=\"light dark\">\n\
 <meta name=\"robots\" content=\"noindex, nofollow\">\n\
 <title>Pay {safe_store}</title>\n\
 <link rel=\"stylesheet\" href=\"/assets/pay.css\">\n\
@@ -2609,6 +2699,7 @@ pub fn render_directory_html_at(
 {test_banner}\
 <article class=\"sheet\">\n\
 <header><div class=\"brand\">{logo}<div><h1>{safe_store}</h1><div class=\"sub\">Pay with Bitcoin (Lightning or Ark)</div></div></div></header>\n\
+{paused_html}\
 {items_html}\n\
 <footer><span>Bitcoin payments cannot be reversed.</span><span>Powered by Easy Bitcoin Payments</span></footer>\n\
 </article>\n\
@@ -2632,6 +2723,16 @@ pub struct RenderLinkOpts<'a> {
     pub contact_email: Option<&'a str>,
     /// Previously submitted buyer Nostr/X handle to repopulate on validation error.
     pub contact_handle: Option<&'a str>,
+    /// Previously submitted optional visitor note to repopulate on validation error.
+    pub note: Option<&'a str>,
+    /// Previously submitted custom amount to repopulate on validation error.
+    pub amount: Option<&'a str>,
+    /// Previously selected quantity to preserve on validation error.
+    pub quantity: Option<u32>,
+    /// Optional same-origin storefront link (e.g. `Some("/pay")`) shown as a
+    /// back link on paused/closed/sold-out states and as a subtle breadcrumb
+    /// when other public items exist.
+    pub storefront_href: Option<&'a str>,
 }
 
 /// Server-side rendered HTML for `GET /pay/{slug}` (and validation errors on `POST`).
@@ -2697,6 +2798,9 @@ pub fn render_link_html_with_opts(
     let safe_slug = escape_html(&link.slug);
     let safe_title = escape_html(&link.title);
     let logo = logo_markup(logo_url);
+    let safe_storefront = opts
+        .storefront_href
+        .filter(|h| h.starts_with('/') && !h.starts_with("//"));
     let hero_html = match safe_image_src(link) {
         Some(src) => format!("<img class=\"item-hero\" src=\"{src}\" alt=\"\">\n"),
         None => String::new(),
@@ -2719,15 +2823,39 @@ pub fn render_link_html_with_opts(
         None => String::new(),
     };
     let avail = availability(link, opts.now.unwrap_or(0));
+    let is_available = !opts.paused && matches!(avail, LinkAvailability::Available { .. });
+    let back_catalog_html = if is_available && link.show_in_directory {
+        match safe_storefront {
+            Some(href) => format!(
+                "<p class=\"back-catalog-wrap\"><a class=\"back-catalog\" href=\"{}\">← All items</a></p>\n",
+                escape_html(href)
+            ),
+            None => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    let unavail_back_html = match safe_storefront {
+        Some(href) => format!(
+            "\n<p><a class=\"btn\" href=\"{}\">View active payment pages</a></p>",
+            escape_html(href)
+        ),
+        None => String::new(),
+    };
 
+    let mut load_qty_script = false;
     let form_html = if opts.paused {
-        "<div class=\"err\">Payments are paused right now. Please try again later.</div>"
-            .to_string()
+        format!(
+            "<div class=\"err\">Payments are paused right now. Please try again later.</div>{unavail_back_html}"
+        )
     } else if avail == LinkAvailability::Closed {
-        "<div class=\"err\">This payment page is closed and no longer accepting payments.</div>"
-            .to_string()
+        format!(
+            "<div class=\"err\">This payment page is closed and no longer accepting payments.</div>{unavail_back_html}"
+        )
     } else if avail == LinkAvailability::SoldOut {
-        "<div class=\"err\">Sold out. No more units are available right now.</div>".to_string()
+        format!(
+            "<div class=\"err\">Sold out. No more units are available right now.</div>{unavail_back_html}"
+        )
     } else {
         let remaining = match avail {
             LinkAvailability::Available { remaining } => remaining,
@@ -2752,35 +2880,38 @@ pub fn render_link_html_with_opts(
                 escape_html(&c.token)
             ));
         }
-        if link.fixed_amount.is_none() && link.allow_custom {
+        if link.fixed_amount.is_none() {
             // HTML forms submit via their first submit button on Enter; put a
             // visually-hidden default button first so pressing Enter in the
-            // custom amount or note box never accidentally picks preset #1.
+            // contact, custom amount, or note box never accidentally picks preset #1.
             body.push_str(
                 "<button class=\"sr-only\" type=\"submit\" tabindex=\"-1\" aria-hidden=\"true\">Continue to Bitcoin checkout</button>\n",
             );
         }
-        if link.require_contact {
-            let email_val = opts
-                .contact_email
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    let cut: String = s.chars().take(MAX_CONTACT_EMAIL_LEN).collect();
-                    format!(" value=\"{}\"", escape_html(&cut))
-                })
-                .unwrap_or_default();
-            let handle_val = opts
-                .contact_handle
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    let cut: String = s.chars().take(MAX_CONTACT_HANDLE_LEN).collect();
-                    format!(" value=\"{}\"", escape_html(&cut))
-                })
-                .unwrap_or_default();
-            body.push_str(&format!(
-                "<fieldset class=\"contact-box\">\n\
+
+        let build_contact_and_note = || -> String {
+            let mut fields = String::new();
+            if link.require_contact {
+                let email_val = opts
+                    .contact_email
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        let cut: String = s.chars().take(MAX_CONTACT_EMAIL_LEN).collect();
+                        format!(" value=\"{}\"", escape_html(&cut))
+                    })
+                    .unwrap_or_default();
+                let handle_val = opts
+                    .contact_handle
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        let cut: String = s.chars().take(MAX_CONTACT_HANDLE_LEN).collect();
+                        format!(" value=\"{}\"", escape_html(&cut))
+                    })
+                    .unwrap_or_default();
+                fields.push_str(&format!(
+                    "<fieldset class=\"contact-box\">\n\
 <legend class=\"contact-legend\">How should the seller reach you? (enter at least one)</legend>\n\
 <label class=\"lbl\" for=\"contact_email\">Email address</label>\n\
 <input id=\"contact_email\" name=\"contact_email\" type=\"email\" maxlength=\"{MAX_CONTACT_EMAIL_LEN}\" autocomplete=\"email\" placeholder=\"you@example.com\"{email_val}>\n\
@@ -2788,18 +2919,39 @@ pub fn render_link_html_with_opts(
 <input id=\"contact_handle\" name=\"contact_handle\" type=\"text\" maxlength=\"{MAX_CONTACT_HANDLE_LEN}\" autocomplete=\"off\" placeholder=\"npub1… or @yourhandle\"{handle_val}>\n\
 <p class=\"contact-hint\">For Nostr, enter your npub1… that can be contacted via White Noise chat. For X, enter your @handle. Used only to fulfil your order and automatically deleted after {CONTACT_RETENTION_DAYS} days.</p>\n\
 </fieldset>\n"
-            ));
-        }
-        if link.allow_note {
-            body.push_str(&format!(
-                "<label class=\"lbl\" for=\"note\">Note (optional)</label>\n\
-<input id=\"note\" name=\"note\" type=\"text\" maxlength=\"{MAX_NOTE_LEN}\" autocomplete=\"off\" placeholder=\"For example, your order or message\">\n"
-            ));
-        }
+                ));
+            }
+            if link.allow_note {
+                let note_val = opts
+                    .note
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        let cut: String = s.chars().take(MAX_NOTE_LEN).collect();
+                        format!(" value=\"{}\"", escape_html(&cut))
+                    })
+                    .unwrap_or_default();
+                fields.push_str(&format!(
+                    "<label class=\"lbl\" for=\"note\">Note (optional)</label>\n\
+<input id=\"note\" name=\"note\" type=\"text\" maxlength=\"{MAX_NOTE_LEN}\" autocomplete=\"off\" placeholder=\"For example, your order or message\"{note_val}>\n"
+                ));
+            }
+            fields
+        };
+
         if let Some(fixed) = &link.fixed_amount {
+            // Fixed-price Store items show Price, Stock, and Quantity BEFORE
+            // Contact & Note so mobile buyers immediately see what it costs,
+            // followed by the primary Pay button at the bottom.
             let amt_label = escape_html(&format_display_amount(&link.currency, fixed));
-            if link.allow_quantity {
-                let max_qty = effective_max_quantity(link, remaining);
+            let max_qty = if link.allow_quantity {
+                effective_max_quantity(link, remaining)
+            } else {
+                1
+            };
+            if link.allow_quantity && max_qty > 1 {
+                load_qty_script = true;
+                let selected_qty = opts.quantity.unwrap_or(1).clamp(1, max_qty);
                 let safe_fixed = escape_html(fixed);
                 let safe_currency = escape_html(&link.currency);
                 body.push_str(&format!(
@@ -2808,16 +2960,27 @@ pub fn render_link_html_with_opts(
 <select id=\"quantity\" name=\"quantity\">\n"
                 ));
                 for q in 1..=max_qty {
-                    body.push_str(&format!("<option value=\"{q}\">{q}</option>\n"));
+                    let sel = if selected_qty > 1 && q == selected_qty {
+                        " selected"
+                    } else {
+                        ""
+                    };
+                    body.push_str(&format!("<option value=\"{q}\"{sel}>{q}</option>\n"));
                 }
-                body.push_str(&format!(
-                    "</select>\n\
-<button class=\"btn primary\" id=\"pay-submit-btn\" type=\"submit\">Pay {amt_label} with Bitcoin</button>\n"
-                ));
+                body.push_str("</select>\n");
+                body.push_str(&build_contact_and_note());
+                // Neutral SSR label avoids showing a stale 1-unit total when JS is disabled;
+                // pay-qty.js upgrades it to "Pay <total> with Bitcoin" immediately on load.
+                body.push_str(
+                    "<button class=\"btn primary\" id=\"pay-submit-btn\" type=\"submit\">Pay with Bitcoin</button>\n",
+                );
             } else {
                 body.push_str(&format!(
-                    "<div class=\"amt-box\"><div class=\"amt-lbl\">Amount</div><div class=\"amt\">{amt_label}</div>{stock_html}</div>\n\
-<button class=\"btn primary\" type=\"submit\">Pay {amt_label} with Bitcoin</button>\n"
+                    "<div class=\"amt-box\"><div class=\"amt-lbl\">Amount</div><div class=\"amt\">{amt_label}</div>{stock_html}</div>\n"
+                ));
+                body.push_str(&build_contact_and_note());
+                body.push_str(&format!(
+                    "<button class=\"btn primary\" type=\"submit\">Pay {amt_label} with Bitcoin</button>\n"
                 ));
             }
         } else {
@@ -2825,6 +2988,7 @@ pub fn render_link_html_with_opts(
                 body.push_str(&stock_html);
                 body.push('\n');
             }
+            body.push_str(&build_contact_and_note());
             if !link.presets.is_empty() {
                 body.push_str("<div class=\"lbl\">Pick an amount</div>\n<div class=\"presets\">\n");
                 for p in &link.presets {
@@ -2854,10 +3018,24 @@ pub fn render_link_html_with_opts(
                 } else {
                     "decimal"
                 };
+                let amt_lbl = if link.presets.is_empty() {
+                    format!("Enter an amount ({unit})")
+                } else {
+                    format!("Or enter an amount ({unit})")
+                };
+                let amt_val = opts
+                    .amount
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        let cut: String = s.chars().take(32).collect();
+                        format!(" value=\"{}\"", escape_html(&cut))
+                    })
+                    .unwrap_or_default();
                 body.push_str(&format!(
                     "<div class=\"custom\">\n\
-<label class=\"lbl\" for=\"amount\">Or enter an amount ({unit})</label>\n\
-<input id=\"amount\" name=\"amount\" type=\"text\" inputmode=\"{input_mode}\" autocomplete=\"off\" placeholder=\"{ph}\">\n\
+<label class=\"lbl\" for=\"amount\">{amt_lbl}</label>\n\
+<input id=\"amount\" name=\"amount\" type=\"text\" inputmode=\"{input_mode}\" autocomplete=\"off\" placeholder=\"{ph}\"{amt_val}>\n\
 <button class=\"btn primary\" type=\"submit\">Continue to Bitcoin checkout</button>\n\
 </div>\n"
                 ));
@@ -2867,8 +3045,7 @@ pub fn render_link_html_with_opts(
         body
     };
 
-    let is_available = !opts.paused && matches!(avail, LinkAvailability::Available { .. });
-    let qty_script = if is_available && link.fixed_amount.is_some() && link.allow_quantity {
+    let qty_script = if load_qty_script {
         "<script src=\"/assets/pay-qty.js\" defer></script>\n"
     } else {
         ""
@@ -2878,12 +3055,18 @@ pub fn render_link_html_with_opts(
     } else {
         ""
     };
+    let footer_privacy = if link.require_contact {
+        "Bitcoin payments cannot be reversed. Contact info is used only to fulfil your order."
+    } else {
+        "Bitcoin payments cannot be reversed. No account or tracking."
+    };
     format!(
         "<!doctype html>\n\
 <html lang=\"en\">\n\
 <head>\n\
 <meta charset=\"utf-8\">\n\
-<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n\
+<meta name=\"color-scheme\" content=\"light dark\">\n\
 <meta name=\"robots\" content=\"noindex, nofollow\">\n\
 <title>{safe_title} — {safe_store}</title>\n\
 <link rel=\"stylesheet\" href=\"/assets/pay.css\">\n\
@@ -2893,12 +3076,13 @@ pub fn render_link_html_with_opts(
 {test_banner}\
 <article class=\"sheet\">\n\
 <header><div class=\"brand\">{logo}<div><h1>{safe_store}</h1><div class=\"sub\">Bitcoin payment (Lightning or Ark)</div></div></div></header>\n\
+{back_catalog_html}\
 {hero_html}\
 <h2 class=\"title\">{safe_title}</h2>\n\
 {desc_html}\
 {err_html}\
 {form_html}\n\
-<footer><span>Bitcoin payments cannot be reversed. No account or tracking.</span><span>Easy Bitcoin Payments</span></footer>\n\
+<footer><span>{footer_privacy}</span><span>Easy Bitcoin Payments</span></footer>\n\
 </article>\n\
 </main>\n\
 {qty_script}\
@@ -2943,7 +3127,8 @@ pub fn render_notice_html(
 <html lang=\"en\">\n\
 <head>\n\
 <meta charset=\"utf-8\">\n\
-<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n\
+<meta name=\"color-scheme\" content=\"light dark\">\n\
 <meta name=\"robots\" content=\"noindex, nofollow\">\n\
 <title>{safe_heading} — {safe_store}</title>\n\
 <link rel=\"stylesheet\" href=\"/assets/pay.css\">\n\
@@ -5364,5 +5549,172 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn contact_handle_normalizes_nostr_uri_x_urls_and_guides_nprofile() {
+        // Known-valid NIP-19 npub test vector.
+        let npub = "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6";
+        assert_eq!(
+            validate_contact_handle(&format!("nostr:{npub}")).unwrap(),
+            npub
+        );
+        assert_eq!(
+            validate_contact_handle(&format!("NOSTR:{npub}")).unwrap(),
+            npub
+        );
+        let nprofile_err = validate_contact_handle("nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            nprofile_err.contains("npub1") && nprofile_err.contains("White Noise"),
+            "unexpected nprofile error: {nprofile_err}"
+        );
+        assert_eq!(
+            validate_contact_handle("https://x.com/Satoshi_BTC?s=20").unwrap(),
+            "@Satoshi_BTC"
+        );
+        assert_eq!(
+            validate_contact_handle("https://www.twitter.com/alice/").unwrap(),
+            "@alice"
+        );
+        assert!(validate_contact_handle("https://x.com/alice/status/123").is_err());
+    }
+
+    #[test]
+    fn customer_ux_sats_qty_cap_sticky_fields_and_storefront_links() {
+        let mut link = PayLink {
+            id: "pl_ux".into(),
+            store_id: "st_1".into(),
+            slug: "zine".into(),
+            title: "Bitcoin Zine".into(),
+            description: "Issue 1".into(),
+            currency: "SATS".into(),
+            fixed_amount: Some("50000".into()),
+            presets: vec![],
+            allow_custom: false,
+            min_sats: 1000,
+            max_sats: Some(150_000),
+            allow_note: true,
+            return_url: None,
+            active: true,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+            allow_quantity: true,
+            max_quantity: 10,
+            stock_limit: Some(8),
+            sold_count: 0,
+            closes_at: None,
+            show_in_directory: true,
+            hide_when_sold_out: false,
+            sort_order: 0,
+            image_version: None,
+            require_contact: true,
+            kind: KIND_STORE.into(),
+        };
+        // Capped by max_sats / unit_sats = 150_000 / 50_000 = 3.
+        assert_eq!(effective_max_quantity(&link, Some(8)), 3);
+
+        let html = render_link_html_with_opts(
+            "Test Store",
+            None,
+            &link,
+            RenderLinkOpts {
+                error_msg: Some("Please check your contact."),
+                note: Some("Blue cover"),
+                quantity: Some(2),
+                storefront_href: Some("/pay"),
+                ..Default::default()
+            },
+        );
+        assert!(html.contains("viewport-fit=cover"));
+        assert!(html.contains("name=\"color-scheme\" content=\"light dark\""));
+        assert!(html.contains("href=\"/pay\">← All items</a>"));
+        assert!(html.contains("value=\"Blue cover\""));
+        assert!(html.contains("<option value=\"2\" selected>2</option>"));
+        assert!(!html.contains("<option value=\"4\""));
+        // Neutral SSR button copy when quantity selector is visible.
+        assert!(html.contains(">Pay with Bitcoin</button>"));
+        // Price box & quantity appear before contact fields.
+        let pos_amt = html.find("class=\"amt-box\"").unwrap();
+        let pos_qty = html.find("id=\"quantity\"").unwrap();
+        let pos_contact = html.find("class=\"contact-box\"").unwrap();
+        assert!(pos_amt < pos_qty && pos_qty < pos_contact);
+        // Honest contact-aware footer.
+        assert!(html.contains("Contact info is used only to fulfil your order."));
+
+        // When only 1 unit remains, collapse the quantity dropdown and show fixed price on button.
+        link.stock_limit = Some(1);
+        let one_left_html =
+            render_link_html_with_opts("Test Store", None, &link, RenderLinkOpts::default());
+        assert!(!one_left_html.contains("id=\"quantity\""));
+        assert!(one_left_html.contains("Pay 50,000 sats with Bitcoin"));
+
+        // Sold-out item offers link back to storefront when other active items exist.
+        link.sold_count = 1;
+        let sold_out_html = render_link_html_with_opts(
+            "Test Store",
+            None,
+            &link,
+            RenderLinkOpts {
+                storefront_href: Some("/pay"),
+                ..Default::default()
+            },
+        );
+        assert!(sold_out_html.contains("View active payment pages"));
+
+        // Presets-only link emits sr-only submit button first; custom-only drops "Or ".
+        let presets_only = PayLink {
+            fixed_amount: None,
+            presets: vec!["5".into(), "10".into()],
+            allow_custom: false,
+            currency: "USD".into(),
+            require_contact: false,
+            stock_limit: None,
+            sold_count: 0,
+            ..link.clone()
+        };
+        let p_html = render_link_html_with_opts(
+            "Test Store",
+            None,
+            &presets_only,
+            RenderLinkOpts::default(),
+        );
+        assert!(p_html.contains("class=\"sr-only\" type=\"submit\""));
+
+        let custom_only = PayLink {
+            fixed_amount: None,
+            presets: vec![],
+            allow_custom: true,
+            currency: "USD".into(),
+            require_contact: false,
+            stock_limit: None,
+            sold_count: 0,
+            ..link.clone()
+        };
+        let c_html = render_link_html_with_opts(
+            "Test Store",
+            None,
+            &custom_only,
+            RenderLinkOpts {
+                amount: Some("12.50"),
+                ..Default::default()
+            },
+        );
+        assert!(c_html.contains("Enter an amount (USD)"));
+        assert!(!c_html.contains("Or enter an amount"));
+        assert!(c_html.contains("value=\"12.50\""));
+
+        // Paused storefront directory renders top paused alert & clean empty-state copy.
+        let dir_paused = render_directory_html_with_opts(
+            "Test Store",
+            None,
+            &[],
+            false,
+            true,
+            Some(1_700_000_000),
+        );
+        assert!(dir_paused.contains("Payments are paused right now."));
+        assert!(dir_paused.contains("No payment pages are active right now."));
     }
 }

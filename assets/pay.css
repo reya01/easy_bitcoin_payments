@@ -11,6 +11,23 @@
   --err-bg: #fdecea;
   --err-fg: #8c1d18;
   --warn-bg: #fff1b8;
+  --warn-fg: #1d1530;
+  --card-hover: #fff1d6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #150f26;
+    --card: #211846;
+    --fg: #fff8ec;
+    --muted: #c4bbd8;
+    --line: #8f80d8;
+    --soft: #2a2050;
+    --err-bg: #40121c;
+    --err-fg: #ff9aa8;
+    --warn-bg: #3a2f08;
+    --warn-fg: #ffd23f;
+    --card-hover: #2a2050;
+  }
 }
 * { box-sizing: border-box; }
 html, body {
@@ -21,6 +38,9 @@ html, body {
   font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
+body {
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
 main {
   max-width: 540px;
   margin: 0 auto;
@@ -28,6 +48,7 @@ main {
 }
 .banner {
   background: var(--warn-bg);
+  color: var(--warn-fg);
   border: 2px solid var(--line);
   border-radius: 14px;
   padding: 10px 14px;
@@ -228,6 +249,12 @@ input[type="text"], input[type="email"], select {
   transform: translateY(2px);
   box-shadow: 0 1px 0 var(--line);
 }
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  box-shadow: none;
+  transform: none;
+}
 .btn.primary {
   background: var(--accent);
   color: var(--accent-fg);
@@ -235,6 +262,21 @@ input[type="text"], input[type="email"], select {
 }
 .btn.preset {
   background: var(--bg);
+}
+.back-catalog-wrap {
+  margin: 0 0 10px;
+}
+.back-catalog {
+  display: inline-block;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--muted);
+  text-decoration: none;
+  padding: 4px 0;
+}
+.back-catalog:hover {
+  color: var(--fg);
+  text-decoration: underline;
 }
 .sr-only {
   position: absolute;
@@ -272,7 +314,7 @@ main.store-main {
   transition: transform 0.08s ease, background-color 0.1s ease;
 }
 .catalog-card:hover {
-  background: #fff1d6;
+  background: var(--card-hover);
   transform: translateY(-1px);
 }
 @media (prefers-reduced-motion: reduce) {
@@ -323,6 +365,7 @@ main.store-main {
 }
 .pill-stock {
   background: var(--warn-bg);
+  color: var(--warn-fg);
 }
 .pill-sold {
   background: var(--err-bg);

@@ -4,7 +4,7 @@ var rawId = location.pathname.split("/").filter(Boolean).pop() || "";
 var id = rawId;
 try { id = decodeURIComponent(rawId); } catch (e) {}
 function $(x) { return document.getElementById(x); }
-var els = { method: $("method"), store: $("store-name"), amount: $("amount"), sats: $("sats"), cd: $("countdown"), addr: $("address"), st: $("status"), fee: $("ln-fee"), banner: $("test-banner"), back: $("back"), backLink: $("back-link"), open: $("open-wallet"), copy: $("copy-btn"), help: $("tab-help"), choice: $("ark-choice"), pickLn: $("pick-ln"), pickArk: $("pick-ark"), lead: $("lead") };
+var els = { method: $("method"), store: $("store-name"), item: $("item-label"), footer: $("checkout-footer"), amount: $("amount"), sats: $("sats"), cd: $("countdown"), addr: $("address"), st: $("status"), fee: $("ln-fee"), banner: $("test-banner"), back: $("back"), backLink: $("back-link"), open: $("open-wallet"), copy: $("copy-btn"), help: $("tab-help"), choice: $("ark-choice"), pickLn: $("pick-ln"), pickArk: $("pick-ark"), lead: $("lead") };
 // Two ways to pay. Lightning is the default whenever there is a Lightning invoice;
 // one box under the code switches to Ark. There is no regular (on-chain) Bitcoin
 // payment and no combined "one code" link.
@@ -231,6 +231,55 @@ function goBackLabel(text) {
   s.backText = text;
   if (s.back) { els.backLink.textContent = text; els.back.classList.remove("hidden"); }
 }
+function safeReturnUrl(u) {
+  return typeof u === "string" && /^https?:\/\//i.test(u) ? u : "";
+}
+function safeRetryUrl(u) {
+  return typeof u === "string" && /^\/pay(?:\/[a-z0-9-]+)?$/i.test(u) ? u : "";
+}
+function applyBackForState(status) {
+  var d = s.data;
+  if (!d) return;
+  var shop = d.store_name || "the shop";
+  var ret = safeReturnUrl(d.return_url);
+  var retry = safeRetryUrl(d.retry_url);
+  var isPaid = status === "paid" || status === "overpaid";
+  var isDead = status === "expired" || status === "cancelled";
+  var allowAuto = d.auto_return !== false && !!ret;
+  var href = isPaid ? (allowAuto ? ret : (retry || ret)) : (retry || ret);
+  if (!href) {
+    s.back = "";
+    els.back.classList.add("hidden");
+    return;
+  }
+  s.back = href;
+  els.backLink.href = href;
+  if (isPaid) {
+    if (allowAuto) {
+      els.backLink.classList.add("done");
+      goBackLabel("Done: return to " + shop);
+      startAutoReturn(shop, status === "overpaid" ? 10 : 6);
+    } else {
+      els.backLink.classList.remove("done");
+      goBackLabel("Back to " + shop);
+    }
+  } else if (isDead) {
+    els.backLink.classList.remove("done");
+    goBackLabel("Back to " + shop + " to try again");
+  } else {
+    els.backLink.classList.remove("done");
+    goBackLabel(s.backText || "Back to " + shop);
+  }
+}
+function setPaidStatus(status) {
+  var msg = "Paid. Thank you! " + (status === "overpaid"
+    ? "You sent a little extra, so please contact the store about the difference."
+    : "Your payment is complete.");
+  if (s.data && s.data.is_store_order) {
+    msg += " The seller has been notified to fulfil your order \u2014 save your receipt below for your records.";
+  }
+  setStatus(msg, "ok");
+}
 // Permanent unguessable buyer receipt link (/r/rcpt_<64 hex>), shown only once paid.
 function showReceipt(url) {
   if (typeof url !== "string" || !/^\/r\/rcpt_[0-9a-f]{64}$/.test(url)) return;
@@ -261,6 +310,7 @@ function startAutoReturn(shop, delaySecs) {
   box.textContent = ""; box.appendChild(msg); box.appendChild(stay); box.classList.remove("hidden");
   draw();
   var timer = setInterval(function () {
+    if (document.visibilityState && document.visibilityState !== "visible") return;
     secs--;
     if (secs <= 0) {
       clearInterval(timer);
@@ -356,18 +406,26 @@ function loadInvoice() {
         els.banner.classList.remove("hidden");
       }
       els.store.textContent = d.store_name || "This store";
-      applyBrand(d.brand);
-      // Only plain http(s) links are ever followed (the server checks too).
-      if (d.return_url && /^https?:\/\//i.test(d.return_url)) {
-        s.back = d.return_url;
-        els.backLink.href = d.return_url;
-        var shop = d.store_name || "the shop";
-        if (s.done && s.last && (s.last.status === "paid" || s.last.status === "overpaid")) {
-          goBackLabel("Done: return to " + shop);
-          startAutoReturn(shop, s.last.status === "overpaid" ? 10 : 6);
+      if (els.item) {
+        if (typeof d.item_label === "string" && d.item_label.trim()) {
+          els.item.textContent = d.item_label.trim();
+          els.item.classList.remove("hidden");
         } else {
-          // If a status answer already chose the wording (it can beat this one), keep it.
-          goBackLabel(s.backText || "Back to " + shop);
+          els.item.textContent = "";
+          els.item.classList.add("hidden");
+        }
+      }
+      if (els.footer && d.has_contact === true) {
+        els.footer.textContent = "Bitcoin payments cannot be reversed, so refunds are up to the store. Your contact info is used only to fulfil your order and auto-deleted after 90 days. We do not track you.";
+      }
+      applyBrand(d.brand);
+      var effectiveStatus = (s.last && s.last.status) || d.status;
+      applyBackForState(effectiveStatus);
+      if (s.done && s.last) {
+        if (s.last.status === "paid" || s.last.status === "overpaid") {
+          setPaidStatus(s.last.status);
+        } else if (s.last.status === "expired") {
+          setExpiredStatus();
         }
       }
       var satTip = "sats are tiny pieces of a bitcoin: 100 million sats make one bitcoin.";
@@ -403,10 +461,18 @@ function loadInvoice() {
 }
 loadInvoice();
 var EXPIRED_TEXT = "This payment request expired. Don't send money to it: anything sent now won't pay this order. The store can make a new one if you still want your items.";
+var EXPIRED_PAY_PAGE_TEXT = "This payment request expired. Don't send money to it: anything sent now won't pay this order. Go back to the payment page to start a new one.";
+function setExpiredStatus() {
+  var selfServe = !!(s.data && safeRetryUrl(s.data.retry_url));
+  setStatus((selfServe ? EXPIRED_PAY_PAGE_TEXT : EXPIRED_TEXT) + " If you already paid, contact the store.", "err");
+}
 function expiredOffline() {
   s.offExp = true;
   $("pay-card").classList.add("hidden"); els.cd.textContent = "";
-  setStatusRich("This payment request expired.", " Don't send money to it: anything sent now won't pay this order. The store can make a new one if you still want your items.", "", "err");
+  var tail = (s.data && safeRetryUrl(s.data.retry_url))
+    ? " Don't send money to it: anything sent now won't pay this order. Go back to the payment page to start a new one."
+    : " Don't send money to it: anything sent now won't pay this order. The store can make a new one if you still want your items.";
+  setStatusRich("This payment request expired.", tail, "", "err");
 }
 setInterval(function () {
   if (s.done || !s.deadline) return;
@@ -552,13 +618,11 @@ function poll() {
       }
       if (b.status === "paid" || b.status === "overpaid") {
         s.part = null; setTotals();
-        setStatus("Paid. Thank you! " + (b.status === "overpaid" ? "You sent a little extra, so please contact the store about the difference." : "Your payment is complete."), "ok");
-        var shop = s.data && s.data.store_name ? s.data.store_name : "the shop";
-        els.backLink.classList.add("done"); goBackLabel("Done: return to " + shop);
+        setPaidStatus(b.status);
+        applyBackForState(b.status);
         showReceipt(b.receipt_url || (s.data && s.data.receipt_url));
         closeCard();
         showMascot();
-        startAutoReturn(shop, b.status === "overpaid" ? 10 : 6);
         return stop();
       }
       if (b.status === "underpaid") {
@@ -573,15 +637,15 @@ function poll() {
       }
       if (b.status === "expired") {
         s.part = null; setTotals();
-        setStatus(EXPIRED_TEXT + " If you already paid, contact the store.", "err");
-        goBackLabel("Back to " + (s.data && s.data.store_name ? s.data.store_name : "the shop") + " to try again");
+        setExpiredStatus();
+        applyBackForState("expired");
         closeCard();
         return stop();
       }
       if (b.status === "cancelled") {
         s.part = null; setTotals();
         setStatus("This payment request was cancelled, so please do not send money to it. Go back to the shop and start a new payment. If you already paid, contact the store.", "err");
-        goBackLabel("Back to " + (s.data && s.data.store_name ? s.data.store_name : "the shop") + " to try again");
+        applyBackForState("cancelled");
         closeCard();
         return stop();
       }

@@ -10,8 +10,13 @@
   var buttons = form.querySelectorAll('button[type="submit"]');
   if (!challengeInput || !nonceInput) return;
 
+  var submitting = false;
   window.addEventListener("pageshow", function (e) {
-    if (e && e.persisted) window.location.reload();
+    if (e && e.persisted) {
+      window.location.reload();
+      return;
+    }
+    submitting = false;
   });
 
   var rawBits = parseInt(form.getAttribute("data-pow-bits") || "14", 10);
@@ -20,11 +25,27 @@
   function setBusy(busy) {
     for (var i = 0; i < buttons.length; i++) buttons[i].disabled = busy;
   }
+  function showPowErr(msg) {
+    if (!status) return;
+    status.textContent = msg;
+    status.classList.remove("muted");
+    status.classList.add("err");
+  }
+  form.addEventListener("submit", function (e) {
+    if (submitting) {
+      e.preventDefault();
+      return;
+    }
+    submitting = true;
+    // Defer disabling until after browser constructs the form POST body so
+    // clicked preset submit buttons keep their name="preset" value.
+    setTimeout(function () { setBusy(true); }, 0);
+  });
   setBusy(true);
   if (status) status.textContent = "Quick anti-spam check…";
 
   if (!window.crypto || !window.crypto.subtle || typeof TextEncoder === "undefined") {
-    if (status) status.textContent = "Quick check needs a modern HTTPS browser; please reload over HTTPS.";
+    showPowErr("Quick check needs a modern HTTPS browser; please reload over HTTPS.");
     return;
   }
 
@@ -130,7 +151,7 @@
         nonce = base + count;
         if (nonce >= MAX_NONCE) {
           cleanup();
-          if (status) status.textContent = "Quick check failed; please reload.";
+          showPowErr("Quick check failed; please reload.");
           return;
         }
         var dt = nowMs() - t0;
@@ -143,7 +164,7 @@
       })
       .catch(function () {
         cleanup();
-        if (status) status.textContent = "Quick check could not run; please reload.";
+        showPowErr("Quick check could not run; please reload.");
       });
   }
 

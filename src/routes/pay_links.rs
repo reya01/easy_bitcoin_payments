@@ -382,19 +382,20 @@ fn html_no_store_response(status: StatusCode, html: String) -> Response {
 /// `GET /pay` — public directory of active payment links for this server's store.
 pub async fn public_directory(State(state): State<AppState>) -> Result<Response, AppError> {
     let is_test = state.config.mode == "test";
-    let (enabled, store_opt, links, brand) = state
+    let (enabled, paused, store_opt, links, brand) = state
         .db
         .call(|conn| {
             let enabled = pay_links::is_enabled(conn)?;
             if !enabled {
-                return Ok((false, None, Vec::new(), serde_json::Value::Null));
+                return Ok((false, false, None, Vec::new(), serde_json::Value::Null));
             }
             let Some(s) = store::first(conn)? else {
-                return Ok((true, None, Vec::new(), serde_json::Value::Null));
+                return Ok((true, false, None, Vec::new(), serde_json::Value::Null));
             };
+            let paused = crate::shopkey::is_paused(conn)?;
             let links = pay_links::list_active_public(conn, &s.id)?;
             let brand = crate::brand::view(conn)?;
-            Ok((true, Some(s), links, brand))
+            Ok((true, paused, Some(s), links, brand))
         })
         .await?;
 
@@ -426,11 +427,12 @@ pub async fn public_directory(State(state): State<AppState>) -> Result<Response,
             ),
         ));
     };
-    let html = pay_links::render_directory_html_at(
+    let html = pay_links::render_directory_html_with_opts(
         &s.name,
         brand["logo"].as_str(),
         &links,
         is_test,
+        paused,
         Some(now_unix()),
     );
     Ok(html_response(StatusCode::OK, html))
@@ -679,8 +681,19 @@ pub async fn public_link(
                 };
                 let has_other_active = match (&s, &link) {
                     (Some(st), None) => pay_links::has_any_active_public(conn, &st.id)?,
-                    (Some(st), Some(l)) if !l.active => {
-                        pay_links::has_any_active_public(conn, &st.id)?
+                    (Some(st), Some(l)) => {
+                        let pub_links = pay_links::list_active_public(conn, &st.id)?;
+                        if !l.active
+                            || paused
+                            || !matches!(
+                                pay_links::availability(l, now),
+                                pay_links::LinkAvailability::Available { .. }
+                            )
+                        {
+                            pub_links.iter().any(|other| other.id != l.id)
+                        } else {
+                            l.show_in_directory && pub_links.len() > 1
+                        }
                     }
                     _ => false,
                 };
@@ -781,6 +794,7 @@ pub async fn public_link(
             error_msg: None,
             pow: challenge.as_ref(),
             now: Some(now),
+            storefront_href: has_other_active.then_some("/pay"),
             ..Default::default()
         },
     );
@@ -871,6 +885,29 @@ fn is_cross_site_post(headers: &axum::http::HeaderMap, public_base_url: &str) ->
     false
 }
 
+fn cross_site_forbidden_response(path: &str, is_test: bool) -> Response {
+    let back_href = if path.starts_with("/pay/")
+        && path.len() <= 64
+        && path[5..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(path)
+    } else {
+        None
+    };
+    let html = pay_links::render_notice_html(
+        None,
+        None,
+        "Please open this payment page directly",
+        "Cross-site payment submissions are not allowed. Open the payment page directly in your browser and try again.",
+        back_href,
+        back_href.map(|_| "Open payment page"),
+        is_test,
+    );
+    html_no_store_response(StatusCode::FORBIDDEN, html)
+}
+
 /// Outermost middleware on `POST /pay/{slug}`: refuses cross-site POSTs BEFORE
 /// rate limiters run so a third-party site cannot burn our global or per-IP
 /// invoice-creation quota.
@@ -882,11 +919,7 @@ pub async fn reject_cross_site_post(
     if req.method() == Method::POST
         && is_cross_site_post(req.headers(), &state.config.public_base_url)
     {
-        return (
-            StatusCode::FORBIDDEN,
-            "Cross-site payment submissions are not allowed. Please open this payment link directly.",
-        )
-            .into_response();
+        return cross_site_forbidden_response(req.uri().path(), state.config.mode == "test");
     }
     next.run(req).await
 }
@@ -900,14 +933,11 @@ pub async fn public_submit(
     axum::Extension(ClientIp(ip)): axum::Extension<ClientIp>,
     Form(form): Form<PaySubmit>,
 ) -> Result<Response, AppError> {
-    if is_cross_site_post(&headers, &state.config.public_base_url) {
-        return Ok((
-            StatusCode::FORBIDDEN,
-            "Cross-site payment submissions are not allowed. Please open this payment link directly.",
-        )
-            .into_response());
-    }
     let is_test = state.config.mode == "test";
+    if is_cross_site_post(&headers, &state.config.public_base_url) {
+        let path = format!("/pay/{slug}");
+        return Ok(cross_site_forbidden_response(&path, is_test));
+    }
     let now = now_unix();
     let (enabled, store_opt, link_opt, brand, paused, open_count, has_other_active, open_for_link) =
         state
@@ -940,8 +970,19 @@ pub async fn public_submit(
                 };
                 let has_other_active = match (&s, &link) {
                     (Some(st), None) => pay_links::has_any_active_public(conn, &st.id)?,
-                    (Some(st), Some(l)) if !l.active => {
-                        pay_links::has_any_active_public(conn, &st.id)?
+                    (Some(st), Some(l)) => {
+                        let pub_links = pay_links::list_active_public(conn, &st.id)?;
+                        if !l.active
+                            || paused
+                            || !matches!(
+                                pay_links::availability(l, now),
+                                pay_links::LinkAvailability::Available { .. }
+                            )
+                        {
+                            pub_links.iter().any(|other| other.id != l.id)
+                        } else {
+                            l.show_in_directory && pub_links.len() > 1
+                        }
                     }
                     _ => false,
                 };
@@ -1022,15 +1063,19 @@ pub async fn public_submit(
     };
 
     // Evaluate PoW against the pre-attempt count (matching what GET /pay/{slug}
-    // rendered for this visitor), then record the attempt so subsequent retries
-    // cross the threshold cleanly.
+    // rendered for this visitor). Only count an attempt toward progressive PoW
+    // after cheap syntax/contact/availability validation passes so typos do not
+    // prematurely trigger PoW.
     let plain_lan = is_plain_http_lan(&state.config, &headers, &ip);
     let pow_required = !paused
         && !plain_lan
         && state
             .pow
             .needs_challenge_for_link(&ip, open_count, open_for_link, now);
-    state.pow.note_attempt(&ip, now);
+    let submitted_qty = form
+        .quantity
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u32>().ok());
 
     let render_err_for = |current: &PayLink, status: StatusCode, msg: Option<&str>| {
         let eval_now = now_unix();
@@ -1054,6 +1099,10 @@ pub async fn public_submit(
                 now: Some(eval_now),
                 contact_email: form.contact_email.as_deref(),
                 contact_handle: form.contact_handle.as_deref(),
+                note: form.note.as_deref(),
+                amount: form.amount.as_deref(),
+                quantity: submitted_qty,
+                storefront_href: has_other_active.then_some("/pay"),
             },
         );
         html_no_store_response(status, html)
@@ -1131,16 +1180,29 @@ pub async fn public_submit(
         return Ok(render_avail_err(&link, err));
     }
 
+    state.pow.note_attempt(&ip, now);
+
     if pow_required {
-        let ok = match (form.pow_challenge.as_deref(), form.pow_nonce.as_deref()) {
-            (Some(challenge), Some(nonce)) => crate::pow::verify(&link.slug, challenge, nonce, now),
-            _ => false,
+        let outcome = match (form.pow_challenge.as_deref(), form.pow_nonce.as_deref()) {
+            (Some(challenge), Some(nonce)) => {
+                crate::pow::verify_outcome(&link.slug, challenge, nonce, now)
+            }
+            _ => crate::pow::VerifyOutcome::Invalid,
         };
-        if !ok {
-            return Ok(render_err(
-                StatusCode::BAD_REQUEST,
-                "The quick anti-spam check did not finish. Wait a moment for the check to finish and try again.",
-            ));
+        match outcome {
+            crate::pow::VerifyOutcome::Valid => {}
+            crate::pow::VerifyOutcome::Expired => {
+                return Ok(render_err(
+                    StatusCode::BAD_REQUEST,
+                    "The quick anti-spam check expired while this page was open. Please wait a moment for the fresh check below and try again.",
+                ));
+            }
+            crate::pow::VerifyOutcome::Invalid => {
+                return Ok(render_err(
+                    StatusCode::BAD_REQUEST,
+                    "The quick anti-spam check did not finish. Wait a moment for the check to finish and try again.",
+                ));
+            }
         }
     }
 
@@ -1314,12 +1376,19 @@ pub async fn public_submit(
                 if fresh.is_store_item() {
                     metadata.insert("pay_link_track_order".into(), serde_json::Value::Bool(true));
                 }
+                let has_custom_return = fresh.return_url.is_some();
                 let ret_url = fresh
                     .return_url
                     .clone()
                     .unwrap_or_else(|| format!("{public_base_for_tx}/pay/{}", fresh.slug));
                 if crate::routes::invoices::valid_return_url(&ret_url) {
                     metadata.insert("return_url".into(), serde_json::Value::String(ret_url));
+                    if has_custom_return {
+                        metadata.insert(
+                            "pay_link_custom_return".into(),
+                            serde_json::Value::Bool(true),
+                        );
+                    }
                 }
                 if is_test {
                     metadata.insert("test".into(), serde_json::Value::Bool(true));
@@ -1395,6 +1464,7 @@ pub async fn public_submit(
                         error_msg: None,
                         pow: None,
                         now: Some(now_unix()),
+                        storefront_href: has_other_active.then_some("/pay"),
                         ..Default::default()
                     },
                 );

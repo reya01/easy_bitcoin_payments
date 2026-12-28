@@ -11301,6 +11301,7 @@ async fn pay_page_store_item_orders_alert_and_fulfillment_flow() {
         .post(format!("{base}/pay/tip-jar"))
         .header("host", "localhost")
         .header("x-forwarded-for", "198.51.100.11")
+        .header("sec-fetch-site", "same-origin")
         .form(&[("amount", "5")])
         .send()
         .await
@@ -11364,6 +11365,7 @@ async fn pay_page_store_item_orders_alert_and_fulfillment_flow() {
         .post(format!("{base}/pay/coffee-beans"))
         .header("host", "localhost")
         .header("x-forwarded-for", "198.51.100.12")
+        .header("sec-fetch-site", "same-origin")
         .form(&[
             ("quantity", "2"),
             ("contact_email", "buyer@example.com"),

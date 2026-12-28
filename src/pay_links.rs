@@ -1745,8 +1745,9 @@ pub fn clear_invoice_contact(
 
 /// Purge buyer contacts attached to unpaid invoices that can no longer auto-settle:
 /// - `cancelled` invoices with `paid_sats = 0`, or
-/// - `expired` invoices with `paid_sats = 0` whose 3-hour late-payment window has closed,
-/// while preserving contact info for any invoice that currently has an open unmatched
+/// - `expired` invoices with `paid_sats = 0` whose 3-hour late-payment window has closed.
+///
+/// Preserves contact info for any invoice that currently has an open unmatched
 /// alert so the owner can still reach a buyer who paid late.
 pub fn purge_expired_unpaid_contacts(conn: &Connection, now: i64) -> Result<usize, AppError> {
     let late_cutoff = now - crate::credit_rule::LATE_FULL_PAYMENT_SECS;
@@ -4838,7 +4839,7 @@ mod tests {
 
         // 3. Encrypted storage, AAD binding, batch read, clear, and unpaid expiry purge.
         let db = Db::open(":memory:").unwrap();
-        db.call(|conn| {
+        db.call(move |conn| {
             let (s, _, _) = store::create(conn, "Contact Shop", None)?;
             let (other, _, _) = store::create(conn, "Other Shop", None)?;
             let now = 1_700_000_000i64;

@@ -11194,3 +11194,424 @@ async fn pay_page_buyer_contact_end_to_end_privacy_and_clear() {
         .unwrap();
     assert!(!page_off.contains("class=\"contact-box\""));
 }
+
+#[tokio::test]
+async fn pay_page_store_item_orders_alert_and_fulfillment_flow() {
+    let (base, state, store_id, shop_api_key) = serve_with_rates(
+        Config {
+            trust_proxy_headers: true,
+            ..Config::default()
+        },
+        RateService::seeded_for_tests(&[("USD", 100_000.0)]),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+
+    // 1. Enable Pay Pages.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links/enabled"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({ "enabled": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Invalid kind rejected with 400.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/admin/pay-links"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({
+                "kind": "invalid",
+                "slug": "bad-kind",
+                "title": "Bad Kind",
+                "currency": "USD",
+                "allow_custom": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+
+    // Create a simple Pay Page (tips) and a Store item Pay Page.
+    let simple: serde_json::Value = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "kind": "simple",
+            "slug": "tip-jar",
+            "title": "Tip Jar",
+            "currency": "USD",
+            "presets": ["5"],
+            "allow_custom": true,
+            "require_contact": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(simple["kind"], "simple");
+    let simple_id = simple["id"].as_str().unwrap().to_string();
+
+    let store_item: serde_json::Value = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "kind": "store",
+            "slug": "coffee-beans",
+            "title": "Roast Bag",
+            "currency": "USD",
+            "fixed_amount": "12",
+            "allow_custom": false,
+            "allow_note": true,
+            "allow_quantity": true,
+            "max_quantity": 5,
+            "require_contact": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(store_item["kind"], "store");
+
+    // 2. Paying the simple Pay Page creates 0 fulfillment rows and 0 pay_link_order_paid notices.
+    let tip_resp = client
+        .post(format!("{base}/pay/tip-jar"))
+        .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.100.11")
+        .form(&[("amount", "5")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tip_resp.status(), 303);
+    let tip_loc = tip_resp
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let tip_inv_id = tip_loc.rsplit('/').next().unwrap().to_string();
+    let sid_tip = store_id.clone();
+    state
+        .db
+        .call(move |c| {
+            let inv = invoice::get(c, &sid_tip, &tip_inv_id)?.unwrap();
+            let _ = invoice::record_payment(
+                c,
+                &invoice::ObservedPayment {
+                    invoice_id: inv.id,
+                    rail: "ark".into(),
+                    amount_sats: inv.amount_sats,
+                    received_sats: Some(inv.amount_sats),
+                    vtxo_id: Some("vtxo_tip_simple_1".into()),
+                    txid: None,
+                    detected_at: now_unix(),
+                    confirmed_at: Some(now_unix()),
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let status_after_tip: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/status"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_after_tip["counters"]["pay_link_orders_open"], 0);
+
+    let tip_notices: String = state
+        .db
+        .call(|c| Ok(easy_bitcoin_payments::settings::get(c, "alert_notices")?.unwrap_or_default()))
+        .await
+        .unwrap();
+    assert!(
+        !tip_notices.split(',').any(|n| n == "pay_link_order_paid"),
+        "simple pay page must not queue pay_link_order_paid: {tip_notices}"
+    );
+
+    // 3. Paying the Store item Pay Page creates an open fulfillment row, increments status counter,
+    //    queues pay_link_order_paid phone alert (with zero buyer PII), and exposes the order to owner.
+    let order_resp = client
+        .post(format!("{base}/pay/coffee-beans"))
+        .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.100.12")
+        .form(&[
+            ("quantity", "2"),
+            ("contact_email", "buyer@example.com"),
+            ("note", "Leave at porch"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(order_resp.status(), 303);
+    let order_loc = order_resp
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let order_inv_id = order_loc.rsplit('/').next().unwrap().to_string();
+    let sid_ord = store_id.clone();
+    let oid_pay = order_inv_id.clone();
+    state
+        .db
+        .call(move |c| {
+            let inv = invoice::get(c, &sid_ord, &oid_pay)?.unwrap();
+            let _ = invoice::record_payment(
+                c,
+                &invoice::ObservedPayment {
+                    invoice_id: inv.id,
+                    rail: "ark".into(),
+                    amount_sats: inv.amount_sats,
+                    received_sats: Some(inv.amount_sats),
+                    vtxo_id: Some("vtxo_store_order_1".into()),
+                    txid: None,
+                    detected_at: now_unix(),
+                    confirmed_at: Some(now_unix()),
+                },
+            )?;
+            let paid = invoice::get(c, &sid_ord, &oid_pay)?.unwrap();
+            let _ = easy_bitcoin_payments::receipts::get_or_create_for_paid(c, &paid)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let status_after_order: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/status"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_after_order["counters"]["pay_link_orders_open"], 1);
+
+    let order_notices: String = state
+        .db
+        .call(|c| Ok(easy_bitcoin_payments::settings::get(c, "alert_notices")?.unwrap_or_default()))
+        .await
+        .unwrap();
+    assert!(
+        order_notices.split(',').any(|n| n == "pay_link_order_paid"),
+        "store item payment must queue pay_link_order_paid: {order_notices}"
+    );
+    assert!(!order_notices.contains("buyer@example.com"));
+
+    // Auth boundaries: unauthenticated & shop API key are rejected on /orders and /handle.
+    assert_eq!(
+        client
+            .get(format!("{base}/api/v1/admin/pay-links/orders"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/api/v1/admin/pay-links/orders"))
+            .header("host", "localhost")
+            .bearer_auth(&shop_api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/api/v1/admin/pay-links/orders/{order_inv_id}/handle"
+            ))
+            .header("host", "localhost")
+            .bearer_auth(&shop_api_key)
+            .json(&serde_json::json!({ "handled": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/api/v1/admin/pay-links/orders/{order_inv_id}/handle"
+            ))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .json(&serde_json::json!({ "handled": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // Owner fetches orders checklist.
+    let orders_resp: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/pay-links/orders"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(orders_resp["open_count"], 1);
+    let orders = orders_resp["orders"].as_array().unwrap();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0]["invoice_id"], order_inv_id);
+    assert_eq!(orders[0]["pay_link_title"], "Roast Bag");
+    assert_eq!(orders[0]["quantity"], 2);
+    assert_eq!(orders[0]["buyer_contact"]["email"], "buyer@example.com");
+    assert_eq!(orders[0]["note"], "Leave at porch");
+    assert!(orders[0]["receipt_ref"]
+        .as_str()
+        .unwrap()
+        .starts_with("RCPT-"));
+    assert!(orders[0]["handled_at"].is_null());
+
+    // 4. Mark processed, reopen, then mark processed with clear_contact = true.
+    let handled_resp: serde_json::Value = client
+        .post(format!(
+            "{base}/api/v1/admin/pay-links/orders/{order_inv_id}/handle"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "handled": true, "clear_contact": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(handled_resp["handled"], true);
+    assert_eq!(handled_resp["contact_cleared"], false);
+    assert_eq!(handled_resp["open_count"], 0);
+
+    let reopened_resp: serde_json::Value = client
+        .post(format!(
+            "{base}/api/v1/admin/pay-links/orders/{order_inv_id}/handle"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "handled": false, "clear_contact": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reopened_resp["handled"], false);
+    assert_eq!(reopened_resp["open_count"], 1);
+
+    let cleared_resp: serde_json::Value = client
+        .post(format!(
+            "{base}/api/v1/admin/pay-links/orders/{order_inv_id}/handle"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "handled": true, "clear_contact": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared_resp["handled"], true);
+    assert_eq!(cleared_resp["contact_cleared"], true);
+    assert_eq!(cleared_resp["open_count"], 0);
+
+    let after_clear: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/pay-links/orders"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_clear["open_count"], 0);
+    assert!(after_clear["orders"][0]["handled_at"].is_string());
+    assert!(after_clear["orders"][0].get("buyer_contact").is_none());
+
+    // Audit entries recorded for handle, reopen, and contact clear.
+    let (n_handled, n_reopened, n_cleared): (i64, i64, i64) = state
+        .db
+        .call(|c| {
+            let h: i64 = c.query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'pay_link.order_handled'",
+                [],
+                |r| r.get(0),
+            )?;
+            let r: i64 = c.query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'pay_link.order_reopened'",
+                [],
+                |r| r.get(0),
+            )?;
+            let cl: i64 = c.query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'invoice.contact_cleared'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((h, r, cl))
+        })
+        .await
+        .unwrap();
+    assert_eq!(n_handled, 2);
+    assert_eq!(n_reopened, 1);
+    assert_eq!(n_cleared, 1);
+
+    // 5. PATCH can promote a simple Pay Page to kind = "store".
+    let promoted: serde_json::Value = client
+        .patch(format!("{base}/api/v1/admin/pay-links/{simple_id}"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "kind": "store" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(promoted["kind"], "store");
+}

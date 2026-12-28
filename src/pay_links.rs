@@ -150,12 +150,74 @@ pub struct PayLink {
     pub image_version: Option<String>,
     /// Whether buyers must enter an email address or a Nostr / X handle before checkout.
     pub require_contact: bool,
+    /// `"simple"` (tips/donations/quick payments) or `"store"` (one-page store item with order tracking).
+    pub kind: String,
+}
+
+/// Simple Pay Page kind (tips, donations, quick payments).
+pub const KIND_SIMPLE: &str = "simple";
+/// Rich one-page Store item kind (early testing; tracks orders for fulfillment & alerts).
+pub const KIND_STORE: &str = "store";
+
+pub fn validate_kind(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "" | KIND_SIMPLE => Ok(KIND_SIMPLE.to_string()),
+        KIND_STORE => Ok(KIND_STORE.to_string()),
+        _ => Err(AppError::BadRequest(
+            "Pay page type must be 'simple' or 'store'.".into(),
+        )),
+    }
+}
+
+/// Outcome returned when a settled Pay Page invoice is recorded inside `invoice::record_payment`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PaidSaleOutcome {
+    /// True if `sold_count` now exceeds `stock_limit` (triggers high-priority oversold alert).
+    pub oversold: bool,
+    /// True if this Pay Page tracks fulfillment orders (triggers `pay_link_order_paid` alert).
+    pub order_tracked: bool,
+}
+
+/// Owner-only view of a settled Pay Page store order for the Get Paid fulfillment checklist.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PayLinkOrder {
+    pub invoice_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pay_link_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pay_link_slug: Option<String>,
+    pub pay_link_title: String,
+    pub quantity: u32,
+    pub status: String,
+    pub amount_sats: i64,
+    pub paid_sats: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fiat_currency: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fiat_amount: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buyer_contact: Option<BuyerContact>,
+    pub paid_at: String,
+    pub handled_at: Option<String>,
 }
 
 impl PayLink {
     /// True when a finite stock limit was exceeded (e.g. simultaneous payment for the last unit).
     pub fn is_oversold(&self) -> bool {
         self.stock_limit.is_some_and(|cap| self.sold_count > cap)
+    }
+
+    /// True when this Pay Page is a Store item (or uses store fulfillment features).
+    pub fn is_store_item(&self) -> bool {
+        self.kind == KIND_STORE
+            || self.require_contact
+            || self.stock_limit.is_some()
+            || self.allow_quantity
     }
 
     /// Units still available (`Some(0)` when sold out or oversold, `None` when unlimited).
@@ -220,6 +282,7 @@ pub struct CreatePayLink {
     pub hide_when_sold_out: bool,
     pub sort_order: i64,
     pub require_contact: bool,
+    pub kind: String,
 }
 
 impl Default for CreatePayLink {
@@ -244,6 +307,7 @@ impl Default for CreatePayLink {
             hide_when_sold_out: false,
             sort_order: 0,
             require_contact: false,
+            kind: KIND_SIMPLE.to_string(),
         }
     }
 }
@@ -263,6 +327,7 @@ pub struct UpdatePayLink {
     pub hide_when_sold_out: Option<bool>,
     pub sort_order: Option<i64>,
     pub require_contact: Option<bool>,
+    pub kind: Option<String>,
 }
 
 fn valid_ascii_domain(domain: &str) -> bool {
@@ -1201,6 +1266,10 @@ fn row_to_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<PayLink> {
         sort_order: r.get(23)?,
         image_version: r.get(24)?,
         require_contact: r.get::<_, i64>(25)? != 0,
+        kind: match r.get::<_, String>(26)?.as_str() {
+            KIND_STORE => KIND_STORE.to_string(),
+            _ => KIND_SIMPLE.to_string(),
+        },
     })
 }
 
@@ -1229,6 +1298,7 @@ pub fn create(
     let description = clean_text(&input.description, MAX_DESC_LEN);
     let currency = validate_currency(&input.currency)?;
     let return_url = validate_return_url(input.return_url.as_deref())?;
+    let kind = validate_kind(&input.kind)?;
     let is_sats = currency == "SATS";
 
     let fixed_amount = match input.fixed_amount.as_deref().map(str::trim) {
@@ -1339,13 +1409,13 @@ pub fn create(
             active, created_at, updated_at, return_url,
             allow_quantity, max_quantity, stock_limit, sold_count,
             closes_at, show_in_directory, hide_when_sold_out, sort_order,
-            require_contact
+            require_contact, kind
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
             1, ?13, ?13, ?14,
             ?15, ?16, ?17, 0,
             ?18, ?19, ?20, ?21,
-            ?22
+            ?22, ?23
         )",
         params![
             id,
@@ -1370,6 +1440,7 @@ pub fn create(
             i64::from(input.hide_when_sold_out),
             sort_order,
             i64::from(input.require_contact),
+            kind,
         ],
     )?;
 
@@ -1400,6 +1471,7 @@ pub fn create(
         sort_order,
         image_version: None,
         require_contact: input.require_contact,
+        kind,
     })
 }
 
@@ -1410,7 +1482,7 @@ pub fn list(conn: &Connection, store_id: &str) -> Result<Vec<PayLink>, AppError>
                 p.active, p.created_at, p.updated_at, p.return_url,
                 p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
                 p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                img.version, p.require_contact
+                img.version, p.require_contact, p.kind
          FROM pay_links p
          LEFT JOIN pay_link_images img ON img.link_id = p.id
          WHERE p.store_id = ?1
@@ -1431,7 +1503,7 @@ pub fn list_active_public(conn: &Connection, store_id: &str) -> Result<Vec<PayLi
                 p.active, p.created_at, p.updated_at, p.return_url,
                 p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
                 p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                img.version, p.require_contact
+                img.version, p.require_contact, p.kind
          FROM pay_links p
          LEFT JOIN pay_link_images img ON img.link_id = p.id
          WHERE p.store_id = ?1
@@ -1500,7 +1572,7 @@ pub fn get_by_slug(conn: &Connection, slug: &str) -> Result<Option<PayLink>, App
                     p.active, p.created_at, p.updated_at, p.return_url,
                     p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
                     p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                    img.version, p.require_contact
+                    img.version, p.require_contact, p.kind
              FROM pay_links p
              LEFT JOIN pay_link_images img ON img.link_id = p.id
              WHERE p.slug = ?1",
@@ -1519,7 +1591,7 @@ pub fn get_by_id(conn: &Connection, store_id: &str, id: &str) -> Result<Option<P
                     p.active, p.created_at, p.updated_at, p.return_url,
                     p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
                     p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                    img.version, p.require_contact
+                    img.version, p.require_contact, p.kind
              FROM pay_links p
              LEFT JOIN pay_link_images img ON img.link_id = p.id
              WHERE p.id = ?1 AND p.store_id = ?2",
@@ -1607,6 +1679,10 @@ pub fn update(
         None => existing.sort_order,
     };
     let require_contact = patch.require_contact.unwrap_or(existing.require_contact);
+    let kind = match patch.kind {
+        Some(raw) => validate_kind(&raw)?,
+        None => existing.kind,
+    };
 
     tx.execute(
         "UPDATE pay_links
@@ -1622,8 +1698,9 @@ pub fn update(
              hide_when_sold_out = ?10,
              sort_order = ?11,
              require_contact = ?12,
-             updated_at = ?13
-         WHERE id = ?14 AND store_id = ?15",
+             kind = ?13,
+             updated_at = ?14
+         WHERE id = ?15 AND store_id = ?16",
         params![
             title,
             description,
@@ -1637,6 +1714,7 @@ pub fn update(
             i64::from(hide_when_sold_out),
             sort_order,
             i64::from(require_contact),
+            kind,
             now,
             id,
             store_id,
@@ -1819,6 +1897,194 @@ pub fn record_paid_sale(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok(stock_limit.is_some_and(|cap| sold_count > cap))
+}
+
+/// Atomically credit a settled Pay Page invoice's units into `pay_links.sold_count`
+/// and insert an open fulfillment row into `pay_link_fulfillments` whenever the
+/// item is a Store item (or uses buyer contact / stock / quantity tracking).
+pub fn record_paid_sale_and_order(
+    conn: &Connection,
+    store_id: &str,
+    invoice_id: &str,
+    metadata_json: &str,
+    now: i64,
+) -> Result<PaidSaleOutcome, AppError> {
+    let meta =
+        serde_json::from_str::<serde_json::Value>(metadata_json).unwrap_or(serde_json::Value::Null);
+    let link_id = meta
+        .get("pay_link_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut oversold = false;
+    let mut is_store_link = false;
+
+    if let Some(lid) = link_id {
+        let qty = i64::from(parse_quantity_from_meta(&meta));
+        let changed = conn.execute(
+            "UPDATE pay_links
+             SET sold_count = sold_count + ?1, updated_at = ?2
+             WHERE id = ?3 AND store_id = ?4",
+            params![qty, now, lid, store_id],
+        )?;
+        if changed > 0 {
+            let (stock_limit, sold_count, kind, req_contact, allow_qty): (
+                Option<i64>,
+                i64,
+                String,
+                i64,
+                i64,
+            ) = conn.query_row(
+                "SELECT stock_limit, sold_count, kind, require_contact, allow_quantity
+                 FROM pay_links WHERE id = ?1 AND store_id = ?2",
+                params![lid, store_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            oversold = stock_limit.is_some_and(|cap| sold_count > cap);
+            is_store_link =
+                kind == KIND_STORE || req_contact != 0 || stock_limit.is_some() || allow_qty != 0;
+        }
+    }
+
+    // Also track any paid Pay Page invoice that collected a buyer contact (even if
+    // the merchant deleted or edited the Pay Page mid-checkout) so no order is lost.
+    let has_contact: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM invoice_contacts WHERE invoice_id = ?1 AND store_id = ?2)",
+        params![invoice_id, store_id],
+        |r| Ok(r.get::<_, i64>(0)? != 0),
+    )?;
+    let order_tracked = is_store_link || has_contact;
+    if order_tracked {
+        conn.execute(
+            "INSERT INTO pay_link_fulfillments (invoice_id, store_id, pay_link_id, handled_at, created_at)
+             VALUES (?1, ?2, ?3, NULL, ?4)
+             ON CONFLICT(invoice_id) DO NOTHING",
+            params![invoice_id, store_id, link_id, now],
+        )?;
+    }
+    Ok(PaidSaleOutcome {
+        oversold,
+        order_tracked,
+    })
+}
+
+/// Count unsettled/unprocessed Store item orders awaiting owner fulfillment.
+pub fn count_open_orders(conn: &Connection, store_id: &str) -> Result<i64, AppError> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pay_link_fulfillments WHERE store_id = ?1 AND handled_at IS NULL",
+        params![store_id],
+        |r| r.get(0),
+    )?;
+    Ok(n)
+}
+
+/// List Store item orders (unprocessed first, then processed newest first) with
+/// decrypted buyer contacts and receipt references for the signed-in owner.
+pub fn list_orders(
+    conn: &Connection,
+    store_id: &str,
+    limit: i64,
+) -> Result<Vec<PayLinkOrder>, AppError> {
+    let cap = limit.clamp(1, 500);
+    let mut stmt = conn.prepare(
+        "SELECT f.invoice_id, f.pay_link_id, f.handled_at, f.created_at,
+                i.status, i.amount_sats, i.paid_sats, i.fiat_currency, i.fiat_amount,
+                i.paid_at, i.metadata_json, i.note
+         FROM pay_link_fulfillments f
+         INNER JOIN invoices i ON i.id = f.invoice_id
+         WHERE f.store_id = ?1
+         ORDER BY (f.handled_at IS NOT NULL), COALESCE(i.paid_at, f.created_at) DESC, f.invoice_id
+         LIMIT ?2",
+    )?;
+    let mut rows = stmt
+        .query_map(params![store_id, cap], |r| {
+            let invoice_id: String = r.get(0)?;
+            let pay_link_id: Option<String> = r.get(1)?;
+            let handled_at: Option<i64> = r.get(2)?;
+            let created_at: i64 = r.get(3)?;
+            let status: String = r.get(4)?;
+            let amount_sats: i64 = r.get(5)?;
+            let paid_sats: i64 = r.get(6)?;
+            let fiat_currency: Option<String> = r.get(7)?;
+            let fiat_amount: Option<String> = r.get(8)?;
+            let paid_at_ts: i64 = r.get::<_, Option<i64>>(9)?.unwrap_or(created_at);
+            let meta_raw: String = r.get(10)?;
+            let raw_note: Option<String> = r.get(11)?;
+
+            let meta = serde_json::from_str::<serde_json::Value>(&meta_raw)
+                .unwrap_or(serde_json::Value::Null);
+            let pay_link_slug = meta
+                .get("pay_link_slug")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let pay_link_title = meta
+                .get("pay_link_title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Pay Page order")
+                .to_string();
+            let quantity = parse_quantity_from_meta(&meta);
+            let default_label = if quantity > 1 {
+                format!("{pay_link_title} × {quantity}")
+            } else {
+                pay_link_title.clone()
+            };
+            let note = raw_note
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != &pay_link_title && s != &default_label);
+
+            Ok(PayLinkOrder {
+                invoice_id,
+                pay_link_id,
+                pay_link_slug,
+                pay_link_title,
+                quantity,
+                status,
+                amount_sats,
+                paid_sats,
+                fiat_currency,
+                fiat_amount,
+                note,
+                receipt_ref: None,
+                buyer_contact: None,
+                paid_at: crate::util::to_rfc3339(paid_at_ts),
+                handled_at: handled_at.map(crate::util::to_rfc3339),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let ids: Vec<String> = rows.iter().map(|r| r.invoice_id.clone()).collect();
+    if !ids.is_empty() {
+        let contacts = get_invoice_contacts_for_invoices(conn, store_id, &ids)?;
+        let refs = crate::receipts::references_for_invoices(conn, &ids)?;
+        for row in &mut rows {
+            row.buyer_contact = contacts.get(&row.invoice_id).cloned();
+            row.receipt_ref = refs.get(&row.invoice_id).cloned();
+        }
+    }
+    Ok(rows)
+}
+
+/// Mark a Store item order processed (`handled = true`) or reopen it (`handled = false`).
+pub fn set_order_handled(
+    conn: &Connection,
+    store_id: &str,
+    invoice_id: &str,
+    handled: bool,
+    now: i64,
+) -> Result<bool, AppError> {
+    let val = handled.then_some(now);
+    let changed = conn.execute(
+        "UPDATE pay_link_fulfillments
+         SET handled_at = ?1
+         WHERE invoice_id = ?2 AND store_id = ?3",
+        params![val, invoice_id, store_id],
+    )?;
+    Ok(changed > 0)
 }
 
 pub fn set_active(
@@ -2723,6 +2989,7 @@ mod tests {
             sort_order: 0,
             image_version: None,
             require_contact: false,
+            kind: KIND_SIMPLE.into(),
         }
     }
 
@@ -4964,6 +5231,116 @@ mod tests {
             assert!(clear_invoice_contact(conn, &s.id, "inv_paid")?);
             assert!(!clear_invoice_contact(conn, &s.id, "inv_paid")?);
             assert_eq!(get_invoice_contact(conn, &s.id, "inv_paid")?, None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn store_item_orders_tracking_handle_reopen_and_kind_validation() {
+        assert_eq!(validate_kind("").unwrap(), KIND_SIMPLE);
+        assert_eq!(validate_kind("SIMPLE").unwrap(), KIND_SIMPLE);
+        assert_eq!(validate_kind(" Store ").unwrap(), KIND_STORE);
+        assert!(validate_kind("shop").is_err());
+
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Store Orders Shop", None)?;
+            let (other, _, _) = store::create(conn, "Other Store", None)?;
+            let now = 1_700_000_000i64;
+
+            let simple = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "tip".into(),
+                    title: "Tip Jar".into(),
+                    currency: "USD".into(),
+                    presets: vec!["5".into()],
+                    allow_custom: true,
+                    kind: KIND_SIMPLE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            assert_eq!(simple.kind, KIND_SIMPLE);
+            assert!(!simple.is_store_item());
+
+            let item = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "hat".into(),
+                    title: "Bitcoin Hat".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("25".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(5),
+                    stock_limit: Some(3),
+                    require_contact: true,
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            assert_eq!(item.kind, KIND_STORE);
+            assert!(item.is_store_item());
+
+            // Paying a simple Pay Page does NOT create an order to fulfill.
+            let meta_simple = format!(
+                r#"{{"pay_link_id":"{}","pay_link_slug":"tip","pay_link_title":"Tip Jar","pay_link_qty":1}}"#,
+                simple.id
+            );
+            conn.execute(
+                "INSERT INTO invoices (id, store_id, status, amount_sats, paid_sats, ark_address, onchain_address, expires_at, created_at, paid_at, source, metadata_json, note)
+                 VALUES ('inv_tip', ?1, 'paid', 5000, 5000, 'ark1_tip', '', ?2, ?3, ?3, 'pay_link', ?4, 'Tip Jar')",
+                params![s.id, now + 600, now, meta_simple],
+            )?;
+            let out_simple = record_paid_sale_and_order(conn, &s.id, "inv_tip", &meta_simple, now)?;
+            assert!(!out_simple.order_tracked);
+            assert!(!out_simple.oversold);
+            assert_eq!(count_open_orders(conn, &s.id)?, 0);
+
+            // Paying a Store item Pay Page DOES create an open order and tracks contact/note.
+            let meta_store = format!(
+                r#"{{"pay_link_id":"{}","pay_link_slug":"hat","pay_link_title":"Bitcoin Hat","pay_link_qty":2}}"#,
+                item.id
+            );
+            conn.execute(
+                "INSERT INTO invoices (id, store_id, status, amount_sats, paid_sats, fiat_currency, fiat_amount, ark_address, onchain_address, expires_at, created_at, paid_at, source, metadata_json, note)
+                 VALUES ('inv_hat', ?1, 'paid', 50000, 50000, 'USD', '50.00', 'ark1_hat', '', ?2, ?3, ?3, 'pay_link', ?4, 'Blue size L')",
+                params![s.id, now + 600, now, meta_store],
+            )?;
+            let contact = BuyerContact {
+                email: Some("buyer@example.com".into()),
+                handle: Some("@hatbuyer".into()),
+            };
+            store_invoice_contact(conn, &s.id, "inv_hat", &contact, now)?;
+            let out_store = record_paid_sale_and_order(conn, &s.id, "inv_hat", &meta_store, now)?;
+            assert!(out_store.order_tracked);
+            assert!(!out_store.oversold);
+            assert_eq!(count_open_orders(conn, &s.id)?, 1);
+
+            let orders = list_orders(conn, &s.id, 50)?;
+            assert_eq!(orders.len(), 1);
+            assert_eq!(orders[0].invoice_id, "inv_hat");
+            assert_eq!(orders[0].pay_link_title, "Bitcoin Hat");
+            assert_eq!(orders[0].quantity, 2);
+            assert_eq!(orders[0].note.as_deref(), Some("Blue size L"));
+            assert_eq!(orders[0].buyer_contact.as_ref(), Some(&contact));
+            assert!(orders[0].handled_at.is_none());
+
+            // Other store cannot handle it; owning store can mark processed and reopen.
+            assert!(!set_order_handled(conn, &other.id, "inv_hat", true, now + 10)?);
+            assert!(set_order_handled(conn, &s.id, "inv_hat", true, now + 10)?);
+            assert_eq!(count_open_orders(conn, &s.id)?, 0);
+            assert!(list_orders(conn, &s.id, 50)?[0].handled_at.is_some());
+
+            assert!(set_order_handled(conn, &s.id, "inv_hat", false, now + 20)?);
+            assert_eq!(count_open_orders(conn, &s.id)?, 1);
+            assert!(list_orders(conn, &s.id, 50)?[0].handled_at.is_none());
             Ok(())
         })
         .await

@@ -484,6 +484,14 @@ pub fn router(state: AppState) -> Router {
             get(pay_links::admin_list).post(pay_links::admin_create),
         )
         .route(
+            "/api/v1/admin/pay-links/orders",
+            get(pay_links::admin_list_orders),
+        )
+        .route(
+            "/api/v1/admin/pay-links/orders/{id}/handle",
+            post(pay_links::admin_handle_order),
+        )
+        .route(
             "/api/v1/admin/pay-links/enabled",
             post(pay_links::admin_set_enabled),
         )

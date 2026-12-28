@@ -2538,7 +2538,7 @@ def main():
             "enabled": True,
             "links": [
                 {
-                    "id": "pl_oversold", "store_id": "st_1",
+                    "id": "pl_oversold", "store_id": "st_1", "kind": "store",
                     "slug": "zine", "title": "Bitcoin Zine", "description": "Issue 1",
                     "currency": "USD", "fixed_amount": "15", "presets": [], "allow_custom": False,
                     "min_sats": 1000, "max_sats": None, "allow_note": False, "return_url": None,
@@ -2548,7 +2548,7 @@ def main():
                     "active": True, "created_at": 1700000000, "updated_at": 1700000000,
                 },
                 {
-                    "id": "pl_paused", "store_id": "st_1",
+                    "id": "pl_paused", "store_id": "st_1", "kind": "simple",
                     "slug": "paused-pin", "title": "Paused Pin", "description": "Limited enamel pin",
                     "currency": "USD", "fixed_amount": "10", "presets": [], "allow_custom": False,
                     "min_sats": 1000, "max_sats": None, "allow_note": False, "return_url": None,
@@ -2558,11 +2558,31 @@ def main():
                     "active": False, "created_at": 1700000001, "updated_at": 1700000001,
                 },
             ],
+            "orders": [
+                {
+                    "invoice_id": "inv_ord_1",
+                    "pay_link_id": "pl_oversold",
+                    "pay_link_slug": "zine",
+                    "pay_link_title": "Bitcoin Zine",
+                    "quantity": 2,
+                    "status": "paid",
+                    "amount_sats": 44776,
+                    "paid_sats": 44776,
+                    "fiat_currency": "USD",
+                    "fiat_amount": "30.00",
+                    "note": "Ship fast",
+                    "receipt_ref": "RCPT-2026-0001",
+                    "buyer_contact": {"email": "buyer@example.com", "handle": "@satoshi"},
+                    "paid_at": "2026-12-27T18:00:00Z",
+                    "handled_at": None,
+                }
+            ],
             "last_create": None,
             "last_patch": None,
             "patch_count": 0,
             "img_uploads": 0,
             "img_deletes": 0,
+            "contact_clears": 0,
         }
         def rich_pl_handler(path, req, calls):
             if path == "/api/v1/admin/status":
@@ -2570,15 +2590,36 @@ def main():
                     1 for l in rich_pl["links"]
                     if l.get("stock_limit") is not None and (l.get("sold_count") or 0) > l["stock_limit"]
                 )
-                return 200, {"checks": [], "counters": {"oversold_pay_links": oversold_n}, "wallet": {}, "mode": "test", "usd_per_btc": 67000}
+                open_orders_n = sum(1 for o in rich_pl["orders"] if not o.get("handled_at"))
+                return 200, {"checks": [], "counters": {"oversold_pay_links": oversold_n, "pay_link_orders_open": open_orders_n}, "wallet": {}, "mode": "test", "usd_per_btc": 67000}
             if path == "/api/v1/admin/invoices/settings":
                 return 200, {"enabled": False, "currencies": ["USD"], "next_number": "1", "customer_names": []}
+            if path == "/api/v1/admin/pay-links/orders" and req.method == "GET":
+                open_orders_n = sum(1 for o in rich_pl["orders"] if not o.get("handled_at"))
+                return 200, {"orders": rich_pl["orders"], "open_count": open_orders_n}
+            if path == "/api/v1/admin/pay-links/orders/inv_ord_1/handle" and req.method == "POST":
+                b = json.loads(req.post_data or "{}")
+                handled = bool(b.get("handled", True))
+                clear_c = bool(b.get("clear_contact", False))
+                o = rich_pl["orders"][0]
+                o["handled_at"] = "2026-12-27T18:05:00Z" if handled else None
+                cleared = False
+                if clear_c and o.get("buyer_contact"):
+                    o["buyer_contact"] = None
+                    cleared = True
+                open_orders_n = sum(1 for x in rich_pl["orders"] if not x.get("handled_at"))
+                return 200, {"handled": handled, "contact_cleared": cleared, "open_count": open_orders_n}
+            if path == "/api/v1/admin/invoices/inv_ord_1/contact" and req.method == "DELETE":
+                rich_pl["contact_clears"] += 1
+                rich_pl["orders"][0]["buyer_contact"] = None
+                return 200, {"cleared": True}
             if path == "/api/v1/admin/pay-links":
                 if req.method == "POST":
                     b = json.loads(req.post_data or "{}")
                     rich_pl["last_create"] = b
                     item = {
                         "id": "pl_new_mug", "store_id": "st_1",
+                        "kind": b.get("kind", "simple"),
                         "slug": b["slug"], "title": b["title"], "description": b.get("description", ""),
                         "currency": b.get("currency", "USD"), "fixed_amount": b.get("fixed_amount"),
                         "presets": b.get("presets", []), "allow_custom": b.get("allow_custom", True),
@@ -2604,7 +2645,7 @@ def main():
                 rich_pl["patch_count"] += 1
                 for l in rich_pl["links"]:
                     if l["id"] == "pl_oversold":
-                        for k in ("title", "description", "return_url", "allow_note", "allow_quantity",
+                        for k in ("kind", "title", "description", "return_url", "allow_note", "allow_quantity",
                                   "max_quantity", "stock_limit", "closes_at", "show_in_directory",
                                   "hide_when_sold_out", "sort_order", "require_contact"):
                             if k in b: l[k] = b[k]
@@ -2634,10 +2675,38 @@ def main():
 
         def c_rich_pay_pages_store_ui(p, pr, calls):
             p.wait_for_timeout(300)
-            # 0. Home's Needs attention card surfaces Oversold pay pages even without ntfy.
+            # 0. Home's Needs attention card surfaces Orders to fulfill & Oversold pay pages, and #inv-badge flags Get Paid tab.
+            want(pr, "Home surfaces orders to fulfill", p.inner_text("#attention"), "Orders to fulfill")
             want(pr, "Home surfaces oversold pay pages", p.inner_text("#attention"), "Oversold pay pages")
+            if not p.is_visible("#inv-badge") or p.inner_text("#inv-badge").strip() != "1":
+                pr.append(f"#inv-badge must show '1' for open store order, got visible={p.is_visible('#inv-badge')} text={p.inner_text('#inv-badge')!r}")
             p.click("#tab-inv"); p.wait_for_timeout(450)
-            # 1. Existing oversold item renders red .st.st-bad pill and admin thumbnail; paused item also loads thumbnail cleanly.
+
+            # 0b. Orders to fulfill checklist renders open order, marks processed, collapses into Processed orders, supports undo & Clear contact.
+            want(pr, "Orders to fulfill heading rendered", p.inner_text("#pl-orders-wrap"), "Orders to fulfill (1)")
+            want(pr, "order title and qty rendered", p.inner_text("#pl-open-orders"), "Bitcoin Zine × 2")
+            want(pr, "order buyer contact rendered", p.inner_text("#pl-open-orders"), "buyer@example.com · @satoshi")
+            want(pr, "order note rendered", p.inner_text("#pl-open-orders"), "Note: Ship fast")
+            p.click('[data-pl-handle="inv_ord_1"]'); p.wait_for_timeout(250)
+            if p.is_visible("#inv-badge"):
+                pr.append("#inv-badge must hide once all store orders are marked processed")
+            want(pr, "all caught up empty state shown", p.inner_text("#pl-open-orders"), "All caught up")
+            if p.evaluate("document.getElementById('fold-handled-pl-orders').open"):
+                pr.append("Processed orders fold must start collapsed")
+            want(pr, "processed fold summary shows count", p.inner_text("#fold-handled-pl-orders summary"), "Processed orders (1)")
+            p.click("#fold-handled-pl-orders summary"); p.wait_for_timeout(150)
+            p.click('[data-pl-reopen="inv_ord_1"]'); p.wait_for_timeout(250)
+            if not p.is_visible("#inv-badge") or p.inner_text("#inv-badge").strip() != "1":
+                pr.append("#inv-badge must return to '1' after Mark unprocessed")
+            p.click('[data-pl-clear-contact="inv_ord_1"]'); p.wait_for_timeout(250)
+            if rich_pl["contact_clears"] != 1:
+                pr.append("Clear contact on order must call DELETE /api/v1/admin/invoices/{id}/contact")
+            if p.locator('[data-pl-order-contact="inv_ord_1"]').count():
+                pr.append("buyer contact row must disappear after Clear contact")
+            p.click('[data-pl-handle="inv_ord_1"]'); p.wait_for_timeout(250)
+
+            # 1. Existing oversold store item renders Store item pill, red .st.st-bad pill, and admin thumbnail; paused item also loads thumbnail cleanly.
+            want(pr, "Store item pill rendered", p.inner_text('#pl-list-wrap [data-pl-slug="zine"]'), "Store item")
             want(pr, "oversold pill rendered", p.inner_text("#pl-list-wrap"), "Oversold (4 / 3)")
             bad_bg = p.evaluate("""(() => {
                 var el = document.querySelector('#pl-list-wrap .st.st-bad');
@@ -2656,6 +2725,8 @@ def main():
 
             # 2. Edit / Restock drawer preserves unsaved input across Remove photo / Upload photo, rejects 1e3 / 5.5, and auto-uploads chosen photo on Save changes.
             p.click('#pl-list-wrap [data-pl-slug="zine"] button:text-is("Edit / Restock")'); p.wait_for_timeout(200)
+            if p.input_value('[data-pl-edit-kind="zine"]') != "store":
+                pr.append("Edit / Restock must select current kind='store'")
             want(pr, "edit drawer shows sold count hint", p.inner_text('[data-pl-edit-box="zine"]'), "Sold so far: 4")
             p.fill('[data-pl-edit-title="zine"]', "Bitcoin Zine (Restocked)")
             p.fill('[data-pl-edit-stock="zine"]', "10")
@@ -2687,8 +2758,8 @@ def main():
             want(pr, "Contact required subtitle rendered after PATCH", p.inner_text('#pl-list-wrap [data-pl-slug="zine"]'), "Contact required")
             if "Oversold" in p.inner_text("#pl-list-wrap"):
                 pr.append("Oversold pill must clear once restocked above sold_count")
-            if not rich_pl["last_patch"] or rich_pl["last_patch"].get("stock_limit") != 10 or not rich_pl["last_patch"].get("require_contact"):
-                pr.append(f"PATCH must send stock_limit=10 and require_contact=True, got {rich_pl['last_patch']!r}")
+            if not rich_pl["last_patch"] or rich_pl["last_patch"].get("stock_limit") != 10 or not rich_pl["last_patch"].get("require_contact") or rich_pl["last_patch"].get("kind") != "store":
+                pr.append(f"PATCH must send kind='store', stock_limit=10 and require_contact=True, got {rich_pl['last_patch']!r}")
             if rich_pl["img_uploads"] != 1:
                 pr.append("Save changes with a chosen photo file must auto-upload it via POST .../image")
             if not p.locator('#pl-list-wrap [data-pl-slug="zine"] img.pl-thumb').count():
@@ -2703,10 +2774,21 @@ def main():
             if p.locator('[data-pl-edit-box="zine"]').count():
                 pr.append("leaving the Get Paid tab must clear PL.editingFor so the edit drawer closes")
 
-            # 3. Create form: Require buyer contact starts checked by default; Store item options starts collapsed, disables quantity until fixed price set, creates rich item with photo.
+            # 3. Create form: Simple pay page vs Store item (Early testing) picker; switching toggles defaults cleanly, creates Store item with photo.
             p.click('#inv-links-body button:text-is("+ New pay page")'); p.wait_for_timeout(200)
+            want(pr, "Store item Early testing badge visible", p.inner_text('#pl-create-card [data-pl-kind="store"]'), "Early testing")
+            if p.get_attribute('#pl-create-card [data-pl-kind="store"]', "aria-pressed") != "true":
+                pr.append("Store item kind must be selected by default on + New pay page")
             if not p.is_checked("#pl-require-contact"):
                 pr.append("Require buyer contact must be checked by default on + New pay page")
+            p.click('#pl-create-card [data-pl-kind="simple"]'); p.wait_for_timeout(100)
+            if p.is_checked("#pl-require-contact") or not p.is_checked("#pl-custom"):
+                pr.append("Picking Simple pay page must uncheck require_contact and check allow_custom")
+            if p.is_visible("#pl-kind-note"):
+                pr.append("Early testing store note must hide when Simple pay page is selected")
+            p.click('#pl-create-card [data-pl-kind="store"]'); p.wait_for_timeout(100)
+            if not p.is_checked("#pl-require-contact") or p.is_checked("#pl-custom") or not p.is_visible("#pl-kind-note"):
+                pr.append("Picking Store item must re-check require_contact, uncheck allow_custom, and show early-testing note")
             if p.evaluate("document.getElementById('pl-store-opts').open"):
                 pr.append("Store item options fold must start collapsed")
             p.click("#pl-store-opts summary"); p.wait_for_timeout(150)
@@ -2727,16 +2809,17 @@ def main():
                 pr.append("Create pay page must POST /api/v1/admin/pay-links")
             else:
                 lc = rich_pl["last_create"]
-                if not lc.get("allow_quantity") or lc.get("max_quantity") != 4 or lc.get("stock_limit") != 25 or not lc.get("hide_when_sold_out") or lc.get("sort_order") != -5 or not lc.get("require_contact"):
+                if lc.get("kind") != "store" or not lc.get("allow_quantity") or lc.get("max_quantity") != 4 or lc.get("stock_limit") != 25 or not lc.get("hide_when_sold_out") or lc.get("sort_order") != -5 or not lc.get("require_contact"):
                     pr.append(f"Rich store options mismatch in POST body: {lc!r}")
             if rich_pl["img_uploads"] != 2:
                 pr.append("Selecting #pl-photo on create must auto-upload via POST .../image")
             want(pr, "new item shows stock pill", p.inner_text("#pl-list-wrap"), "0 / 25 sold")
+            want(pr, "new item shows Store item pill", p.inner_text('#pl-list-wrap [data-pl-slug="bitcoin-mug"]'), "Store item")
             want(pr, "new item shows Contact required subtitle", p.inner_text('#pl-list-wrap [data-pl-slug="bitcoin-mug"]'), "Contact required")
             if not p.locator('#pl-list-wrap [data-pl-slug="bitcoin-mug"] img.pl-thumb').count():
                 pr.append("newly created item with photo must display thumbnail")
 
-        ok &= run_case(pw, "Rich Pay Pages store UI: red Oversold pill, Home attention row, paused admin thumb, in-place photo edits, strict validation, and tab-switch reset",
+        ok &= run_case(pw, "Rich Pay Pages store UI: Orders to fulfill checklist, #inv-badge, Simple vs Store item picker, red Oversold pill, Home attention rows, and in-place photo edits",
                        rich_pl_handler, c_rich_pay_pages_store_ui)
 
         # ---- Public Pay Page live quantity preview under strict CSP ----

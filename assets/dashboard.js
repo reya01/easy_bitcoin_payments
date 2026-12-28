@@ -516,7 +516,7 @@ function show(name) {
   if (name === "home") { PAGE.sweeps = 0; PAGE.upkeep = 0; loadHome(); cheerCheck(true); } else { if ($("fold-upkeep")) $("fold-upkeep").open = false; if ($("health-details") && !$("health-details").dataset.hasWarn) $("health-details").open = false; }
   if (name === "help") helpOnShow();
   if (name === "orders") { PAGE.orders = 0; loadOrders(); }
-  if (name === "inv") { PAGE.inv = 0; staleLoad("invSettings", loadInvSettings); staleLoad("payLinks", loadPayLinks); loadInvList(); } else { PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.editingFor = null; PL.msg = ""; PL.msgErr = false; invStopWatch(); if (INV.enabled && PL.enabled) { if ($("fold-manual-inv")) $("fold-manual-inv").open = false; if ($("fold-inv-links")) $("fold-inv-links").open = false; } }
+  if (name === "inv") { PAGE.inv = 0; staleLoad("invSettings", loadInvSettings); staleLoad("payLinks", loadPayLinks); loadInvList(); } else { PL.creating = false; PL.tpl = null; PL.createKind = "store"; PL.buttonFor = null; PL.editingFor = null; PL.msg = ""; PL.msgErr = false; invStopWatch(); if (INV.enabled && PL.enabled) { if ($("fold-manual-inv")) $("fold-manual-inv").open = false; if ($("fold-inv-links")) $("fold-inv-links").open = false; } }
   if (name === "alerts") loadAlerts();
   if (name === "hooks") { PAGE.deliveries = 0; loadDeliveries(); loadKeylock(); loadCustomWebhooks(); }
   // The emergency answer is fetched ahead, so the section is usually ready when it is opened.
@@ -581,7 +581,8 @@ function signedOut() {
   csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null;
   if (typeof CHEER !== "undefined") { CHEER.busy = false; CHEER.fails = 0; CHEER.nextAt = 0; }
   if (typeof decoratePasskeyInputs === "function") decoratePasskeyInputs();
-  INV.enabled = false; PL.enabled = false; PL.links = []; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.editingFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false;
+  INV.enabled = false; PL.enabled = false; PL.links = []; PL.orders = []; PL.ordersOpenCount = 0; PL.ordersHandledPage = 0; PL.ordersHandledOpen = false; PL.createKind = "store"; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.editingFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false;
+  if ($("inv-badge")) { $("inv-badge").textContent = "0"; $("inv-badge").classList.add("hidden"); }
   $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden");
   applyLoginPasskeyFirst(); show("login");
 }
@@ -1986,11 +1987,13 @@ function loadHome() {
     var customFail = c.custom_webhooks_failed || 0;
     add("Notifications failing to reach your shop", shopFail, "hooks");
     add("Custom notifications failing", customFail, "hooks", "fold-custom-hooks");
+    add("Orders to fulfill", c.pay_link_orders_open || 0, "inv", "fold-inv-links");
     add("Oversold pay pages", c.oversold_pay_links || 0, "inv", "fold-inv-links");
     var pendingOrders = Number(c.invoices_pending || 0);
     if (pendingOrders > 0) a.appendChild(row("Open orders", String(pendingOrders)));
     if (asec) asec.classList.toggle("hidden", n === 0 && pendingOrders === 0);
     var b = $("alert-badge"); var open = c.unmatched_payments_open || 0; b.textContent = String(open); b.classList.toggle("hidden", !open);
+    updateInvBadge(c.pay_link_orders_open || 0);
     loadSettlementLists();
   }).catch(function (e) { var h = $("health"); clear(h); h.appendChild(el("span", e.message, "bad")); });
 }
@@ -4018,19 +4021,17 @@ var INV_STATUS = { pending: "Open", paid: "Paid", overpaid: "Paid (a little extr
 
 var invDualMode = false;
 function updateInvTab() {
-  var tab = $("tab-inv");
   var both = INV.enabled && PL.enabled;
   var single = INV.enabled !== PL.enabled;
-  if (tab) tab.textContent = "Get Paid";
   if ($("inv-page-title")) $("inv-page-title").textContent = "Get Paid";
   if ($("inv-page-sub")) {
     $("inv-page-sub").textContent = both
-      ? "Shareable pay pages for tips & donations, or one-time invoices for a specific customer. Tap one to open it."
+      ? "Shareable pay pages & simple store items, or one-time invoices for a specific customer. Tap one to open it."
       : (INV.enabled
           ? "Make a one-time invoice for a customer and send it by email or chat."
           : (PL.enabled
-              ? "Shareable pages for tips, donations, or quick payments. Drop a link on any website or social bio."
-              : "Make a one-time invoice for a customer, or share a pay page for tips, donations, or fixed prices. Turn on either one below."));
+              ? "Shareable pages for tips, donations, or simple one-page store items. Drop a link on any website or social bio."
+              : "Make a one-time invoice for a customer, or share a pay page for tips, donations, or simple store items. Turn on either one below."));
   }
   if ($("v-inv")) $("v-inv").classList.toggle("single-view", single);
   var fm = $("fold-manual-inv"), fl = $("fold-inv-links");
@@ -4089,7 +4090,18 @@ function renderInvSettings() {
   var m = el("p", "", "msg hidden"); m.id = "inv-set-msg"; box.appendChild(m);
 }
 
-var PL = { enabled: false, base: "", accent: null, links: [], creating: false, tpl: null, buttonFor: null, editingFor: null, buttonLabels: {}, msg: "", msgErr: false };
+var PL = { enabled: false, base: "", accent: null, links: [], orders: [], ordersOpenCount: 0, ordersHandledPage: 0, ordersHandledOpen: false, createKind: "store", creating: false, tpl: null, buttonFor: null, editingFor: null, buttonLabels: {}, msg: "", msgErr: false };
+function updateInvBadge(n) {
+  var count = Number(n || 0);
+  if (!isFinite(count) || count < 0) count = 0;
+  var b = $("inv-badge");
+  if (!b) return;
+  b.textContent = String(count);
+  b.classList.toggle("hidden", !count);
+}
+function plIsStoreLink(l) {
+  return !!(l && (l.kind === "store" || l.require_contact || l.stock_limit !== null && l.stock_limit !== undefined || l.allow_quantity));
+}
 function plSafeThumbUrl(l) {
   if (!l || !l.id || !l.image_version) return null;
   if (!/^[0-9a-f]{1,32}$/.test(l.image_version)) return null;
@@ -4185,9 +4197,9 @@ function plDeleteImage(linkId) {
   return api("DELETE", "/api/v1/admin/pay-links/" + encodeURIComponent(linkId) + "/image");
 }
 var PL_TEMPLATES = [
-  { id: "coffee", name: "Tip / Coffee", desc: "Quick buttons + custom amount & note", title: "Buy me a coffee", slug: "coffee", custom: true, note: true },
-  { id: "donate", name: "Donation", desc: "Quick buttons + custom amount & note", title: "Support my work", slug: "donate", custom: true, note: true },
-  { id: "fixed", name: "Fixed price", desc: "One set price for a product, service, or ticket", title: "", slug: "", custom: false, note: false }
+  { id: "coffee", kind: "simple", name: "Tip / Coffee", desc: "Quick buttons + custom amount & note", title: "Buy me a coffee", slug: "coffee", custom: true, note: true },
+  { id: "donate", kind: "simple", name: "Donation", desc: "Quick buttons + custom amount & note", title: "Support my work", slug: "donate", custom: true, note: true },
+  { id: "fixed", kind: "store", name: "Fixed price", desc: "One set price for a product, service, or ticket", title: "", slug: "", custom: false, note: false }
 ];
 function plTemplateAmounts(tplId, currency) {
   var c = String(currency || "USD").toUpperCase();
@@ -4352,12 +4364,21 @@ function renderPayLinksSettings() {
 }
 function loadPayLinks(force) {
   var g = ++GEN.payLinks;
-  return api("GET", "/api/v1/admin/pay-links").then(function (r) {
+  var ordersReq = api("GET", "/api/v1/admin/pay-links/orders").catch(function () { return null; });
+  return Promise.all([api("GET", "/api/v1/admin/pay-links"), ordersReq]).then(function (pair) {
     if (g !== GEN.payLinks) return;
+    var r = pair[0], ord = pair[1];
     PL.enabled = !!r.enabled;
     PL.base = (r.public_base || location.origin).replace(/\/$/, "");
     PL.accent = (r.accent && /^#[0-9a-f]{6}$/i.test(r.accent)) ? r.accent.toLowerCase() : null;
     PL.links = r.links || [];
+    if (ord && Array.isArray(ord.orders)) {
+      PL.orders = ord.orders;
+      PL.ordersOpenCount = typeof ord.open_count === "number"
+        ? ord.open_count
+        : PL.orders.filter(function (o) { return !o.handled_at; }).length;
+      updateInvBadge(PL.ordersOpenCount);
+    }
     if (PL.buttonFor && !PL.links.some(function (x) { return x.id === PL.buttonFor && x.active; })) {
       PL.buttonFor = null;
     }
@@ -4369,17 +4390,189 @@ function loadPayLinks(force) {
     // if a background refresh finishes while the owner is typing. Explicit mutations
     // pass force=true so the list and message always redraw.
     if (PL.enabled && PL.creating && $("pl-create-card") && $("pl-list-wrap")) {
+      if ($("pl-orders-wrap")) renderPayLinksOrders();
       if (force || (!PL.buttonFor && !PL.editingFor)) {
         renderPayLinksList();
         if (PL.msg) say("pl-msg", PL.msg, PL.msgErr);
       }
     } else if (!force && PL.enabled && (PL.buttonFor || PL.editingFor) && $("pl-list-wrap")) {
+      if ($("pl-orders-wrap")) renderPayLinksOrders();
       // Keep the open Website button or Edit / Restock drawer intact while typing.
     } else {
       if (!PL.enabled) { PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.editingFor = null; }
       renderPayLinks();
     }
   }).catch(function () { if (g !== GEN.payLinks) return; delete FRESH.payLinks; });
+}
+function plBuildOrderCard(o, isHandled) {
+  var card = el("div", "", "pl-ord-card");
+  card.setAttribute("data-pl-order", o.invoice_id);
+  var head = el("div", "", "pl-item-head");
+  var qtySuffix = (o.quantity && o.quantity > 1) ? (" \u00d7 " + o.quantity) : "";
+  head.appendChild(el("strong", (o.pay_link_title || "Store item") + qtySuffix));
+  var stLabel = o.status === "overpaid" ? "Overpaid" : (isHandled ? "Processed" : "Paid");
+  var stClass = o.status === "overpaid" ? "st st-warn" : (isHandled ? "st" : "st st-ok");
+  head.appendChild(el("span", stLabel, stClass));
+  card.appendChild(head);
+
+  var amtParts = [Number(o.paid_sats || o.amount_sats || 0).toLocaleString("en-US") + " sats"];
+  if (o.fiat_amount && o.fiat_currency) {
+    amtParts.push(o.fiat_currency + " " + plFormatAmt(o.fiat_currency, o.fiat_amount));
+  }
+  if (o.paid_at) amtParts.push(when(o.paid_at));
+  if (o.receipt_ref) amtParts.push(o.receipt_ref);
+  card.appendChild(el("div", amtParts.join(" \u00b7 "), "muted"));
+
+  if (isHandled && o.handled_at) {
+    card.appendChild(el("div", "Processed " + when(o.handled_at), "muted"));
+  }
+
+  var contactText = formatBuyerContact(o.buyer_contact);
+  if (contactText) {
+    var cRow = el("div", "", "pl-ord-contact");
+    cRow.setAttribute("data-pl-order-contact", o.invoice_id);
+    cRow.appendChild(el("span", "Contact: " + contactText));
+    var copyBtn = button("Copy contact", function (btn) {
+      var orig = btn.getAttribute("data-orig-label") || btn.textContent;
+      btn.setAttribute("data-orig-label", orig);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(contactText).then(
+          function () {
+            btn.textContent = "\u2713 Copied!";
+            setTimeout(function () { btn.textContent = orig; }, 1800);
+          },
+          function () { say("pl-ord-msg", "Could not copy automatically. Copy the contact above manually.", true); }
+        );
+      } else {
+        say("pl-ord-msg", "Copy the contact above manually: " + contactText, true);
+      }
+    }, "small");
+    cRow.appendChild(copyBtn);
+    card.appendChild(cRow);
+  }
+  if (o.note) {
+    card.appendChild(el("div", "Note: " + o.note, "pl-ord-note"));
+  }
+
+  var acts = el("div", "", "btns");
+  if (!isHandled) {
+    var doneBtn = button("Mark as processed", function (btn) {
+      btn.disabled = true;
+      api("POST", "/api/v1/admin/pay-links/orders/" + encodeURIComponent(o.invoice_id) + "/handle", { handled: true, clear_contact: false })
+        .then(function (res) {
+          o.handled_at = new Date().toISOString();
+          PL.ordersOpenCount = (res && typeof res.open_count === "number")
+            ? res.open_count
+            : PL.orders.filter(function (x) { return !x.handled_at; }).length;
+          updateInvBadge(PL.ordersOpenCount);
+          delete FRESH.home;
+          renderPayLinksOrders("Order marked as processed.");
+        })
+        .catch(function (err) { btn.disabled = false; say("pl-ord-msg", err.message || "Could not update order.", true); });
+    }, "small primary");
+    doneBtn.setAttribute("data-pl-handle", o.invoice_id);
+    acts.appendChild(doneBtn);
+  } else {
+    var undoBtn = button("Mark unprocessed", function (btn) {
+      btn.disabled = true;
+      api("POST", "/api/v1/admin/pay-links/orders/" + encodeURIComponent(o.invoice_id) + "/handle", { handled: false, clear_contact: false })
+        .then(function (res) {
+          o.handled_at = null;
+          PL.ordersOpenCount = (res && typeof res.open_count === "number")
+            ? res.open_count
+            : PL.orders.filter(function (x) { return !x.handled_at; }).length;
+          updateInvBadge(PL.ordersOpenCount);
+          delete FRESH.home;
+          renderPayLinksOrders("Order moved back to Orders to fulfill.");
+        })
+        .catch(function (err) { btn.disabled = false; say("pl-ord-msg", err.message || "Could not update order.", true); });
+    }, "small");
+    undoBtn.setAttribute("data-pl-reopen", o.invoice_id);
+    acts.appendChild(undoBtn);
+  }
+  if (contactText) {
+    var clrBtn = button("Clear contact", function (btn) {
+      btn.disabled = true;
+      api("DELETE", "/api/v1/admin/invoices/" + encodeURIComponent(o.invoice_id) + "/contact")
+        .then(function () {
+          o.buyer_contact = null;
+          renderPayLinksOrders("Buyer contact deleted.");
+        })
+        .catch(function (err) { btn.disabled = false; say("pl-ord-msg", err.message || "Could not clear contact.", true); });
+    }, "small");
+    clrBtn.setAttribute("data-pl-clear-contact", o.invoice_id);
+    acts.appendChild(clrBtn);
+  }
+  card.appendChild(acts);
+  return card;
+}
+function renderPayLinksOrders(flashMsg) {
+  var wrap = $("pl-orders-wrap");
+  if (!wrap) return;
+  clear(wrap);
+  var hasStore = PL.links.some(plIsStoreLink);
+  if (!PL.orders.length && !hasStore) return;
+
+  var openOrders = [];
+  var handledOrders = [];
+  PL.orders.forEach(function (o) {
+    if (o.handled_at) handledOrders.push(o);
+    else openOrders.push(o);
+  });
+
+  wrap.appendChild(el("h3", openOrders.length ? ("Orders to fulfill (" + openOrders.length + ")") : "Orders to fulfill"));
+  var ordMsg = el("p", flashMsg || "", "msg" + (flashMsg ? " ok" : " hidden"));
+  ordMsg.id = "pl-ord-msg";
+  if (flashMsg) ordMsg.setAttribute("role", "status");
+  wrap.appendChild(ordMsg);
+
+  var openCard = el("div", "", "card");
+  openCard.id = "pl-open-orders";
+  if (!openOrders.length) {
+    openCard.appendChild(el("span", "All caught up \u2014 no orders waiting.", "muted"));
+  } else {
+    openOrders.forEach(function (o) { openCard.appendChild(plBuildOrderCard(o, false)); });
+  }
+  wrap.appendChild(openCard);
+
+  if (handledOrders.length) {
+    var fold = document.createElement("details");
+    fold.className = "fold";
+    fold.id = "fold-handled-pl-orders";
+    if (PL.ordersHandledOpen) fold.open = true;
+    fold.addEventListener("toggle", function () { PL.ordersHandledOpen = fold.open; });
+    var sum = document.createElement("summary");
+    var fx = el("span", "", "fx");
+    fx.appendChild(el("span", "Processed orders (" + handledOrders.length + ")", "ft"));
+    fx.appendChild(el("span", "Orders you have already fulfilled.", "fs"));
+    sum.appendChild(fx);
+    fold.appendChild(sum);
+    var body = el("div", "", "card");
+    fold.appendChild(body);
+    var pageSize = 5;
+    var totalPages = Math.ceil(handledOrders.length / pageSize);
+    if (PL.ordersHandledPage >= totalPages) PL.ordersHandledPage = totalPages - 1;
+    if (PL.ordersHandledPage < 0) PL.ordersHandledPage = 0;
+    function drawHandled() {
+      clear(body);
+      var slice = handledOrders.slice(PL.ordersHandledPage * pageSize, (PL.ordersHandledPage + 1) * pageSize);
+      slice.forEach(function (o) { body.appendChild(plBuildOrderCard(o, true)); });
+      if (totalPages > 1) {
+        var bar = el("div", "", "btns");
+        bar.style.justifyContent = "space-between";
+        bar.style.alignItems = "center";
+        var prev = el("button", "\u2190 Newer", "small"); prev.type = "button"; prev.disabled = PL.ordersHandledPage === 0;
+        prev.addEventListener("click", function () { if (PL.ordersHandledPage > 0) { PL.ordersHandledPage--; drawHandled(); } });
+        var label = el("span", "Page " + (PL.ordersHandledPage + 1) + " of " + totalPages, "muted");
+        var next = el("button", "Older \u2192", "small"); next.type = "button"; next.disabled = PL.ordersHandledPage + 1 >= totalPages;
+        next.addEventListener("click", function () { if (PL.ordersHandledPage + 1 < totalPages) { PL.ordersHandledPage++; drawHandled(); } });
+        bar.appendChild(prev); bar.appendChild(label); bar.appendChild(next);
+        body.appendChild(bar);
+      }
+    }
+    drawHandled();
+    wrap.appendChild(fold);
+  }
 }
 function renderPayLinksList() {
   var wrap = $("pl-list-wrap");
@@ -4417,6 +4610,7 @@ function renderPayLinksList() {
       head.appendChild(headLeft);
 
       var pills = el("div", "", "pl-head-pills");
+      if (l.kind === "store") pills.appendChild(el("span", "Store item", "st"));
       if (!l.active) pills.appendChild(el("span", "Paused", "st st-warn"));
       var soldCount = typeof l.sold_count === "number" ? l.sold_count : 0;
       if (l.stock_limit !== null && l.stock_limit !== undefined) {
@@ -4506,6 +4700,14 @@ function renderPayLinksList() {
         ebox.setAttribute("data-pl-edit-box", l.slug);
         ebox.appendChild(el("strong", "Edit or restock \"" + l.title + "\""));
 
+        var eKind = el("select");
+        eKind.setAttribute("data-pl-edit-kind", l.slug);
+        var optSimple = el("option", "Simple pay page (tips & donations)"); optSimple.value = "simple";
+        var optStore = el("option", "Store item \u2014 Early testing (orders & phone alerts)"); optStore.value = "store";
+        eKind.appendChild(optSimple);
+        eKind.appendChild(optStore);
+        eKind.value = l.kind === "store" ? "store" : "simple";
+
         var eTitle = el("input"); eTitle.type = "text"; eTitle.maxLength = 80; eTitle.value = l.title || "";
         eTitle.setAttribute("data-pl-edit-title", l.slug);
         var eDesc = el("input"); eDesc.type = "text"; eDesc.maxLength = 240; eDesc.value = l.description || "";
@@ -4514,6 +4716,7 @@ function renderPayLinksList() {
         eRet.placeholder = "yoursite.com/thanks (blank for default)";
         eRet.setAttribute("data-pl-edit-return", l.slug);
 
+        var eKindL = el("label", "Pay page type"); eKindL.appendChild(eKind); ebox.appendChild(eKindL);
         var eTitleL = el("label", "Page title"); eTitleL.appendChild(eTitle); ebox.appendChild(eTitleL);
         var eDescL = el("label", "Description (optional)"); eDescL.appendChild(eDesc); ebox.appendChild(eDescL);
         var eRetL = el("label", "Return page after paying (optional)"); eRetL.appendChild(eRet); ebox.appendChild(eRetL);
@@ -4663,6 +4866,7 @@ function renderPayLinksList() {
             return;
           }
           var patch = {
+            kind: eKind.value,
             title: eTitle.value,
             description: eDesc.value,
             return_url: eRet.value.trim() || null,
@@ -4816,11 +5020,17 @@ function renderPayLinksList() {
     });
     wrap.appendChild(listCard);
   } else if (!PL.creating) {
-    // Warm beginner-friendly empty state with 1-tap starter templates.
+    // Warm beginner-friendly empty state with Simple vs Store item picker and 1-tap starter templates.
     var empty = el("div", "", "card");
     empty.id = "pl-empty";
-    empty.appendChild(el("h3", "Start with a template"));
-    empty.appendChild(el("p", "Pick one below to make your first pay page in seconds — you can change anything before saving.", "muted"));
+    empty.appendChild(el("h3", "What kind of page do you want?"));
+    empty.appendChild(el("p", "Choose a simple pay page for tips & donations, or a one-page store item that collects buyer details and tracks orders.", "muted"));
+    empty.appendChild(plBuildKindPicker(null, function (kind) {
+      PL.creating = true; PL.tpl = null; PL.createKind = kind;
+      PL.msg = ""; PL.msgErr = false;
+      renderPayLinks();
+    }));
+    empty.appendChild(el("p", "Or start with a 1-tap template:", "muted"));
     var eg = el("div", "", "pl-tpls");
     PL_TEMPLATES.forEach(function (tpl) {
       var b = el("button", "", "pl-tpl");
@@ -4828,7 +5038,7 @@ function renderPayLinksList() {
       b.appendChild(el("strong", tpl.name));
       b.appendChild(el("span", tpl.desc));
       b.addEventListener("click", function () {
-        PL.creating = true; PL.tpl = tpl.id;
+        PL.creating = true; PL.tpl = tpl.id; PL.createKind = tpl.kind || "store";
         PL.msg = ""; PL.msgErr = false;
         renderPayLinks();
       });
@@ -4837,6 +5047,40 @@ function renderPayLinksList() {
     empty.appendChild(eg);
     wrap.appendChild(empty);
   }
+}
+function plBuildKindPicker(activeKind, onSelect) {
+  var grid = el("div", "", "pl-kind-grid");
+  var specs = [
+    {
+      id: "simple",
+      title: "Simple pay page",
+      badge: "",
+      desc: "Best for tips, donations, and quick payments. No buyer details or order checklist."
+    },
+    {
+      id: "store",
+      title: "Store item",
+      badge: "Early testing",
+      desc: "Simple one-page store for selling a product, service, or ticket. Collects buyer contact and alerts you to fulfill each order."
+    }
+  ];
+  var btns = {};
+  specs.forEach(function (spec) {
+    var b = el("button", "", "pl-kind-card" + (activeKind === spec.id ? " on" : ""));
+    b.type = "button";
+    b.setAttribute("data-pl-kind", spec.id);
+    if (activeKind !== null) b.setAttribute("aria-pressed", activeKind === spec.id ? "true" : "false");
+    var head = el("span", "", "pl-kind-head");
+    head.appendChild(el("span", spec.title));
+    if (spec.badge) head.appendChild(el("span", spec.badge, "pl-early-pill"));
+    b.appendChild(head);
+    b.appendChild(el("span", spec.desc, "pl-kind-desc"));
+    b.addEventListener("click", function () { onSelect(spec.id, btns); });
+    btns[spec.id] = b;
+    grid.appendChild(b);
+  });
+  grid._btns = btns;
+  return grid;
 }
 function renderPayLinks() {
   renderPayLinksSettings();
@@ -4855,7 +5099,7 @@ function renderPayLinks() {
   var dirRow = el("div", "", "btns");
   dirRow.appendChild(button(PL.creating ? "Close form" : "+ New pay page", function () {
     PL.creating = !PL.creating;
-    if (!PL.creating) PL.tpl = null;
+    if (!PL.creating) { PL.tpl = null; PL.createKind = "store"; }
     PL.msg = ""; PL.msgErr = false;
     renderPayLinks();
   }, PL.creating ? "" : "primary"));
@@ -4878,7 +5122,7 @@ function renderPayLinks() {
     var f = el("div", "", "card");
     f.id = "pl-create-card";
     f.appendChild(el("h3", "New pay page"));
-    f.appendChild(el("p", "Pick a starter or fill in your own details:", "muted"));
+    f.appendChild(el("p", "Choose a simple pay page or a one-page store item:", "muted"));
 
     var fTitle = el("input"); fTitle.type = "text"; fTitle.id = "pl-title"; fTitle.maxLength = 80; fTitle.autocomplete = "off"; fTitle.placeholder = "Buy me a coffee";
     var fSlug = el("input"); fSlug.type = "text"; fSlug.id = "pl-slug"; fSlug.maxLength = 48; fSlug.autocomplete = "off"; fSlug.spellcheck = false; fSlug.placeholder = "coffee";
@@ -4889,13 +5133,41 @@ function renderPayLinks() {
     if (FIAT && curList.indexOf(FIAT.code) >= 0) fCur.value = FIAT.code;
     var fPresets = el("input"); fPresets.type = "text"; fPresets.id = "pl-presets"; fPresets.autocomplete = "off"; fPresets.placeholder = plPresetsPlaceholder(fCur.value);
     var fFixed = el("input"); fFixed.type = "text"; fFixed.id = "pl-fixed"; fFixed.inputMode = "decimal"; fFixed.autocomplete = "off"; fFixed.placeholder = "Leave blank for tips & donations";
-    var fCustomWrap = el("label", "", "ack"); var fCustom = el("input"); fCustom.type = "checkbox"; fCustom.id = "pl-custom"; fCustom.checked = true;
+    var fCustomWrap = el("label", "", "ack"); var fCustom = el("input"); fCustom.type = "checkbox"; fCustom.id = "pl-custom"; fCustom.checked = (PL.createKind === "simple");
     fCustomWrap.appendChild(fCustom); fCustomWrap.appendChild(el("span", "Allow visitors to enter a custom amount"));
+
+    var fReqContactWrap = el("label", "", "ack");
+    var fReqContact = el("input"); fReqContact.type = "checkbox"; fReqContact.id = "pl-require-contact"; fReqContact.checked = (PL.createKind !== "simple");
+    fReqContactWrap.appendChild(fReqContact);
+    fReqContactWrap.appendChild(el("span", "Require buyer contact (email, Nostr npub for White Noise chat, or X @handle)"));
 
     var fDesc = el("input"); fDesc.type = "text"; fDesc.id = "pl-desc"; fDesc.maxLength = 240; fDesc.autocomplete = "off"; fDesc.placeholder = "Thanks for supporting what I build!";
     var fReturn = el("input"); fReturn.type = "text"; fReturn.inputMode = "url"; fReturn.id = "pl-return"; fReturn.maxLength = 512; fReturn.autocomplete = "off"; fReturn.spellcheck = false; fReturn.placeholder = "yoursite.com/thanks";
     var fNoteWrap = el("label", "", "ack"); var fNote = el("input"); fNote.type = "checkbox"; fNote.id = "pl-note";
     fNoteWrap.appendChild(fNote); fNoteWrap.appendChild(el("span", "Allow visitors to include an optional short note"));
+
+    var kindNote = el("div", "Early testing \u2014 every paid store item order alerts your phone and shows up in Orders to fulfill on this tab.", "muted");
+    kindNote.id = "pl-kind-note";
+    var kindPicker = plBuildKindPicker(PL.createKind || "store", function (kind) {
+      applyCreateKind(kind, false);
+    });
+    function applyCreateKind(kind, keepFields) {
+      PL.createKind = (kind === "simple") ? "simple" : "store";
+      var kb = kindPicker._btns;
+      Object.keys(kb).forEach(function (k) {
+        var on = k === PL.createKind;
+        kb[k].classList.toggle("on", on);
+        kb[k].setAttribute("aria-pressed", on ? "true" : "false");
+      });
+      kindNote.classList.toggle("hidden", PL.createKind !== "store");
+      if (!keepFields) {
+        fReqContact.checked = (PL.createKind === "store");
+        fCustom.checked = (PL.createKind === "simple");
+      }
+    }
+    f.appendChild(kindPicker);
+    f.appendChild(kindNote);
+    applyCreateKind(PL.createKind || "store", true);
 
     function updateSlugPreview() {
       var slug = fSlug.value.trim() || "your-name";
@@ -4919,10 +5191,12 @@ function renderPayLinks() {
       }
     });
 
+    f.appendChild(el("p", "Quick-fill starter (optional):", "muted"));
     var tplGrid = el("div", "", "pl-tpls");
     var tplBtns = {};
     function applyTemplate(tpl) {
       PL.tpl = tpl.id;
+      applyCreateKind(tpl.kind || "simple", true);
       Object.keys(tplBtns).forEach(function (k) { tplBtns[k].classList.toggle("on", k === tpl.id); });
       var amts = plTemplateAmounts(tpl.id, fCur.value);
       fTitle.value = tpl.title;
@@ -4935,6 +5209,7 @@ function renderPayLinks() {
       fPresets.dataset.edited = "";
       fCustom.checked = tpl.custom;
       fNote.checked = tpl.note;
+      fReqContact.checked = (tpl.kind === "store");
       updateSlugPreview();
     }
     PL_TEMPLATES.forEach(function (tpl) {
@@ -4963,12 +5238,8 @@ function renderPayLinks() {
       }
     });
     f.appendChild(fCustomWrap);
-    var fReqContactWrap = el("label", "", "ack");
-    var fReqContact = el("input"); fReqContact.type = "checkbox"; fReqContact.id = "pl-require-contact"; fReqContact.checked = true;
-    fReqContactWrap.appendChild(fReqContact);
-    fReqContactWrap.appendChild(el("span", "Require buyer contact (email, Nostr npub for White Noise chat, or X @handle)"));
     f.appendChild(fReqContactWrap);
-    f.appendChild(el("div", "On by default so orders never get lost. Uncheck for anonymous tips or donations. Encrypted on this server and auto-deleted after 90 days.", "muted"));
+    f.appendChild(el("div", "On by default for store items so orders never get lost. Uncheck for anonymous tips or donations. Encrypted on this server and auto-deleted after 90 days.", "muted"));
 
     var more = el("details", "", "more"); more.id = "pl-more";
     more.appendChild(el("summary", "More options (description, return page, visitor note)"));
@@ -5066,6 +5337,7 @@ function renderPayLinks() {
       btn.disabled = true;
       var presets = fPresets.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
       var body = {
+        kind: PL.createKind || "store",
         title: fTitle.value,
         slug: fSlug.value,
         description: fDesc.value,
@@ -5106,7 +5378,7 @@ function renderPayLinks() {
             });
         })
         .then(function (res) {
-          PL.creating = false; PL.tpl = null;
+          PL.creating = false; PL.tpl = null; PL.createKind = "store";
           if (res && res.photoErr) {
             PL.msg = "Pay page created, but photo was not saved: " + res.photoErr + " Use Edit / Restock to try again.";
             PL.msgErr = true;
@@ -5120,7 +5392,7 @@ function renderPayLinks() {
         .then(function () { btn.disabled = false; });
     }, "primary"));
     cb.appendChild(button("Cancel", function () {
-      PL.creating = false; PL.tpl = null;
+      PL.creating = false; PL.tpl = null; PL.createKind = "store";
       renderPayLinks();
     }));
     f.appendChild(cb);
@@ -5136,7 +5408,13 @@ function renderPayLinks() {
     });
   }
 
-  // 3. Your live Pay Pages — front and center!
+  // 3. Store item orders waiting to be fulfilled (hidden for simple tip-jar users).
+  var ordersWrap = el("div");
+  ordersWrap.id = "pl-orders-wrap";
+  box.appendChild(ordersWrap);
+  renderPayLinksOrders();
+
+  // 4. Your live Pay Pages — front and center!
   var listWrap = el("div");
   listWrap.id = "pl-list-wrap";
   box.appendChild(listWrap);

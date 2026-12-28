@@ -175,7 +175,7 @@ pub(crate) fn store_notice(conn: &Connection, name: &str) -> Result<(), AppError
     settings::set(conn, NOTICES_KEY, &list.join(","))
 }
 
-fn take_notices(conn: &Connection) -> Result<Vec<String>, AppError> {
+pub(crate) fn take_notices(conn: &Connection) -> Result<Vec<String>, AppError> {
     let list: Vec<String> = settings::get(conn, NOTICES_KEY)?
         .unwrap_or_default()
         .split(',')
@@ -260,6 +260,10 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
             "A Pay Page item oversold",
             "Payments arrived for more than the stock limit on a Pay Page. All payments were saved safely in your wallet. Open your dashboard, Get Paid, to check the item, raise its stock limit, or follow up with the buyer.",
         )),
+        "pay_link_order_paid" => Some((
+            "New Pay Page order to fulfill",
+            "A customer paid for a Pay Page store item. Open your dashboard, Get Paid, to see their details and mark it processed.",
+        )),
         _ => None,
     }
 }
@@ -268,7 +272,7 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
 /// normal priority, never the warning sign and loud buzz kept for things that need a look. Every
 /// other notice (and any new one, until it is listed here) stays a warning.
 pub fn notice_is_good_news(name: &str) -> bool {
-    matches!(name, "invoice_paid" | "milestone")
+    matches!(name, "invoice_paid" | "milestone" | "pay_link_order_paid")
 }
 
 /// A still-active problem is repeated at most this often.
@@ -1322,6 +1326,7 @@ mod tests {
     fn a_paid_invoice_is_a_green_check_and_every_other_notice_stays_a_warning() {
         // Good news is a green check at normal priority, the same look as "All good again".
         assert!(notice_is_good_news("invoice_paid"));
+        assert!(notice_is_good_news("pay_link_order_paid"));
         assert_eq!(ntfy_style(false), ("default", "white_check_mark"));
         // Anything that needs a look keeps the warning sign and the high priority.
         assert_eq!(ntfy_style(true), ("high", "warning"));
@@ -1552,6 +1557,7 @@ mod tests {
             "exit_claimed_new_address",
             "exit_leftover_sent",
             "pay_link_oversold",
+            "pay_link_order_paid",
         ];
         let mut titles = std::collections::HashSet::new();
         for name in names {

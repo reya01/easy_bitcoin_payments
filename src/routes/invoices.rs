@@ -3,7 +3,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::StoreAuth;
+use crate::auth::{OwnerAuth, StoreAuth};
 use crate::error::AppError;
 use crate::invoice::{self, NewInvoice};
 use crate::models::{Invoice, InvoiceStatus};
@@ -60,6 +60,10 @@ pub struct InvoiceResponse {
     /// has been issued for this paid invoice (additive).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt_ref: Option<String>,
+    /// Decrypted opt-in Pay Page buyer fulfillment contact (owner dashboard only;
+    /// never populated for shop API keys).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buyer_contact: Option<crate::pay_links::BuyerContact>,
 }
 
 fn to_response(
@@ -93,6 +97,7 @@ fn to_response(
         order_id: invoice.order_id.clone(),
         metadata,
         receipt_ref: None,
+        buyer_contact: None,
     }
 }
 
@@ -1007,17 +1012,25 @@ pub async fn get_one(
         .ok_or(AppError::NotFound)?;
 
     let invoice_id = invoice.id.clone();
-    let (lightning_invoice, receipt_ref) = state
+    let store_id_for_read = auth.store.id.clone();
+    let is_owner = auth.is_owner;
+    let (lightning_invoice, receipt_ref, buyer_contact) = state
         .db
         .call(move |conn| {
             let ln = invoice::get_lightning_invoice(conn, &invoice_id)?;
             let rref = crate::receipts::reference_for_invoice(conn, &invoice_id)?;
-            Ok((ln, rref))
+            let contact = if is_owner {
+                crate::pay_links::get_invoice_contact(conn, &store_id_for_read, &invoice_id)?
+            } else {
+                None
+            };
+            Ok((ln, rref, contact))
         })
         .await?;
 
     let mut resp = to_response(&invoice, &state.config, lightning_invoice);
     resp.receipt_ref = receipt_ref;
+    resp.buyer_contact = buyer_contact;
     Ok(Json(resp))
 }
 
@@ -1049,14 +1062,19 @@ pub async fn list(
     let limit = query.limit.unwrap_or(50);
     let offset = query.offset.unwrap_or(0);
 
-    let (invoices, receipt_refs) = state
+    let (invoices, receipt_refs, contacts) = state
         .db
         .call(move |conn| {
             let list =
                 invoice::list_scoped(conn, &store_id, status, since, limit, offset, shop_only)?;
             let ids: Vec<String> = list.iter().map(|i| i.id.clone()).collect();
             let refs = crate::receipts::references_for_invoices(conn, &ids)?;
-            Ok((list, refs))
+            let contacts = if shop_only {
+                std::collections::HashMap::new()
+            } else {
+                crate::pay_links::get_invoice_contacts_for_invoices(conn, &store_id, &ids)?
+            };
+            Ok((list, refs, contacts))
         })
         .await?;
 
@@ -1067,6 +1085,7 @@ pub async fn list(
             .map(|invoice| {
                 let mut r = to_response(invoice, config, None);
                 r.receipt_ref = receipt_refs.get(&invoice.id).cloned();
+                r.buyer_contact = contacts.get(&invoice.id).cloned();
                 r
             })
             .collect(),
@@ -1230,6 +1249,32 @@ pub async fn cancel(
         .await?;
 
     Ok(Json(to_response(&invoice, &state.config, None)))
+}
+
+/// `DELETE /api/v1/admin/invoices/{id}/contact` — owner-only immediate deletion
+/// of a stored Pay Page buyer contact after fulfilling an order.
+pub async fn clear_contact(
+    State(state): State<AppState>,
+    auth: OwnerAuth,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let store_id = auth.store.id.clone();
+    let cleared = state
+        .db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            if invoice::get_scoped(&tx, &store_id, &id, false)?.is_none() {
+                return Err(AppError::NotFound);
+            }
+            let removed = crate::pay_links::clear_invoice_contact(&tx, &store_id, &id)?;
+            if removed {
+                crate::audit::record(&tx, &store_id, "invoice.contact_cleared", Some(&id))?;
+            }
+            tx.commit()?;
+            Ok(removed)
+        })
+        .await?;
+    Ok(Json(serde_json::json!({ "cleared": cleared })))
 }
 
 #[cfg(test)]

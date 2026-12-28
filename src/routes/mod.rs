@@ -476,6 +476,10 @@ pub fn router(state: AppState) -> Router {
             post(manual_invoices::cancel),
         )
         .route(
+            "/api/v1/admin/invoices/{id}/contact",
+            axum::routing::delete(invoices::clear_contact),
+        )
+        .route(
             "/api/v1/admin/pay-links",
             get(pay_links::admin_list).post(pay_links::admin_create),
         )

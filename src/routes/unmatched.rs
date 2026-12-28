@@ -40,12 +40,15 @@ pub struct UnmatchedPaymentView {
     /// Alerts can say which invoice the money was for.
     pub invoice_number: Option<String>,
     pub customer_name: Option<String>,
-    /// For a late/duplicate payment on a Pay Page invoice: the page title and
-    /// unit quantity, so Alerts can identify which Pay Page was paid.
+    /// For a late/duplicate payment on a Pay Page invoice: the page title,
+    /// unit quantity, and optional buyer contact, so Alerts can identify which
+    /// Pay Page was paid and how to reach the buyer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pay_link_title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pay_link_qty: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buyer_contact: Option<crate::pay_links::BuyerContact>,
     pub rail: String,
     pub amount_sats: i64,
     /// `invoice_expired` | `invoice_closed` | `paid_after_expiry` | `onchain_rail_disabled` | `could_not_be_recorded`
@@ -80,7 +83,7 @@ pub async fn list(
                  ORDER BY (u.resolved_at IS NOT NULL), u.detected_at DESC, u.id
                  LIMIT ?2 OFFSET ?3",
             )?;
-            let rows = stmt
+            let mut rows = stmt
                 .query_map(params![store_id, limit, offset], |row| {
                     let source = row
                         .get::<_, Option<String>>(8)?
@@ -116,9 +119,26 @@ pub async fn list(
                         customer_name: row.get(10)?,
                         pay_link_title,
                         pay_link_qty,
+                        buyer_contact: None,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
+            let pl_ids: Vec<String> = rows
+                .iter()
+                .filter(|r| r.source == "pay_link")
+                .filter_map(|r| r.invoice_id.clone())
+                .collect();
+            if !pl_ids.is_empty() {
+                let contacts =
+                    crate::pay_links::get_invoice_contacts_for_invoices(conn, &store_id, &pl_ids)?;
+                for r in &mut rows {
+                    if r.source == "pay_link" {
+                        if let Some(ref inv_id) = r.invoice_id {
+                            r.buyer_contact = contacts.get(inv_id).cloned();
+                        }
+                    }
+                }
+            }
             Ok(rows)
         })
         .await?;

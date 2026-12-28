@@ -6,9 +6,12 @@
 //! global, and open-invoice caps). All validation, money conversion, bounds
 //! enforcement, SQLite queries, and HTML rendering live here in Rust.
 
+use std::collections::HashMap;
+
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 use crate::error::AppError;
 use crate::rates::{fiat_to_sats, RateQuote};
@@ -49,6 +52,13 @@ const MAX_DESC_LEN: usize = 240;
 const MAX_NOTE_LEN: usize = 120;
 const MAX_PRESETS: usize = 6;
 
+/// Maximum length of an optional buyer email address on contact-enabled Pay Pages.
+pub const MAX_CONTACT_EMAIL_LEN: usize = 254;
+/// Maximum length of an optional buyer Nostr or X handle on contact-enabled Pay Pages.
+pub const MAX_CONTACT_HANDLE_LEN: usize = 120;
+/// Hard retention cap (days) for encrypted buyer contact records before automatic deletion.
+pub const CONTACT_RETENTION_DAYS: i64 = 90;
+
 /// Default per-order quantity cap when `allow_quantity` is enabled.
 pub const DEFAULT_MAX_QUANTITY: u32 = 10;
 /// Hard server ceiling on per-order quantity (cannot be exceeded by merchant or buyer).
@@ -59,6 +69,7 @@ pub const MAX_STOCK_LIMIT: i64 = 1_000_000;
 pub const MAX_CLOSES_AT: i64 = 4_102_444_800;
 /// Allowed storefront ordering range.
 pub const MIN_SORT_ORDER: i64 = -10_000;
+/// Maximum storefront ordering value.
 pub const MAX_SORT_ORDER: i64 = 10_000;
 /// Maximum item photo size accepted per Pay Page (250 KB, sanitized PNG/JPEG/WebP).
 pub const MAX_IMAGE_BYTES: usize = 250 * 1024;
@@ -84,6 +95,17 @@ const RESERVED_SLUGS: &[&str] = &[
     "setup",
     "well-known",
 ];
+
+/// Validated buyer contact details for Pay Pages with `require_contact = true`.
+/// Encrypted at rest in `invoice_contacts` via `SecretBox`, never logged, and
+/// auto-deleted after 90 days (or after unpaid expiry once the late window ends).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuyerContact {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PayLink {
@@ -126,6 +148,8 @@ pub struct PayLink {
     pub sort_order: i64,
     /// Content version tag of the optional item photo, if uploaded.
     pub image_version: Option<String>,
+    /// Whether buyers must enter an email address or a Nostr / X handle before checkout.
+    pub require_contact: bool,
 }
 
 impl PayLink {
@@ -195,6 +219,7 @@ pub struct CreatePayLink {
     pub show_in_directory: bool,
     pub hide_when_sold_out: bool,
     pub sort_order: i64,
+    pub require_contact: bool,
 }
 
 impl Default for CreatePayLink {
@@ -218,6 +243,7 @@ impl Default for CreatePayLink {
             show_in_directory: true,
             hide_when_sold_out: false,
             sort_order: 0,
+            require_contact: false,
         }
     }
 }
@@ -236,6 +262,219 @@ pub struct UpdatePayLink {
     pub show_in_directory: Option<bool>,
     pub hide_when_sold_out: Option<bool>,
     pub sort_order: Option<i64>,
+    pub require_contact: Option<bool>,
+}
+
+fn valid_ascii_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 || !domain.contains('.') {
+        return false;
+    }
+    if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    let tld = labels[labels.len() - 1];
+    tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// Basic RFC-aligned email format check (single `@`, clean local part, valid
+/// domain with dot + alphabetic TLD, no whitespace or control characters).
+pub fn validate_contact_email(raw: &str) -> Result<String, AppError> {
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::BadRequest(
+            "Enter a valid email address (for example, you@example.com).".into(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_CONTACT_EMAIL_LEN {
+        return Err(AppError::BadRequest(
+            "Enter a valid email address (for example, you@example.com).".into(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || !c.is_ascii())
+    {
+        return Err(AppError::BadRequest(
+            "Enter a valid email address (for example, you@example.com).".into(),
+        ));
+    }
+    let mut parts = trimmed.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(AppError::BadRequest(
+            "Enter a valid email address (for example, you@example.com).".into(),
+        ));
+    };
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local.bytes().all(|b| {
+            b.is_ascii_graphic()
+                && !matches!(
+                    b,
+                    b'<' | b'>'
+                        | b'('
+                        | b')'
+                        | b'['
+                        | b']'
+                        | b'\\'
+                        | b','
+                        | b';'
+                        | b':'
+                        | b'"'
+                        | b'@'
+                )
+        })
+        || !valid_ascii_domain(domain)
+    {
+        return Err(AppError::BadRequest(
+            "Enter a valid email address (for example, you@example.com).".into(),
+        ));
+    }
+    Ok(format!("{local}@{}", domain.to_ascii_lowercase()))
+}
+
+/// Verify a 63-character NIP-19 Nostr `npub1…` using the standard BIP-173
+/// Bech32 error-detecting checksum (catches truncated or mistyped npubs).
+fn valid_bech32_npub(lower: &str) -> bool {
+    const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    const GEN: [u32; 5] = [
+        0x3b6a_57b2,
+        0x2650_8e6d,
+        0x1ea1_19fa,
+        0x3d42_33dd,
+        0x2a14_62b3,
+    ];
+    if lower.len() != 63 || !lower.starts_with("npub1") {
+        return false;
+    }
+    // HRP expansion for "npub": [b >> 5 for b in "npub"] + [0] + [b & 31 for b in "npub"].
+    let mut chk: u32 = 1;
+    let step = |chk: &mut u32, v: u32| {
+        let b = *chk >> 25;
+        *chk = ((*chk & 0x01ff_ffff) << 5) ^ v;
+        for (i, &g) in GEN.iter().enumerate() {
+            if ((b >> i) & 1) != 0 {
+                *chk ^= g;
+            }
+        }
+    };
+    for &b in b"npub" {
+        step(&mut chk, u32::from(b >> 5));
+    }
+    step(&mut chk, 0);
+    for &b in b"npub" {
+        step(&mut chk, u32::from(b & 31));
+    }
+    for &ch in &lower.as_bytes()[5..] {
+        let Some(pos) = CHARSET.iter().position(|&c| c == ch) else {
+            return false;
+        };
+        step(&mut chk, pos as u32);
+    }
+    chk == 1
+}
+
+/// Validate a Nostr `npub1…` (contactable via White Noise chat) or an X `@handle`
+/// (`@` followed by 1–15 letters, numbers, or underscores).
+pub fn validate_contact_handle(raw: &str) -> Result<String, AppError> {
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::BadRequest(
+            "Enter a Nostr npub1… (for White Noise chat) or an X @handle (for example, @satoshi)."
+                .into(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_CONTACT_HANDLE_LEN {
+        return Err(AppError::BadRequest(
+            "Enter a Nostr npub1… (for White Noise chat) or an X @handle (for example, @satoshi)."
+                .into(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || !c.is_ascii())
+    {
+        return Err(AppError::BadRequest(
+            "Enter a Nostr npub1… (for White Noise chat) or an X @handle (for example, @satoshi)."
+                .into(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("npub") {
+        if valid_bech32_npub(&lower) {
+            return Ok(lower);
+        }
+        return Err(AppError::BadRequest(
+            "That does not look like a valid Nostr npub1… (check for typos or missing characters)."
+                .into(),
+        ));
+    }
+    if let Some(bare) = trimmed.strip_prefix('@') {
+        if !bare.is_empty()
+            && bare.len() <= 15
+            && bare.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Ok(trimmed.to_string());
+        }
+        return Err(AppError::BadRequest(
+            "Enter a valid X handle starting with @ (1–15 letters, numbers, or underscores)."
+                .into(),
+        ));
+    }
+    Err(AppError::BadRequest(
+        "Enter a Nostr npub1… (for White Noise chat) or an X @handle starting with @ (for example, @satoshi)."
+            .into(),
+    ))
+}
+
+/// Validate buyer contact inputs for a Pay Page submission.
+///
+/// When `required` is `false`, returns `Ok(None)` and discards any submitted
+/// values so contact-off Pay Pages never store buyer data.
+/// When `required` is `true`, requires at least one of `email` or `handle`
+/// (both allowed) and validates whichever field(s) are filled.
+pub fn validate_buyer_contact(
+    required: bool,
+    raw_email: Option<&str>,
+    raw_handle: Option<&str>,
+) -> Result<Option<BuyerContact>, AppError> {
+    if !required {
+        return Ok(None);
+    }
+    let email_in = raw_email.filter(|s| !s.trim().is_empty());
+    let handle_in = raw_handle.filter(|s| !s.trim().is_empty());
+    if email_in.is_none() && handle_in.is_none() {
+        return Err(AppError::BadRequest(
+            "Enter an email address, a Nostr npub1… (White Noise chat), or an X @handle so the seller can reach you.".into(),
+        ));
+    }
+    let email = match email_in {
+        Some(v) => Some(validate_contact_email(v)?),
+        None => None,
+    };
+    let handle = match handle_in {
+        Some(v) => Some(validate_contact_handle(v)?),
+        None => None,
+    };
+    Ok(Some(BuyerContact { email, handle }))
 }
 
 /// Normalize and validate an optional owner-configured return page URL.
@@ -961,6 +1200,7 @@ fn row_to_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<PayLink> {
         hide_when_sold_out: r.get::<_, i64>(22)? != 0,
         sort_order: r.get(23)?,
         image_version: r.get(24)?,
+        require_contact: r.get::<_, i64>(25)? != 0,
     })
 }
 
@@ -1098,12 +1338,14 @@ pub fn create(
             presets_json, allow_custom, min_sats, max_sats, allow_note,
             active, created_at, updated_at, return_url,
             allow_quantity, max_quantity, stock_limit, sold_count,
-            closes_at, show_in_directory, hide_when_sold_out, sort_order
+            closes_at, show_in_directory, hide_when_sold_out, sort_order,
+            require_contact
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
             1, ?13, ?13, ?14,
             ?15, ?16, ?17, 0,
-            ?18, ?19, ?20, ?21
+            ?18, ?19, ?20, ?21,
+            ?22
         )",
         params![
             id,
@@ -1127,6 +1369,7 @@ pub fn create(
             i64::from(input.show_in_directory),
             i64::from(input.hide_when_sold_out),
             sort_order,
+            i64::from(input.require_contact),
         ],
     )?;
 
@@ -1156,6 +1399,7 @@ pub fn create(
         hide_when_sold_out: input.hide_when_sold_out,
         sort_order,
         image_version: None,
+        require_contact: input.require_contact,
     })
 }
 
@@ -1166,7 +1410,7 @@ pub fn list(conn: &Connection, store_id: &str) -> Result<Vec<PayLink>, AppError>
                 p.active, p.created_at, p.updated_at, p.return_url,
                 p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
                 p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                img.version
+                img.version, p.require_contact
          FROM pay_links p
          LEFT JOIN pay_link_images img ON img.link_id = p.id
          WHERE p.store_id = ?1
@@ -1187,7 +1431,7 @@ pub fn list_active_public(conn: &Connection, store_id: &str) -> Result<Vec<PayLi
                 p.active, p.created_at, p.updated_at, p.return_url,
                 p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
                 p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                img.version
+                img.version, p.require_contact
          FROM pay_links p
          LEFT JOIN pay_link_images img ON img.link_id = p.id
          WHERE p.store_id = ?1
@@ -1256,7 +1500,7 @@ pub fn get_by_slug(conn: &Connection, slug: &str) -> Result<Option<PayLink>, App
                     p.active, p.created_at, p.updated_at, p.return_url,
                     p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
                     p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                    img.version
+                    img.version, p.require_contact
              FROM pay_links p
              LEFT JOIN pay_link_images img ON img.link_id = p.id
              WHERE p.slug = ?1",
@@ -1275,7 +1519,7 @@ pub fn get_by_id(conn: &Connection, store_id: &str, id: &str) -> Result<Option<P
                     p.active, p.created_at, p.updated_at, p.return_url,
                     p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
                     p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                    img.version
+                    img.version, p.require_contact
              FROM pay_links p
              LEFT JOIN pay_link_images img ON img.link_id = p.id
              WHERE p.id = ?1 AND p.store_id = ?2",
@@ -1362,6 +1606,7 @@ pub fn update(
         Some(v) => validate_sort_order(v)?,
         None => existing.sort_order,
     };
+    let require_contact = patch.require_contact.unwrap_or(existing.require_contact);
 
     tx.execute(
         "UPDATE pay_links
@@ -1376,8 +1621,9 @@ pub fn update(
              show_in_directory = ?9,
              hide_when_sold_out = ?10,
              sort_order = ?11,
-             updated_at = ?12
-         WHERE id = ?13 AND store_id = ?14",
+             require_contact = ?12,
+             updated_at = ?13
+         WHERE id = ?14 AND store_id = ?15",
         params![
             title,
             description,
@@ -1390,6 +1636,7 @@ pub fn update(
             i64::from(show_in_directory),
             i64::from(hide_when_sold_out),
             sort_order,
+            i64::from(require_contact),
             now,
             id,
             store_id,
@@ -1399,6 +1646,139 @@ pub fn update(
     let updated = get_by_id(&tx, store_id, id)?;
     tx.commit()?;
     Ok(updated)
+}
+
+fn contact_aad(store_id: &str, invoice_id: &str) -> String {
+    format!("invoice_contact:{store_id}:{invoice_id}")
+}
+
+fn decrypt_contact(store_id: &str, invoice_id: &str, enc: &str) -> Option<BuyerContact> {
+    let aad = contact_aad(store_id, invoice_id);
+    let mut plaintext = match crate::secrets::get().decrypt(enc, &aad) {
+        Ok(pt) => pt,
+        Err(_) => {
+            tracing::warn!(
+                invoice_id = %invoice_id,
+                "could not decrypt stored buyer contact; omitting it"
+            );
+            return None;
+        }
+    };
+    let parsed = serde_json::from_str::<BuyerContact>(&plaintext).ok();
+    plaintext.zeroize();
+    parsed.filter(|c| c.email.is_some() || c.handle.is_some())
+}
+
+/// Encrypt and store a validated buyer contact for one Pay Page invoice.
+/// Bound to `(store_id, invoice_id)` via AEAD associated data.
+pub fn store_invoice_contact(
+    conn: &Connection,
+    store_id: &str,
+    invoice_id: &str,
+    contact: &BuyerContact,
+    now: i64,
+) -> Result<(), AppError> {
+    if contact.email.is_none() && contact.handle.is_none() {
+        return Ok(());
+    }
+    let mut json = serde_json::to_string(contact)
+        .map_err(|e| AppError::Internal(format!("encode buyer contact: {e}")))?;
+    let aad = contact_aad(store_id, invoice_id);
+    let enc_res = crate::secrets::get().encrypt(&json, &aad);
+    json.zeroize();
+    let enc = enc_res?;
+    conn.execute(
+        "INSERT INTO invoice_contacts (invoice_id, store_id, contact_enc, created_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(invoice_id) DO UPDATE
+         SET store_id = excluded.store_id,
+             contact_enc = excluded.contact_enc,
+             created_at = excluded.created_at",
+        params![invoice_id, store_id, enc, now],
+    )?;
+    Ok(())
+}
+
+/// Load and decrypt the buyer contact for a single invoice (owner/webhook use only).
+pub fn get_invoice_contact(
+    conn: &Connection,
+    store_id: &str,
+    invoice_id: &str,
+) -> Result<Option<BuyerContact>, AppError> {
+    let enc: Option<String> = conn
+        .query_row(
+            "SELECT contact_enc FROM invoice_contacts WHERE invoice_id = ?1 AND store_id = ?2",
+            params![invoice_id, store_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(enc.and_then(|raw| decrypt_contact(store_id, invoice_id, &raw)))
+}
+
+/// Batch-load and decrypt buyer contacts for a page of invoice IDs (owner use only).
+pub fn get_invoice_contacts_for_invoices(
+    conn: &Connection,
+    store_id: &str,
+    invoice_ids: &[String],
+) -> Result<HashMap<String, BuyerContact>, AppError> {
+    let mut out = HashMap::new();
+    if invoice_ids.is_empty() {
+        return Ok(out);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT contact_enc FROM invoice_contacts WHERE invoice_id = ?1 AND store_id = ?2",
+    )?;
+    for inv_id in invoice_ids {
+        if let Some(enc) = stmt
+            .query_row(params![inv_id, store_id], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            if let Some(contact) = decrypt_contact(store_id, inv_id, &enc) {
+                out.insert(inv_id.clone(), contact);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Delete a stored buyer contact for one invoice (owner "Clear contact" action).
+pub fn clear_invoice_contact(
+    conn: &Connection,
+    store_id: &str,
+    invoice_id: &str,
+) -> Result<bool, AppError> {
+    let changed = conn.execute(
+        "DELETE FROM invoice_contacts WHERE invoice_id = ?1 AND store_id = ?2",
+        params![invoice_id, store_id],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Purge buyer contacts attached to unpaid invoices that can no longer auto-settle:
+/// - `cancelled` invoices with `paid_sats = 0`, or
+/// - `expired` invoices with `paid_sats = 0` whose 3-hour late-payment window has closed.
+///
+/// Preserves contact info for any invoice that currently has an open unmatched
+/// alert so the owner can still reach a buyer who paid late.
+pub fn purge_expired_unpaid_contacts(conn: &Connection, now: i64) -> Result<usize, AppError> {
+    let late_cutoff = now - crate::credit_rule::LATE_FULL_PAYMENT_SECS;
+    let deleted = conn.execute(
+        "DELETE FROM invoice_contacts
+         WHERE invoice_id IN (
+             SELECT i.id FROM invoices i
+             WHERE i.paid_sats = 0
+               AND (
+                   i.status = 'cancelled'
+                   OR (i.status = 'expired' AND i.expires_at <= ?1)
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM unmatched_payments u
+                   WHERE u.invoice_id = i.id AND u.resolved_at IS NULL
+               )
+         )",
+        params![late_cutoff],
+    )?;
+    Ok(deleted)
 }
 
 /// Atomically credit a settled Pay Page invoice's units into `pay_links.sold_count`
@@ -1964,6 +2344,10 @@ pub struct RenderLinkOpts<'a> {
     /// Current Unix timestamp for evaluating `closes_at` (`None` skips clock
     /// checks so callers without a clock still evaluate stock availability).
     pub now: Option<i64>,
+    /// Previously submitted buyer email to repopulate on validation error.
+    pub contact_email: Option<&'a str>,
+    /// Previously submitted buyer Nostr/X handle to repopulate on validation error.
+    pub contact_handle: Option<&'a str>,
 }
 
 /// Server-side rendered HTML for `GET /pay/{slug}` (and validation errors on `POST`).
@@ -1986,6 +2370,7 @@ pub fn render_link_html(
             error_msg,
             pow: None,
             now: None,
+            ..Default::default()
         },
     )
 }
@@ -2012,6 +2397,7 @@ pub fn render_link_html_with_pow(
             error_msg,
             pow,
             now: None,
+            ..Default::default()
         },
     )
 }
@@ -2089,6 +2475,36 @@ pub fn render_link_html_with_opts(
             body.push_str(
                 "<button class=\"sr-only\" type=\"submit\" tabindex=\"-1\" aria-hidden=\"true\">Continue to Bitcoin checkout</button>\n",
             );
+        }
+        if link.require_contact {
+            let email_val = opts
+                .contact_email
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let cut: String = s.chars().take(MAX_CONTACT_EMAIL_LEN).collect();
+                    format!(" value=\"{}\"", escape_html(&cut))
+                })
+                .unwrap_or_default();
+            let handle_val = opts
+                .contact_handle
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let cut: String = s.chars().take(MAX_CONTACT_HANDLE_LEN).collect();
+                    format!(" value=\"{}\"", escape_html(&cut))
+                })
+                .unwrap_or_default();
+            body.push_str(&format!(
+                "<fieldset class=\"contact-box\">\n\
+<legend class=\"contact-legend\">How should the seller reach you? (enter at least one)</legend>\n\
+<label class=\"lbl\" for=\"contact_email\">Email address</label>\n\
+<input id=\"contact_email\" name=\"contact_email\" type=\"email\" maxlength=\"{MAX_CONTACT_EMAIL_LEN}\" autocomplete=\"email\" placeholder=\"you@example.com\"{email_val}>\n\
+<label class=\"lbl\" for=\"contact_handle\">Nostr npub (White Noise chat) or X @handle</label>\n\
+<input id=\"contact_handle\" name=\"contact_handle\" type=\"text\" maxlength=\"{MAX_CONTACT_HANDLE_LEN}\" autocomplete=\"off\" placeholder=\"npub1… or @yourhandle\"{handle_val}>\n\
+<p class=\"contact-hint\">For Nostr, enter your npub1… that can be contacted via White Noise chat. For X, enter your @handle. Used only to fulfil your order and automatically deleted after {CONTACT_RETENTION_DAYS} days.</p>\n\
+</fieldset>\n"
+            ));
         }
         if link.allow_note {
             body.push_str(&format!(
@@ -2306,6 +2722,7 @@ mod tests {
             hide_when_sold_out: false,
             sort_order: 0,
             image_version: None,
+            require_contact: false,
         }
     }
 
@@ -4304,6 +4721,249 @@ mod tests {
             )?
             .unwrap();
             assert!(!qty_off.allow_quantity);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn buyer_contact_validation_encryption_purge_and_html_rendering() {
+        // 1. Validation: off discards any values; required demands at least one valid field.
+        assert_eq!(
+            validate_buyer_contact(false, Some("alice@example.com"), Some("@alice")).unwrap(),
+            None
+        );
+        assert!(validate_buyer_contact(true, None, None).is_err());
+        assert!(validate_buyer_contact(true, Some("   "), Some("")).is_err());
+
+        // Valid email alone, handle alone (X @handle or Nostr npub1), and both together.
+        let c_email = validate_buyer_contact(true, Some(" Alice+Shop@Example.COM "), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_email.email.as_deref(), Some("Alice+Shop@example.com"));
+        assert_eq!(c_email.handle, None);
+
+        let c_x = validate_buyer_contact(true, None, Some("@satoshi_btc"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_x.email, None);
+        assert_eq!(c_x.handle.as_deref(), Some("@satoshi_btc"));
+
+        let c_x_max = validate_buyer_contact(true, None, Some("@FifteenChars_01"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_x_max.handle.as_deref(), Some("@FifteenChars_01"));
+
+        // Valid NIP-19 Bech32 Nostr npub (case-insensitive normalized to lowercase).
+        let valid_npub = "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6";
+        let c_npub = validate_buyer_contact(true, None, Some(&valid_npub.to_uppercase()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_npub.handle.as_deref(), Some(valid_npub));
+
+        let c_both = validate_buyer_contact(true, Some("bob@shop.org"), Some("@bob"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_both.email.as_deref(), Some("bob@shop.org"));
+        assert_eq!(c_both.handle.as_deref(), Some("@bob"));
+
+        // Invalid emails & handles rejected.
+        for bad_email in [
+            "not-an-email",
+            "@example.com",
+            "alice@",
+            "alice@localhost",
+            "alice@bad..com",
+            "alice@bad.1",
+            "a b@example.com",
+            ".alice@example.com",
+            "alice.@example.com",
+            "a..b@example.com",
+            "alice@a@b.com",
+            "alice@example.com\n",
+            "<script>@example.com",
+        ] {
+            assert!(
+                validate_contact_email(bad_email).is_err(),
+                "bad email must fail: {bad_email:?}"
+            );
+        }
+        for bad_handle in [
+            "@",
+            "satoshi",           // missing leading @
+            "@sixteen_chars_16", // > 15 chars after @
+            "@bad-dash",         // hyphens not allowed in X handles
+            "@bad.dot",          // dots not allowed in X handles
+            "...",
+            "npub1short",
+            "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6wq", // 1-char checksum typo
+            &format!("npub1{}", "b".repeat(58)), // 'b' is invalid bech32
+            "bad handle",
+            "alice@example.com", // email belongs in the email box, not the npub/X box
+            "a@b@c.com",
+            "<script>",
+            "a\nb",
+        ] {
+            assert!(
+                validate_contact_handle(bad_handle).is_err(),
+                "bad handle must fail: {bad_handle:?}"
+            );
+        }
+        // Invalid handle fails even when email is valid (and vice versa).
+        assert!(validate_buyer_contact(true, Some("ok@example.com"), Some("bad handle")).is_err());
+        assert!(validate_buyer_contact(true, Some("not-an-email"), Some("@ok")).is_err());
+
+        // 2. HTML rendering: contact fieldset appears only when require_contact=true and escapes values.
+        let mut link = sample_link();
+        link.fixed_amount = Some("10".into());
+        let html_off = render_link_html_with_opts(
+            "Shop",
+            None,
+            &link,
+            RenderLinkOpts {
+                now: Some(1_700_000_000),
+                ..Default::default()
+            },
+        );
+        assert!(!html_off.contains("contact_email"));
+        assert!(!html_off.contains("contact_handle"));
+
+        link.require_contact = true;
+        let html_on = render_link_html_with_opts(
+            "Shop",
+            None,
+            &link,
+            RenderLinkOpts {
+                now: Some(1_700_000_000),
+                contact_email: Some("a\" onclick=\"x@example.com"),
+                contact_handle: Some("@<script>"),
+                ..Default::default()
+            },
+        );
+        assert!(html_on.contains("name=\"contact_email\""));
+        assert!(html_on.contains("name=\"contact_handle\""));
+        assert!(html_on.contains("a&quot; onclick=&quot;x@example.com"));
+        assert!(html_on.contains("@&lt;script&gt;"));
+        assert!(!html_on.contains("<script"));
+        assert!(!html_on.contains("style=\""));
+
+        // 3. Encrypted storage, AAD binding, batch read, clear, and unpaid expiry purge.
+        let db = Db::open(":memory:").unwrap();
+        db.call(move |conn| {
+            let (s, _, _) = store::create(conn, "Contact Shop", None)?;
+            let (other, _, _) = store::create(conn, "Other Shop", None)?;
+            let now = 1_700_000_000i64;
+            let pl = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "book".into(),
+                    title: "Book".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("15".into()),
+                    allow_custom: false,
+                    require_contact: true,
+                    ..Default::default()
+                },
+                now,
+            )?;
+            assert!(pl.require_contact);
+            let toggled = update(
+                conn,
+                &s.id,
+                &pl.id,
+                UpdatePayLink {
+                    require_contact: Some(false),
+                    ..Default::default()
+                },
+                now + 1,
+            )?
+            .unwrap();
+            assert!(!toggled.require_contact);
+
+            let insert_inv = |id: &str, status: &str, paid_sats: i64, expires_at: i64| -> Result<(), AppError> {
+                conn.execute(
+                    "INSERT INTO invoices
+                        (id, store_id, status, amount_sats, paid_sats, ark_address, onchain_address,
+                         expires_at, created_at, source, metadata_json)
+                     VALUES (?1, ?2, ?3, 5000, ?4, ?5, '', ?6, ?7, 'pay_link', '{}')",
+                    params![id, s.id, status, paid_sats, format!("ark1_{id}"), expires_at, now],
+                )?;
+                Ok(())
+            };
+            let late_win = crate::credit_rule::LATE_FULL_PAYMENT_SECS;
+            insert_inv("inv_paid", "paid", 5000, now - late_win - 60)?;
+            insert_inv("inv_exp_recent", "expired", 0, now - 60)?;
+            insert_inv("inv_exp_old", "expired", 0, now - late_win - 1)?;
+            insert_inv("inv_exp_late_alert", "expired", 0, now - late_win - 10)?;
+            insert_inv("inv_cancelled", "cancelled", 0, now + 600)?;
+
+            // Open unmatched alert protects inv_exp_late_alert until handled.
+            conn.execute(
+                "INSERT INTO unmatched_payments
+                    (id, address, invoice_id, rail, amount_sats, vtxo_id, reason, detected_at, created_at)
+                 VALUES ('u_late', 'ark1_inv_exp_late_alert', 'inv_exp_late_alert', 'ark', 5000, 'v_1', 'invoice_expired', ?1, ?1)",
+                params![now],
+            )?;
+
+            for id in [
+                "inv_paid",
+                "inv_exp_recent",
+                "inv_exp_old",
+                "inv_exp_late_alert",
+                "inv_cancelled",
+            ] {
+                store_invoice_contact(conn, &s.id, id, &c_both, now)?;
+            }
+
+            // Stored ciphertext is encrypted (never plaintext email/handle).
+            let raw_enc: String = conn.query_row(
+                "SELECT contact_enc FROM invoice_contacts WHERE invoice_id = 'inv_paid'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(raw_enc.starts_with(crate::secrets::PREFIX));
+            assert!(!raw_enc.contains("bob@shop.org"));
+            assert!(!raw_enc.contains("@bob"));
+
+            // Owner reads decrypted contact; other store gets None.
+            assert_eq!(get_invoice_contact(conn, &s.id, "inv_paid")?, Some(c_both.clone()));
+            assert_eq!(get_invoice_contact(conn, &other.id, "inv_paid")?, None);
+
+            // Transplanting ciphertext onto another invoice fails AEAD AAD verification cleanly.
+            conn.execute(
+                "UPDATE invoice_contacts SET contact_enc = ?1 WHERE invoice_id = 'inv_exp_recent'",
+                params![raw_enc],
+            )?;
+            assert_eq!(get_invoice_contact(conn, &s.id, "inv_exp_recent")?, None);
+            store_invoice_contact(conn, &s.id, "inv_exp_recent", &c_email, now)?;
+
+            // Unpaid expiry purge removes inv_exp_old and inv_cancelled ONLY.
+            let purged = purge_expired_unpaid_contacts(conn, now)?;
+            assert_eq!(purged, 2);
+            let batch = get_invoice_contacts_for_invoices(
+                conn,
+                &s.id,
+                &[
+                    "inv_paid".into(),
+                    "inv_exp_recent".into(),
+                    "inv_exp_old".into(),
+                    "inv_exp_late_alert".into(),
+                    "inv_cancelled".into(),
+                ],
+            )?;
+            assert_eq!(batch.get("inv_paid"), Some(&c_both));
+            assert_eq!(batch.get("inv_exp_recent"), Some(&c_email));
+            assert!(!batch.contains_key("inv_exp_old"));
+            assert_eq!(batch.get("inv_exp_late_alert"), Some(&c_both));
+            assert!(!batch.contains_key("inv_cancelled"));
+
+            // Manual clear deletes contact for the owner only.
+            assert!(!clear_invoice_contact(conn, &other.id, "inv_paid")?);
+            assert!(clear_invoice_contact(conn, &s.id, "inv_paid")?);
+            assert!(!clear_invoice_contact(conn, &s.id, "inv_paid")?);
+            assert_eq!(get_invoice_contact(conn, &s.id, "inv_paid")?, None);
             Ok(())
         })
         .await

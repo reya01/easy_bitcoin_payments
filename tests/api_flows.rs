@@ -11014,7 +11014,7 @@ async fn pay_page_buyer_contact_end_to_end_privacy_and_clear() {
         .await
         .unwrap();
     assert!(csv_body.starts_with(
-        "id,order_id,status,amount_sats,paid_sats,fiat_currency,fiat_amount,rate,created_at,paid_at,settled_at,expires_at,invoice_number,customer_name\n"
+        "\u{feff}created_at,paid_at,invoice_id,order_id,status,amount_sats,paid_sats,received_sats,fiat_currency,fiat_amount,rate,rate_source,invoice_number,customer_name\r\n"
     ));
     assert!(!csv_body.contains("alice@example.com"));
     assert!(!csv_body.contains("bob@example.org"));

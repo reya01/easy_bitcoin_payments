@@ -2703,8 +2703,10 @@ def main():
             if p.locator('[data-pl-edit-box="zine"]').count():
                 pr.append("leaving the Get Paid tab must clear PL.editingFor so the edit drawer closes")
 
-            # 3. Create form: Store item options starts collapsed, disables quantity until fixed price set, creates rich item with photo.
+            # 3. Create form: Require buyer contact starts checked by default; Store item options starts collapsed, disables quantity until fixed price set, creates rich item with photo.
             p.click('#inv-links-body button:text-is("+ New pay page")'); p.wait_for_timeout(200)
+            if not p.is_checked("#pl-require-contact"):
+                pr.append("Require buyer contact must be checked by default on + New pay page")
             if p.evaluate("document.getElementById('pl-store-opts').open"):
                 pr.append("Store item options fold must start collapsed")
             p.click("#pl-store-opts summary"); p.wait_for_timeout(150)
@@ -2719,7 +2721,6 @@ def main():
             p.fill("#pl-stock-limit", "25")
             p.check("#pl-hide-sold")
             p.fill("#pl-sort-order", "-5")
-            p.check("#pl-require-contact")
             p.set_input_files("#pl-photo", {"name": "mug.png", "mimeType": "image/png", "buffer": PNG_BYTES})
             p.click('#inv-links-body button:text-is("Create pay page")'); p.wait_for_timeout(450)
             if not rich_pl["last_create"]:

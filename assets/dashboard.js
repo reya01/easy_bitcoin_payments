@@ -4963,6 +4963,12 @@ function renderPayLinks() {
       }
     });
     f.appendChild(fCustomWrap);
+    var fReqContactWrap = el("label", "", "ack");
+    var fReqContact = el("input"); fReqContact.type = "checkbox"; fReqContact.id = "pl-require-contact"; fReqContact.checked = true;
+    fReqContactWrap.appendChild(fReqContact);
+    fReqContactWrap.appendChild(el("span", "Require buyer contact (email, Nostr npub for White Noise chat, or X @handle)"));
+    f.appendChild(fReqContactWrap);
+    f.appendChild(el("div", "On by default so orders never get lost. Uncheck for anonymous tips or donations. Encrypted on this server and auto-deleted after 90 days.", "muted"));
 
     var more = el("details", "", "more"); more.id = "pl-more";
     more.appendChild(el("summary", "More options (description, return page, visitor note)"));
@@ -4978,14 +4984,10 @@ function renderPayLinks() {
     f.appendChild(more);
 
     var storeOpts = el("details", "", "more"); storeOpts.id = "pl-store-opts";
-    storeOpts.appendChild(el("summary", "Store item options (photo, buyer contact, quantity, stock limit, close date, catalog)"));
+    storeOpts.appendChild(el("summary", "Store item options (photo, quantity, stock limit, close date, catalog)"));
 
     var fPhoto = document.createElement("input");
     fPhoto.type = "file"; fPhoto.id = "pl-photo"; fPhoto.accept = "image/png,image/jpeg,image/webp";
-    var fReqContactWrap = el("label", "", "ack");
-    var fReqContact = el("input"); fReqContact.type = "checkbox"; fReqContact.id = "pl-require-contact"; fReqContact.checked = false;
-    fReqContactWrap.appendChild(fReqContact);
-    fReqContactWrap.appendChild(el("span", "Require buyer contact (email, Nostr npub for White Noise chat, or X @handle)"));
     var fAllowQtyWrap = el("label", "", "ack");
     var fAllowQty = el("input"); fAllowQty.type = "checkbox"; fAllowQty.id = "pl-allow-qty";
     fAllowQtyWrap.appendChild(fAllowQty);
@@ -5016,8 +5018,6 @@ function renderPayLinks() {
     storeOpts.appendChild(pLab);
     storeOpts.appendChild(fPhoto);
     storeOpts.appendChild(el("div", "PNG, JPEG or WebP picture (larger ones are shrunk automatically under 250 KB).", "muted"));
-    storeOpts.appendChild(fReqContactWrap);
-    storeOpts.appendChild(el("div", "Asks buyers for at least one: an email address, a Nostr npub1… (White Noise chat), or an X @handle. Encrypted on this server and auto-deleted after 90 days.", "muted"));
     storeOpts.appendChild(fAllowQtyWrap);
     [
       ["Max quantity per order (1–50)", fMaxQty, "Only used when quantity selection is turned on."],

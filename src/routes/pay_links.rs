@@ -1185,7 +1185,7 @@ pub async fn public_submit(
     };
 
     enum InsertOutcome {
-        Created,
+        Created(String),
         AddressInUse,
         Disabled,
         GlobalPaused,
@@ -1200,7 +1200,7 @@ pub async fn public_submit(
     // state, contact requirement, quantity policy, availability, open caps,
     // address uniqueness, insert, and source tagging inside one SQLite
     // transaction. Retry once if an address collides concurrently.
-    let mut created_ok = false;
+    let mut created_label: Option<String> = None;
     let public_base_trimmed = state
         .config
         .public_base_url
@@ -1334,7 +1334,7 @@ pub async fn public_submit(
                     fresh.title.clone()
                 };
                 let note_for_db = pay_links::clean_note(&fresh, raw_note_for_tx.as_deref())
-                    .or(Some(default_label));
+                    .or_else(|| Some(default_label.clone()));
 
                 new_invoice.expires_at = tx_now + pay_links::OPEN_SECS;
                 invoice::insert_with_cap(
@@ -1361,13 +1361,13 @@ pub async fn public_submit(
                     }
                 }
                 tx.commit()?;
-                Ok(InsertOutcome::Created)
+                Ok(InsertOutcome::Created(default_label))
             })
             .await;
 
         match res {
-            Ok(InsertOutcome::Created) => {
-                created_ok = true;
+            Ok(InsertOutcome::Created(label)) => {
+                created_label = Some(label);
                 break;
             }
             Ok(InsertOutcome::Disabled) => {
@@ -1484,12 +1484,12 @@ pub async fn public_submit(
             }
         }
     }
-    if !created_ok {
+    let Some(default_label) = created_label else {
         return Ok(render_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "The wallet could not give a new payment address just now. Please try again in a moment.",
         ));
-    }
+    };
 
     let _ = issue_lightning(
         &state,

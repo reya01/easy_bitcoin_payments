@@ -235,11 +235,11 @@ var MAX_PAY_LINK_IMAGE_BYTES = 250 * 1024;
 var MAX_PAY_LINK_IMAGE_DIM = 900;
 function shrinkImage(f, maxBytes, maxDim) {
   var maxKb = Math.round(maxBytes / 1024);
-  if (f.size <= maxBytes) return Promise.resolve(f);
-  if (f.size > MAX_RAW_LOGO_BYTES) return Promise.reject(new Error("That picture is too big. Use a smaller picture."));
   if (f.type && f.type !== "image/png" && f.type !== "image/jpeg" && f.type !== "image/webp") {
     return Promise.reject(new Error("Use a PNG, JPEG or WebP picture."));
   }
+  if (f.size <= maxBytes) return Promise.resolve(f);
+  if (f.size > MAX_RAW_LOGO_BYTES) return Promise.reject(new Error("That picture is too big. Use a smaller picture."));
   return new Promise(function (resolve, reject) {
     var fr = new FileReader();
     fr.onerror = function () { reject(new Error("Use a PNG, JPEG or WebP picture.")); };
@@ -516,7 +516,7 @@ function show(name) {
   if (name === "home") { PAGE.sweeps = 0; PAGE.upkeep = 0; loadHome(); cheerCheck(true); } else { if ($("fold-upkeep")) $("fold-upkeep").open = false; if ($("health-details") && !$("health-details").dataset.hasWarn) $("health-details").open = false; }
   if (name === "help") helpOnShow();
   if (name === "orders") { PAGE.orders = 0; loadOrders(); }
-  if (name === "inv") { PAGE.inv = 0; staleLoad("invSettings", loadInvSettings); staleLoad("payLinks", loadPayLinks); loadInvList(); } else { invRequestedFold = null; PL.creating = false; PL.tpl = null; PL.createKind = "simple"; PL.buttonFor = null; PL.editingFor = null; PL.msg = ""; PL.msgErr = false; invStopWatch(); if (INV.enabled && (PL.enabled || plNeedsAttentionWhenOff())) { if ($("fold-manual-inv")) $("fold-manual-inv").open = false; if ($("fold-inv-links")) $("fold-inv-links").open = false; } }
+  if (name === "inv") { PAGE.inv = 0; staleLoad("invSettings", loadInvSettings); staleLoad("payLinks", loadPayLinks); loadInvList(); } else { var hadPlDrawer = !!(PL.creating || PL.buttonFor || PL.editingFor); invRequestedFold = null; PL.creating = false; PL.tpl = null; PL.createKind = "simple"; PL.buttonFor = null; PL.editingFor = null; PL.msg = ""; PL.msgErr = false; if (hadPlDrawer && (PL.enabled || plNeedsAttentionWhenOff())) renderPayLinks(); invStopWatch(); if (INV.enabled && (PL.enabled || plNeedsAttentionWhenOff())) { if ($("fold-manual-inv")) $("fold-manual-inv").open = false; if ($("fold-inv-links")) $("fold-inv-links").open = false; } }
   if (name === "alerts") loadAlerts();
   if (name === "hooks") { PAGE.deliveries = 0; loadDeliveries(); loadKeylock(); loadCustomWebhooks(); }
   // The emergency answer is fetched ahead, so the section is usually ready when it is opened.
@@ -1971,7 +1971,14 @@ function loadHome() {
       if (count > 0) {
         n++;
         var r = row(label, String(count), "bad");
-        var openRow = function () { if (view === "inv" && foldId) invRequestedFold = foldId; show(view); if (foldId) openFold(foldId); };
+        var openRow = function () {
+          if (view === "inv" && foldId) {
+            invRequestedFold = foldId;
+            if (foldId === "fold-inv-links") delete FRESH.payLinks;
+          }
+          show(view);
+          if (foldId) openFold(foldId);
+        };
         r.style.cursor = "pointer";
         r.tabIndex = 0;
         r.setAttribute("role", "button");
@@ -1990,10 +1997,15 @@ function loadHome() {
     add("Orders to fulfill", c.pay_link_orders_open || 0, "inv", "fold-inv-links");
     add("Oversold pay pages", c.oversold_pay_links || 0, "inv", "fold-inv-links");
     var pendingOrders = Number(c.invoices_pending || 0);
-    if (pendingOrders > 0) a.appendChild(row("Open orders", String(pendingOrders)));
+    if (pendingOrders > 0) a.appendChild(row("Pending checkouts", String(pendingOrders)));
     if (asec) asec.classList.toggle("hidden", n === 0 && pendingOrders === 0);
     var b = $("alert-badge"); var open = c.unmatched_payments_open || 0; b.textContent = String(open); b.classList.toggle("hidden", !open);
-    updateInvBadge(c.pay_link_orders_open || 0);
+    var openPlOrders = Number(c.pay_link_orders_open || 0);
+    var hasOversoldHome = Number(c.oversold_pay_links || 0) > 0;
+    if (openPlOrders !== PL.ordersOpenCount || hasOversoldHome !== plHasOversoldLink()) {
+      delete FRESH.payLinks;
+    }
+    updateInvBadge(openPlOrders);
     loadSettlementLists();
   }).catch(function (e) { var h = $("health"); clear(h); h.appendChild(el("span", e.message, "bad")); });
 }
@@ -2187,7 +2199,11 @@ function loadOrders() {
       var plMeta = (i.metadata && i.metadata.pay_link_title)
         ? " \u00b7 " + i.metadata.pay_link_title + (i.metadata.pay_link_qty > 1 ? " \u00d7 " + i.metadata.pay_link_qty : "")
         : "";
-      var r = prow(Number(i.amount_sats).toLocaleString("en-US") + " sats", (money ? money + " \u00b7 " : "") + when(i.created_at) + plMeta + ref, i.status);
+      var paidSats = Number(i.paid_sats || 0), expSats = Number(i.amount_sats || 0);
+      var satsHead = (i.status === "overpaid" && paidSats > expSats)
+        ? paidSats.toLocaleString("en-US") + " sats (expected " + expSats.toLocaleString("en-US") + ")"
+        : expSats.toLocaleString("en-US") + " sats";
+      var r = prow(satsHead, (money ? money + " \u00b7 " : "") + when(i.created_at) + plMeta + ref, i.status);
       var contactText = formatBuyerContact(i.buyer_contact);
       if (contactText) {
         var left = r.querySelector(".pl");
@@ -2200,10 +2216,18 @@ function loadOrders() {
           clrBtn.setAttribute("data-clear-contact", i.id);
           var cErr = el("span", "", "bad hidden");
           clrBtn.addEventListener("click", function () {
-            clrBtn.disabled = true; cErr.classList.add("hidden");
-            api("DELETE", "/api/v1/admin/invoices/" + encodeURIComponent(i.id) + "/contact")
-              .then(function () { cRow.remove(); delete FRESH.payLinks; })
-              .catch(function (err) { clrBtn.disabled = false; cErr.textContent = err.message || "Could not clear contact."; cErr.classList.remove("hidden"); });
+            askConfirm({
+              title: "Delete buyer contact?",
+              body: "This permanently erases the buyer's email/handle from this server and cannot be undone (otherwise it auto-deletes after 90 days).",
+              cancel: "Keep it",
+              ok: "Delete contact"
+            }).then(function (yes) {
+              if (!yes) return;
+              clrBtn.disabled = true; cErr.classList.add("hidden");
+              api("DELETE", "/api/v1/admin/invoices/" + encodeURIComponent(i.id) + "/contact")
+                .then(function () { cRow.remove(); delete FRESH.payLinks; })
+                .catch(function (err) { clrBtn.disabled = false; cErr.textContent = err.message || "Could not clear contact."; cErr.classList.remove("hidden"); });
+            });
           });
           cRow.appendChild(clrBtn);
           cRow.appendChild(cErr);
@@ -2409,10 +2433,18 @@ function renderUnmatchedCard(p) {
         clrBtn.type = "button";
         clrBtn.setAttribute("data-alert-clear-contact", p.invoice_id);
         clrBtn.addEventListener("click", function () {
-          clrBtn.disabled = true; cErr.classList.add("hidden");
-          api("DELETE", "/api/v1/admin/invoices/" + encodeURIComponent(p.invoice_id) + "/contact")
-            .then(function () { cRow.remove(); delete FRESH.payLinks; })
-            .catch(function (err) { clrBtn.disabled = false; cErr.textContent = err.message || "Could not clear contact."; cErr.classList.remove("hidden"); });
+          askConfirm({
+            title: "Delete buyer contact?",
+            body: "This permanently erases the buyer's email/handle from this server and cannot be undone (otherwise it auto-deletes after 90 days).",
+            cancel: "Keep it",
+            ok: "Delete contact"
+          }).then(function (yes) {
+            if (!yes) return;
+            clrBtn.disabled = true; cErr.classList.add("hidden");
+            api("DELETE", "/api/v1/admin/invoices/" + encodeURIComponent(p.invoice_id) + "/contact")
+              .then(function () { cRow.remove(); delete FRESH.payLinks; })
+              .catch(function (err) { clrBtn.disabled = false; cErr.textContent = err.message || "Could not clear contact."; cErr.classList.remove("hidden"); });
+          });
         });
         cRow.appendChild(clrBtn);
       }
@@ -4095,6 +4127,16 @@ function updateInvTab() {
                   : "Make a one-time invoice for a customer, or share a pay page for tips, donations, or simple store items. Turn on either one below.")));
   }
   if ($("v-inv")) $("v-inv").classList.toggle("single-view", single);
+  var plAttention = plNeedsAttentionWhenOff();
+  if ($("pl-fold-sub")) {
+    var attnParts = [];
+    if (PL.ordersOpenCount > 0) attnParts.push(PL.ordersOpenCount + (PL.ordersOpenCount === 1 ? " order to fulfill" : " orders to fulfill"));
+    var oversoldN = PL.links.filter(function (l) { return l && l.stock_limit !== null && l.stock_limit !== undefined && (l.sold_count || 0) > l.stock_limit; }).length;
+    if (oversoldN > 0) attnParts.push(oversoldN + " oversold");
+    $("pl-fold-sub").textContent = attnParts.length
+      ? attnParts.join(" \u00b7 ") + " \u2014 tap to review."
+      : "Shareable pages for tips, donations, or simple store items.";
+  }
   var fm = $("fold-manual-inv"), fl = $("fold-inv-links");
   if (fm) {
     fm.classList.toggle("hidden", !INV.enabled);
@@ -4103,7 +4145,7 @@ function updateInvTab() {
   }
   if (fl) {
     fl.classList.toggle("hidden", !plShow);
-    if ((single && plShow) || (plShow && invRequestedFold === "fold-inv-links")) fl.open = true;
+    if ((single && plShow) || (plShow && invRequestedFold === "fold-inv-links") || (both && !invDualMode && !invRequestedFold && plAttention)) fl.open = true;
     else if (!plShow || (both && !invDualMode && invRequestedFold !== "fold-inv-links")) fl.open = false;
   }
   invDualMode = both;
@@ -4151,7 +4193,7 @@ function renderInvSettings() {
   var m = el("p", "", "msg hidden"); m.id = "inv-set-msg"; box.appendChild(m);
 }
 
-var PL = { enabled: false, base: "", accent: null, links: [], orders: [], ordersOpenCount: 0, ordersHandledPage: 0, ordersHandledOpen: false, createKind: "simple", creating: false, tpl: null, buttonFor: null, editingFor: null, buttonLabels: {}, msg: "", msgErr: false };
+var PL = { enabled: false, base: "", accent: null, links: [], orders: [], ordersErr: "", ordersOpenCount: 0, ordersHandledPage: 0, ordersHandledOpen: false, createKind: "simple", creating: false, tpl: null, buttonFor: null, editingFor: null, buttonLabels: {}, msg: "", msgErr: false };
 function updateInvBadge(n) {
   var count = Number(n || 0);
   if (!isFinite(count) || count < 0) count = 0;
@@ -4191,9 +4233,16 @@ function plEpochToLocalInput(sec) {
 function plLocalInputToEpoch(val) {
   var s = String(val || "").trim();
   if (!s) return null;
-  var ms = Date.parse(s);
-  if (!isFinite(ms) || ms <= 0) return NaN;
-  return Math.floor(ms / 1000);
+  var m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(s);
+  if (m) {
+    var d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] || 0));
+    var ms = d.getTime();
+    if (!isFinite(ms) || ms <= 0) return NaN;
+    return Math.floor(ms / 1000);
+  }
+  var parsed = Date.parse(s);
+  if (!isFinite(parsed) || parsed <= 0) return NaN;
+  return Math.floor(parsed / 1000);
 }
 function plParseCloseInput(inp, initialVal, initialEpoch) {
   if (plHasBadInput(inp)) return NaN;
@@ -4285,6 +4334,12 @@ function plPresetsPlaceholder(currency) {
   if (c === "JPY") return "500, 1000, 2000";
   return "3, 5, 10";
 }
+function plFixedPlaceholder(currency) {
+  var c = String(currency || "USD").toUpperCase();
+  if (c === "SATS") return "25000";
+  if (c === "JPY") return "3000";
+  return "25";
+}
 function plFormatAmt(currency, amt) {
   var c = String(currency || "").toUpperCase();
   var t = String(amt == null ? "" : amt).trim();
@@ -4312,21 +4367,29 @@ function plCopyText(text, onOk, onErr) {
     onErr();
   }
 }
-function plCopyUrl(url) {
+function plCopyUrl(url, btn) {
   plCopyText(
     url,
-    function () { say("pl-msg", "Link copied."); },
+    function () {
+      say("pl-msg", "Link copied.");
+      if (btn) {
+        var orig = btn.getAttribute("data-orig-label") || btn.textContent;
+        btn.setAttribute("data-orig-label", orig);
+        btn.textContent = "\u2713 Copied!";
+        setTimeout(function () { btn.textContent = orig; }, 1800);
+      }
+    },
     function () { say("pl-msg", "Your browser could not copy. Copy this address manually: " + url, true); }
   );
 }
-function plShareUrl(title, text, url) {
-  if (typeof navigator.share !== "function") return plCopyUrl(url);
+function plShareUrl(title, text, url, btn) {
+  if (typeof navigator.share !== "function") return plCopyUrl(url, btn);
   var data = { url: url };
   if (title) data.title = title;
   if (text) data.text = text;
   navigator.share(data).catch(function (e) {
     if (e && e.name === "AbortError") return;
-    plCopyUrl(url);
+    plCopyUrl(url, btn);
   });
 }
 function plSlugify(text) {
@@ -4403,7 +4466,10 @@ function plCopySnippet(text, okMsg, btn) {
   );
 }
 function plIsLocalBase(base) {
-  return /^https?:\/\/(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\]|\[f[cd][0-9a-f]{2}:|\[fe80:|[^/:?#]+\.(local|lan|home\.arpa|internal)(?=[:/?#]|$))/i.test(String(base || ""));
+  var s = String(base || "");
+  if (/^https?:\/\/(localhost|0\.0\.0\.0|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\]|\[f[cd][0-9a-f]{2}:|\[fe80:|[^/:?#]+\.(local|lan|home\.arpa|internal)(?=[:/?#]|$))/i.test(s)) return true;
+  var m = /^https?:\/\/([^/:?#]+)/i.exec(s);
+  return !!(m && m[1].indexOf(".") < 0 && m[1].indexOf("[") < 0);
 }
 function plIsPlainHttpNonLoopback(base) {
   var s = String(base || "");
@@ -4434,20 +4500,25 @@ function renderPayLinksSettings() {
 }
 function loadPayLinks(force) {
   var g = ++GEN.payLinks;
-  var ordersReq = api("GET", "/api/v1/admin/pay-links/orders").catch(function () { return null; });
+  var ordersReq = api("GET", "/api/v1/admin/pay-links/orders")
+    .then(function (ord) { return { ok: true, data: ord }; })
+    .catch(function (err) { return { ok: false, err: (err && err.message) || "Could not load store orders right now." }; });
   return Promise.all([api("GET", "/api/v1/admin/pay-links"), ordersReq]).then(function (pair) {
     if (g !== GEN.payLinks) return;
-    var r = pair[0], ord = pair[1];
+    var r = pair[0], ordWrap = pair[1];
     PL.enabled = !!r.enabled;
     PL.base = (r.public_base || location.origin).replace(/\/$/, "");
     PL.accent = (r.accent && /^#[0-9a-f]{6}$/i.test(r.accent)) ? r.accent.toLowerCase() : null;
     PL.links = r.links || [];
-    if (ord && Array.isArray(ord.orders)) {
-      PL.orders = ord.orders;
-      PL.ordersOpenCount = typeof ord.open_count === "number"
-        ? ord.open_count
+    if (ordWrap && ordWrap.ok && ordWrap.data && Array.isArray(ordWrap.data.orders)) {
+      PL.ordersErr = "";
+      PL.orders = ordWrap.data.orders;
+      PL.ordersOpenCount = typeof ordWrap.data.open_count === "number"
+        ? ordWrap.data.open_count
         : PL.orders.filter(function (o) { return !o.handled_at; }).length;
       updateInvBadge(PL.ordersOpenCount);
+    } else if (ordWrap && !ordWrap.ok) {
+      PL.ordersErr = ordWrap.err;
     }
     if (PL.buttonFor && !PL.links.some(function (x) { return x.id === PL.buttonFor && x.active; })) {
       PL.buttonFor = null;
@@ -4455,6 +4526,8 @@ function loadPayLinks(force) {
     if (PL.editingFor && !PL.links.some(function (x) { return x.id === PL.editingFor; })) {
       PL.editingFor = null;
     }
+    var pendingOffMsg = (!PL.enabled && !plNeedsAttentionWhenOff() && PL.msg) ? { text: PL.msg, err: PL.msgErr } : null;
+    if (pendingOffMsg) { PL.msg = ""; PL.msgErr = false; }
     updateInvTab();
     // Never wipe an open creation form, website-button editor, or edit/restock drawer
     // if a background refresh finishes while the owner is typing. Explicit mutations
@@ -4472,7 +4545,17 @@ function loadPayLinks(force) {
       if (!PL.enabled) { PL.creating = false; PL.tpl = null; PL.buttonFor = null; if (!plNeedsAttentionWhenOff()) PL.editingFor = null; }
       renderPayLinks();
     }
-  }).catch(function () { if (g !== GEN.payLinks) return; delete FRESH.payLinks; });
+    if (pendingOffMsg && $("pl-set-msg")) say("pl-set-msg", pendingOffMsg.text, pendingOffMsg.err);
+  }).catch(function (err) {
+    if (g !== GEN.payLinks) return;
+    delete FRESH.payLinks;
+    var box = $("inv-links-body");
+    if (box && !box.childNodes.length && (PL.enabled || plNeedsAttentionWhenOff())) {
+      var errBox = el("div", "", "card");
+      retryCard(errBox, (err && err.message) || "Could not load Pay Pages right now.", function () { loadPayLinks(true); });
+      box.appendChild(errBox);
+    }
+  });
 }
 function plFindOrder(invoiceId) {
   for (var i = 0; i < PL.orders.length; i++) {
@@ -4486,12 +4569,19 @@ function plBuildOrderCard(o, isHandled) {
   var head = el("div", "", "pl-item-head");
   var qtySuffix = (o.quantity && o.quantity > 1) ? (" \u00d7 " + o.quantity) : "";
   head.appendChild(el("strong", (o.pay_link_title || "Store item") + qtySuffix));
-  var stLabel = o.status === "overpaid" ? "Overpaid" : (isHandled ? "Processed" : "Paid");
-  var stClass = o.status === "overpaid" ? "st st-warn" : (isHandled ? "st" : "st st-ok");
+  var stLabel = o.status === "overpaid"
+    ? (isHandled ? "Processed \u00b7 Overpaid" : "Overpaid")
+    : (isHandled ? "Processed" : "Paid");
+  var stClass = (o.status === "overpaid" && !isHandled) ? "st st-warn" : (isHandled ? "st" : "st st-ok");
   head.appendChild(el("span", stLabel, stClass));
   card.appendChild(head);
 
-  var amtParts = [Number(o.paid_sats || o.amount_sats || 0).toLocaleString("en-US") + " sats"];
+  var paidSats = Number(o.paid_sats || o.amount_sats || 0);
+  var expectedSats = Number(o.amount_sats || 0);
+  var amtText = (o.status === "overpaid" && expectedSats > 0 && paidSats > expectedSats)
+    ? (paidSats.toLocaleString("en-US") + " sats (expected " + expectedSats.toLocaleString("en-US") + ", +" + (paidSats - expectedSats).toLocaleString("en-US") + " sats extra)")
+    : (paidSats.toLocaleString("en-US") + " sats");
+  var amtParts = [amtText];
   if (o.fiat_amount && o.fiat_currency) {
     amtParts.push(o.fiat_currency + " " + plFormatAmt(o.fiat_currency, o.fiat_amount));
   }
@@ -4542,7 +4632,16 @@ function plBuildOrderCard(o, isHandled) {
           updateInvBadge(PL.ordersOpenCount);
           delete FRESH.payLinks;
           delete FRESH.home;
-          renderPayLinksOrders("Order marked as processed.");
+          updateInvTab();
+          var doneMsg = contactText
+            ? "Order marked as processed. Buyer contact auto-deletes after 90 days (or clear it in Processed orders)."
+            : "Order marked as processed.";
+          if (!PL.enabled && !plNeedsAttentionWhenOff()) {
+            renderPayLinks();
+            if ($("pl-set-msg")) say("pl-set-msg", doneMsg);
+            return;
+          }
+          renderPayLinksOrders(doneMsg);
           if (PL.ordersOpenCount > localOpen) loadPayLinks(true);
         })
         .catch(function (err) { btn.disabled = false; say("pl-ord-msg", err.message || "Could not update order.", true); });
@@ -4562,6 +4661,7 @@ function plBuildOrderCard(o, isHandled) {
           updateInvBadge(PL.ordersOpenCount);
           delete FRESH.payLinks;
           delete FRESH.home;
+          updateInvTab();
           renderPayLinksOrders("Order moved back to Orders to fulfill.");
         })
         .catch(function (err) { btn.disabled = false; say("pl-ord-msg", err.message || "Could not update order.", true); });
@@ -4571,15 +4671,25 @@ function plBuildOrderCard(o, isHandled) {
   }
   if (contactText) {
     var clrBtn = button("Clear contact", function (btn) {
-      btn.disabled = true;
-      api("DELETE", "/api/v1/admin/invoices/" + encodeURIComponent(o.invoice_id) + "/contact")
-        .then(function () {
-          var live = plFindOrder(o.invoice_id) || o;
-          live.buyer_contact = null;
-          delete FRESH.payLinks;
-          renderPayLinksOrders("Buyer contact deleted.");
-        })
-        .catch(function (err) { btn.disabled = false; say("pl-ord-msg", err.message || "Could not clear contact.", true); });
+      askConfirm({
+        title: "Delete buyer contact?",
+        body: isHandled
+          ? "This permanently deletes the buyer\u2019s email or chat handle from this server. Payment history and amounts stay untouched."
+          : "This order is not marked processed yet. Deleting the buyer\u2019s email or chat handle cannot be undone \u2014 make sure you have already saved or used it to fulfill their order.",
+        cancel: "Keep contact",
+        ok: "Delete contact"
+      }).then(function (yes) {
+        if (!yes) return;
+        btn.disabled = true;
+        api("DELETE", "/api/v1/admin/invoices/" + encodeURIComponent(o.invoice_id) + "/contact")
+          .then(function () {
+            var live = plFindOrder(o.invoice_id) || o;
+            live.buyer_contact = null;
+            delete FRESH.payLinks;
+            renderPayLinksOrders("Buyer contact deleted.");
+          })
+          .catch(function (err) { btn.disabled = false; say("pl-ord-msg", err.message || "Could not clear contact.", true); });
+      });
     }, "small");
     clrBtn.setAttribute("data-pl-clear-contact", o.invoice_id);
     acts.appendChild(clrBtn);
@@ -4591,6 +4701,14 @@ function renderPayLinksOrders(flashMsg) {
   var wrap = $("pl-orders-wrap");
   if (!wrap) return;
   clear(wrap);
+  if (PL.ordersErr) {
+    wrap.appendChild(el("h3", "Orders to fulfill"));
+    var errCard = el("div", "", "card");
+    errCard.id = "pl-open-orders";
+    retryCard(errCard, PL.ordersErr, function () { loadPayLinks(true); });
+    wrap.appendChild(errCard);
+    return;
+  }
   var hasStore = PL.links.some(plIsStoreLink);
   if (!PL.orders.length && !hasStore && !(PL.ordersOpenCount > 0)) return;
 
@@ -4614,10 +4732,24 @@ function renderPayLinksOrders(flashMsg) {
     openCard.appendChild(el("span", totalOpen > 0
       ? "More open orders exist \u2014 refresh to load them."
       : "All caught up \u2014 no orders waiting.", "muted"));
+    if (totalOpen > 0) {
+      var refBar = el("div", "", "btns");
+      refBar.appendChild(button("Refresh orders", function (btn) {
+        btn.disabled = true;
+        loadPayLinks(true);
+      }, "small"));
+      openCard.appendChild(refBar);
+    }
   } else {
     openOrders.forEach(function (o) { openCard.appendChild(plBuildOrderCard(o, false)); });
     if (totalOpen > openOrders.length) {
       openCard.appendChild(el("p", "Showing " + openOrders.length + " of " + totalOpen + " open orders \u2014 more load automatically as you process them.", "muted"));
+      var moreBar = el("div", "", "btns");
+      moreBar.appendChild(button("Refresh orders", function (btn) {
+        btn.disabled = true;
+        loadPayLinks(true);
+      }, "small"));
+      openCard.appendChild(moreBar);
     }
   }
   wrap.appendChild(openCard);
@@ -4737,13 +4869,13 @@ function renderPayLinksList() {
       if (l.return_url) item.appendChild(el("div", "Returns to " + l.return_url, "muted"));
 
       var acts = el("div", "", "btns");
-      if (l.active && typeof navigator.share === "function") {
-        acts.appendChild(button("Share", function () {
-          plShareUrl(l.title, l.title + " — " + plPriceSummary(l), url);
+      if (PL.enabled && l.active && typeof navigator.share === "function") {
+        acts.appendChild(button("Share", function (btn) {
+          plShareUrl(l.title, l.title + " — " + plPriceSummary(l), url, btn);
         }, "small primary"));
       }
-      acts.appendChild(button("Copy link", function () { plCopyUrl(url); }, "small"));
-      if (l.active) {
+      acts.appendChild(button("Copy link", function (btn) { plCopyUrl(url, btn); }, "small"));
+      if (PL.enabled && l.active) {
         var openBtn = plOpenLink(url, "Open");
         if (openBtn) acts.appendChild(openBtn);
         var btnOpen = PL.buttonFor === l.id;
@@ -4769,7 +4901,9 @@ function renderPayLinksList() {
       acts.appendChild(button("Delete", function (btn) {
         askConfirm({
           title: "Delete \"" + l.title + "\"?",
-          body: "The page /pay/" + l.slug + " will stop working right away. Past payments made through it stay in your history.",
+          body: isStore
+            ? ("The page /pay/" + l.slug + " will stop working right away. Past payments and any open orders stay in your history and Orders to fulfill.")
+            : ("The page /pay/" + l.slug + " will stop working right away. Past payments made through it stay in your history."),
           cancel: "Keep it",
           ok: "Delete pay page"
         }).then(function (yes) {
@@ -4792,6 +4926,7 @@ function renderPayLinksList() {
         var ebox = el("div", "", "pl-edit-box");
         ebox.setAttribute("data-pl-edit-box", l.slug);
         ebox.appendChild(el("strong", "Edit or restock \"" + l.title + "\""));
+        ebox.appendChild(el("div", "Web address (/pay/" + l.slug + "), currency (" + l.currency + "), and price cannot be changed after creation \u2014 pause this page and create a new one if you need a different price.", "muted"));
 
         var eKind = el("select");
         eKind.setAttribute("data-pl-edit-kind", l.slug);
@@ -4810,6 +4945,9 @@ function renderPayLinksList() {
         eRet.setAttribute("data-pl-edit-return", l.slug);
 
         var eKindL = el("label", "Pay page type"); eKindL.appendChild(eKind); ebox.appendChild(eKindL);
+        var eKindHint = el("div", "", "muted");
+        eKindHint.setAttribute("data-pl-edit-kind-hint", l.slug);
+        ebox.appendChild(eKindHint);
         var eTitleL = el("label", "Page title"); eTitleL.appendChild(eTitle); ebox.appendChild(eTitleL);
         var eDescL = el("label", "Description (optional)"); eDescL.appendChild(eDesc); ebox.appendChild(eDescL);
         var eRetL = el("label", "Return page after paying (optional)"); eRetL.appendChild(eRet); ebox.appendChild(eRetL);
@@ -4866,13 +5004,32 @@ function renderPayLinksList() {
           eAllowQty.addEventListener("change", syncEditQty);
         }
 
+        function syncEditKindHint() {
+          if (eKind.value === "store") {
+            eKindHint.textContent = "Store items show up in Orders to fulfill when paid and alert your phone (when Phone alerts are on).";
+            return;
+          }
+          var hasStoreFlags = eReqContact.checked || eStock.value.trim() !== "" || !!(eAllowQty && eAllowQty.checked);
+          eKindHint.textContent = hasStoreFlags
+            ? "Note: turning off buyer contact, stock limit, and quantity below is required for this page to act as a Simple pay page."
+            : "Simple pay pages skip the Orders to fulfill checklist.";
+        }
+        eKind.addEventListener("change", function () {
+          if (eKind.value === "store" && !eReqContact.checked) eReqContact.checked = true;
+          syncEditKindHint();
+        });
+        eReqContact.addEventListener("change", syncEditKindHint);
+        eStock.addEventListener("input", syncEditKindHint);
+        if (eAllowQty) eAllowQty.addEventListener("change", syncEditKindHint);
+        syncEditKindHint();
+
         var eClose = el("input"); eClose.type = "datetime-local";
         var initialCloseVal = plEpochToLocalInput(l.closes_at);
         eClose.value = initialCloseVal;
         eClose.setAttribute("data-pl-edit-closes", l.slug);
         var eCloseWrap = el("div");
         var eCloseL = el("label", "Close date (optional)"); eCloseL.appendChild(eClose); eCloseWrap.appendChild(eCloseL);
-        eCloseWrap.appendChild(el("div", "Leave blank to stay open indefinitely.", "muted"));
+        eCloseWrap.appendChild(el("div", "Leave blank to stay open indefinitely. Uses your device\u2019s local time.", "muted"));
         eGrid.appendChild(eCloseWrap);
         ebox.appendChild(eGrid);
 
@@ -5024,7 +5181,7 @@ function renderPayLinksList() {
         item.appendChild(ebox);
       }
 
-      if (l.active && PL.buttonFor === l.id && /^https?:\/\//i.test(url)) {
+      if (PL.enabled && l.active && PL.buttonFor === l.id && /^https?:\/\//i.test(url)) {
         var bbox = el("div", "", "pl-btn-box");
         bbox.setAttribute("data-pl-button-box", l.slug);
         bbox.appendChild(el("strong", "Put a button on any website"));
@@ -5210,6 +5367,9 @@ function renderPayLinks() {
   var dirUrl = PL.base + "/pay";
   intro.appendChild(el("div", dirUrl, "pl-url"));
   intro.appendChild(el("p", "Share this main page or any individual page below. Every visitor gets a fresh Lightning & Ark checkout.", "muted"));
+  if (plIsLocalBase(PL.base)) {
+    intro.appendChild(el("p", "This uses your server\u2019s current address. Once you connect your own domain (Settings \u2192 Use your own address), share that address instead.", "muted"));
+  }
   var dirRow = el("div", "", "btns");
   dirRow.appendChild(button(PL.creating ? "Close form" : "+ New pay page", function () {
     PL.creating = !PL.creating;
@@ -5220,11 +5380,12 @@ function renderPayLinks() {
   var dirOpen = plOpenLink(dirUrl, "Open");
   if (dirOpen) dirRow.appendChild(dirOpen);
   if (typeof navigator.share === "function") {
-    dirRow.appendChild(button("Share main link", function () {
-      plShareUrl("Pay with Bitcoin", "Choose a payment option:", dirUrl);
+    dirRow.appendChild(button("Share main link", function (btn) {
+      plShareUrl("Pay with Bitcoin", "Choose a payment option:", dirUrl, btn);
     }, "small"));
   }
-  dirRow.appendChild(button("Copy main link", function () { plCopyUrl(dirUrl); }, "small"));
+  dirRow.appendChild(button("Copy main link", function (btn) { plCopyUrl(dirUrl, btn); }, "small"));
+  dirRow.appendChild(button("How Store items work", function () { openHelpTopic("rich-pay-pages"); }, "small"));
   intro.appendChild(dirRow);
   var msg = el("p", PL.msg || "", "msg" + (PL.msg ? (PL.msgErr ? " bad" : " ok") : " hidden"));
   msg.id = "pl-msg";
@@ -5248,6 +5409,8 @@ function renderPayLinks() {
     if (FIAT && curList.indexOf(FIAT.code) >= 0) fCur.value = FIAT.code;
     var fPresets = el("input"); fPresets.type = "text"; fPresets.id = "pl-presets"; fPresets.autocomplete = "off"; fPresets.placeholder = plPresetsPlaceholder(fCur.value);
     var fFixed = el("input"); fFixed.type = "text"; fFixed.id = "pl-fixed"; fFixed.inputMode = "decimal"; fFixed.autocomplete = "off"; fFixed.placeholder = "Leave blank for tips & donations";
+    var fFixedLabel = el("label", "Fixed price (optional)"); fFixedLabel.setAttribute("for", "pl-fixed");
+    var fFixedHint = el("div", "Leave blank to let visitors pick a button or enter their own amount.", "muted");
     var fCustomWrap = el("label", "", "ack"); var fCustom = el("input"); fCustom.type = "checkbox"; fCustom.id = "pl-custom"; fCustom.checked = (initKind === "simple");
     fCustomWrap.appendChild(fCustom); fCustomWrap.appendChild(el("span", "Allow visitors to enter a custom amount"));
 
@@ -5263,33 +5426,74 @@ function renderPayLinks() {
 
     var tplBtns = {};
     var onFixedChanged = null;
-    var kindNote = el("div", "Early testing \u2014 every paid store item order alerts your phone and shows up in Orders to fulfill on this tab.", "muted");
+    var storeOpts = null;
+    var fAllowQty = null;
+    var fStock = null;
+    var fCloses = null;
+    var fPhoto = null;
+    var fShowDir = null;
+    var fHideSold = null;
+    var fSort = null;
+    var kindNote = el("div", "", "muted");
     kindNote.id = "pl-kind-note";
+    if (LAST_PHONE && LAST_PHONE.state === "on") {
+      kindNote.textContent = "Early testing \u2014 every paid store item order alerts your phone and shows up in Orders to fulfill on this tab.";
+    } else if (LAST_PHONE && LAST_PHONE.state !== "on") {
+      kindNote.appendChild(el("span", "Early testing \u2014 every paid store item order shows up in Orders to fulfill on this tab. Turn on Phone alerts on the Alerts tab to get notified on your phone. "));
+      kindNote.appendChild(button("Open Alerts", function () { show("alerts"); }, "small"));
+    } else {
+      kindNote.textContent = "Early testing \u2014 every paid store item order shows up in Orders to fulfill on this tab (and alerts your phone when Phone alerts are on).";
+    }
     var kindPicker = plBuildKindPicker(initKind, function (kind) {
       applyCreateKind(kind, false);
     });
     function applyCreateKind(kind, keepFields) {
       PL.createKind = (kind === "store") ? "store" : "simple";
+      var isStoreMode = PL.createKind === "store";
       var kb = kindPicker._btns;
       Object.keys(kb).forEach(function (k) {
         var on = k === PL.createKind;
         kb[k].classList.toggle("on", on);
         kb[k].setAttribute("aria-pressed", on ? "true" : "false");
       });
-      kindNote.classList.toggle("hidden", PL.createKind !== "store");
+      kindNote.classList.toggle("hidden", !isStoreMode);
+      fFixedLabel.textContent = isStoreMode ? "Price" : "Fixed price (optional)";
+      fFixedHint.textContent = isStoreMode
+        ? "Set the price for this item (or leave blank to let buyers pick an amount)."
+        : "Leave blank to let visitors pick a button or enter their own amount.";
+      fFixed.placeholder = isStoreMode ? plFixedPlaceholder(fCur.value) : "Leave blank for tips & donations";
+      fTitle.placeholder = isStoreMode ? "Signed poster" : "Buy me a coffee";
+      fSlug.placeholder = isStoreMode ? "signed-poster" : "coffee";
+      fDesc.placeholder = isStoreMode ? "Limited run \u2014 ships in 3 days" : "Thanks for supporting what I build!";
+      if (storeOpts) {
+        if (isStoreMode) {
+          storeOpts.open = true;
+        } else if (!keepFields) {
+          var untouchedStore = (!fAllowQty || !fAllowQty.checked)
+            && (!fStock || !fStock.value.trim())
+            && (!fCloses || !fCloses.value.trim())
+            && (!fPhoto || !(fPhoto.files && fPhoto.files.length))
+            && (!fShowDir || fShowDir.checked)
+            && (!fHideSold || !fHideSold.checked)
+            && (!fSort || fSort.value === "0");
+          if (untouchedStore) storeOpts.open = false;
+        }
+      }
       if (!keepFields) {
         PL.tpl = null;
-        Object.keys(tplBtns).forEach(function (k) { tplBtns[k].classList.remove("on"); });
-        fReqContact.checked = (PL.createKind === "store");
-        fCustom.checked = (PL.createKind === "simple");
-        if (PL.createKind === "simple" && !fFixed.dataset.edited) fFixed.value = "";
-        if (PL.createKind === "store" && !fPresets.dataset.edited) fPresets.value = "";
+        Object.keys(tplBtns).forEach(function (k) {
+          tplBtns[k].classList.remove("on");
+          tplBtns[k].setAttribute("aria-pressed", "false");
+        });
+        fReqContact.checked = isStoreMode;
+        fCustom.checked = !isStoreMode;
+        if (!isStoreMode && !fFixed.dataset.edited) fFixed.value = "";
+        if (isStoreMode && !fPresets.dataset.edited) fPresets.value = "";
         if (onFixedChanged) onFixedChanged();
       }
     }
     f.appendChild(kindPicker);
     f.appendChild(kindNote);
-    applyCreateKind(initKind, true);
 
     function updateSlugPreview() {
       var slug = fSlug.value.trim() || "your-name";
@@ -5306,6 +5510,7 @@ function renderPayLinks() {
     fFixed.addEventListener("input", function () { fFixed.dataset.edited = "1"; });
     fCur.addEventListener("change", function () {
       fPresets.placeholder = plPresetsPlaceholder(fCur.value);
+      if (PL.createKind === "store") fFixed.placeholder = plFixedPlaceholder(fCur.value);
       if (PL.tpl && !fPresets.dataset.edited && !fFixed.dataset.edited) {
         var amts = plTemplateAmounts(PL.tpl, fCur.value);
         fPresets.value = amts.presets;
@@ -5318,7 +5523,11 @@ function renderPayLinks() {
     function applyTemplate(tpl) {
       PL.tpl = tpl.id;
       applyCreateKind(tpl.kind || "simple", true);
-      Object.keys(tplBtns).forEach(function (k) { tplBtns[k].classList.toggle("on", k === tpl.id); });
+      Object.keys(tplBtns).forEach(function (k) {
+        var on = k === tpl.id;
+        tplBtns[k].classList.toggle("on", on);
+        tplBtns[k].setAttribute("aria-pressed", on ? "true" : "false");
+      });
       var amts = plTemplateAmounts(tpl.id, fCur.value);
       fTitle.value = tpl.title;
       fSlug.value = tpl.slug;
@@ -5334,8 +5543,10 @@ function renderPayLinks() {
       updateSlugPreview();
     }
     PL_TEMPLATES.forEach(function (tpl) {
-      var b = el("button", "", "pl-tpl" + (PL.tpl === tpl.id ? " on" : ""));
+      var isOn = PL.tpl === tpl.id;
+      var b = el("button", "", "pl-tpl" + (isOn ? " on" : ""));
       b.type = "button"; b.setAttribute("data-tpl", tpl.id);
+      b.setAttribute("aria-pressed", isOn ? "true" : "false");
       b.appendChild(el("strong", tpl.name));
       b.appendChild(el("span", tpl.desc));
       b.addEventListener("click", function () { applyTemplate(tpl); });
@@ -5348,8 +5559,7 @@ function renderPayLinks() {
       ["Page title", fTitle, "Shown at the top of the page."],
       ["Web address (/pay/...)", fSlug, fSlugHint],
       ["Currency", fCur, ""],
-      ["Quick-pick buttons (optional)", fPresets, "Comma-separated amounts visitors can tap (ignored when a fixed price is set)."],
-      ["Fixed price (optional)", fFixed, "Leave blank to let visitors pick a button or enter their own amount."]
+      ["Quick-pick buttons (optional)", fPresets, "Comma-separated amounts visitors can tap (ignored when a fixed price is set)."]
     ].forEach(function (item) {
       var l = el("label", item[0]); l.setAttribute("for", item[1].id); f.appendChild(l);
       f.appendChild(item[1]);
@@ -5358,6 +5568,9 @@ function renderPayLinks() {
         else f.appendChild(item[2]);
       }
     });
+    f.appendChild(fFixedLabel);
+    f.appendChild(fFixed);
+    f.appendChild(fFixedHint);
     f.appendChild(fCustomWrap);
     f.appendChild(fReqContactWrap);
     f.appendChild(el("div", "Off by default for simple pay pages; turned on automatically when you pick Store item so orders never get lost. Encrypted on this server and auto-deleted after 90 days.", "muted"));
@@ -5375,27 +5588,27 @@ function renderPayLinks() {
     more.appendChild(fNoteWrap);
     f.appendChild(more);
 
-    var storeOpts = el("details", "", "more"); storeOpts.id = "pl-store-opts";
+    storeOpts = el("details", "", "more"); storeOpts.id = "pl-store-opts";
     storeOpts.appendChild(el("summary", "Store item options (photo, quantity, stock limit, close date, catalog)"));
 
-    var fPhoto = document.createElement("input");
+    fPhoto = document.createElement("input");
     fPhoto.type = "file"; fPhoto.id = "pl-photo"; fPhoto.accept = "image/png,image/jpeg,image/webp";
     var fAllowQtyWrap = el("label", "", "ack");
-    var fAllowQty = el("input"); fAllowQty.type = "checkbox"; fAllowQty.id = "pl-allow-qty";
+    fAllowQty = el("input"); fAllowQty.type = "checkbox"; fAllowQty.id = "pl-allow-qty";
     fAllowQtyWrap.appendChild(fAllowQty);
     fAllowQtyWrap.appendChild(el("span", "Allow quantity selection (fixed-price items only)"));
     var fMaxQty = el("input"); fMaxQty.type = "number"; fMaxQty.id = "pl-max-qty"; fMaxQty.min = "1"; fMaxQty.max = "50"; fMaxQty.step = "1"; fMaxQty.value = "10";
-    var fStock = el("input"); fStock.type = "number"; fStock.id = "pl-stock-limit"; fStock.min = "1"; fStock.max = "1000000"; fStock.step = "1"; fStock.placeholder = "Unlimited";
-    var fCloses = el("input"); fCloses.type = "datetime-local"; fCloses.id = "pl-closes-at";
+    fStock = el("input"); fStock.type = "number"; fStock.id = "pl-stock-limit"; fStock.min = "1"; fStock.max = "1000000"; fStock.step = "1"; fStock.placeholder = "Unlimited";
+    fCloses = el("input"); fCloses.type = "datetime-local"; fCloses.id = "pl-closes-at";
     var fShowDirWrap = el("label", "", "ack");
-    var fShowDir = el("input"); fShowDir.type = "checkbox"; fShowDir.id = "pl-show-dir"; fShowDir.checked = true;
+    fShowDir = el("input"); fShowDir.type = "checkbox"; fShowDir.id = "pl-show-dir"; fShowDir.checked = true;
     fShowDirWrap.appendChild(fShowDir);
     fShowDirWrap.appendChild(el("span", "Show this item on my /pay storefront"));
     var fHideSoldWrap = el("label", "", "ack");
-    var fHideSold = el("input"); fHideSold.type = "checkbox"; fHideSold.id = "pl-hide-sold"; fHideSold.checked = false;
+    fHideSold = el("input"); fHideSold.type = "checkbox"; fHideSold.id = "pl-hide-sold"; fHideSold.checked = false;
     fHideSoldWrap.appendChild(fHideSold);
     fHideSoldWrap.appendChild(el("span", "Hide from /pay automatically when sold out"));
-    var fSort = el("input"); fSort.type = "number"; fSort.id = "pl-sort-order"; fSort.min = "-10000"; fSort.max = "10000"; fSort.step = "1"; fSort.value = "0";
+    fSort = el("input"); fSort.type = "number"; fSort.id = "pl-sort-order"; fSort.min = "-10000"; fSort.max = "10000"; fSort.step = "1"; fSort.value = "0";
 
     function syncQtyControls() {
       var hasFixed = fFixed.value.trim() !== "";
@@ -5415,7 +5628,7 @@ function renderPayLinks() {
     [
       ["Max quantity per order (1–50)", fMaxQty, "Only used when quantity selection is turned on."],
       ["Stock limit (optional)", fStock, "Leave blank for unlimited. Automatically stops new checkouts once sold out."],
-      ["Close date (optional)", fCloses, "Automatically stops new checkouts at this date and time."],
+      ["Close date (optional)", fCloses, "Automatically stops new checkouts at this date and time (uses your device\u2019s local time)."],
       ["Catalog sort order", fSort, "Lower numbers appear first on /pay (0 is default)."]
     ].forEach(function (item) {
       var l = el("label", item[0]); l.setAttribute("for", item[1].id); storeOpts.appendChild(l);
@@ -5452,6 +5665,10 @@ function renderPayLinks() {
       var closesVal = plParseCloseInput(fCloses);
       if (typeof closesVal === "number" && isNaN(closesVal)) {
         say("pl-form-msg", "Enter a valid close date and time, or leave it blank.", true);
+        return;
+      }
+      if (closesVal !== null && closesVal <= Math.floor(Date.now() / 1000)) {
+        say("pl-form-msg", "Close date is in the past. Pick a future date and time, or leave it blank.", true);
         return;
       }
       var photoFile = fPhoto.files && fPhoto.files[0];
@@ -5520,6 +5737,7 @@ function renderPayLinks() {
     f.appendChild(cb);
     box.appendChild(f);
 
+    applyCreateKind(initKind, true);
     if (PL.tpl) {
       var picked = PL_TEMPLATES.filter(function (t) { return t.id === PL.tpl; })[0];
       if (picked) applyTemplate(picked);

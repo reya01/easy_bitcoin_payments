@@ -1402,8 +1402,7 @@ pub fn create(
         }
         if presets.is_empty() && !input.allow_custom {
             return Err(AppError::BadRequest(
-                "Set a fixed amount, add preset amounts, or allow visitors to enter an amount."
-                    .into(),
+                "Set a fixed price, add quick-pick amounts, or allow a custom amount.".into(),
             ));
         }
     }

@@ -295,6 +295,11 @@ fn valid_ascii_domain(domain: &str) -> bool {
 /// Basic RFC-aligned email format check (single `@`, clean local part, valid
 /// domain with dot + alphabetic TLD, no whitespace or control characters).
 pub fn validate_contact_email(raw: &str) -> Result<String, AppError> {
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::BadRequest(
+            "Enter a valid email address (for example, you@example.com).".into(),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_CONTACT_EMAIL_LEN {
         return Err(AppError::BadRequest(
@@ -390,6 +395,12 @@ fn valid_bech32_npub(lower: &str) -> bool {
 /// Validate a Nostr `npub1…` (contactable via White Noise chat) or an X `@handle`
 /// (`@` followed by 1–15 letters, numbers, or underscores).
 pub fn validate_contact_handle(raw: &str) -> Result<String, AppError> {
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::BadRequest(
+            "Enter a Nostr npub1… (for White Noise chat) or an X @handle (for example, @satoshi)."
+                .into(),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_CONTACT_HANDLE_LEN {
         return Err(AppError::BadRequest(
@@ -448,8 +459,8 @@ pub fn validate_buyer_contact(
     if !required {
         return Ok(None);
     }
-    let email_in = raw_email.map(str::trim).filter(|s| !s.is_empty());
-    let handle_in = raw_handle.map(str::trim).filter(|s| !s.is_empty());
+    let email_in = raw_email.filter(|s| !s.trim().is_empty());
+    let handle_in = raw_handle.filter(|s| !s.trim().is_empty());
     if email_in.is_none() && handle_in.is_none() {
         return Err(AppError::BadRequest(
             "Enter an email address, a Nostr npub1… (White Noise chat), or an X @handle so the seller can reach you.".into(),

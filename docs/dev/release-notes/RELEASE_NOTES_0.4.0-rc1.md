@@ -1,19 +1,19 @@
-# 0.4.0: release notes and test sheet
+# 0.4.0-rc1: release notes and test sheet
 
 Paste the "Release notes" section into the GitHub release. The test sheet is for the owner's own verification (including a fresh 1 GB RAM DigitalOcean droplet test and upgrading the live server from `0.3.10-rc1`).
 
 ## Release notes
 
-**Easy Bitcoin Payments, v0.4.0: steady shops & invoices, Rich Pay Pages (Store items in Early testing), encrypted buyer contact & fulfillment checklist, and 1 GB RAM VPS optimizations.**
+**Easy Bitcoin Payments, v0.4.0-rc1: steady shops & invoices, Rich Pay Pages (Store items in Early testing), encrypted buyer contact & fulfillment checklist, and 1 GB RAM VPS optimizations.**
 
-`v0.4.0` is the first non-prerelease (`latest`) release of Easy Bitcoin Payments, backed by **42+ days of live mainnet use with zero lost funds** and **`1,114,100+` sats received across `148+` real payments**. **EBP is still experimental and has not yet had an independent security audit** — keep amounts small and read `docs/KNOWN_ISSUES.md` first. Fresh installs default to **Mainnet: real bitcoin (experimental)** with a warning and required confirmation checkbox, with **Signet: play money (for testing)** one click away.
+This is a **release candidate** for `v0.4.0`, backed by **42+ days of live mainnet use with zero lost funds** and **`1,114,100+` sats received across `148+` real payments**. **EBP is still experimental and has not yet had an independent security audit** — keep amounts small and read `docs/KNOWN_ISSUES.md` first. Fresh installs default to **Mainnet: real bitcoin (experimental)** with a warning and required confirmation checkbox, with **Signet: play money (for testing)** one click away.
 
 **Upgrade notes:**
 - **Download a fresh encrypted backup first (`Settings → Backups`)** and confirm you have your 12 recovery words saved before updating.
   - Updating from `0.3.10-rc1` runs three automatic, additive SQLite migrations (`24` → `27`: `0025_pay_links_rich.sql`, `0026_pay_link_contact.sql`, `0027_pay_link_orders.sql`) plus one startup-idempotent index (`idx_pay_link_fulfillments_list_order`). Existing Pay Pages stay **Simple pay pages** with buyer contact turned off unless they already have store features enabled.
   - Updating from `0.3.9-rc1` or earlier also upgrades bundled `barkd` to `0.9.3` (which runs one-way `barkd` wallet migration `m0045_htlc_preimage`) and runs `0024_perf_indexes.sql`.
-- **First `latest` release:** because `v0.4.0` has no `-rc` suffix, GitHub marks it as **Latest**. Fresh `START_HERE.md` x86_64 installs now pull the Cosign-verified `v0.4.0` image automatically, and existing release-candidate servers will see `0.4.0` offered on **Home → Update**.
-- **WooCommerce plugin (`0.4.0`):** version-label bump only since `0.3.9-rc1` (no PHP or JS behavior changed since `0.3.9-rc1`; requires **WordPress 6.8+, PHP 8.1+, and WooCommerce 10.6+** as since `0.3.4`). Updating the plugin zip is optional if you already run `0.3.9-rc1` or `0.3.10-rc1`, and clears any "plugin is older" notice.
+- **Pre-release convention:** `v0.4.0-rc1` is published as a GitHub pre-release while Rich Pay Pages and 1 GB droplet testing are verified live. Fresh `START_HERE.md` x86_64 installs and **Home → Update** both pick up `v0.4.0-rc1` automatically.
+- **WooCommerce plugin (`0.4.0-rc1`):** version-label bump only since `0.3.9-rc1` (no PHP or JS behavior changed since `0.3.9-rc1`; requires **WordPress 6.8+, PHP 8.1+, and WooCommerce 10.6+** as since `0.3.4`). Updating the plugin zip is optional if you already run `0.3.9-rc1` or `0.3.10-rc1`, and clears any "plugin is older" notice.
 - **No breaking changes** to existing backups, APIs, settings, or shop connections.
 
 ### What is new since `0.3.10-rc1`
@@ -48,14 +48,14 @@ Paste the "Release notes" section into the GitHub release. The test sheet is for
 
 ### Updating
 
-On **your payment server**: first download a fresh backup under **Settings → Backups**. Then open **Home → Update**, check the version (`0.4.0`), digest, and "signature OK", tick both boxes (backup taken, recovery words still saved), and confirm. To run the update from the DigitalOcean Console instead, see "Update a DigitalOcean server from the Console" in `docs/UPGRADING.md`.
+On **your payment server**: first download a fresh backup under **Settings → Backups**. Then open **Home → Update**, check the version (`0.4.0-rc1`), digest, and "signature OK", tick both boxes (backup taken, recovery words still saved), and confirm. To run the update from the DigitalOcean Console instead, see "Update a DigitalOcean server from the Console" in `docs/UPGRADING.md`.
 
 On **your WooCommerce site** (optional if already on `0.3.9-rc1` or `0.3.10-rc1`, as only the plugin version label changed): Plugins → Add New Plugin → Upload Plugin → choose `ebp-bitcoin-woocommerce.zip` → **Install Now** → **Replace current with uploaded**. Your settings are kept.
 
 ### Known limits (also in `docs/KNOWN_ISSUES.md`)
 
 - **Still experimental (no independent security audit yet):** keep amounts small on mainnet; independent security audit is planned for `v0.5` (Issue #444).
-- **Store item Pay Pages (`Early testing`):** new in `v0.4.0` and ready for real-world testing; buyer contacts are encrypted at rest and auto-deleted after 90 days, and custom webhooks receive buyer contact if you configure one.
+- **Store item Pay Pages (`Early testing`):** new in `v0.4.0-rc1` and ready for real-world testing; buyer contacts are encrypted at rest and auto-deleted after 90 days, and custom webhooks receive buyer contact if you configure one.
 - **1 GB RAM DigitalOcean droplet support:** requires an `x86_64` droplet using the prebuilt signed image + 2 GB swap (do **not** set `EBP_BUILD_FROM_SOURCE=1` on 1 GB RAM); heavy traffic bursts still prefer 2 GB.
 - Bull Bitcoin quotes USD, EUR, CAD and AUD (the other four default sources quote all seven currencies).
 - The running-release check can be faked by someone with full control of the server, and does not prove the code has no bugs.
@@ -69,9 +69,9 @@ On **your WooCommerce site** (optional if already on `0.3.9-rc1` or `0.3.10-rc1`
 
 1. **Create a 1 GB droplet:** DigitalOcean → Ubuntu 24.04 LTS (`x86_64`), **Basic → Regular → 1 GB / 1 CPU** (~$6/month), paste `deploy/cloud-init.yaml` into **User Data** (`docs/START_HERE.md`).
 2. **Verify swap, prebuilt image pull & memory headroom** (in DigitalOcean Console):
-   - Confirm `vps-setup.sh` pulled the Cosign-verified `v0.4.0` image without compiling Rust (total setup ~2–4 minutes).
+   - Confirm `vps-setup.sh` pulled the Cosign-verified `v0.4.0-rc1` image without compiling Rust (total setup ~2–4 minutes).
    - Run `swapon --show && free -h && docker stats --no-stream`: confirm `/swapfile` (`2G`) is active, `ebp` + `caddy` fit comfortably inside 1 GB RAM + 2 GB swap (~350–550 MB total RSS at idle).
-3. **Setup wizard:** open the setup URL, verify Step 4 pre-selects **Mainnet (experimental)** with the warning and required checkbox (pick **Signet** or a tiny **Mainnet** test), finish setup, and check **Settings → Get help** (`0.4.0`, `Database version: 27`, `barkd 0.9.3`, all Doctor checks OK).
+3. **Setup wizard:** open the setup URL, verify Step 4 pre-selects **Mainnet (experimental)** with the warning and required checkbox (pick **Signet** or a tiny **Mainnet** test), finish setup, and check **Settings → Get help** (`0.4.0-rc1`, `Database version: 27`, `barkd 0.9.3`, all Doctor checks OK).
 4. **Rich Pay Pages end-to-end (Simple + Store item):**
    - Open **Get Paid → Pay Pages** → turn Pay Pages on → click **+ New pay page** and confirm **Simple pay page** is selected by default.
    - Switch to **Store item (`Early testing`)**, confirm buyer contact is checked by default, add a title, fixed price (e.g. 1,000 sats), quantity (max 3), stock limit (2), and upload a test item photo. Save and check `/pay` (catalog card grid + photo + `"2 left"`) and `/pay/{slug}` (hero photo, quantity dropdown, live total, email / Nostr `npub1…` / X `@handle` validation).
@@ -81,15 +81,15 @@ On **your WooCommerce site** (optional if already on `0.3.9-rc1` or `0.3.10-rc1`
      - Test **Edit / Restock**, **Mark as processed** (confirm it moves to collapsed **Processed orders (1)**), and **Clear contact** (confirm confirmation dialog, and reload `/i/{id}` to confirm the footer still states contact was saved rather than rewriting history).
 5. **Backup & verify on 1 GB RAM:** **Settings → Backups → Download a backup**, then **Check a backup** to confirm the streaming backup completes smoothly without memory pressure.
 
-### Part B — Upgrade your existing mainnet server (`0.3.10-rc1` → `0.4.0`, ~10 minutes)
+### Part B — Upgrade your existing mainnet server (`0.3.10-rc1` → `0.4.0-rc1`, ~10 minutes)
 
 1. **Download a fresh backup first** (**Settings → Backups**).
-2. **Update from Home:** **Home → Update** → confirm `0.4.0`, digest, and "signature OK", tick both boxes, and confirm.
+2. **Update from Home:** **Home → Update** → confirm `0.4.0-rc1`, digest, and "signature OK", tick both boxes, and confirm.
 3. **Post-upgrade sanity checks:**
-   - **Settings → Get help:** confirm `0.4.0`, `Database version: 27`, `barkd 0.9.3`, and 8/8 Doctor checks OK.
+   - **Settings → Get help:** confirm `0.4.0-rc1`, `Database version: 27`, `barkd 0.9.3`, and 8/8 Doctor checks OK.
    - **Get Paid → Pay Pages:** confirm existing Pay Pages stayed `Simple` with buyer contact off; optionally try creating a Store item Pay Page.
    - **Alerts:** confirm **Payments that need you** shows *"Nothing here — good."* with past handled items neatly folded under **Past handled payments (N)**.
-   - Optional: upload `ebp-bitcoin-woocommerce.zip` (`0.4.0`) on WooCommerce to clear any "plugin is older" notice.
+   - Optional: upload `ebp-bitcoin-woocommerce.zip` (`0.4.0-rc1`) on WooCommerce to clear any "plugin is older" notice.
 
 ### Part C — Remaining Day 2 invoice drill (`10a + 10d`, ~5 minutes, if not yet run)
 

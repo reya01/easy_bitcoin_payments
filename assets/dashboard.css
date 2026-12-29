@@ -344,8 +344,10 @@ button.linkish{background:none;border:none;box-shadow:none;padding:4px 0;color:v
 @keyframes fun-spark-pop{0%{transform:translateY(0) scale(.5);opacity:0}25%{opacity:1}100%{transform:translateY(-36px) scale(1.2);opacity:0}}
 @media(prefers-reduced-motion:reduce){.fun-flyer,.fun-streak,.fun-btc-coin,.fun-puff,.fun-ring,.fun-smoke,.fun-spark{display:none!important}.fun-toast,.fun-art img{animation:none!important}}
 
-/* Custom webhook option checkboxes (Connect tab) */
+/* Connect tab fold icons and custom webhook option checkboxes */
+#fold-woo-shop{--ic:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 9l1.5-5h15L21 9'/%3E%3Cpath d='M3 9a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0'/%3E%3Cpath d='M5 12v8h14v-8'/%3E%3Cpath d='M10 20v-5h4v5'/%3E%3C/svg%3E")}
 #fold-custom-hooks{--ic:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1'/%3E%3Cpath d='M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1'/%3E%3C/svg%3E")}
+#fold-deliveries{--ic:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 6h13M8 12h13M8 18h13'/%3E%3Ccircle cx='4' cy='6' r='1'/%3E%3Ccircle cx='4' cy='12' r='1'/%3E%3Ccircle cx='4' cy='18' r='1'/%3E%3C/svg%3E")}
 .checks{display:flex;flex-direction:column;gap:4px;margin:10px 0 4px}
 .chk{display:flex;align-items:center;gap:12px;min-height:44px;margin:0;padding:4px 0;font-size:15px;color:var(--fg);cursor:pointer}
 .chk input{width:24px;height:24px;flex:none;margin:0;accent-color:var(--accent)}

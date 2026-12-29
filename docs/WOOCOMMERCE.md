@@ -55,7 +55,7 @@ Open both in their own browser tabs and keep them side by side:
 
 - **Your payment server:** your server's address followed by `/admin`. Sign in with
   your admin password, then tap **Connect** in the bar at the very bottom of the
-  screen. Its heading says "Connect your shop".
+  screen and open **Connect your WooCommerce shop**.
 - **Your WooCommerce site:** **WooCommerce → Settings → Payments**, then **Manage**
   next to **Bitcoin (Easy Bitcoin Payments)**. The same three steps are listed at
   the top of it.

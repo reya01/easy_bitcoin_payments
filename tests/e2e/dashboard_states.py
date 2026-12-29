@@ -6,7 +6,7 @@ until it is confirmed), the "Password changed" message, the "Forgot your passwor
 link, retry buttons when a card cannot load, real links to the guides, and that
 problem messages are announced.  Run: python3 tests/e2e/dashboard_states.py
 """
-import json, os, sys
+import json, os, sys, urllib.parse
 from playwright.sync_api import sync_playwright
 from page_assets import HEADERS, parse_shard, serve_asset, watch_csp
 
@@ -111,6 +111,7 @@ def main():
 
         def c_confirms(p, pr, calls):
             p.click('#tabs button[data-v="hooks"]')
+            p.click("#fold-woo-shop > summary")
             p.fill("#hook-url", "https://shop.example/wc-api/ebp")
             p.fill("#hook-pw", "a good long password")
             # signing secret
@@ -198,6 +199,7 @@ def main():
 
         def c_resend(p, pr, calls):
             p.click('#tabs button[data-v="hooks"]')
+            p.click("#fold-deliveries > summary")
             p.wait_for_timeout(300)
             buttons = p.locator("#deliveries button:text-is('Resend')")
             if buttons.count() != 1: pr.append(f"only the failed notice should offer Resend, saw {buttons.count()}")
@@ -216,6 +218,7 @@ def main():
 
         def c_resend_fails(p, pr, calls):
             p.click('#tabs button[data-v="hooks"]')
+            p.click("#fold-deliveries > summary")
             p.wait_for_timeout(300)
             p.click("#deliveries button:text-is('Resend')"); p.wait_for_timeout(300)
             want(pr, "error shown", p.inner_text("#deliveries-msg"), "Could not queue it")
@@ -282,6 +285,7 @@ def main():
             if "buyer@example.com" in p.inner_text("#orders"):
                 pr.append("buyer contact must disappear immediately after Clear contact")
             p.click('#tabs button[data-v="hooks"]')
+            p.click("#fold-deliveries > summary")
             p.wait_for_timeout(300)
             dtxt = p.inner_text("#deliveries")
             want(pr, "delivery log labels custom endpoint", dtxt, "[Zapier]")
@@ -1342,6 +1346,7 @@ def main():
 
         def c_docs(p, pr, calls):
             p.click('#tabs button[data-v="hooks"]')
+            p.click("#fold-woo-shop > summary")
             p.fill("#hook-url", "https://shop.example/x"); p.fill("#hook-pw", "a good long password"); p.click("#hook-save"); p.wait_for_timeout(300)
             a = p.locator("#hook-msg a")
             if a.count() != 1: pr.append("the server-problem message should contain a link to Known issues")
@@ -2145,7 +2150,7 @@ def main():
             except Exception: pass
             # A late answer can draw the rows again, closed. Open them, then check a few times that
             # they stayed open before the case clicks inside them.
-            js = "document.querySelectorAll('#v-set details.fold, #v-alerts details.fold, #keylock-box').forEach(function(d){d.open=true})"
+            js = "document.querySelectorAll('#v-set details.fold, #v-alerts details.fold, #v-hooks details.fold, #keylock-box').forEach(function(d){d.open=true})"
             closed = "[...document.querySelectorAll('#v-set details.fold, #v-alerts details.fold')].some(function(d){return d.offsetParent !== null && !d.open})"
             p.evaluate(js)
             for _ in range(6):
@@ -3084,6 +3089,74 @@ def main():
             name = "public Pay Page: assets/pay-qty.js live quantity preview works cleanly under strict CSP"
             print(("FAIL  " if problems else "PASS  ") + name + ("  -> " + "; ".join(problems) if problems else ""))
             return not problems
+
+        def connect_folds_handler(path, req, calls):
+            base = path.split("?")[0]
+            if base == "/api/v1/admin/status":
+                code, st = signed_in(path, req, calls)
+                st = json.loads(json.dumps(st))
+                st["counters"]["webhooks_failed"] = 1
+                st["counters"]["shop_webhooks_failed"] = 1
+                return code, st
+            if base == "/api/v1/webhook-deliveries":
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(req.url).query)
+                limit = int((qs.get("limit") or ["100"])[0])
+                offset = int((qs.get("offset") or ["0"])[0])
+                all_rows = [
+                    {
+                        "id": f"whd_{i:02d}",
+                        "event": "invoice.paid",
+                        "status": "failed" if i == 0 else "delivered",
+                        "attempts": 6 if i == 0 else 1,
+                        "last_error": "HTTP 500" if i == 0 else None,
+                        "created_at": f"2026-12-28T10:{59 - i:02d}:00Z",
+                    }
+                    for i in range(12)
+                ]
+                return 200, all_rows[offset:offset + limit]
+            return signed_in(path, req, calls)
+
+        def c_connect_folds_and_log(p, pr, calls):
+            p.click('#tabs button[data-v="hooks"]')
+            p.wait_for_timeout(300)
+            for fid in ("fold-woo-shop", "fold-custom-hooks", "fold-deliveries"):
+                if p.evaluate(f"document.getElementById('{fid}').open"):
+                    pr.append(f"#{fid} should start collapsed on Connect tab")
+            want(pr, "WooCommerce fold title", p.inner_text("#fold-woo-shop > summary"), "Connect your WooCommerce shop")
+            want(pr, "Notification log failed hint", p.inner_text("#deliv-fold-sub"), "1 failed notification on page 1")
+            p.click("#fold-woo-shop > summary")
+            p.click("#fold-deliveries > summary")
+            p.wait_for_timeout(150)
+            if not p.is_visible("#hook-url"):
+                pr.append("expanding #fold-woo-shop should reveal #hook-url")
+            # Page 1 must show exactly 10 deliveries and offer Older ->
+            rows_p1 = p.locator("#deliveries .row").count()
+            if rows_p1 != 10:
+                pr.append(f"Notification log page 1 must show 10 rows, saw {rows_p1}")
+            want(pr, "page 1 label", p.inner_text("#deliveries .pager"), "Page 1")
+            p.click('#deliveries .pager button:text-is("Older →")')
+            p.wait_for_timeout(250)
+            rows_p2 = p.locator("#deliveries .row").count()
+            if rows_p2 != 2:
+                pr.append(f"Notification log page 2 must show remaining 2 rows, saw {rows_p2}")
+            want(pr, "page 2 label", p.inner_text("#deliveries .pager"), "Page 2")
+            # Leaving Connect and coming back must fold everything cleanly again
+            p.click('#tabs button[data-v="home"]')
+            p.wait_for_timeout(250)
+            p.click('#tabs button[data-v="hooks"]')
+            p.wait_for_timeout(200)
+            for fid in ("fold-woo-shop", "fold-custom-hooks", "fold-deliveries"):
+                if p.evaluate(f"document.getElementById('{fid}').open"):
+                    pr.append(f"#{fid} should re-fold when leaving Connect tab")
+            # Jumping from Home's failed-notifications row opens Notification log automatically
+            p.click('#tabs button[data-v="home"]')
+            p.wait_for_timeout(250)
+            p.click('#attention .row:has-text("Notifications failing to reach your shop")')
+            p.wait_for_timeout(250)
+            if not p.evaluate("document.getElementById('fold-deliveries').open"):
+                pr.append("Home failed-notifications row should open #fold-deliveries")
+
+        ok &= run_case(pw, "Connect tab: WooCommerce, custom webhooks, and Notification log start collapsed, re-fold on leave, and log shows 10 per page", connect_folds_handler, c_connect_folds_and_log)
 
         ok &= run_pay_qty_csp_case(pw)
     print(f"SHARD_SUMMARY shard={_SHARD['k']}/{_SHARD['n']} ran={_SHARD['ran']} total={_SHARD['i']}")

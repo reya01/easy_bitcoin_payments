@@ -4155,16 +4155,16 @@ function updateInvTab() {
   if ($("inv-page-title")) $("inv-page-title").textContent = "Get Paid";
   if ($("inv-page-sub")) {
     $("inv-page-sub").textContent = both
-      ? "Shareable pay pages & simple store items, or one-time invoices for a specific customer. Tap one to open it."
+      ? "Shareable pay pages & one-page stores, or one-time invoices for a specific customer. Tap one to open it."
       : (INV.enabled
           ? "Make a one-time invoice for a customer and send it by email or chat."
           : (PL.enabled
-              ? "Shareable pages for tips, donations, or simple one-page store items. Drop a link on any website or social bio."
+              ? "Shareable pages for tips, donations, or a one-page store. Drop a link on any website or social bio."
               : (plShow
                   ? (PL.loadErr
                       ? "Could not load Pay Pages right now — try again below."
                       : "Pay Pages are currently off, but you still have store orders or oversold items to resolve below.")
-                  : "Make a one-time invoice for a customer, or share a pay page for tips, donations, or simple store items. Turn on either one below.")));
+                  : "Make a one-time invoice for a customer, or share a pay page for tips, donations, or a one-page store. Turn on either one below.")));
   }
   if ($("v-inv")) $("v-inv").classList.toggle("single-view", single);
   var plAttention = plNeedsAttentionWhenOff();
@@ -4175,7 +4175,7 @@ function updateInvTab() {
     if (oversoldN > 0) attnParts.push(oversoldN + " oversold");
     $("pl-fold-sub").textContent = attnParts.length
       ? attnParts.join(" \u00b7 ") + " \u2014 tap to review."
-      : "Shareable pages for tips, donations, or simple store items.";
+      : "Shareable pages for tips, donations, or a one-page store.";
   }
   var fm = $("fold-manual-inv"), fl = $("fold-inv-links");
   if (fm) {
@@ -4622,7 +4622,7 @@ function plBuildOrderCard(o, isHandled) {
   card.setAttribute("data-pl-order", o.invoice_id);
   var head = el("div", "", "pl-item-head");
   var qtySuffix = (o.quantity && o.quantity > 1) ? (" \u00d7 " + o.quantity) : "";
-  head.appendChild(el("strong", (o.pay_link_title || "Store item") + qtySuffix));
+  head.appendChild(el("strong", (o.pay_link_title || "One-page store order") + qtySuffix));
   var stLabel = o.status === "overpaid"
     ? (isHandled ? "Processed \u00b7 Overpaid" : "Overpaid")
     : (isHandled ? "Processed" : "Paid");
@@ -4910,7 +4910,7 @@ function renderPayLinksList() {
 
       var pills = el("div", "", "pl-head-pills");
       var isStore = plIsStoreLink(l);
-      if (isStore) pills.appendChild(el("span", "Store item", "st"));
+      if (isStore) pills.appendChild(el("span", "One-page store", "st"));
       if (!l.active) pills.appendChild(el("span", "Paused", "st st-warn"));
       var soldCount = typeof l.sold_count === "number" ? l.sold_count : 0;
       if (l.stock_limit !== null && l.stock_limit !== undefined) {
@@ -5008,7 +5008,7 @@ function renderPayLinksList() {
         var eKind = el("select");
         eKind.setAttribute("data-pl-edit-kind", l.slug);
         var optSimple = el("option", "Simple pay page (tips & donations)"); optSimple.value = "simple";
-        var optStore = el("option", "Store item \u2014 Early testing (orders & phone alerts)"); optStore.value = "store";
+        var optStore = el("option", "One-page store \u2014 Early testing (orders & phone alerts)"); optStore.value = "store";
         eKind.appendChild(optSimple);
         eKind.appendChild(optStore);
         eKind.value = l.kind === "store" ? "store" : "simple";
@@ -5083,7 +5083,7 @@ function renderPayLinksList() {
 
         function syncEditKindHint() {
           if (eKind.value === "store") {
-            eKindHint.textContent = "Store items show up in Orders to fulfill when paid and alert your phone (when Phone alerts are on).";
+            eKindHint.textContent = "One-page store pages show up in Orders to fulfill when paid and alert your phone (when Phone alerts are on).";
             return;
           }
           var hasStoreFlags = eReqContact.checked || eStock.value.trim() !== "" || !!(eAllowQty && eAllowQty.checked);
@@ -5377,7 +5377,7 @@ function renderPayLinksList() {
     var empty = el("div", "", "card");
     empty.id = "pl-empty";
     empty.appendChild(el("h3", "What kind of page do you want?"));
-    empty.appendChild(el("p", "Choose a simple pay page for tips & donations, or a one-page store item that collects buyer details and tracks orders.", "muted"));
+    empty.appendChild(el("p", "Choose a simple pay page for tips & donations, or a one-page store that collects buyer details and tracks orders.", "muted"));
     empty.appendChild(plBuildKindPicker(null, function (kind) {
       PL.creating = true; PL.tpl = null; PL.createKind = kind;
       PL.msg = ""; PL.msgErr = false;
@@ -5412,7 +5412,7 @@ function plBuildKindPicker(activeKind, onSelect) {
     },
     {
       id: "store",
-      title: "Store item",
+      title: "One-page store",
       badge: "Early testing",
       desc: "Sell a product, service, or ticket on one simple page. Asks the buyer for an email or chat handle and alerts you when an order comes in."
     }
@@ -5499,7 +5499,7 @@ function renderPayLinks() {
     }, "small"));
   }
   dirRow.appendChild(button("Copy main link", function (btn) { plCopyUrl(dirUrl, btn); }, "small"));
-  dirRow.appendChild(button("How Store items work", function () { openHelpTopic("rich-pay-pages"); }, "small"));
+  dirRow.appendChild(button("How One-page store works", function () { openHelpTopic("rich-pay-pages"); }, "small"));
   intro.appendChild(dirRow);
   var msg = el("p", topMsg, "msg" + (topMsg ? (topMsgErr ? " bad" : " ok") : " hidden"));
   msg.id = "pl-msg";
@@ -5512,7 +5512,7 @@ function renderPayLinks() {
     var f = el("div", "", "card");
     f.id = "pl-create-card";
     f.appendChild(el("h3", "New pay page"));
-    f.appendChild(el("p", "Starts as a simple pay page, or pick Store item below to collect buyer details and track orders:", "muted"));
+    f.appendChild(el("p", "Starts as a simple pay page, or pick One-page store below to collect buyer details and track orders:", "muted"));
 
     var fTitle = el("input"); fTitle.type = "text"; fTitle.id = "pl-title"; fTitle.maxLength = 80; fTitle.autocomplete = "off"; fTitle.placeholder = "Buy me a coffee";
     var fSlug = el("input"); fSlug.type = "text"; fSlug.id = "pl-slug"; fSlug.maxLength = 48; fSlug.autocomplete = "off"; fSlug.spellcheck = false; fSlug.placeholder = "coffee";
@@ -5560,12 +5560,12 @@ function renderPayLinks() {
     var kindNote = el("div", "", "muted");
     kindNote.id = "pl-kind-note";
     if (LAST_PHONE && LAST_PHONE.state === "on") {
-      kindNote.textContent = "Early testing \u2014 every paid store item order alerts your phone and shows up in Orders to fulfill on this tab.";
+      kindNote.textContent = "Early testing \u2014 every paid one-page store order alerts your phone and shows up in Orders to fulfill on this tab.";
     } else if (LAST_PHONE && LAST_PHONE.state !== "on") {
-      kindNote.appendChild(el("span", "Early testing \u2014 every paid store item order shows up in Orders to fulfill on this tab. Turn on Phone alerts on the Alerts tab to get notified on your phone. "));
+      kindNote.appendChild(el("span", "Early testing \u2014 every paid one-page store order shows up in Orders to fulfill on this tab. Turn on Phone alerts on the Alerts tab to get notified on your phone. "));
       kindNote.appendChild(button("Open Alerts", function () { show("alerts"); }, "small"));
     } else {
-      kindNote.textContent = "Early testing \u2014 every paid store item order shows up in Orders to fulfill on this tab (and alerts your phone when Phone alerts are on).";
+      kindNote.textContent = "Early testing \u2014 every paid one-page store order shows up in Orders to fulfill on this tab (and alerts your phone when Phone alerts are on).";
     }
     var kindPicker = plBuildKindPicker(initKind, function (kind) {
       applyCreateKind(kind, false);
@@ -5710,7 +5710,7 @@ function renderPayLinks() {
     f.appendChild(fFixedHint);
     f.appendChild(fCustomWrap);
     f.appendChild(fReqContactWrap);
-    f.appendChild(el("div", "Off by default for simple pay pages; turned on automatically when you pick Store item so orders never get lost. Encrypted on this server and auto-deleted after 90 days.", "muted"));
+    f.appendChild(el("div", "Off by default for simple pay pages; turned on automatically when you pick One-page store so orders never get lost. Encrypted on this server and auto-deleted after 90 days.", "muted"));
 
     var more = el("details", "", "more"); more.id = "pl-more";
     more.appendChild(el("summary", "More options (description, return page, visitor note)"));
@@ -5726,7 +5726,7 @@ function renderPayLinks() {
     f.appendChild(more);
 
     storeOpts = el("details", "", "more"); storeOpts.id = "pl-store-opts";
-    storeOpts.appendChild(el("summary", "Store item options (photo, quantity, stock limit, close date, catalog)"));
+    storeOpts.appendChild(el("summary", "One-page store options (photo, quantity, stock limit, close date, catalog)"));
 
     fPhoto = document.createElement("input");
     fPhoto.type = "file"; fPhoto.id = "pl-photo"; fPhoto.accept = "image/png,image/jpeg,image/webp";

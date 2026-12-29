@@ -266,7 +266,7 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
         )),
         "pay_link_order_paid" => Some((
             "New Pay Page order to fulfill",
-            "A customer paid for a Pay Page store item. Open your dashboard, Get Paid, to see their details and mark it processed.",
+            "A customer paid on your one-page store. Open your dashboard, Get Paid, to see their details and mark it processed.",
         )),
         _ => None,
     }

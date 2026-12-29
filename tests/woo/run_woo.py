@@ -124,11 +124,11 @@ with open(PHP_INI, "w") as _f:
 os.chmod(PHP_INI, 0o644)
 
 
+WOO_CACHE_DIR = os.environ.get("EBP_WOO_CACHE_DIR") or ""
+
+
 def wpcli(*args):
-    return sh("docker", "run", "--rm", "--network", NET, "--add-host=host.docker.internal:host-gateway", "--volumes-from", "woo-wp", "--user", "33:33",
-              "-v", f"{PHP_INI}:/usr/local/etc/php/conf.d/zz-memory.ini:ro",
-              "-e", "WORDPRESS_DB_HOST=woo-db", "-e", "WORDPRESS_DB_USER=wp", "-e", "WORDPRESS_DB_PASSWORD=wp",
-              "-e", "WORDPRESS_DB_NAME=wp", "wordpress:cli", "wp", *args)
+    return sh("docker", "exec", "woo-cli", "wp", *args)
 
 
 def fake(**kw):
@@ -138,13 +138,31 @@ def fake(**kw):
 def cleanup():
     for p in procs:
         p.terminate()
-    sh("docker", "rm", "-f", "woo-wp", "woo-db", check=False)
+    sh("docker", "rm", "-f", "woo-cli", "woo-wp", "woo-db", check=False)
     sh("docker", "network", "rm", NET, check=False)
+
+
+def pull_images_parallel(images):
+    # Only pull images not already present locally, and pull them concurrently.
+    missing = [
+        img for img in dict.fromkeys(images)
+        if subprocess.run(["docker", "image", "inspect", img], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0
+    ]
+    if not missing:
+        return
+    pullers = [subprocess.Popen(["docker", "pull", "-q", img], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for img in missing]
+    for img, p in zip(missing, pullers):
+        _, err = p.communicate()
+        if p.returncode != 0:
+            raise RuntimeError(f"docker pull {img} failed: {err.strip()}")
 
 
 def main():
     data = os.path.join(tmp, "data")
     os.makedirs(data)
+    if WOO_CACHE_DIR:
+        os.makedirs(WOO_CACHE_DIR, exist_ok=True)
+    pull_images_parallel(["mariadb:11", WP_IMAGE, "wordpress:cli"])
     sh("docker", "network", "create", NET)
     sh("docker", "run", "-d", "--name", "woo-db", "--network", NET, "-e", "MARIADB_ROOT_PASSWORD=root",
        "-e", "MARIADB_DATABASE=wp", "-e", "MARIADB_USER=wp", "-e", "MARIADB_PASSWORD=wp", "mariadb:11")
@@ -155,6 +173,17 @@ def main():
        "-v", f"{PHP_INI}:/usr/local/etc/php/conf.d/zz-memory.ini:ro",
        "-v", f"{PLUGIN_DIR}:/var/www/html/wp-content/plugins/ebp-bitcoin:ro",
        WP_IMAGE)
+    cli_args = [
+        "docker", "run", "-d", "--name", "woo-cli", "--network", NET,
+        "--add-host=host.docker.internal:host-gateway", "--volumes-from", "woo-wp", "--user", "33:33",
+        "-v", f"{PHP_INI}:/usr/local/etc/php/conf.d/zz-memory.ini:ro",
+        "-e", "WORDPRESS_DB_HOST=woo-db", "-e", "WORDPRESS_DB_USER=wp", "-e", "WORDPRESS_DB_PASSWORD=wp",
+        "-e", "WORDPRESS_DB_NAME=wp",
+    ]
+    if WOO_CACHE_DIR:
+        cli_args += ["-v", f"{os.path.abspath(WOO_CACHE_DIR)}:/woo-cache:ro"]
+    cli_args += ["--entrypoint", "sleep", "wordpress:cli", "3600"]
+    sh(*cli_args)
 
     for name, argv in (
         ("fake", [sys.executable, os.path.join(ROOT, "tests", "e2e", "fake_barkd.py"), str(FAKE_PORT), TOKEN]),
@@ -200,12 +229,27 @@ def main():
         ["docker", "exec", "woo-db", "mariadb-admin", "-uwp", "-pwp", "ping"], capture_output=True, text=True).stdout
         or "alive" in subprocess.run(["docker", "exec", "woo-db", "mariadb-admin", "-uwp", "-pwp", "ping"],
                                      capture_output=True, text=True).stdout, "mariadb", timeout=120)
-    time.sleep(5)
+    time.sleep(3)
     wpcli("core", "install", f"--url={wp}", "--title=Woo", "--admin_user=admin", "--admin_password=pw-admin-1",
           "--admin_email=a@example.com", "--skip-email")
-    wpcli("plugin", "install", "woocommerce", "--activate", *([f"--version={WC_VERSION}"] if WC_VERSION else []))
-    print("      WordPress " + wpcli("core", "version") + ", WooCommerce " + wpcli("eval", "echo WC()->version;")
-          + ", PHP " + wpcli("eval", "echo PHP_VERSION;"), flush=True)
+    woo_source = "woocommerce"
+    if WOO_CACHE_DIR and not WC_VERSION:
+        cached_zip = os.path.join(os.path.abspath(WOO_CACHE_DIR), "woocommerce.zip")
+        if not os.path.isfile(cached_zip) or os.path.getsize(cached_zip) < 1_000_000:
+            try:
+                tmp_zip = cached_zip + ".tmp"
+                urllib.request.urlretrieve(
+                    "https://downloads.wordpress.org/plugin/woocommerce.latest-stable.zip",
+                    tmp_zip,
+                )
+                os.chmod(tmp_zip, 0o644)
+                os.replace(tmp_zip, cached_zip)
+            except Exception as e:  # noqa: BLE001
+                print(f"      WooCommerce zip cache prefetch skipped ({e}); falling back to wp plugin install", flush=True)
+        if os.path.isfile(cached_zip) and os.path.getsize(cached_zip) >= 1_000_000:
+            woo_source = "/woo-cache/woocommerce.zip"
+    wpcli("plugin", "install", woo_source, "--activate", *([f"--version={WC_VERSION}"] if (WC_VERSION and woo_source == "woocommerce") else []))
+    print("      " + wpcli("eval", "echo 'WordPress ' . get_bloginfo('version') . ', WooCommerce ' . WC()->version . ', PHP ' . PHP_VERSION;"), flush=True)
     # Turn the plugin on and make sure it stays on. WooCommerce finishes its own set-up in the
     # background right after it is installed, and a write from that can undo an activation
     # made at the same moment, so check a few seconds later and activate again if needed.
@@ -217,19 +261,24 @@ def main():
         if "ebp-bitcoin" in active:
             break
     assert "ebp-bitcoin" in active, "the plugin would not stay active"
-    wpcli("option", "update", "woocommerce_currency", "USD")
-    wpcli("option", "update", "woocommerce_ebp_bitcoin_settings", json.dumps({
+    settings_json = json.dumps({
         "enabled": "yes", "title": "Bitcoin", "description": "Pay with Bitcoin",
         "server_url": f"http://host.docker.internal:{EBP_PORT}", "api_key": api_key, "webhook_secret": secret,
-    }), "--format=json")
-    # A new WooCommerce store starts in "coming soon" mode, which shows every visitor a
-    # holding page instead of the cart and checkout. A shop that takes orders has launched.
-    wpcli("option", "update", "woocommerce_coming_soon", "no")
-    pid = wpcli("post", "create", "--post_type=product", "--post_title=Test Mug", "--post_status=publish", "--porcelain")
-    wpcli("post", "meta", "update", pid, "_regular_price", "10.00")
-    wpcli("post", "meta", "update", pid, "_price", "10.00")
-    wpcli("post", "meta", "update", pid, "_virtual", "yes")
-    wpcli("eval", f"wp_set_object_terms({pid}, 'simple', 'product_type');")
+    })
+    # Batch currency, plugin settings, coming-soon launch, and test product creation into one WP bootstrap.
+    pid = wpcli(
+        "eval",
+        "update_option('woocommerce_currency', 'USD');"
+        f"update_option('woocommerce_ebp_bitcoin_settings', json_decode({json.dumps(settings_json)}, true));"
+        "update_option('woocommerce_coming_soon', 'no');"
+        "$pid = wp_insert_post(['post_type' => 'product', 'post_title' => 'Test Mug', 'post_status' => 'publish']);"
+        "update_post_meta($pid, '_regular_price', '10.00');"
+        "update_post_meta($pid, '_price', '10.00');"
+        "update_post_meta($pid, '_virtual', 'yes');"
+        "wp_set_object_terms($pid, 'simple', 'product_type');"
+        "echo $pid;",
+    )
+    assert pid.isdigit(), f"unexpected product id: {pid!r}"
 
     state = {}
 

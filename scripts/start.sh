@@ -180,8 +180,15 @@ if [ -z "$healthy" ]; then
   echo "Check what went wrong with:  docker compose logs ebp" >&2
   exit 1
 fi
-code="$(docker compose logs --no-color ebp 2>/dev/null \
-  | grep -o 'SETUP CODE: *[A-Z0-9-]*' | tail -n 1 | sed 's/SETUP CODE: *//' || true)"
+for _ in 1 2 3 4 5 6; do
+  logs="$(docker compose logs --no-color ebp 2>/dev/null || true)"
+  code="$(printf '%s\n' "$logs" | grep -o 'SETUP CODE: *[A-Z0-9-]*' | tail -n 1 | sed 's/SETUP CODE: *//' || true)"
+  [ -n "$code" ] && break
+  if printf '%s\n' "$logs" | grep -q 'Easy Bitcoin Payments listening'; then
+    break
+  fi
+  sleep 1
+done
 
 base="${EBP_PUBLIC_BASE_URL:-http://localhost:8080}"
 if [ "${COMPOSE_PROFILES:-}" = "https" ] || grep -q '^COMPOSE_PROFILES=https' .env 2>/dev/null; then

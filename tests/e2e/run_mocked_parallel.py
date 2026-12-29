@@ -19,9 +19,10 @@ SUMMARY_RE = re.compile(r"^SHARD_SUMMARY shard=(\d+)/(\d+) ran=(\d+) total=(\d+)
 
 # Ordered longest-first so the 4-worker pool packs tightly with minimal tail.
 TASKS = [
-    ("Admin page states (1/3)", ["tests/e2e/dashboard_states.py", "--shard", "1/3"], "dashboard_states.py"),
-    ("Admin page states (2/3)", ["tests/e2e/dashboard_states.py", "--shard", "2/3"], "dashboard_states.py"),
-    ("Admin page states (3/3)", ["tests/e2e/dashboard_states.py", "--shard", "3/3"], "dashboard_states.py"),
+    ("Admin page states (1/4)", ["tests/e2e/dashboard_states.py", "--shard", "1/4"], "dashboard_states.py"),
+    ("Admin page states (2/4)", ["tests/e2e/dashboard_states.py", "--shard", "2/4"], "dashboard_states.py"),
+    ("Admin page states (3/4)", ["tests/e2e/dashboard_states.py", "--shard", "3/4"], "dashboard_states.py"),
+    ("Admin page states (4/4)", ["tests/e2e/dashboard_states.py", "--shard", "4/4"], "dashboard_states.py"),
     ("Checkout page states (1/2)", ["tests/e2e/checkout_states.py", "--shard", "1/2"], "checkout_states.py"),
     ("Checkout page states (2/2)", ["tests/e2e/checkout_states.py", "--shard", "2/2"], "checkout_states.py"),
     ("Invoices tab", ["tests/e2e/invoices_tab.py"], None),
@@ -40,7 +41,7 @@ TASKS = [
 ]
 
 EXPECTED_SHARDS = {
-    "dashboard_states.py": 3,
+    "dashboard_states.py": 4,
     "checkout_states.py": 2,
 }
 

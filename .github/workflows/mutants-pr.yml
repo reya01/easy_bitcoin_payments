@@ -19,6 +19,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   mutants:
     name: mutants on changed money code (report only)
@@ -70,7 +74,7 @@ jobs:
           EBP_FUZZ_MAX_CASES: "500"
         run: |
           set -u
-          cargo mutants --test-tool=nextest --no-shuffle --in-diff pr.diff -- -E 'not binary(repo_safety)' || code=$?
+          cargo mutants --test-tool=nextest -j 2 --no-shuffle --in-diff pr.diff -- -E 'not binary(repo_safety)' || code=$?
           code=${code:-0}
           {
             echo "### Mutation testing: changed money lines (report only)"

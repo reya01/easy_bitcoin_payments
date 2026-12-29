@@ -606,6 +606,7 @@ def main():
         @step("connect tab: save webhook, test notification arrives with a valid signature")
         def _():
             page.click("nav button[data-v=hooks]")
+            page.click("#fold-woo-shop > summary")
             page.fill("#hook-url", f"http://127.0.0.1:{HOOK_PORT}/hook")
             page.fill("#hook-pw", ADMIN_PW)
             page.click("#hook-save")
@@ -989,6 +990,7 @@ def main():
             new_invoice("paused-2", 1000)
             # The shop key limited to another address stops working from here.
             page.click('#tabs button[data-v="hooks"]')
+            page.click("#fold-woo-shop > summary")
             page.click("#keylock-box summary")
             page.fill("#kl-addr", "198.51.100.7")
             page.click("#kl-save")
@@ -997,6 +999,8 @@ def main():
             assert code == 401, code
             page.click('#tabs button[data-v="home"]')
             page.click('#tabs button[data-v="hooks"]')
+            page.click("#fold-woo-shop > summary")
+            page.click("#keylock-box summary")
             wait_for(lambda: "was refused" in page.inner_text("#kl-blocked"), "the refused address is shown to the owner")
             page.fill("#kl-addr", "")
             page.click("#kl-save")

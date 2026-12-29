@@ -158,57 +158,61 @@
 </section>
 
 <section id="v-hooks" class="hidden">
-  <h2>Connect your shop</h2>
-  <p class="muted">Your shop plugin asks for these three things. Do the steps in order; each one has a copy button.</p>
-  <div class="card">
-    <strong>1. Server address</strong>
-    <div class="secret" id="base"></div>
-    <button class="small" data-copy="base" type="button">Copy</button>
-  </div>
-  <div class="card">
-    <strong>2. API key</strong>
-    <p class="muted">This lets your shop create payment requests. You were shown it once during setup; use that one. Only if you lost it, make a new one: it is shown only once, and the old one stops working immediately.</p>
-    <label for="rot-pw">Admin password (needed to make a new API key)</label>
-    <input type="password" id="rot-pw" autocomplete="current-password">
-    <div class="needcode hidden"><label for="rot-code">Code from your authenticator app</label><input type="text" id="rot-code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 digits"></div>
-    <div class="btns"><button id="rotate" type="button">Make a new API key</button></div>
-    <div class="hidden" id="key-box"><p class="muted">Copy it into your shop now:</p><div class="secret" id="newkey"></div><button class="small" data-copy="newkey" type="button">Copy</button></div>
-    <p class="msg hidden" id="rotate-msg"></p>
-    <details id="keylock-box">
-      <summary>Extra protection (optional): only allow your shop's address</summary>
-      <p class="muted">If your shop's website were ever hacked, this key is what an attacker would get. You can limit the key to your shop's server address so it is useless anywhere else. Ask your hosting company for your shop's outgoing IP address. Shared hosts sometimes change it, which would stop checkout until you update it here.</p>
-      <label for="kl-addr">Your shop's address (for example 203.0.113.7; leave empty for no limit)</label>
-      <input type="text" id="kl-addr" autocomplete="off" spellcheck="false">
-      <div class="needcode hidden"><label for="kl-code">Code from your authenticator app</label><input type="text" id="kl-code" inputmode="numeric" autocomplete="off" placeholder="6 digits"></div>
-      <div class="btns"><button id="kl-save" type="button">Save</button></div>
-      <p class="msg hidden" id="kl-msg"></p>
-      <p class="muted hidden" id="kl-blocked"></p>
-    </details>
-  </div>
-  <div class="card">
-    <strong>3. Payment notifications to your shop</strong>
-    <p class="muted">Your shop gives you a notification ("webhook") address. Paste it here so this server can tell your shop when a payment arrives.</p>
-    <label for="hook-url">Your shop's webhook address</label>
-    <input type="url" id="hook-url" placeholder="https://myshop.com/…">
-    <label for="hook-pw">Admin password (needed to save, rotate, or turn off)</label>
-    <input type="password" id="hook-pw" autocomplete="current-password">
-    <div class="needcode hidden"><label for="hook-code">Code from your authenticator app</label><input type="text" id="hook-code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 digits"></div>
-    <div class="btns">
-      <button class="primary" id="hook-save" type="button">Save address</button>
-      <button id="hook-rotate" type="button">New signing secret</button>
-      <button id="hook-off" type="button">Turn off</button>
+  <h2>Connect</h2>
+  <p class="muted">Link your WooCommerce shop, set up custom payment notifications for your own tools, or inspect recent notifications.</p>
+  <details class="fold" id="fold-woo-shop">
+    <summary><span class="fx"><span class="ft">Connect your WooCommerce shop</span><span class="fs">Server address, API key, shop notifications, and a test button.</span></span></summary>
+    <p class="muted">Your WooCommerce plugin asks for these three things. Do the steps in order; each one has a copy button.</p>
+    <div class="card">
+      <strong>1. Server address</strong>
+      <div class="secret" id="base"></div>
+      <button class="small" data-copy="base" type="button">Copy</button>
     </div>
-    <p class="msg hidden" id="hook-msg"></p>
-    <div class="hidden" id="hook-secret-box"><p class="muted">Signing secret — shown once. Save it in your password manager, and paste it into your shop plugin now:</p><div class="secret" id="hook-secret"></div><button class="small" data-copy="hook-secret" type="button">Copy</button></div>
-  </div>
-  <div class="card">
-    <strong>4. Test it</strong>
-    <p class="muted">Sends a harmless test message to your shop. No payment happens.</p>
-    <div class="btns"><button class="primary" id="hook-test" type="button">Send a test notification</button></div>
-    <p class="msg hidden" id="test-msg"></p>
-  </div>
+    <div class="card">
+      <strong>2. API key</strong>
+      <p class="muted">This lets your shop create payment requests. You were shown it once during setup; use that one. Only if you lost it, make a new one: it is shown only once, and the old one stops working immediately.</p>
+      <label for="rot-pw">Admin password (needed to make a new API key)</label>
+      <input type="password" id="rot-pw" autocomplete="current-password">
+      <div class="needcode hidden"><label for="rot-code">Code from your authenticator app</label><input type="text" id="rot-code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 digits"></div>
+      <div class="btns"><button id="rotate" type="button">Make a new API key</button></div>
+      <div class="hidden" id="key-box"><p class="muted">Copy it into your shop now:</p><div class="secret" id="newkey"></div><button class="small" data-copy="newkey" type="button">Copy</button></div>
+      <p class="msg hidden" id="rotate-msg"></p>
+      <details id="keylock-box">
+        <summary>Extra protection (optional): only allow your shop's address</summary>
+        <p class="muted">If your shop's website were ever hacked, this key is what an attacker would get. You can limit the key to your shop's server address so it is useless anywhere else. Ask your hosting company for your shop's outgoing IP address. Shared hosts sometimes change it, which would stop checkout until you update it here.</p>
+        <label for="kl-addr">Your shop's address (for example 203.0.113.7; leave empty for no limit)</label>
+        <input type="text" id="kl-addr" autocomplete="off" spellcheck="false">
+        <div class="needcode hidden"><label for="kl-code">Code from your authenticator app</label><input type="text" id="kl-code" inputmode="numeric" autocomplete="off" placeholder="6 digits"></div>
+        <div class="btns"><button id="kl-save" type="button">Save</button></div>
+        <p class="msg hidden" id="kl-msg"></p>
+        <p class="muted hidden" id="kl-blocked"></p>
+      </details>
+    </div>
+    <div class="card">
+      <strong>3. Payment notifications to your shop</strong>
+      <p class="muted">Your shop gives you a notification ("webhook") address. Paste it here so this server can tell your shop when a payment arrives.</p>
+      <label for="hook-url">Your shop's webhook address</label>
+      <input type="url" id="hook-url" placeholder="https://myshop.com/…">
+      <label for="hook-pw">Admin password (needed to save, rotate, or turn off)</label>
+      <input type="password" id="hook-pw" autocomplete="current-password">
+      <div class="needcode hidden"><label for="hook-code">Code from your authenticator app</label><input type="text" id="hook-code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 digits"></div>
+      <div class="btns">
+        <button class="primary" id="hook-save" type="button">Save address</button>
+        <button id="hook-rotate" type="button">New signing secret</button>
+        <button id="hook-off" type="button">Turn off</button>
+      </div>
+      <p class="msg hidden" id="hook-msg"></p>
+      <div class="hidden" id="hook-secret-box"><p class="muted">Signing secret — shown once. Save it in your password manager, and paste it into your shop plugin now:</p><div class="secret" id="hook-secret"></div><button class="small" data-copy="hook-secret" type="button">Copy</button></div>
+    </div>
+    <div class="card">
+      <strong>4. Test it</strong>
+      <p class="muted">Sends a harmless test message to your shop. No payment happens.</p>
+      <div class="btns"><button class="primary" id="hook-test" type="button">Send a test notification</button></div>
+      <p class="msg hidden" id="test-msg"></p>
+    </div>
+  </details>
   <details class="fold" id="fold-custom-hooks">
-    <summary><span class="fx"><span class="ft">Paid notifications for your own tools (Pay Pages &amp; custom webhooks)</span></span></summary>
+    <summary><span class="fx"><span class="ft">Paid notifications for your own tools (Pay Pages &amp; custom webhooks)</span><span class="fs">Send signed paid notices to Zapier, n8n, Make, or your own script.</span></span></summary>
     <div class="card">
       <p class="muted">Send a signed "paid" notice (<code>X-EBP-Signature</code>) to an <code>https://</code> address when a Pay Page or invoice is paid — for Zapier, n8n, Make, or your own script. Sends payment amounts, Pay Page title/slug, quantity, oversold status, any optional buyer note, and any collected buyer contact (omitted on resend once cleared). Separate from your WooCommerce shop above.</p>
       <label for="wh-label">Name (for your own list)</label>
@@ -235,9 +239,11 @@
       <div id="wh-list"></div>
     </div>
   </details>
-  <h2>Notification log</h2>
-  <p class="msg hidden" id="deliveries-msg" role="status"></p>
-  <div class="card" id="deliveries"></div>
+  <details class="fold" id="fold-deliveries">
+    <summary><span class="fx"><span class="ft">Notification log</span><span class="fs" id="deliv-fold-sub">Recent payment notifications sent to your shop and custom tools.</span></span></summary>
+    <p class="msg hidden" id="deliveries-msg" role="status"></p>
+    <div class="card" id="deliveries"></div>
+  </details>
 </section>
 
 <section id="v-help" class="hidden">

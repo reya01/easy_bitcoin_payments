@@ -116,7 +116,7 @@ function when(s) { if (!s) return ""; var d = new Date(s); return isNaN(d) ? s :
 // buttons. Each list asks for one row more than a page so it knows whether an
 // older page exists.
 var PAGE = { orders: 0, inv: 0, deliveries: 0, audit: 0, sweeps: 0, upkeep: 0 };
-var PAGE_SIZE = { orders: 5, inv: 5, deliveries: 15, audit: 15, sweeps: 5, upkeep: 5 };
+var PAGE_SIZE = { orders: 5, inv: 5, deliveries: 10, audit: 15, sweeps: 5, upkeep: 5 };
 function pageQuery(key) { return "limit=" + (PAGE_SIZE[key] + 1) + "&offset=" + (PAGE[key] * PAGE_SIZE[key]); }
 // True (after asking again for page 1) when the page we were on no longer exists.
 function pageGone(key, count, reload) {
@@ -496,13 +496,17 @@ function renderBrand(b) {
 function openFold(id) {
   try { var e = $(id); var d = e && e.closest("details.fold"); if (d) d.open = true; } catch (x) {}
 }
-// Leaving Settings folds every section again, so coming back always starts tidy.
+// Leaving Settings or Connect folds every section again, so coming back always starts tidy.
 function foldSettings() {
   document.querySelectorAll("#v-set details").forEach(function (d) { d.open = false; });
   exFoldOpened = false;
 }
+function foldHooks() {
+  document.querySelectorAll("#v-hooks details").forEach(function (d) { d.open = false; });
+}
 function show(name) {
   if (name !== "set") foldSettings();
+  if (name !== "hooks") foldHooks();
   clearOneTimeSecrets({ keepHooks: name === "hooks", keepTwofa: name === "set", keepAlerts: name === "alerts", keepRecoveryCodes: true });
   if (name !== "alerts") phoneStepsWanted = false;
   views.forEach(function (v) { $("v-" + v).classList.toggle("hidden", v !== name); });
@@ -583,6 +587,7 @@ function signedOut() {
   if (typeof decoratePasskeyInputs === "function") decoratePasskeyInputs();
   INV.enabled = false; PL.enabled = false; PL.links = []; PL.orders = []; PL.loadErr = ""; PL.ordersErr = ""; PL.ordMsg = ""; PL.ordersOpenCount = 0; PL.ordersHandledPage = 0; PL.ordersHandledOpen = false; PL.createKind = "simple"; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.editingFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false; invRequestedFold = null;
   if ($("inv-badge")) { $("inv-badge").textContent = "0"; $("inv-badge").classList.add("hidden"); }
+  if ($("deliv-fold-sub")) $("deliv-fold-sub").textContent = "Recent payment notifications sent to your shop and custom tools.";
   $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden");
   applyLoginPasskeyFirst(); show("login");
 }
@@ -1911,7 +1916,9 @@ function loadHome() {
       }
       if (go[k.id] && k.level !== "ok") {
         var openCheck = function () {
-          if (go[k.id] === "backup") { show("set"); openFold("fold-backup"); } else show(go[k.id]);
+          if (go[k.id] === "backup") { show("set"); openFold("fold-backup"); }
+          else if (go[k.id] === "hooks") { show("hooks"); openFold("fold-woo-shop"); openFold("fold-deliveries"); }
+          else show(go[k.id]);
         };
         d.style.cursor = "pointer";
         d.tabIndex = 0;
@@ -1992,7 +1999,7 @@ function loadHome() {
     add("Payments that need you", c.unmatched_payments_open || 0, "alerts");
     var shopFail = c.shop_webhooks_failed != null ? c.shop_webhooks_failed : (c.webhooks_failed || 0);
     var customFail = c.custom_webhooks_failed || 0;
-    add("Notifications failing to reach your shop", shopFail, "hooks");
+    add("Notifications failing to reach your shop", shopFail, "hooks", "fold-deliveries");
     add("Custom notifications failing", customFail, "hooks", "fold-custom-hooks");
     add("Orders to fulfill", c.pay_link_orders_open || 0, "inv", "fold-inv-links");
     add("Oversold pay pages", c.oversold_pay_links || 0, "inv", "fold-inv-links");
@@ -2580,6 +2587,12 @@ function loadDeliveries() {
       }
     });
     if (!list.length) d.appendChild(el("span", "No notifications sent yet.", "muted"));
+    if (PAGE.deliveries === 0 && $("deliv-fold-sub")) {
+      var failedShown = list.slice(0, PAGE_SIZE.deliveries).filter(function (x) { return x.status === "failed"; }).length;
+      $("deliv-fold-sub").textContent = failedShown
+        ? failedShown + " failed " + (failedShown === 1 ? "notification" : "notifications") + " on page 1 — tap to inspect or resend."
+        : "Recent payment notifications sent to your shop and custom tools.";
+    }
     pagerFor(d, "deliveries", list.length, loadDeliveries);
   }).catch(function (e) { if (g === GEN.deliveries) $("deliveries").textContent = e.message; });
 }

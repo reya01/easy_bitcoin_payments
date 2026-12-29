@@ -134,11 +134,12 @@ One at a time, only when WooCommerce and invoices are solid. Each stage still en
 
 *The goal: a small physical-goods shop can retire WordPress and sell from EBP alone.*
 
-1. **Catalog and cart.** Products, simple variants (for example size or weight), stock, a mobile checkout, and server-computed totals and shipping rules in Rust.
+1. **Multi-item catalog and cart.** Expand One-page store into a multi-item storefront and cart: multiple products and quantities checked out in one combined Bitcoin invoice, simple variants (for example size or weight), atomic multi-item stock reservation on settlement, optional buyer Nostr `npub1…` contact, and server-computed totals and shipping rules in Rust.
 2. **Privacy by design for addresses.** Shipping addresses are encrypted at rest, never logged, and deleted after a short set time once the order is shipped.
 3. **Fulfilment queue and one-tap Pirate Ship CSV export.** Mark paid → packed → shipped; export unshipped orders as a CSV Pirate Ship can import, with no API keys and no new outside connections.
+4. **Opt-in native White Noise order chat.** An optional, opt-in headless White Noise / Marmot sidecar (`marmot-protocol/mdk` `wn-agent`, MIT-licensed, off by default so `ebpd` stays lean and 1 GB VPSs pay zero overhead when unused) using a dedicated store White Noise identity (never the owner's personal `nsec`). When a buyer pays with a White Noise `npub1…`, EBP starts an end-to-end encrypted per-order chat (2-party buyer + store in `/admin`, or 3-party buyer + store + owner's phone so the owner can jump into the same thread when needed), sends automatic payment confirmations and 1-tap prepopulated status updates (packed, shipped/tracking, pickup ready, missing details) over owner-configured Nostr relays with no email/SMTP provider required, falls back to a 1-tap store QR/invite on the receipt page if the buyer has not published a Marmot `KeyPackage` yet, and includes MLS chat state in backups with graceful fresh-thread fallback.
 
-*Gate:* 10 real physical orders from browse to shipped label; cart and shipping rules covered by property tests and mutants; upgrade and restore drills pass; address auto-delete verified on a test clock.
+*Gate:* 10 real physical orders from browse to shipped label; cart and shipping rules covered by property tests and mutants; upgrade and restore drills pass; address auto-delete verified on a test clock; opt-in White Noise order chat verified end-to-end on real relays (including missing-KeyPackage fallback and backup/restore).
 
 ### Then: Shopify, payouts and hosts
 

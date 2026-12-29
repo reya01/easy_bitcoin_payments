@@ -1230,11 +1230,11 @@ pub const TOPICS: &[Topic] = &[
     },
     Topic {
         id: "rich-pay-pages",
-        title: "Simple Pay Pages vs. Store items, buyer contact, and orders to fulfill",
+        title: "Simple Pay Pages vs. One-page store, buyer contact, and orders to fulfill",
         questions: &[
             "A Pay Page sold more than its stock limit",
             "New Pay Page order to fulfill",
-            "How do I choose between a simple Pay Page and a Store item?",
+            "How do I choose between a simple Pay Page and a One-page store?",
             "How do I restock or add a photo to a Pay Page?",
             "How do I ask buyers for their email, Nostr npub, or X handle?",
             "How do I mark a Pay Page order as processed?",
@@ -1246,13 +1246,13 @@ pub const TOPICS: &[Topic] = &[
             "close date", "item photo", "storefront", "catalog", "micro store",
             "hide when sold out", "unlisted", "edit restock", "pay_link_oversold",
             "buyer contact", "email", "nostr", "npub", "white noise", "x handle",
-            "clear contact", "store item", "orders to fulfill", "mark as processed",
-            "pay_link_order_paid",
+            "clear contact", "one-page store", "store item", "orders to fulfill",
+            "mark as processed", "pay_link_order_paid",
         ],
-        cause: "When creating a Pay Page you can pick between a Simple pay page (best for tips, donations, and quick payments with no buyer details or order checklist) and a Store item (early testing — a simple one-page store for a product, service, or ticket). Store items ask for buyer contact by default (email, Nostr npub1… for White Noise chat, or X @handle), support an item photo (up to 250 KB, EXIF-stripped), quantity, stock limits, and close dates, send a phone alert when paid, show an unhandled-order badge on the Get Paid tab, and list each order under Orders to fulfill until you mark it processed.",
+        cause: "When creating a Pay Page you can pick between a Simple pay page (best for tips, donations, and quick payments with no buyer details or order checklist) and a One-page store (early testing — sell a product, service, or ticket on one simple page). One-page store pages ask for buyer contact by default (email, Nostr npub1… for White Noise chat, or X @handle), support an item photo (up to 250 KB, EXIF-stripped), quantity, stock limits, and close dates, send a phone alert when paid, show an unhandled-order badge on the Get Paid tab, and list each order under Orders to fulfill until you mark it processed.",
         steps: &[
-            step(SERVER, "Open Get Paid → Pay Pages → + New pay page. It starts as a Simple pay page (best for tips & donations), or pick Store item (Early testing) right at the top to sell a product, service, or ticket with buyer contact and order tracking."),
-            step(SERVER, "When a customer pays for a Store item, EBP sends a phone alert (if Phone alerts are on) and shows a badge on the Get Paid tab. Open Get Paid → Pay Pages → Orders to fulfill to see the item, quantity, and buyer contact."),
+            step(SERVER, "Open Get Paid → Pay Pages → + New pay page. It starts as a Simple pay page (best for tips & donations), or pick One-page store (Early testing) right at the top to sell a product, service, or ticket with buyer contact and order tracking."),
+            step(SERVER, "When a customer pays on a One-page store page, EBP sends a phone alert (if Phone alerts are on) and shows a badge on the Get Paid tab. Open Get Paid → Pay Pages → Orders to fulfill to see the item, quantity, and buyer contact."),
             step(SERVER, "After fulfilling the order, press Mark as processed to move it into Processed orders and clear the badge. Press Clear contact whenever you want to erase the buyer's email or handle immediately (otherwise it auto-deletes after 90 days)."),
             step(SERVER, "To fix an Oversold badge or add more inventory, press Edit / Restock, raise the Stock limit above the sold count (or leave it blank for unlimited), and press Save changes. Sold counts come from settled payments and are never erased."),
             step(SERVER, "To add, replace, or remove an item photo, pick a PNG, JPEG, or WebP image (the browser automatically shrinks large photos under 250 KB) and press Save changes or Upload photo."),
@@ -1353,8 +1353,8 @@ pub const AI_PROMPTS: &[(&str, &[AiPrompt])] = &[
     (
         "rich-pay-pages",
         &[ai_prompt(
-            "Plan a simple one-page Bitcoin store item and fulfillment workflow",
-            "I want to sell [describe your product, digital download, service, or event ticket] directly on my Easy Bitcoin Payments server using a Pay Page Store item (`Get Paid → Pay Pages → + New pay page → Store item`).\n\nEBP collects the buyer's email or Nostr `npub1…` (White Noise chat) / X `@handle`, sends me a phone alert when paid, tracks open orders under `Orders to fulfill`, and can optionally fire a signed `pay_link.paid` webhook with `pay_link.quantity`, `pay_link.oversold`, and `pay_link.contact`.\n\nHelp me design a simple, beginner-friendly fulfillment checklist:\n1. Clear item title, short description, price, stock limit, and optional note prompt.\n2. A short thank-you / fulfillment message I can send buyers over email, White Noise chat, or X once they pay.\n3. A simple plan for handling an oversold or overpaid order cleanly (do not ask me for any passwords, keys, or real buyer details).",
+            "Plan a one-page Bitcoin store and fulfillment workflow",
+            "I want to sell [describe your product, digital download, service, or event ticket] directly on my Easy Bitcoin Payments server using a One-page store (`Get Paid → Pay Pages → + New pay page → One-page store`).\n\nEBP collects the buyer's email or Nostr `npub1…` (White Noise chat) / X `@handle`, sends me a phone alert when paid, tracks open orders under `Orders to fulfill`, and can optionally fire a signed `pay_link.paid` webhook with `pay_link.quantity`, `pay_link.oversold`, and `pay_link.contact`.\n\nHelp me design a simple, beginner-friendly fulfillment checklist:\n1. Clear item title, short description, price, stock limit, and optional note prompt.\n2. A short thank-you / fulfillment message I can send buyers over email, White Noise chat, or X once they pay.\n3. A simple plan for handling an oversold or overpaid order cleanly (do not ask me for any passwords, keys, or real buyer details).",
         )],
     ),
 ];

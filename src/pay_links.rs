@@ -5937,35 +5937,27 @@ mod tests {
 
     #[tokio::test]
     async fn export_orders_csv_exports_all_and_open_orders_safely() {
-        let _lock = crate::crypto::test_lock().lock().await;
-        let _key = crate::crypto::install_test_key();
-        let db = crate::db::Db::open_in_memory().unwrap();
+        let db = Db::open(":memory:").unwrap();
         db.call(|conn| {
             let now = 1_770_000_000i64;
-            let s = crate::store::create(conn, "Store A", "pk_csv_a", "tok_csv_a")?;
-            let other = crate::store::create(conn, "Store B", "pk_csv_b", "tok_csv_b")?;
+            let (s, _, _) = store::create(conn, "Store A", None)?;
+            let (other, _, _) = store::create(conn, "Store B", None)?;
             let item = create(
                 conn,
                 &s.id,
                 CreatePayLink {
                     slug: "sticker".into(),
                     title: "Sticker, \"Limited\"".into(),
-                    description: String::new(),
                     currency: "USD".into(),
                     fixed_amount: Some("25".into()),
-                    presets: vec![],
                     allow_custom: false,
                     allow_note: true,
-                    return_url: None,
                     allow_quantity: true,
-                    max_quantity: 5,
+                    max_quantity: Some(5),
                     stock_limit: Some(10),
-                    closes_at: None,
-                    show_in_directory: true,
-                    hide_when_sold_out: false,
-                    sort_order: 0,
                     require_contact: true,
                     kind: KIND_STORE.into(),
+                    ..Default::default()
                 },
                 now,
             )?;

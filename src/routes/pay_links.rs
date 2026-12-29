@@ -346,6 +346,12 @@ pub struct OrdersQuery {
     pub limit: Option<i64>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct OrdersCsvQuery {
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct AdminOrdersResponse {
     pub orders: Vec<pay_links::PayLinkOrder>,
@@ -1786,6 +1792,61 @@ pub async fn admin_list_orders(
         })
         .await?;
     Ok(Json(AdminOrdersResponse { orders, open_count }))
+}
+
+/// `GET /api/v1/admin/pay-links/orders.csv` — export Store Pay Page fulfillment
+/// orders as UTF-8 CSV (including decrypted buyer contact and notes for
+/// external fulfillment). Accepts `?scope=all` (default) or `?scope=open`.
+pub async fn admin_export_orders_csv(
+    State(state): State<AppState>,
+    auth: OwnerAuth,
+    Query(q): Query<OrdersCsvQuery>,
+) -> Result<Response, AppError> {
+    use axum::http::header::CONTENT_DISPOSITION;
+
+    let (open_only, scope_label, filename) = match q.scope.as_deref().map(str::trim) {
+        None | Some("") | Some("all") => (
+            false,
+            "all",
+            "attachment; filename=\"ebp-store-orders.csv\"",
+        ),
+        Some("open") => (
+            true,
+            "open",
+            "attachment; filename=\"ebp-store-orders-open.csv\"",
+        ),
+        Some(_) => {
+            return Err(AppError::BadRequest(
+                "scope must be 'all' or 'open'.".into(),
+            ));
+        }
+    };
+
+    let store_id = auth.store.id.clone();
+    let csv = state
+        .db
+        .call(move |conn| {
+            let csv = pay_links::export_orders_csv(conn, &store_id, open_only)?;
+            crate::audit::record(
+                conn,
+                &store_id,
+                "pay_link.orders_csv_exported",
+                Some(scope_label),
+            )?;
+            Ok(csv)
+        })
+        .await?;
+
+    Ok((
+        [
+            (CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (CONTENT_DISPOSITION, filename),
+            (CACHE_CONTROL, "no-store"),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        csv,
+    )
+        .into_response())
 }
 
 /// `POST /api/v1/admin/pay-links/orders/{id}/handle` — mark a Store item order

@@ -3052,6 +3052,105 @@ def main():
         ok &= run_case(pw, "Rich Pay Pages audit regressions: load retry, Edit past close, template-to-Store reset, off-mode Payments hint, Payments part-paid expired, and Alerts Clear contact pagination",
                        audit_reg_handler, c_rich_pay_pages_audit_regressions)
 
+        # ---- Store orders: 5-per-page open-order pagination and open/all CSV export ----
+        ord_csv_state = {
+            "csv_urls": [],
+            "orders": [
+                {
+                    "invoice_id": f"inv_open_{i}",
+                    "pay_link_id": "pl_s1",
+                    "pay_link_slug": "sticker-1",
+                    "pay_link_title": f"Sticker #{i + 1}",
+                    "quantity": 1,
+                    "status": "paid",
+                    "amount_sats": 50000,
+                    "paid_sats": 50000,
+                    "fiat_currency": "USD",
+                    "fiat_amount": "25.00",
+                    "note": f"Order note {i + 1}",
+                    "receipt_ref": f"RCPT-OPEN000{i + 1}",
+                    "buyer_contact": {"email": f"buyer{i + 1}@example.com"},
+                    "paid_at": f"2026-12-28T19:5{i}:00Z",
+                    "handled_at": None,
+                }
+                for i in range(7)
+            ] + [
+                {
+                    "invoice_id": "inv_done_1",
+                    "pay_link_id": "pl_s1",
+                    "pay_link_slug": "sticker-1",
+                    "pay_link_title": "Sticker Done",
+                    "quantity": 1,
+                    "status": "paid",
+                    "amount_sats": 50000,
+                    "paid_sats": 50000,
+                    "fiat_currency": "USD",
+                    "fiat_amount": "25.00",
+                    "note": None,
+                    "receipt_ref": "RCPT-DONE0001",
+                    "buyer_contact": {"email": "done@example.com"},
+                    "paid_at": "2026-12-28T18:00:00Z",
+                    "handled_at": "2026-12-28T18:30:00Z",
+                }
+            ],
+        }
+        def ord_csv_handler(path, req, calls):
+            base_path = path.split("?")[0]
+            if base_path == "/api/v1/admin/invoices/settings":
+                return 200, {"enabled": False, "currencies": ["USD"], "next_number": "1", "customer_names": []}
+            if base_path == "/api/v1/admin/pay-links":
+                return 200, {"enabled": True, "public_base": "https://pay.example.com", "accent": None, "links": [
+                    {"id": "pl_s1", "store_id": "st_1", "kind": "store", "slug": "sticker-1", "title": "Sticker #1", "description": "", "currency": "USD", "fixed_amount": "25", "presets": [], "allow_custom": False, "min_sats": 1000, "max_sats": None, "allow_note": True, "return_url": None, "allow_quantity": False, "max_quantity": 10, "stock_limit": 10, "sold_count": 8, "closes_at": None, "show_in_directory": True, "hide_when_sold_out": False, "sort_order": 0, "require_contact": True, "image_version": None, "active": True, "created_at": 1700000000, "updated_at": 1700000000}
+                ]}
+            if base_path == "/api/v1/admin/pay-links/orders":
+                open_n = sum(1 for o in ord_csv_state["orders"] if not o.get("handled_at"))
+                return 200, {"orders": ord_csv_state["orders"], "open_count": open_n}
+            if base_path == "/api/v1/admin/pay-links/orders.csv":
+                ord_csv_state["csv_urls"].append(req.url[len(ORIGIN):])
+                return 200, "receipt_ref,fulfillment_status\r\nRCPT-OPEN0001,open\r\n"
+            return signed_in(path, req, calls)
+
+        def c_store_orders_pagination_and_csv(p, pr, calls):
+            p.wait_for_timeout(250)
+            p.click("#tab-inv"); p.wait_for_timeout(350)
+            want(pr, "Orders to fulfill count", p.inner_text("#pl-orders-wrap"), "Orders to fulfill (7)")
+            if p.locator("#pl-open-orders .pl-ord-card").count() != 5:
+                pr.append(f"Open orders page 1 must render 5 cards, got {p.locator('#pl-open-orders .pl-ord-card').count()}")
+            want(pr, "open pager says Page 1 of 2", p.inner_text("#pl-open-orders"), "Page 1 of 2")
+            if not p.is_disabled('#pl-open-orders button:text-is("← Newer")'):
+                pr.append("Open orders Page 1 must disable ← Newer")
+            p.click('#pl-open-orders button:text-is("Older →")'); p.wait_for_timeout(100)
+            if p.locator("#pl-open-orders .pl-ord-card").count() != 2:
+                pr.append(f"Open orders page 2 must render 2 cards, got {p.locator('#pl-open-orders .pl-ord-card').count()}")
+            want(pr, "open pager says Page 2 of 2", p.inner_text("#pl-open-orders"), "Page 2 of 2")
+            if not p.is_disabled('#pl-open-orders button:text-is("Older →")'):
+                pr.append("Open orders last page must disable Older →")
+            p.click('#pl-open-orders button:text-is("← Newer")'); p.wait_for_timeout(100)
+            if p.locator("#pl-open-orders .pl-ord-card").count() != 5:
+                pr.append("Returning to page 1 must render 5 cards again")
+            # Both open and all CSV buttons show when open & processed orders both exist.
+            if not p.is_visible("#pl-ord-csv-open") or not p.is_visible("#pl-ord-csv-all"):
+                pr.append("Must show both Download open orders (CSV) and Download all orders (CSV) when both open and processed orders exist")
+            p.click("#pl-ord-csv-open"); p.wait_for_timeout(200)
+            want(pr, "open CSV download feedback", p.inner_text("#pl-ord-csv-msg"), "Your file is downloading.")
+            p.click("#pl-ord-csv-all"); p.wait_for_timeout(200)
+            if "/api/v1/admin/pay-links/orders.csv?scope=open" not in ord_csv_state["csv_urls"]:
+                pr.append(f"Open CSV button must fetch ?scope=open, saw {ord_csv_state['csv_urls']!r}")
+            if "/api/v1/admin/pay-links/orders.csv?scope=all" not in ord_csv_state["csv_urls"]:
+                pr.append(f"All CSV button must fetch ?scope=all, saw {ord_csv_state['csv_urls']!r}")
+            # When only processed orders exist, show a single Download orders (CSV) button.
+            for o in ord_csv_state["orders"]:
+                o["handled_at"] = "2026-12-28T20:00:00Z"
+            p.reload(); p.wait_for_timeout(350)
+            p.click("#tab-inv"); p.wait_for_timeout(350)
+            if p.locator("#pl-ord-csv-open").count() != 0:
+                pr.append("When no open orders remain, #pl-ord-csv-open must not render")
+            if not p.is_visible("#pl-ord-csv-all") or p.inner_text("#pl-ord-csv-all").strip() != "Download orders (CSV)":
+                pr.append("When only processed orders exist, must show single 'Download orders (CSV)' button")
+
+        ok &= run_case(pw, "Store orders: 5-per-page open-order pagination and open/all CSV export",
+                       ord_csv_handler, c_store_orders_pagination_and_csv)
+
         # ---- Public Pay Page live quantity preview under strict CSP ----
         def run_pay_qty_csp_case(b):
             idx = _SHARD["i"]

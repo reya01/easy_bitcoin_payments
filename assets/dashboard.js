@@ -5567,6 +5567,8 @@ function renderPayLinks() {
     } else {
       kindNote.textContent = "Early testing \u2014 every paid one-page store order shows up in Orders to fulfill on this tab (and alerts your phone when Phone alerts are on).";
     }
+    var tplBox = el("div"); tplBox.id = "pl-tpl-box";
+    var presetsBox = el("div"); presetsBox.id = "pl-presets-box";
     var kindPicker = plBuildKindPicker(initKind, function (kind) {
       applyCreateKind(kind, false);
     });
@@ -5580,9 +5582,12 @@ function renderPayLinks() {
         kb[k].setAttribute("aria-pressed", on ? "true" : "false");
       });
       kindNote.classList.toggle("hidden", !isStoreMode);
-      fFixedLabel.textContent = isStoreMode ? "Price" : "Fixed price (optional)";
+      tplBox.classList.toggle("hidden", isStoreMode);
+      presetsBox.classList.toggle("hidden", isStoreMode);
+      fCustomWrap.classList.toggle("hidden", isStoreMode);
+      fFixedLabel.textContent = isStoreMode ? "Price per item" : "Fixed price (optional)";
       fFixedHint.textContent = isStoreMode
-        ? "Set a price for this item (or add quick-pick buttons / check custom amount below)."
+        ? "Fixed price per unit sold."
         : "Leave blank to let visitors pick a button or enter their own amount.";
       fFixed.placeholder = isStoreMode ? plFixedPlaceholder(fCur.value) : "Leave blank for tips & donations";
       fTitle.placeholder = isStoreMode ? "Signed poster" : "Buy me a coffee";
@@ -5648,7 +5653,7 @@ function renderPayLinks() {
       }
     });
 
-    f.appendChild(el("p", "Quick-fill starter (optional):", "muted"));
+    tplBox.appendChild(el("p", "Quick-fill starter (optional):", "muted"));
     var tplGrid = el("div", "", "pl-tpls");
     function applyTemplate(tpl) {
       PL.tpl = tpl.id;
@@ -5690,13 +5695,13 @@ function renderPayLinks() {
       tplBtns[tpl.id] = b;
       tplGrid.appendChild(b);
     });
-    f.appendChild(tplGrid);
+    tplBox.appendChild(tplGrid);
+    f.appendChild(tplBox);
 
     [
       ["Page title", fTitle, "Shown at the top of the page."],
       ["Web address (/pay/...)", fSlug, fSlugHint],
-      ["Currency", fCur, ""],
-      ["Quick-pick buttons (optional)", fPresets, "Comma-separated amounts visitors can tap (ignored when a fixed price is set)."]
+      ["Currency", fCur, ""]
     ].forEach(function (item) {
       var l = el("label", item[0]); l.setAttribute("for", item[1].id); f.appendChild(l);
       f.appendChild(item[1]);
@@ -5705,6 +5710,11 @@ function renderPayLinks() {
         else f.appendChild(item[2]);
       }
     });
+    var presetsLab = el("label", "Quick-pick buttons (optional)"); presetsLab.setAttribute("for", fPresets.id);
+    presetsBox.appendChild(presetsLab);
+    presetsBox.appendChild(fPresets);
+    presetsBox.appendChild(el("div", "Preset tip or donation buttons visitors can tap (e.g. 3, 5, 10; ignored when a fixed price is set).", "muted"));
+    f.appendChild(presetsBox);
     f.appendChild(fFixedLabel);
     f.appendChild(fFixed);
     f.appendChild(fFixedHint);
@@ -5780,7 +5790,12 @@ function renderPayLinks() {
 
     var cb = el("div", "", "btns");
     cb.appendChild(button("Create pay page", function (btn) {
+      var isStoreSubmit = (PL.createKind === "store");
       var fixedStr = fFixed.value.trim() || null;
+      if (isStoreSubmit && !fixedStr) {
+        say("pl-form-msg", "Enter a fixed price per item.", true);
+        return;
+      }
       var stockVal = plParseStrictInt(fStock, true, null, 1, 1000000);
       if (typeof stockVal === "number" && isNaN(stockVal)) {
         say("pl-form-msg", "Stock limit must be a whole number between 1 and 1,000,000 (or blank for unlimited).", true);
@@ -5811,7 +5826,9 @@ function renderPayLinks() {
       var photoFile = fPhoto.files && fPhoto.files[0];
 
       btn.disabled = true;
-      var presets = fPresets.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+      var presets = isStoreSubmit
+        ? []
+        : fPresets.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
       var body = {
         kind: PL.createKind || "simple",
         title: fTitle.value,
@@ -5820,7 +5837,7 @@ function renderPayLinks() {
         currency: fCur.value,
         fixed_amount: fixedStr,
         presets: presets,
-        allow_custom: fCustom.checked,
+        allow_custom: isStoreSubmit ? false : fCustom.checked,
         allow_note: fNote.checked,
         return_url: fReturn.value.trim() || null,
         allow_quantity: !!(fixedStr && fAllowQty.checked),

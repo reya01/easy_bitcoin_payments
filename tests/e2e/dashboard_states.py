@@ -2366,11 +2366,12 @@ def main():
             if not p.is_visible("#fold-inv-links"): pr.append("Pay Pages section must show once turned on")
             want(pr, "directory shown straight away (single-view)", p.inner_text("#inv-links-body"), "https://pay.example.com/pay")
             want(pr, "empty state shows starter templates", p.inner_text("#pl-empty"), "Tip / Coffee")
-            # Click Fixed price starter, test auto-slug from title, then switch to Tip / Coffee starter.
+            # Click Fixed price starter (One-page store), test auto-slug from title, then switch to Simple pay page and Tip / Coffee starter.
             p.click('#pl-empty button[data-tpl="fixed"]'); p.wait_for_timeout(200)
-            if p.input_value("#pl-fixed") != "25" or p.is_checked("#pl-custom"): pr.append("Fixed price template sets fixed=25 and unchecks custom")
+            if p.input_value("#pl-fixed") != "25" or p.is_visible("#pl-custom") or p.is_visible("#pl-presets-box") or p.is_visible("#pl-tpl-box"): pr.append("Fixed price template sets fixed=25 and hides quick-pick/custom/starters")
             p.fill("#pl-title", "Support My Podcast!")
             if p.input_value("#pl-slug") != "support-my-podcast": pr.append("typing title auto-fills slug")
+            p.click('#pl-create-card [data-pl-kind="simple"]'); p.wait_for_timeout(100)
             p.click('#pl-create-card button[data-tpl="coffee"]'); p.wait_for_timeout(150)
             if p.input_value("#pl-title") != "Buy me a coffee": pr.append("Tip / Coffee template pre-fills title")
             if p.input_value("#pl-slug") != "coffee": pr.append("Tip / Coffee template pre-fills slug")
@@ -2860,17 +2861,24 @@ def main():
                 pr.append("Switching to Simple must clear untouched fixed price, uncheck require_contact, and check allow_custom")
             if p.evaluate("document.getElementById('pl-store-opts').open"):
                 pr.append("Switching back to Simple with untouched store fields must collapse #pl-store-opts")
-            # Now pick One-page store: #pl-store-opts auto-opens and fixed price label swaps to "Price".
+            # Now pick One-page store: #pl-store-opts auto-opens, quick-pick/custom-amount/starters hide, and fixed price becomes "Price per item".
             p.click('#pl-create-card [data-pl-kind="store"]'); p.wait_for_timeout(100)
-            if not p.is_checked("#pl-require-contact") or p.is_checked("#pl-custom") or not p.is_visible("#pl-kind-note"):
-                pr.append("Picking One-page store must check require_contact, uncheck allow_custom, and show early-testing note")
+            if not p.is_checked("#pl-require-contact") or not p.is_visible("#pl-kind-note"):
+                pr.append("Picking One-page store must check require_contact and show early-testing note")
+            if p.is_visible("#pl-presets-box") or p.is_visible("#pl-custom") or p.is_visible("#pl-tpl-box"):
+                pr.append("One-page store mode must hide Quick-pick buttons, custom amount checkbox, and tip/donation starters")
             if not p.evaluate("document.getElementById('pl-store-opts').open"):
                 pr.append("Picking One-page store must auto-open #pl-store-opts")
-            if p.inner_text('label[for="pl-fixed"]').strip() != "Price":
-                pr.append(f"One-page store mode must relabel fixed price as 'Price', got {p.inner_text('label[for=\"pl-fixed\"]')!r}")
+            if p.inner_text('label[for="pl-fixed"]').strip() != "Price per item":
+                pr.append(f"One-page store mode must relabel fixed price as 'Price per item', got {p.inner_text('label[for=\"pl-fixed\"]')!r}")
             if not p.is_disabled("#pl-allow-qty"):
                 pr.append("allow-quantity must be disabled until a fixed price is entered")
             p.fill("#pl-title", "Bitcoin Mug")
+            # Blank price in One-page store mode must be refused client-side before POST.
+            p.click('#inv-links-body button:text-is("Create pay page")'); p.wait_for_timeout(150)
+            if rich_pl["last_create"] is not None:
+                pr.append("One-page store with blank price must be rejected without POSTing")
+            want(pr, "blank price error shown", p.inner_text("#pl-form-msg"), "Enter a fixed price per item.")
             p.fill("#pl-fixed", "18")
             if p.is_disabled("#pl-allow-qty"):
                 pr.append("allow-quantity must enable once a fixed price is entered")
@@ -2892,7 +2900,7 @@ def main():
                 pr.append("Create pay page must POST /api/v1/admin/pay-links")
             else:
                 lc = rich_pl["last_create"]
-                if lc.get("kind") != "store" or not lc.get("allow_quantity") or lc.get("max_quantity") != 4 or lc.get("stock_limit") != 25 or not lc.get("hide_when_sold_out") or lc.get("sort_order") != -5 or not lc.get("require_contact"):
+                if lc.get("kind") != "store" or lc.get("presets") != [] or lc.get("allow_custom") is not False or not lc.get("allow_quantity") or lc.get("max_quantity") != 4 or lc.get("stock_limit") != 25 or not lc.get("hide_when_sold_out") or lc.get("sort_order") != -5 or not lc.get("require_contact"):
                     pr.append(f"Rich store options mismatch in POST body: {lc!r}")
             if rich_pl["img_uploads"] != 2:
                 pr.append("Selecting #pl-photo on create must auto-upload via POST .../image")

@@ -585,7 +585,7 @@ function signedOut() {
   csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null;
   if (typeof CHEER !== "undefined") { CHEER.busy = false; CHEER.fails = 0; CHEER.nextAt = 0; }
   if (typeof decoratePasskeyInputs === "function") decoratePasskeyInputs();
-  INV.enabled = false; PL.enabled = false; PL.links = []; PL.orders = []; PL.loadErr = ""; PL.ordersErr = ""; PL.ordMsg = ""; PL.ordersOpenCount = 0; PL.ordersHandledPage = 0; PL.ordersHandledOpen = false; PL.createKind = "simple"; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.editingFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false; invRequestedFold = null;
+  INV.enabled = false; PL.enabled = false; PL.links = []; PL.orders = []; PL.loadErr = ""; PL.ordersErr = ""; PL.ordMsg = ""; PL.ordersOpenCount = 0; PL.ordersOpenPage = 0; PL.ordersHandledPage = 0; PL.ordersHandledOpen = false; PL.createKind = "simple"; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.editingFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false; invRequestedFold = null;
   if ($("inv-badge")) { $("inv-badge").textContent = "0"; $("inv-badge").classList.add("hidden"); }
   if ($("deliv-fold-sub")) $("deliv-fold-sub").textContent = "Recent payment notifications sent to your shop and custom tools.";
   $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden");
@@ -4234,7 +4234,7 @@ function renderInvSettings() {
   var m = el("p", "", "msg hidden"); m.id = "inv-set-msg"; box.appendChild(m);
 }
 
-var PL = { enabled: false, base: "", accent: null, links: [], orders: [], loadErr: "", ordersErr: "", ordMsg: "", ordersOpenCount: 0, ordersHandledPage: 0, ordersHandledOpen: false, createKind: "simple", creating: false, tpl: null, buttonFor: null, editingFor: null, buttonLabels: {}, msg: "", msgErr: false };
+var PL = { enabled: false, base: "", accent: null, links: [], orders: [], loadErr: "", ordersErr: "", ordMsg: "", ordersOpenCount: 0, ordersOpenPage: 0, ordersHandledPage: 0, ordersHandledOpen: false, createKind: "simple", creating: false, tpl: null, buttonFor: null, editingFor: null, buttonLabels: {}, msg: "", msgErr: false };
 function updateInvBadge(n) {
   var count = Number(n || 0);
   if (!isFinite(count) || count < 0) count = 0;
@@ -4794,7 +4794,21 @@ function renderPayLinksOrders(flashMsg) {
 
   var openCard = el("div", "", "card");
   openCard.id = "pl-open-orders";
+  var pageSize = 5;
+  function buildOrdersPager(page, totalPages, onPage) {
+    var bar = el("div", "", "btns");
+    bar.style.justifyContent = "space-between";
+    bar.style.alignItems = "center";
+    var prev = el("button", "\u2190 Newer", "small"); prev.type = "button"; prev.disabled = page === 0;
+    prev.addEventListener("click", function () { if (page > 0) onPage(page - 1); });
+    var label = el("span", "Page " + (page + 1) + " of " + totalPages, "muted");
+    var next = el("button", "Older \u2192", "small"); next.type = "button"; next.disabled = page + 1 >= totalPages;
+    next.addEventListener("click", function () { if (page + 1 < totalPages) onPage(page + 1); });
+    bar.appendChild(prev); bar.appendChild(label); bar.appendChild(next);
+    return bar;
+  }
   if (!openOrders.length) {
+    PL.ordersOpenPage = 0;
     openCard.appendChild(el("span", totalOpen > 0
       ? "More open orders exist \u2014 refresh to load them."
       : "All caught up \u2014 no orders waiting.", "muted"));
@@ -4807,16 +4821,30 @@ function renderPayLinksOrders(flashMsg) {
       openCard.appendChild(refBar);
     }
   } else {
-    openOrders.forEach(function (o) { openCard.appendChild(plBuildOrderCard(o, false)); });
-    if (totalOpen > openOrders.length) {
-      openCard.appendChild(el("p", "Showing " + openOrders.length + " of " + totalOpen + " open orders \u2014 more load automatically as you process them.", "muted"));
-      var moreBar = el("div", "", "btns");
-      moreBar.appendChild(button("Refresh orders", function (btn) {
-        btn.disabled = true;
-        loadPayLinks(true);
-      }, "small"));
-      openCard.appendChild(moreBar);
+    var openTotalPages = Math.ceil(openOrders.length / pageSize);
+    if (PL.ordersOpenPage >= openTotalPages) PL.ordersOpenPage = openTotalPages - 1;
+    if (PL.ordersOpenPage < 0) PL.ordersOpenPage = 0;
+    function drawOpen() {
+      clear(openCard);
+      var slice = openOrders.slice(PL.ordersOpenPage * pageSize, (PL.ordersOpenPage + 1) * pageSize);
+      slice.forEach(function (o) { openCard.appendChild(plBuildOrderCard(o, false)); });
+      if (openTotalPages > 1) {
+        openCard.appendChild(buildOrdersPager(PL.ordersOpenPage, openTotalPages, function (nextPage) {
+          PL.ordersOpenPage = nextPage;
+          drawOpen();
+        }));
+      }
+      if (totalOpen > openOrders.length) {
+        openCard.appendChild(el("p", "Showing " + openOrders.length + " of " + totalOpen + " open orders \u2014 more load automatically as you process them.", "muted"));
+        var moreBar = el("div", "", "btns");
+        moreBar.appendChild(button("Refresh orders", function (btn) {
+          btn.disabled = true;
+          loadPayLinks(true);
+        }, "small"));
+        openCard.appendChild(moreBar);
+      }
     }
+    drawOpen();
   }
   wrap.appendChild(openCard);
 
@@ -4834,7 +4862,6 @@ function renderPayLinksOrders(flashMsg) {
     fold.appendChild(sum);
     var body = el("div", "", "card");
     fold.appendChild(body);
-    var pageSize = 5;
     var totalPages = Math.ceil(handledOrders.length / pageSize);
     if (PL.ordersHandledPage >= totalPages) PL.ordersHandledPage = totalPages - 1;
     if (PL.ordersHandledPage < 0) PL.ordersHandledPage = 0;
@@ -4843,23 +4870,54 @@ function renderPayLinksOrders(flashMsg) {
       var slice = handledOrders.slice(PL.ordersHandledPage * pageSize, (PL.ordersHandledPage + 1) * pageSize);
       slice.forEach(function (o) { body.appendChild(plBuildOrderCard(o, true)); });
       if (totalPages > 1) {
-        var bar = el("div", "", "btns");
-        bar.style.justifyContent = "space-between";
-        bar.style.alignItems = "center";
-        var prev = el("button", "\u2190 Newer", "small"); prev.type = "button"; prev.disabled = PL.ordersHandledPage === 0;
-        prev.addEventListener("click", function () { if (PL.ordersHandledPage > 0) { PL.ordersHandledPage--; drawHandled(); } });
-        var label = el("span", "Page " + (PL.ordersHandledPage + 1) + " of " + totalPages, "muted");
-        var next = el("button", "Older \u2192", "small"); next.type = "button"; next.disabled = PL.ordersHandledPage + 1 >= totalPages;
-        next.addEventListener("click", function () { if (PL.ordersHandledPage + 1 < totalPages) { PL.ordersHandledPage++; drawHandled(); } });
-        bar.appendChild(prev); bar.appendChild(label); bar.appendChild(next);
-        body.appendChild(bar);
+        body.appendChild(buildOrdersPager(PL.ordersHandledPage, totalPages, function (nextPage) {
+          PL.ordersHandledPage = nextPage;
+          drawHandled();
+        }));
       }
     }
     drawHandled();
     wrap.appendChild(fold);
   }
+  if (PL.orders.length || totalOpen > 0) {
+    var csvBar = el("div", "", "btns btns-gap");
+    csvBar.id = "pl-ord-csv-bar";
+    if (totalOpen > 0 && handledOrders.length) {
+      var bOpen = el("button", "Download open orders (CSV)", "");
+      bOpen.type = "button"; bOpen.id = "pl-ord-csv-open";
+      bOpen.addEventListener("click", function () {
+        downloadCsv("pl-ord-csv-open", "pl-ord-csv-msg", "/api/v1/admin/pay-links/orders.csv?scope=open", "ebp-store-orders-open-");
+      });
+      var bAll = el("button", "Download all orders (CSV)", "");
+      bAll.type = "button"; bAll.id = "pl-ord-csv-all";
+      bAll.addEventListener("click", function () {
+        downloadCsv("pl-ord-csv-all", "pl-ord-csv-msg", "/api/v1/admin/pay-links/orders.csv?scope=all", "ebp-store-orders-");
+      });
+      csvBar.appendChild(bOpen);
+      csvBar.appendChild(bAll);
+    } else if (totalOpen > 0) {
+      var bOnlyOpen = el("button", "Download orders (CSV)", "");
+      bOnlyOpen.type = "button"; bOnlyOpen.id = "pl-ord-csv-open";
+      bOnlyOpen.addEventListener("click", function () {
+        downloadCsv("pl-ord-csv-open", "pl-ord-csv-msg", "/api/v1/admin/pay-links/orders.csv?scope=open", "ebp-store-orders-open-");
+      });
+      csvBar.appendChild(bOnlyOpen);
+    } else {
+      var bOnlyAll = el("button", "Download orders (CSV)", "");
+      bOnlyAll.type = "button"; bOnlyAll.id = "pl-ord-csv-all";
+      bOnlyAll.addEventListener("click", function () {
+        downloadCsv("pl-ord-csv-all", "pl-ord-csv-msg", "/api/v1/admin/pay-links/orders.csv?scope=all", "ebp-store-orders-");
+      });
+      csvBar.appendChild(bOnlyAll);
+    }
+    wrap.appendChild(csvBar);
+    wrap.appendChild(el("p", "Includes item, quantity, buyer contact, and notes for fulfillment. Bookkeeping files on Payments stay contact-free.", "muted"));
+    var csvMsg = el("p", "", "msg hidden");
+    csvMsg.id = "pl-ord-csv-msg";
+    wrap.appendChild(csvMsg);
+  }
   if (PL.orders.length >= 200) {
-    wrap.appendChild(el("p", "Showing the 200 most recent store orders — older history is on the Payments tab.", "muted"));
+    wrap.appendChild(el("p", "Showing the 200 most recent store orders here \u2014 download the CSV above for older orders (or view payment history on Payments).", "muted"));
   }
   if (msgText) {
     try {

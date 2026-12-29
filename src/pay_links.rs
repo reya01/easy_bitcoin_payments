@@ -2305,6 +2305,141 @@ pub fn list_orders(
     Ok(rows)
 }
 
+/// Maximum rows exported in one `orders.csv` download (keeps peak memory small
+/// on 1 GB RAM VPSs even for high-volume stores).
+pub const MAX_ORDERS_CSV_ROWS: i64 = 10_000;
+
+/// Render One-page store fulfillment orders as a UTF-8 CSV (with BOM for Excel)
+/// containing receipt references, fulfillment status, item details, amounts,
+/// decrypted buyer email/handle, and optional notes.
+///
+/// When `open_only` is true, only unprocessed orders (`handled_at IS NULL`) are
+/// exported so owners can send a clean fulfillment batch straight to shipping or
+/// delivery tools without filtering out already-processed orders.
+pub fn export_orders_csv(
+    conn: &Connection,
+    store_id: &str,
+    open_only: bool,
+) -> Result<String, AppError> {
+    use crate::routes::invoices::push_csv_cell;
+    use std::fmt::Write as _;
+
+    let mut stmt = conn.prepare(
+        "SELECT f.invoice_id, f.handled_at, f.created_at,
+                i.status, i.amount_sats, i.paid_sats, i.fiat_currency, i.fiat_amount,
+                i.paid_at, i.metadata_json, i.note,
+                ic.contact_enc,
+                r.id
+         FROM pay_link_fulfillments f
+         INNER JOIN invoices i ON i.id = f.invoice_id AND i.store_id = f.store_id
+         LEFT JOIN invoice_contacts ic ON ic.invoice_id = f.invoice_id AND ic.store_id = f.store_id
+         LEFT JOIN buyer_receipts r ON r.invoice_id = f.invoice_id AND r.revoked_at IS NULL
+         WHERE f.store_id = ?1
+           AND (?2 = 0 OR f.handled_at IS NULL)
+         ORDER BY (f.handled_at IS NOT NULL), f.created_at DESC, f.invoice_id
+         LIMIT ?3",
+    )?;
+    let mut out = String::from(
+        "\u{feff}receipt_ref,fulfillment_status,paid_at,processed_at,item_title,item_slug,quantity,payment_status,paid_sats,expected_sats,fiat_currency,fiat_amount,buyer_email,buyer_contact_handle,note,invoice_id\r\n",
+    );
+    let mut rows = stmt.query(params![store_id, i64::from(open_only), MAX_ORDERS_CSV_ROWS])?;
+    while let Some(r) = rows.next()? {
+        let invoice_id: String = r.get(0)?;
+        let handled_at: Option<i64> = r.get(1)?;
+        let created_at: i64 = r.get(2)?;
+        let status: String = r.get(3)?;
+        let amount_sats: i64 = r.get(4)?;
+        let paid_sats: i64 = r.get(5)?;
+        let fiat_currency: Option<String> = r.get(6)?;
+        let fiat_amount: Option<String> = r.get(7)?;
+        let paid_at_ts: i64 = r.get::<_, Option<i64>>(8)?.unwrap_or(created_at);
+        let meta_raw: String = r.get(9)?;
+        let raw_note: Option<String> = r.get(10)?;
+        let contact_enc: Option<String> = r.get(11)?;
+        let receipt_id: Option<String> = r.get(12)?;
+
+        let meta =
+            serde_json::from_str::<serde_json::Value>(&meta_raw).unwrap_or(serde_json::Value::Null);
+        let pay_link_slug = meta
+            .get("pay_link_slug")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let pay_link_title = meta
+            .get("pay_link_title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Pay Page order");
+        let quantity = parse_quantity_from_meta(&meta);
+        let default_label = if quantity > 1 {
+            format!("{pay_link_title} × {quantity}")
+        } else {
+            pay_link_title.to_string()
+        };
+        let note = raw_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != pay_link_title && *s != default_label)
+            .unwrap_or("");
+        let contact = contact_enc
+            .as_deref()
+            .and_then(|enc| decrypt_contact(store_id, &invoice_id, enc));
+        let receipt_ref = receipt_id
+            .as_deref()
+            .map(crate::receipts::format_reference)
+            .unwrap_or_default();
+        let paid_at_str = crate::util::to_rfc3339(paid_at_ts);
+        let processed_at_str = handled_at.map(crate::util::to_rfc3339).unwrap_or_default();
+        let fulfillment_status = if handled_at.is_some() {
+            "processed"
+        } else {
+            "open"
+        };
+
+        push_csv_cell(&mut out, &receipt_ref);
+        out.push(',');
+        push_csv_cell(&mut out, fulfillment_status);
+        out.push(',');
+        push_csv_cell(&mut out, &paid_at_str);
+        out.push(',');
+        push_csv_cell(&mut out, &processed_at_str);
+        out.push(',');
+        push_csv_cell(&mut out, pay_link_title);
+        out.push(',');
+        push_csv_cell(&mut out, pay_link_slug);
+        out.push(',');
+        let _ = write!(&mut out, "{quantity},");
+        push_csv_cell(&mut out, &status);
+        let _ = write!(&mut out, ",{paid_sats},{amount_sats},");
+        push_csv_cell(&mut out, fiat_currency.as_deref().unwrap_or(""));
+        out.push(',');
+        push_csv_cell(&mut out, fiat_amount.as_deref().unwrap_or(""));
+        out.push(',');
+        push_csv_cell(
+            &mut out,
+            contact
+                .as_ref()
+                .and_then(|c| c.email.as_deref())
+                .unwrap_or(""),
+        );
+        out.push(',');
+        push_csv_cell(
+            &mut out,
+            contact
+                .as_ref()
+                .and_then(|c| c.handle.as_deref())
+                .unwrap_or(""),
+        );
+        out.push(',');
+        push_csv_cell(&mut out, note);
+        out.push(',');
+        push_csv_cell(&mut out, &invoice_id);
+        out.push_str("\r\n");
+    }
+    Ok(out)
+}
+
 /// Mark a Store item order processed (`handled = true`) or reopen it (`handled = false`).
 pub fn set_order_handled(
     conn: &Connection,
@@ -5794,6 +5929,113 @@ mod tests {
             assert!(set_order_handled(conn, &s.id, "inv_hat", false, now + 20)?);
             assert_eq!(count_open_orders(conn, &s.id)?, 1);
             assert!(list_orders(conn, &s.id, 50)?[0].handled_at.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_orders_csv_exports_all_and_open_orders_safely() {
+        let _lock = crate::crypto::test_lock().lock().await;
+        let _key = crate::crypto::install_test_key();
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let now = 1_770_000_000i64;
+            let s = crate::store::create(conn, "Store A", "pk_csv_a", "tok_csv_a")?;
+            let other = crate::store::create(conn, "Store B", "pk_csv_b", "tok_csv_b")?;
+            let item = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "sticker".into(),
+                    title: "Sticker, \"Limited\"".into(),
+                    description: String::new(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("25".into()),
+                    presets: vec![],
+                    allow_custom: false,
+                    allow_note: true,
+                    return_url: None,
+                    allow_quantity: true,
+                    max_quantity: 5,
+                    stock_limit: Some(10),
+                    closes_at: None,
+                    show_in_directory: true,
+                    hide_when_sold_out: false,
+                    sort_order: 0,
+                    require_contact: true,
+                    kind: KIND_STORE.into(),
+                },
+                now,
+            )?;
+
+            // Open order with formula-like note & X @handle plus a receipt reference.
+            let meta1 = format!(
+                r#"{{"pay_link_id":"{}","pay_link_slug":"sticker","pay_link_title":"Sticker, \"Limited\"","pay_link_qty":2}}"#,
+                item.id
+            );
+            conn.execute(
+                "INSERT INTO invoices (id, store_id, status, amount_sats, paid_sats, fiat_currency, fiat_amount, ark_address, onchain_address, expires_at, created_at, paid_at, source, metadata_json, note)
+                 VALUES ('inv_csv_open', ?1, 'overpaid', 50000, 52000, 'USD', '50.00', 'ark_csv_1', '', ?2, ?3, ?3, 'pay_link', ?4, '=CMD()')",
+                params![s.id, now + 600, now, meta1],
+            )?;
+            store_invoice_contact(
+                conn,
+                &s.id,
+                "inv_csv_open",
+                &BuyerContact {
+                    email: Some("alice@example.com".into()),
+                    handle: Some("@alice_btc".into()),
+                },
+                now,
+            )?;
+            conn.execute(
+                "INSERT INTO buyer_receipts (id, invoice_id, token_hash, token_enc, created_at)
+                 VALUES ('br_1234abcd9999', 'inv_csv_open', 'hash_csv_1', 'enc_csv_1', ?1)",
+                params![now],
+            )?;
+            record_paid_sale_and_order(conn, &s.id, "inv_csv_open", &meta1, now)?;
+
+            // Processed order whose contact was cleared and whose note is just the default label.
+            let meta2 = format!(
+                r#"{{"pay_link_id":"{}","pay_link_slug":"sticker","pay_link_title":"Sticker, \"Limited\"","pay_link_qty":1}}"#,
+                item.id
+            );
+            conn.execute(
+                "INSERT INTO invoices (id, store_id, status, amount_sats, paid_sats, fiat_currency, fiat_amount, ark_address, onchain_address, expires_at, created_at, paid_at, source, metadata_json, note)
+                 VALUES ('inv_csv_done', ?1, 'paid', 25000, 25000, 'USD', '25.00', 'ark_csv_2', '', ?2, ?3, ?3, 'pay_link', ?4, 'Sticker, \"Limited\"')",
+                params![s.id, now + 600, now - 60, meta2],
+            )?;
+            record_paid_sale_and_order(conn, &s.id, "inv_csv_done", &meta2, now - 60)?;
+            set_order_handled(conn, &s.id, "inv_csv_done", true, now + 5)?;
+
+            // All orders CSV: BOM + header + open order first + processed order second.
+            let csv_all = export_orders_csv(conn, &s.id, false)?;
+            assert!(csv_all.starts_with('\u{feff}'));
+            let lines: Vec<&str> = csv_all.trim_start_matches('\u{feff}').split("\r\n").collect();
+            assert_eq!(lines.len(), 4); // header + 2 rows + trailing empty after final CRLF
+            assert_eq!(
+                lines[0],
+                "receipt_ref,fulfillment_status,paid_at,processed_at,item_title,item_slug,quantity,payment_status,paid_sats,expected_sats,fiat_currency,fiat_amount,buyer_email,buyer_contact_handle,note,invoice_id"
+            );
+            assert!(lines[1].starts_with("RCPT-1234ABCD,open,"));
+            assert!(lines[1].contains("\"Sticker, \"\"Limited\"\"\",sticker,2,overpaid,52000,50000,USD,50.00,alice@example.com,'@alice_btc,'=CMD(),inv_csv_open"));
+            assert!(lines[2].starts_with(",processed,"));
+            assert!(lines[2].ends_with(",,,inv_csv_done"));
+
+            // Open-only CSV excludes processed orders.
+            let csv_open = export_orders_csv(conn, &s.id, true)?;
+            let open_lines: Vec<&str> = csv_open.trim_start_matches('\u{feff}').split("\r\n").collect();
+            assert_eq!(open_lines.len(), 3); // header + 1 open row + trailing empty
+            assert!(open_lines[1].contains("inv_csv_open"));
+            assert!(!csv_open.contains("inv_csv_done"));
+
+            // Store isolation: another store exports header-only.
+            let csv_other = export_orders_csv(conn, &other.id, false)?;
+            let other_lines: Vec<&str> = csv_other.trim_start_matches('\u{feff}').split("\r\n").collect();
+            assert_eq!(other_lines.len(), 2);
+            assert!(!csv_other.contains("inv_csv_open"));
             Ok(())
         })
         .await

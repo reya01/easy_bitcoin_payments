@@ -11482,6 +11482,28 @@ async fn pay_page_store_item_orders_alert_and_fulfillment_flow() {
         401
     );
 
+    assert_eq!(
+        client
+            .get(format!("{base}/api/v1/admin/pay-links/orders.csv"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/api/v1/admin/pay-links/orders.csv"))
+            .header("host", "localhost")
+            .bearer_auth(&shop_api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
     // Owner fetches orders checklist.
     let orders_resp: serde_json::Value = client
         .get(format!("{base}/api/v1/admin/pay-links/orders"))
@@ -11501,11 +11523,67 @@ async fn pay_page_store_item_orders_alert_and_fulfillment_flow() {
     assert_eq!(orders[0]["quantity"], 2);
     assert_eq!(orders[0]["buyer_contact"]["email"], "buyer@example.com");
     assert_eq!(orders[0]["note"], "Leave at porch");
-    assert!(orders[0]["receipt_ref"]
-        .as_str()
-        .unwrap()
-        .starts_with("RCPT-"));
+    let receipt_ref = orders[0]["receipt_ref"].as_str().unwrap().to_string();
+    assert!(receipt_ref.starts_with("RCPT-"));
     assert!(orders[0]["handled_at"].is_null());
+
+    // Invalid scope is rejected; valid ?scope=open returns UTF-8 CSV with no-store and decrypted contact.
+    assert_eq!(
+        client
+            .get(format!(
+                "{base}/api/v1/admin/pay-links/orders.csv?scope=bogus"
+            ))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let csv_open_resp = client
+        .get(format!(
+            "{base}/api/v1/admin/pay-links/orders.csv?scope=open"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csv_open_resp.status(), 200);
+    assert_eq!(
+        csv_open_resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "text/csv; charset=utf-8"
+    );
+    assert_eq!(
+        csv_open_resp
+            .headers()
+            .get("cache-control")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-store"
+    );
+    assert_eq!(
+        csv_open_resp
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "attachment; filename=\"ebp-store-orders-open.csv\""
+    );
+    let csv_open_body = csv_open_resp.text().await.unwrap();
+    assert!(csv_open_body.starts_with('\u{feff}'));
+    assert!(csv_open_body.contains(&receipt_ref));
+    assert!(csv_open_body.contains("Roast Bag"));
+    assert!(csv_open_body.contains("buyer@example.com"));
+    assert!(csv_open_body.contains("Leave at porch"));
 
     // 4. Mark processed, reopen, then mark processed with clear_contact = true.
     let handled_resp: serde_json::Value = client
@@ -11575,8 +11653,47 @@ async fn pay_page_store_item_orders_alert_and_fulfillment_flow() {
     assert!(after_clear["orders"][0]["handled_at"].is_string());
     assert!(after_clear["orders"][0].get("buyer_contact").is_none());
 
-    // Audit entries recorded for handle, reopen, and contact clear.
-    let (n_handled, n_reopened, n_cleared): (i64, i64, i64) = state
+    // After marking processed & clearing contact: ?scope=open has no data rows; ?scope=all has processed row with blank contact.
+    let csv_open_empty = client
+        .get(format!(
+            "{base}/api/v1/admin/pay-links/orders.csv?scope=open"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!csv_open_empty.contains(&order_inv_id));
+
+    let csv_all_resp = client
+        .get(format!(
+            "{base}/api/v1/admin/pay-links/orders.csv?scope=all"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csv_all_resp.status(), 200);
+    assert_eq!(
+        csv_all_resp
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "attachment; filename=\"ebp-store-orders.csv\""
+    );
+    let csv_all_body = csv_all_resp.text().await.unwrap();
+    assert!(csv_all_body.contains(",processed,"));
+    assert!(csv_all_body.contains(&order_inv_id));
+    assert!(!csv_all_body.contains("buyer@example.com"));
+
+    // Audit entries recorded for handle, reopen, contact clear, and CSV exports.
+    let (n_handled, n_reopened, n_cleared, n_csv): (i64, i64, i64, i64) = state
         .db
         .call(|c| {
             let h: i64 = c.query_row(
@@ -11594,13 +11711,19 @@ async fn pay_page_store_item_orders_alert_and_fulfillment_flow() {
                 [],
                 |r| r.get(0),
             )?;
-            Ok((h, r, cl))
+            let csv: i64 = c.query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'pay_link.orders_csv_exported'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((h, r, cl, csv))
         })
         .await
         .unwrap();
     assert_eq!(n_handled, 2);
     assert_eq!(n_reopened, 1);
     assert_eq!(n_cleared, 1);
+    assert_eq!(n_csv, 3);
 
     // 5. PATCH can promote a simple Pay Page to kind = "store".
     let promoted: serde_json::Value = client

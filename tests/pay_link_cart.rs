@@ -936,7 +936,7 @@ impl WalletAdapter for PriceMutatingWallet {
                 )?;
                 Ok(())
             }))
-            .map_err(|e| WalletError::Rpc(e.to_string()))?;
+            .map_err(|e| WalletError::Unavailable(e.to_string()))?;
         Ok(ReceiveAddresses {
             ark_address: "tark1pricemutated1".into(),
         })

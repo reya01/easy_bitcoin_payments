@@ -197,9 +197,11 @@ class EBP_Gateway extends WC_Payment_Gateway {
 	}
 
 	/**
-	 * Lightweight per-IP rate limit for new unpaid Bitcoin checkouts (5 per 10 min)
+	 * Lightweight per-public-IP rate limit for new unpaid Bitcoin checkouts (10 per 10 min)
 	 * so an unauthenticated guest-checkout bot cannot flood the payment server or
-	 * burn Branta verification codes. Existing order retries and shop admins are exempt.
+	 * burn Branta verification codes. Existing order retries, shop admins, and
+	 * loopback/private proxy IPs (so local tests and shops behind unconfigured
+	 * proxies never lock out real shoppers) are exempt.
 	 */
 	private function check_checkout_rate_limit() {
 		if ( function_exists( 'current_user_can' ) && current_user_can( 'manage_woocommerce' ) ) {
@@ -215,12 +217,12 @@ class EBP_Gateway extends WC_Payment_Gateway {
 			$ip = sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) );
 		}
 		$ip = trim( $ip );
-		if ( '' === $ip ) {
+		if ( '' === $ip || false === filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
 			return true;
 		}
 		$key    = 'ebp_chk_' . substr( hash( 'sha256', $ip ), 0, 24 );
 		$window = 10 * MINUTE_IN_SECONDS;
-		$limit  = (int) apply_filters( 'ebp_checkout_ip_limit_per_10min', 5 );
+		$limit  = (int) apply_filters( 'ebp_checkout_ip_limit_per_10min', 10 );
 		if ( $limit <= 0 ) {
 			return true;
 		}

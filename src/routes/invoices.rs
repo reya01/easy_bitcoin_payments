@@ -1361,6 +1361,7 @@ mod csv_tests {
                 _ => {
                     let alphabet = [
                         '=', '+', '-', '@', '\'', '\t', '\r', '\n', ',', '"', 'a', '0', ' ', 'é',
+                        '\u{feff}',
                     ];
                     (0..rng.below(24))
                         .map(|_| alphabet[rng.below(alphabet.len() as u64) as usize])
@@ -1368,7 +1369,11 @@ mod csv_tests {
                 }
             };
             let out = csv_cell(&raw);
-            let expected = if raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) {
+            let is_formula = raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
+                || raw
+                    .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                    .starts_with(['=', '+', '-', '@', '\t', '\r', '\n']);
+            let expected = if is_formula {
                 format!("'{raw}")
             } else {
                 raw.clone()

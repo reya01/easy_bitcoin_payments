@@ -315,11 +315,12 @@ impl Default for CreatePayLink {
     }
 }
 
-/// Partial owner update for an existing Pay Page (store options, restock, visibility, ordering).
+/// Partial owner update for an existing Pay Page (price, store options, restock, visibility, ordering).
 #[derive(Debug, Clone, Default)]
 pub struct UpdatePayLink {
     pub title: Option<String>,
     pub description: Option<String>,
+    pub fixed_amount: Option<String>,
     pub allow_note: Option<bool>,
     pub return_url: Option<Option<String>>,
     pub allow_quantity: Option<bool>,
@@ -1768,13 +1769,46 @@ pub fn update(
         Some(raw) => clean_text(&raw, MAX_DESC_LEN),
         None => existing.description,
     };
+    let fixed_amount = match patch.fixed_amount {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::BadRequest("Enter a fixed price per item.".into()));
+            }
+            if existing.fixed_amount.is_none() {
+                return Err(AppError::BadRequest(
+                    "Price can only be edited on fixed-price pay pages.".into(),
+                ));
+            }
+            let (clean, _) = validate_amount_for_currency(trimmed, &existing.currency)?;
+            if existing.currency == "SATS" {
+                let ceiling = existing
+                    .max_sats
+                    .unwrap_or(crate::invoice::MAX_INVOICE_SATS);
+                let n: i64 = clean
+                    .parse()
+                    .map_err(|_| AppError::BadRequest("Invalid sats amount.".into()))?;
+                if n < existing.min_sats || n > ceiling {
+                    return Err(AppError::BadRequest(format!(
+                        "Amounts in sats must be between {} and {} sats.",
+                        format_sats(existing.min_sats),
+                        format_sats(ceiling)
+                    )));
+                }
+            } else {
+                multiply_fiat_amount(&existing.currency, &clean, 1)?;
+            }
+            Some(clean)
+        }
+        None => existing.fixed_amount,
+    };
     let allow_note = patch.allow_note.unwrap_or(existing.allow_note);
     let return_url = match patch.return_url {
         Some(opt) => validate_return_url(opt.as_deref())?,
         None => existing.return_url,
     };
     let allow_quantity = match patch.allow_quantity {
-        Some(true) if existing.fixed_amount.is_none() => {
+        Some(true) if fixed_amount.is_none() => {
             return Err(AppError::BadRequest(
                 "Quantity selection is only available on fixed-price payment pages.".into(),
             ));
@@ -1841,22 +1875,24 @@ pub fn update(
         "UPDATE pay_links
          SET title = ?1,
              description = ?2,
-             allow_note = ?3,
-             return_url = ?4,
-             allow_quantity = ?5,
-             max_quantity = ?6,
-             stock_limit = ?7,
-             closes_at = ?8,
-             show_in_directory = ?9,
-             hide_when_sold_out = ?10,
-             sort_order = ?11,
-             require_contact = ?12,
-             kind = ?13,
-             updated_at = ?14
-         WHERE id = ?15 AND store_id = ?16",
+             fixed_amount = ?3,
+             allow_note = ?4,
+             return_url = ?5,
+             allow_quantity = ?6,
+             max_quantity = ?7,
+             stock_limit = ?8,
+             closes_at = ?9,
+             show_in_directory = ?10,
+             hide_when_sold_out = ?11,
+             sort_order = ?12,
+             require_contact = ?13,
+             kind = ?14,
+             updated_at = ?15
+         WHERE id = ?16 AND store_id = ?17",
         params![
             title,
             description,
+            fixed_amount,
             i64::from(allow_note),
             return_url,
             i64::from(allow_quantity),
@@ -4897,6 +4933,115 @@ mod tests {
                     ..Default::default()
                 },
                 1_700_000_021
+            )
+            .is_err());
+
+            // Editing fixed_amount updates a fixed-price/store link's price while preserving sold_count and currency,
+            // rejects empty/invalid/out-of-bounds values, and rejects variable-price links.
+            let repriced = update(
+                conn,
+                &s.id,
+                &first.id,
+                UpdatePayLink {
+                    fixed_amount: Some("19.50".into()),
+                    ..Default::default()
+                },
+                1_700_000_023,
+            )?
+            .unwrap();
+            assert_eq!(repriced.fixed_amount.as_deref(), Some("19.50"));
+            assert_eq!(repriced.sold_count, 6);
+            assert_eq!(repriced.currency, first.currency);
+            // Omitting fixed_amount keeps the updated price intact.
+            let kept_price = update(
+                conn,
+                &s.id,
+                &first.id,
+                UpdatePayLink {
+                    description: Some("Updated copy".into()),
+                    ..Default::default()
+                },
+                1_700_000_024,
+            )?
+            .unwrap();
+            assert_eq!(kept_price.fixed_amount.as_deref(), Some("19.50"));
+            // Empty or comma-containing or zero price is rejected.
+            for bad_price in ["", "   ", "0", "-5", "1,500", "abc"] {
+                assert!(
+                    update(
+                        conn,
+                        &s.id,
+                        &first.id,
+                        UpdatePayLink {
+                            fixed_amount: Some(bad_price.into()),
+                            ..Default::default()
+                        },
+                        1_700_000_025,
+                    )
+                    .is_err(),
+                    "bad price {bad_price:?} must be rejected"
+                );
+            }
+            // Variable-price link refuses fixed_amount edit.
+            assert!(update(
+                conn,
+                &s.id,
+                &unlisted.id,
+                UpdatePayLink {
+                    fixed_amount: Some("10".into()),
+                    ..Default::default()
+                },
+                1_700_000_025,
+            )
+            .is_err());
+            // SATS fixed-price link enforces min_sats and max_sats bounds on price edits.
+            let sats_item = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "sats-sticker".into(),
+                    title: "Sats Sticker".into(),
+                    currency: "SATS".into(),
+                    fixed_amount: Some("5000".into()),
+                    min_sats: Some(2_000),
+                    max_sats: Some(50_000),
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                1_700_000_026,
+            )?;
+            let sats_repriced = update(
+                conn,
+                &s.id,
+                &sats_item.id,
+                UpdatePayLink {
+                    fixed_amount: Some("12000".into()),
+                    ..Default::default()
+                },
+                1_700_000_027,
+            )?
+            .unwrap();
+            assert_eq!(sats_repriced.fixed_amount.as_deref(), Some("12000"));
+            assert!(update(
+                conn,
+                &s.id,
+                &sats_item.id,
+                UpdatePayLink {
+                    fixed_amount: Some("1500".into()),
+                    ..Default::default()
+                },
+                1_700_000_028,
+            )
+            .is_err());
+            assert!(update(
+                conn,
+                &s.id,
+                &sats_item.id,
+                UpdatePayLink {
+                    fixed_amount: Some("60000".into()),
+                    ..Default::default()
+                },
+                1_700_000_029,
             )
             .is_err());
 

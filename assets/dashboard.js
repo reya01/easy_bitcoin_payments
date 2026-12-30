@@ -4350,7 +4350,7 @@ function plDeleteImage(linkId) {
 var PL_TEMPLATES = [
   { id: "coffee", kind: "simple", name: "Tip / Coffee", desc: "Quick buttons + custom amount & note", title: "Buy me a coffee", slug: "coffee", custom: true, note: true },
   { id: "donate", kind: "simple", name: "Donation", desc: "Quick buttons + custom amount & note", title: "Support my work", slug: "donate", custom: true, note: true },
-  { id: "fixed", kind: "store", name: "Fixed price", desc: "One set price for a product, service, or ticket", title: "", slug: "", custom: false, note: false }
+  { id: "fixed", kind: "store", name: "Fixed price", desc: "One set price for a product, service, or ticket", title: "", slug: "", custom: false, note: true }
 ];
 function plTemplateAmounts(tplId, currency) {
   var c = String(currency || "USD").toUpperCase();
@@ -5061,7 +5061,9 @@ function renderPayLinksList() {
         var ebox = el("div", "", "pl-edit-box");
         ebox.setAttribute("data-pl-edit-box", l.slug);
         ebox.appendChild(el("strong", "Edit or restock \"" + l.title + "\""));
-        ebox.appendChild(el("div", "Web address (/pay/" + l.slug + "), currency (" + l.currency + "), and price cannot be changed after creation \u2014 pause this page and create a new one if you need a different price.", "muted"));
+        ebox.appendChild(el("div", l.fixed_amount
+          ? "Web address (/pay/" + l.slug + ") and currency (" + l.currency + ") cannot be changed after creation. Price changes apply to new checkouts only."
+          : "Web address (/pay/" + l.slug + ") and currency (" + l.currency + ") cannot be changed after creation.", "muted"));
 
         var eKind = el("select");
         eKind.setAttribute("data-pl-edit-kind", l.slug);
@@ -5073,6 +5075,14 @@ function renderPayLinksList() {
 
         var eTitle = el("input"); eTitle.type = "text"; eTitle.maxLength = 80; eTitle.value = l.title || "";
         eTitle.setAttribute("data-pl-edit-title", l.slug);
+        var eFixed = null;
+        var eFixedL = null;
+        if (l.fixed_amount) {
+          eFixed = el("input"); eFixed.type = "text"; eFixed.inputMode = "decimal"; eFixed.autocomplete = "off";
+          eFixed.value = l.currency === "SATS" ? String(l.fixed_amount) : plFormatAmt(l.currency, l.fixed_amount);
+          eFixed.placeholder = plFixedPlaceholder(l.currency);
+          eFixed.setAttribute("data-pl-edit-price", l.slug);
+        }
         var eDesc = el("input"); eDesc.type = "text"; eDesc.maxLength = 240; eDesc.value = l.description || "";
         eDesc.setAttribute("data-pl-edit-desc", l.slug);
         var eRet = el("input"); eRet.type = "text"; eRet.inputMode = "url"; eRet.maxLength = 512; eRet.value = l.return_url || "";
@@ -5084,6 +5094,11 @@ function renderPayLinksList() {
         eKindHint.setAttribute("data-pl-edit-kind-hint", l.slug);
         ebox.appendChild(eKindHint);
         var eTitleL = el("label", "Page title"); eTitleL.appendChild(eTitle); ebox.appendChild(eTitleL);
+        if (eFixed) {
+          eFixedL = el("label", (eKind.value === "store" ? "Price per item (" : "Fixed price (") + l.currency + ")");
+          eFixedL.appendChild(eFixed);
+          ebox.appendChild(eFixedL);
+        }
         var eDescL = el("label", "Description (optional)"); eDescL.appendChild(eDesc); ebox.appendChild(eDescL);
         var eRetL = el("label", "Return page after paying (optional)"); eRetL.appendChild(eRet); ebox.appendChild(eRetL);
 
@@ -5140,6 +5155,9 @@ function renderPayLinksList() {
         }
 
         function syncEditKindHint() {
+          if (eFixedL && eFixedL.firstChild) {
+            eFixedL.firstChild.nodeValue = (eKind.value === "store" ? "Price per item (" : "Fixed price (") + l.currency + ")";
+          }
           if (eKind.value === "store") {
             eKindHint.textContent = "One-page store pages show up in Orders to fulfill when paid and alert your phone (when Phone alerts are on).";
             return;
@@ -5251,6 +5269,14 @@ function renderPayLinksList() {
 
         var eActs = el("div", "", "btns");
         eActs.appendChild(button("Save changes", function (btn) {
+          var fixedVal = null;
+          if (eFixed) {
+            fixedVal = eFixed.value.trim();
+            if (!fixedVal) {
+              showEditMsg("Enter a fixed price per item.", true);
+              return;
+            }
+          }
           var stockVal = plParseStrictInt(eStock, true, null, 1, 1000000);
           if (typeof stockVal === "number" && isNaN(stockVal)) {
             showEditMsg("Stock limit must be a whole number between 1 and 1,000,000 (or blank for unlimited).", true);
@@ -5283,6 +5309,9 @@ function renderPayLinksList() {
             hide_when_sold_out: eHide.checked,
             sort_order: sortVal
           };
+          if (fixedVal !== null) {
+            patch.fixed_amount = fixedVal;
+          }
           if (eAllowQty && eMaxQty) {
             patch.allow_quantity = eAllowQty.checked;
             if (eAllowQty.checked) {
@@ -5593,7 +5622,7 @@ function renderPayLinks() {
 
     var fDesc = el("input"); fDesc.type = "text"; fDesc.id = "pl-desc"; fDesc.maxLength = 240; fDesc.autocomplete = "off"; fDesc.placeholder = "Thanks for supporting what I build!";
     var fReturn = el("input"); fReturn.type = "text"; fReturn.inputMode = "url"; fReturn.id = "pl-return"; fReturn.maxLength = 512; fReturn.autocomplete = "off"; fReturn.spellcheck = false; fReturn.placeholder = "yoursite.com/thanks";
-    var fNoteWrap = el("label", "", "ack"); var fNote = el("input"); fNote.type = "checkbox"; fNote.id = "pl-note";
+    var fNoteWrap = el("label", "", "ack"); var fNote = el("input"); fNote.type = "checkbox"; fNote.id = "pl-note"; fNote.checked = (initKind === "store");
     fNoteWrap.appendChild(fNote); fNoteWrap.appendChild(el("span", "Allow visitors to include an optional short note"));
 
     var tplBtns = {};
@@ -5607,7 +5636,7 @@ function renderPayLinks() {
     var fHideSold = null;
     var fSort = null;
     function isStoreOptsUntouched() {
-      return (!fAllowQty || !fAllowQty.checked)
+      return (!fAllowQty || !fAllowQty.dataset.edited)
         && (!fStock || !fStock.value.trim())
         && (!fCloses || !fCloses.value.trim())
         && (!fPhoto || !(fPhoto.files && fPhoto.files.length))
@@ -5673,10 +5702,11 @@ function renderPayLinks() {
             fSlug.dataset.fromTpl = "";
             updateSlugPreview();
           }
-          if (!fNote.dataset.edited) fNote.checked = false;
         }
+        if (!fNote.dataset.edited) fNote.checked = isStoreMode;
         fReqContact.checked = isStoreMode;
         fCustom.checked = !isStoreMode;
+        if (fAllowQty && !fAllowQty.dataset.edited) fAllowQty.checked = isStoreMode;
         if (!isStoreMode && !fFixed.dataset.edited) fFixed.value = "";
         if (isStoreMode && !fPresets.dataset.edited) fPresets.value = "";
         if (onFixedChanged) onFixedChanged();
@@ -5740,6 +5770,10 @@ function renderPayLinks() {
       fNote.checked = tpl.note;
       fNote.dataset.edited = "";
       fReqContact.checked = (tpl.kind === "store");
+      if (fAllowQty) {
+        fAllowQty.checked = (tpl.kind === "store");
+        fAllowQty.dataset.edited = "";
+      }
       updateSlugPreview();
     }
     PL_TEMPLATES.forEach(function (tpl) {
@@ -5799,7 +5833,7 @@ function renderPayLinks() {
     fPhoto = document.createElement("input");
     fPhoto.type = "file"; fPhoto.id = "pl-photo"; fPhoto.accept = "image/png,image/jpeg,image/webp";
     var fAllowQtyWrap = el("label", "", "ack");
-    fAllowQty = el("input"); fAllowQty.type = "checkbox"; fAllowQty.id = "pl-allow-qty";
+    fAllowQty = el("input"); fAllowQty.type = "checkbox"; fAllowQty.id = "pl-allow-qty"; fAllowQty.checked = (initKind === "store");
     fAllowQtyWrap.appendChild(fAllowQty);
     fAllowQtyWrap.appendChild(el("span", "Allow quantity selection (fixed-price items only)"));
     var fMaxQty = el("input"); fMaxQty.type = "number"; fMaxQty.id = "pl-max-qty"; fMaxQty.min = "1"; fMaxQty.max = "50"; fMaxQty.step = "1"; fMaxQty.value = "10";
@@ -5816,14 +5850,19 @@ function renderPayLinks() {
     fSort = el("input"); fSort.type = "number"; fSort.id = "pl-sort-order"; fSort.min = "-10000"; fSort.max = "10000"; fSort.step = "1"; fSort.value = "0";
 
     function syncQtyControls() {
+      var isStoreMode = (PL.createKind === "store");
       var hasFixed = fFixed.value.trim() !== "";
-      fAllowQty.disabled = !hasFixed;
-      if (!hasFixed) fAllowQty.checked = false;
-      fMaxQty.disabled = !hasFixed || !fAllowQty.checked;
+      var qtyAvailable = isStoreMode || hasFixed;
+      fAllowQty.disabled = !qtyAvailable;
+      if (!qtyAvailable) fAllowQty.checked = false;
+      fMaxQty.disabled = !qtyAvailable || !fAllowQty.checked;
     }
     onFixedChanged = syncQtyControls;
     fFixed.addEventListener("input", syncQtyControls);
-    fAllowQty.addEventListener("change", syncQtyControls);
+    fAllowQty.addEventListener("change", function () {
+      fAllowQty.dataset.edited = "1";
+      syncQtyControls();
+    });
 
     var pLab = el("label", "Item photo (optional)"); pLab.setAttribute("for", "pl-photo");
     storeOpts.appendChild(pLab);

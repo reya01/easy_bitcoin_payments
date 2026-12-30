@@ -75,7 +75,7 @@ jobs:
           EBP_FUZZ_MAX_CASES: "50"
         run: |
           set -u
-          timeout --signal=INT 100m \
+          timeout --signal=INT --kill-after=2m 100m \
             cargo mutants --test-tool=nextest -j 2 --no-shuffle --in-diff pr.diff -- -E 'not binary(repo_safety)' --test-threads=2 || code=$?
           code=${code:-0}
           {

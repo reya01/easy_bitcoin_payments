@@ -129,6 +129,7 @@ impl Db {
         crate::settings::ensure_table(&conn)?;
         crate::webhook_outbox::ensure_outbox_index(&conn)?;
         crate::pay_links::ensure_orders_index(&conn)?;
+        crate::branta::ensure_outbox_index(&conn)?;
         let file_path = conn
             .path()
             .filter(|p| !p.is_empty() && *p != ":memory:")
@@ -294,6 +295,12 @@ fn migrate(conn: &mut Connection) -> Result<(), rusqlite::Error> {
              older version on newer data.",
             MIGRATIONS.len()
         )));
+    }
+
+    if current >= 3 && (current as usize) < MIGRATIONS.len() {
+        // Legacy two-column `settings(key, value)` tables lack `updated_at`;
+        // converge before post-v3 migrations that insert into `settings`.
+        crate::settings::ensure_table(conn)?;
     }
 
     for (index, sql) in MIGRATIONS.iter().enumerate() {

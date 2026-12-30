@@ -567,8 +567,27 @@ pub async fn check_api_key(environment: BrantaEnvironment, api_key: &str) -> Key
     }
 }
 
+/// Ensure the `(invoice_id, ark_address, bolt11)` covering index exists on
+/// `branta_outbox` so lazy `/qr/ark.svg` dedup checks and the worker's lazy-Ark
+/// priority ordering never full-scan up to 40 days of outbox rows on a 1 GB VPS.
+pub fn ensure_outbox_index(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'branta_outbox')",
+        [],
+        |r| Ok(r.get::<_, i64>(0)? != 0),
+    )?;
+    if has_table {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_branta_outbox_invoice_dest
+             ON branta_outbox (invoice_id, ark_address, bolt11);",
+        )?;
+    }
+    Ok(())
+}
+
 struct OutboxRow {
     id: i64,
+    source: String,
     ark_address: Option<String>,
     bolt11: Option<String>,
     ttl_secs: i64,
@@ -647,10 +666,23 @@ async fn process_once_with_cache(
                 return Ok(None);
             };
 
+            // If the owner turned off Pay Page Branta verification, immediately
+            // stop billing already-queued / retrying `pay_page` rows.
+            if !pay_pages_enabled(conn)? {
+                conn.execute(
+                    "UPDATE branta_outbox
+                     SET status = 'skipped_disabled', updated_at = ?1
+                     WHERE status = 'pending' AND source = 'pay_page'",
+                    params![now],
+                )?;
+            }
+
             // Skip rows whose invoice already expired or is no longer payable.
             // Keep Ark-only rows (`bolt11 IS NULL`) open on `underpaid` invoices
-            // so lazy Ark top-up addresses can register, while skipping pending
-            // BOLT11 rows (Lightning is hidden during a top-up to prevent overpay).
+            // while the 15-minute top-up window is still open so lazy Ark top-up
+            // addresses can register, while skipping pending BOLT11 rows
+            // (Lightning is hidden during a top-up to prevent overpay) and
+            // underpaid invoices whose top-up window has already closed.
             conn.execute(
                 "UPDATE branta_outbox
                  SET status = 'skipped_expired', updated_at = ?1
@@ -667,9 +699,18 @@ async fn process_once_with_cache(
                          AND (
                              i.status NOT IN ('pending', 'underpaid')
                              OR (i.status = 'underpaid' AND branta_outbox.bolt11 IS NOT NULL)
+                             OR (
+                                 i.status = 'underpaid'
+                                 AND EXISTS (
+                                     SELECT 1 FROM payments p
+                                     WHERE p.invoice_id = i.id
+                                     GROUP BY p.invoice_id
+                                     HAVING MIN(p.detected_at) + ?2 < ?1
+                                 )
+                             )
                          )
                    )",
-                params![now],
+                params![now, crate::invoice::TOPUP_WINDOW_SECS],
             )?;
 
             let cap = monthly_cap(conn)?;
@@ -689,7 +730,7 @@ async fn process_once_with_cache(
             // already exists for this invoice) ahead of background rows so the
             // Ark registration lands before the buyer scans.
             let mut stmt = conn.prepare(
-                "SELECT id, ark_address, bolt11, ttl_secs, attempts
+                "SELECT id, source, ark_address, bolt11, ttl_secs, attempts
                  FROM branta_outbox
                  WHERE status = 'pending' AND next_attempt_at <= ?1
                  ORDER BY (
@@ -707,10 +748,11 @@ async fn process_once_with_cache(
                 .query_map(params![now, OUTBOX_BATCH_LIMIT as i64], |r| {
                     Ok(OutboxRow {
                         id: r.get(0)?,
-                        ark_address: r.get(1)?,
-                        bolt11: r.get(2)?,
-                        ttl_secs: r.get(3)?,
-                        attempts: r.get(4)?,
+                        source: r.get(1)?,
+                        ark_address: r.get(2)?,
+                        bolt11: r.get(3)?,
+                        ttl_secs: r.get(4)?,
+                        attempts: r.get(5)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -757,10 +799,11 @@ async fn process_once_with_cache(
         );
         let destination_count = payment.as_ref().map(|p| p.destinations.len() as i64);
 
-        // Re-check before every send so turning Branta off, clearing/rotating
-        // the key, lowering the monthly cap, or closing the invoice stops the
-        // rest of a batch loaded moments ago.
+        // Re-check before every send so turning Branta off, turning Pay Pages
+        // Branta off, clearing/rotating the key, lowering the monthly cap, or
+        // closing the invoice stops the rest of a batch loaded moments ago.
         let id = row.id;
+        let row_source = row.source.clone();
         let row_has_bolt11 = row.bolt11.is_some();
         let expected_key = api_key.clone();
         let gate = db
@@ -774,26 +817,41 @@ async fn process_once_with_cache(
                 if !crate::auth::ct_eq(current_key.as_str(), expected_key.as_str()) {
                     return Ok(RowGate::StopBatch);
                 }
+                let now = now_unix();
+                if row_source == "pay_page" && !pay_pages_enabled(conn)? {
+                    conn.execute(
+                        "UPDATE branta_outbox
+                         SET status = 'skipped_disabled', updated_at = ?2
+                         WHERE id = ?1 AND status = 'pending'",
+                        params![id, now],
+                    )?;
+                    return Ok(RowGate::SkipRow);
+                }
                 let cap = monthly_cap(conn)?;
-                let found: Option<(String, i64, Option<String>)> = conn
+                let found: Option<(String, i64, String, Option<String>)> = conn
                     .query_row(
-                        "SELECT o.status, o.expires_at,
+                        "SELECT o.status, o.expires_at, o.invoice_id,
                                 (SELECT i.status FROM invoices i WHERE i.id = o.invoice_id)
                          FROM branta_outbox o WHERE o.id = ?1",
                         params![id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
                     .optional()?;
-                let Some((status, expires_at, invoice_status)) = found else {
+                let Some((status, expires_at, invoice_id, invoice_status)) = found else {
                     return Ok(RowGate::SkipRow);
                 };
-                let now = now_unix();
                 if status != "pending" || expires_at <= now {
                     return Ok(RowGate::SkipRow);
                 }
-                if invoice_status.is_some_and(|s| {
-                    (s != "pending" && s != "underpaid") || (s == "underpaid" && row_has_bolt11)
-                }) {
+                let closed = match invoice_status.as_deref() {
+                    Some("pending") | None => false,
+                    Some("underpaid") => {
+                        row_has_bolt11
+                            || crate::invoice::topup_window_closed(conn, &invoice_id, now)?
+                    }
+                    Some(_) => true,
+                };
+                if closed {
                     conn.execute(
                         "UPDATE branta_outbox
                          SET status = 'skipped_closed', updated_at = ?2

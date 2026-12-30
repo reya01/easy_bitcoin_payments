@@ -1877,6 +1877,19 @@ fn evaluate_cart_inputs(
             });
             continue;
         }
+        if !link.show_in_directory {
+            notices.push(format!(
+                "{} must be paid on its own page and was removed from your cart.",
+                link.title
+            ));
+            strict_error.get_or_insert_with(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("{} must be paid on its own page.", link.title),
+                )
+            });
+            continue;
+        }
         let Some(ref fixed) = link.fixed_amount else {
             notices.push(format!(
                 "{} does not have a fixed price — please pay for it on its own page.",
@@ -1977,9 +1990,22 @@ fn evaluate_cart_inputs(
                 let eff_cap = max_qty.min(budget);
                 let final_qty = inp.quantity.clamp(1, eff_cap);
                 if final_qty < inp.quantity {
-                    let stock_clamped = remaining
-                        .is_some_and(|r| i64::from(inp.quantity) > r && i64::from(final_qty) == r);
-                    if stock_clamped {
+                    let stock_clamped = link.allow_quantity
+                        && remaining.is_some_and(|r| {
+                            i64::from(inp.quantity) > r && i64::from(final_qty) == r
+                        });
+                    if !link.allow_quantity {
+                        notices.push(format!(
+                            "{} is limited to 1 per order (adjusted to 1).",
+                            link.title
+                        ));
+                        strict_error.get_or_insert_with(|| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                format!("{} is limited to 1 per order.", link.title),
+                            )
+                        });
+                    } else if stock_clamped {
                         let rem = remaining.unwrap_or(i64::from(final_qty));
                         notices.push(if rem == 1 {
                             format!(
@@ -1999,17 +2025,6 @@ fn evaluate_cart_inputs(
                                     "Only {rem} left in stock for {}. Review your updated cart below.",
                                     link.title
                                 ),
-                            )
-                        });
-                    } else if !link.allow_quantity {
-                        notices.push(format!(
-                            "{} is limited to 1 per order (adjusted to 1).",
-                            link.title
-                        ));
-                        strict_error.get_or_insert_with(|| {
-                            (
-                                StatusCode::BAD_REQUEST,
-                                format!("{} is limited to 1 per order.", link.title),
                             )
                         });
                     } else if budget < max_qty {
@@ -2302,11 +2317,12 @@ pub async fn public_cart_submit(
             .pow
             .needs_challenge_for_link(&ip, open_count, eval.open_scope_count, now);
 
-    let render_cart_err = |items: &[pay_links::CartReviewItem],
-                           notices: &[String],
-                           status: StatusCode,
-                           msg: Option<&str>,
-                           override_paused: bool| {
+    let render_cart_err_with_scope = |items: &[pay_links::CartReviewItem],
+                                      notices: &[String],
+                                      status: StatusCode,
+                                      msg: Option<&str>,
+                                      override_paused: bool,
+                                      open_scope: i64| {
         let eval_now = now_unix();
         let eff_paused = paused || override_paused;
         let next_pow_required = !eff_paused
@@ -2314,7 +2330,7 @@ pub async fn public_cart_submit(
             && !plain_lan
             && state
                 .pow
-                .needs_challenge_for_link(&ip, open_count, eval.open_scope_count, eval_now);
+                .needs_challenge_for_link(&ip, open_count, open_scope, eval_now);
         let challenge = next_pow_required.then(|| crate::pow::issue("cart", eval_now));
         let html = pay_links::render_cart_html(
             &s.name,
@@ -2340,6 +2356,20 @@ pub async fn public_cart_submit(
             );
         }
         resp
+    };
+    let render_cart_err = |items: &[pay_links::CartReviewItem],
+                           notices: &[String],
+                           status: StatusCode,
+                           msg: Option<&str>,
+                           override_paused: bool| {
+        render_cart_err_with_scope(
+            items,
+            notices,
+            status,
+            msg,
+            override_paused,
+            eval.open_scope_count,
+        )
     };
 
     if paused {
@@ -2582,9 +2612,9 @@ pub async fn public_cart_submit(
         AddressInUse,
         Disabled,
         GlobalPaused,
-        ContactRequired(Vec<pay_links::CartReviewItem>, Vec<String>),
-        PriceChanged(Vec<pay_links::CartReviewItem>, Vec<String>),
-        CartChanged(String, Vec<pay_links::CartReviewItem>, Vec<String>),
+        ContactRequired(Vec<pay_links::CartReviewItem>, Vec<String>, i64),
+        PriceChanged(Vec<pay_links::CartReviewItem>, Vec<String>, i64),
+        CartChanged(String, Vec<pay_links::CartReviewItem>, Vec<String>, i64),
     }
 
     let mut created_label: Option<String> = None;
@@ -2657,15 +2687,17 @@ pub async fn public_cart_submit(
                                 .to_string(),
                             updated.review_items,
                             updated.notices,
+                            updated.open_scope_count,
                         ));
                     };
-                    if !fresh.active {
+                    if !fresh.active || !fresh.show_in_directory {
                         let updated = evaluate_cart_inputs(&tx, &store_id, &parsed_for_tx, tx_now, max_sats)?;
                         return Ok(CartInsertOutcome::CartChanged(
                             "Your cart changed while you were checking out — review the updated items below."
                                 .to_string(),
                             updated.review_items,
                             updated.notices,
+                            updated.open_scope_count,
                         ));
                     }
                     if fresh.fixed_amount.as_deref() != Some(exp_fixed.as_str())
@@ -2675,6 +2707,7 @@ pub async fn public_cart_submit(
                         return Ok(CartInsertOutcome::PriceChanged(
                             updated.review_items,
                             updated.notices,
+                            updated.open_scope_count,
                         ));
                     }
                     let qty_allowed = *qty == 1
@@ -2690,6 +2723,7 @@ pub async fn public_cart_submit(
                                 .to_string(),
                             updated.review_items,
                             updated.notices,
+                            updated.open_scope_count,
                         ));
                     }
                     if let Err(err) = pay_links::check_availability(&fresh, *qty, tx_now) {
@@ -2698,6 +2732,7 @@ pub async fn public_cart_submit(
                             err.message(),
                             updated.review_items,
                             updated.notices,
+                            updated.open_scope_count,
                         ));
                     }
                     any_fresh_contact |= fresh.require_contact;
@@ -2711,6 +2746,7 @@ pub async fn public_cart_submit(
                     return Ok(CartInsertOutcome::ContactRequired(
                         updated.review_items,
                         updated.notices,
+                        updated.open_scope_count,
                     ));
                 }
                 if pay_links::count_open_invoices(&tx, tx_now)? >= pay_links::MAX_OPEN_INVOICES {
@@ -2891,31 +2927,43 @@ pub async fn public_cart_submit(
                     true,
                 ));
             }
-            Ok(CartInsertOutcome::ContactRequired(updated_items, updated_notices)) => {
-                return Ok(render_cart_err(
+            Ok(CartInsertOutcome::ContactRequired(
+                updated_items,
+                updated_notices,
+                updated_scope,
+            )) => {
+                return Ok(render_cart_err_with_scope(
                     &updated_items,
                     &updated_notices,
                     StatusCode::BAD_REQUEST,
                     Some("Enter an email address, a Nostr npub1… (White Noise chat), or an X @handle so the seller can reach you."),
                     false,
+                    updated_scope,
                 ));
             }
-            Ok(CartInsertOutcome::PriceChanged(updated_items, updated_notices)) => {
-                return Ok(render_cart_err(
+            Ok(CartInsertOutcome::PriceChanged(updated_items, updated_notices, updated_scope)) => {
+                return Ok(render_cart_err_with_scope(
                     &updated_items,
                     &updated_notices,
                     StatusCode::CONFLICT,
                     Some("Prices updated while you were checking out — please review the new total below."),
                     false,
+                    updated_scope,
                 ));
             }
-            Ok(CartInsertOutcome::CartChanged(msg, updated_items, updated_notices)) => {
-                return Ok(render_cart_err(
+            Ok(CartInsertOutcome::CartChanged(
+                msg,
+                updated_items,
+                updated_notices,
+                updated_scope,
+            )) => {
+                return Ok(render_cart_err_with_scope(
                     &updated_items,
                     &updated_notices,
                     StatusCode::CONFLICT,
                     Some(&msg),
                     false,
+                    updated_scope,
                 ));
             }
             Ok(CartInsertOutcome::AddressInUse) if attempt == 0 => continue,

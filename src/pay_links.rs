@@ -1362,6 +1362,21 @@ pub fn effective_cart_max_quantity(link: &PayLink, now: i64, server_max_sats: Op
         LinkAvailability::Available { remaining } => remaining,
         _ => return 0,
     };
+    if link.currency.eq_ignore_ascii_case("SATS") {
+        let effective_sats_cap = match (link.max_sats, server_max_sats) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let (Some(max_sats), Some(fixed)) = (effective_sats_cap, link.fixed_amount.as_deref()) {
+            if let Ok(unit) = fixed.trim().parse::<i64>() {
+                if unit <= 0 || max_sats <= 0 || unit > max_sats {
+                    return 0;
+                }
+            }
+        }
+    }
     if !link.allow_quantity {
         return if remaining == Some(0) { 0 } else { 1 };
     }
@@ -3093,6 +3108,15 @@ pub fn list_orders(
 /// on 1 GB RAM VPSs even for high-volume stores).
 pub const MAX_ORDERS_CSV_ROWS: i64 = 10_000;
 
+/// Lean line-item projection used by [`render_orders_csv`] (avoids loading
+/// unused currency/amount columns or running `format_minor_display` under the
+/// SQLite mutex).
+pub struct OrdersCsvLineItem {
+    pub title: String,
+    pub slug: String,
+    pub quantity: u32,
+}
+
 /// Raw order row loaded from SQLite for [`render_orders_csv`] so ChaCha20-Poly1305
 /// buyer contact decryption, JSON parsing, and CSV formatting run outside the
 /// single SQLite connection mutex (preventing stalls on 1 vCPU / 1 GB VPSs).
@@ -3109,7 +3133,7 @@ pub struct OrdersCsvRow {
     pub raw_note: Option<String>,
     pub contact_enc: Option<String>,
     pub receipt_id: Option<String>,
-    pub line_items: Vec<StoredLineItem>,
+    pub line_items: Vec<OrdersCsvLineItem>,
 }
 
 /// Load raw One-page store fulfillment rows from SQLite (pure DB reads, zero
@@ -3117,7 +3141,8 @@ pub struct OrdersCsvRow {
 ///
 /// Uses a dedicated `WHERE f.store_id = ?1 AND f.handled_at IS NULL` query when
 /// `open_only` is true so SQLite seeks `idx_pay_link_fulfillments_store_open`
-/// directly instead of scanning processed history.
+/// directly instead of scanning processed history, and batch-loads cart line
+/// items in 500-invoice chunks via `json_each` (zero N+1 queries).
 pub fn load_orders_csv_rows(
     conn: &Connection,
     store_id: &str,
@@ -3174,24 +3199,54 @@ pub fn load_orders_csv_rows(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    if !rows.is_empty() {
+    let cart_indices: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, row)| row.meta_raw.contains("\"pay_link_cart\"").then_some(idx))
+        .collect();
+    if !cart_indices.is_empty() {
         let has_line_items: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM invoice_line_items WHERE store_id = ?1)",
             params![store_id],
             |r| Ok(r.get::<_, i64>(0)? != 0),
         )?;
         if has_line_items {
+            let mut row_by_id: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::with_capacity(cart_indices.len());
+            for &idx in &cart_indices {
+                row_by_id.insert(rows[idx].invoice_id.clone(), idx);
+            }
             let mut item_stmt = conn.prepare(
-                "SELECT pay_link_id, pay_link_slug, title_snapshot, currency,
-                        unit_amount_str, unit_amount_minor, quantity
+                "SELECT invoice_id, title_snapshot, pay_link_slug, quantity
                  FROM invoice_line_items
-                 WHERE store_id = ?1 AND invoice_id = ?2
-                 ORDER BY position ASC, id ASC",
+                 WHERE store_id = ?1
+                   AND invoice_id IN (SELECT value FROM json_each(?2))
+                 ORDER BY invoice_id ASC, position ASC, id ASC",
             )?;
-            for row in &mut rows {
-                row.line_items = item_stmt
-                    .query_map(params![store_id, &row.invoice_id], line_item_from_row)?
-                    .collect::<Result<Vec<_>, _>>()?;
+            for chunk in cart_indices.chunks(500) {
+                let ids: Vec<&str> = chunk
+                    .iter()
+                    .map(|&idx| rows[idx].invoice_id.as_str())
+                    .collect();
+                let ids_json = serde_json::to_string(&ids)
+                    .map_err(|e| AppError::Internal(format!("serialize cart ids: {e}")))?;
+                let mut qrows = item_stmt.query(params![store_id, ids_json])?;
+                while let Some(r) = qrows.next()? {
+                    let inv_id: String = r.get(0)?;
+                    let title: String = r.get(1)?;
+                    let slug: String = r.get(2)?;
+                    let raw_qty: i64 = r.get(3)?;
+                    let quantity = u32::try_from(raw_qty)
+                        .unwrap_or(1)
+                        .clamp(1, MAX_QUANTITY_HARD_CAP);
+                    if let Some(&idx) = row_by_id.get(&inv_id) {
+                        rows[idx].line_items.push(OrdersCsvLineItem {
+                            title,
+                            slug,
+                            quantity,
+                        });
+                    }
+                }
             }
         }
     }
@@ -8308,5 +8363,57 @@ mod tests {
         let trunc_emoji = bolt11_description_for_label(&long_emoji);
         assert!(trunc_emoji.len() <= MAX_BOLT11_DESC_BYTES);
         assert!(trunc_emoji.ends_with('…'));
+    }
+
+    #[test]
+    fn effective_cart_max_quantity_zero_when_sats_exceeds_cap() {
+        let now = 1_700_000_000;
+        let base = PayLink {
+            id: "pl_1".into(),
+            store_id: "st_1".into(),
+            slug: "sats-item".into(),
+            title: "Sats Item".into(),
+            description: String::new(),
+            currency: "SATS".into(),
+            fixed_amount: Some("50000".into()),
+            presets: Vec::new(),
+            allow_custom: false,
+            min_sats: 1000,
+            max_sats: None,
+            allow_note: false,
+            active: true,
+            created_at: now,
+            updated_at: now,
+            return_url: None,
+            allow_quantity: false,
+            max_quantity: 10,
+            stock_limit: None,
+            sold_count: 0,
+            closes_at: None,
+            show_in_directory: true,
+            hide_when_sold_out: false,
+            sort_order: 0,
+            image_version: None,
+            require_contact: false,
+            kind: KIND_STORE.into(),
+        };
+        // Even with allow_quantity=false, unit price above server or link cap returns 0.
+        assert_eq!(effective_cart_max_quantity(&base, now, Some(25_000)), 0);
+        assert_eq!(effective_cart_max_quantity(&base, now, Some(50_000)), 1);
+
+        let mut with_link_cap = base.clone();
+        with_link_cap.max_sats = Some(40_000);
+        assert_eq!(
+            effective_cart_max_quantity(&with_link_cap, now, Some(100_000)),
+            0
+        );
+
+        let mut multi_qty = base;
+        multi_qty.allow_quantity = true;
+        multi_qty.max_sats = Some(120_000);
+        assert_eq!(
+            effective_cart_max_quantity(&multi_qty, now, Some(200_000)),
+            2
+        );
     }
 }

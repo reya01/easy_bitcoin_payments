@@ -123,6 +123,14 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
 - No auto-update, ever. Updates are started by the owner, who decides twice (start, then proceed after
   seeing version, digest and signature), and the update refuses to go to an older version.
 
+**1 GB RAM beginner VPS budget**
+- **Keep the default beginner-friendly edition safe on a 1 GB RAM / 1 vCPU / 25 GB disk VPS** (e.g., a $6/mo DigitalOcean droplet with the 2 GB `/swapfile` created in `deploy/cloud-init.yaml`). While EBP ships as a single edition, do not silently push its runtime requirements above 1 GB RAM.
+- **Concrete runtime guardrails:**
+  - Do not add extra always-on background daemons or containers to `docker-compose.yml` (only `ebp` and `caddy` belong in the default stack; never set `cpus` > 1 on `ebp`, because Docker rejects it on 1-vCPU droplets).
+  - Keep memory and disk bounded: preserve SQLite `PRAGMA cache_size = -4000` (4 MiB) and `PRAGMA mmap_size = 0`, keep in-memory caches small and explicitly byte-capped (e.g. `PayLinkImageCache` ≤ 8 MiB), keep Caddy `GOMEMLIMIT: "128MiB"` and `mem_limit: 256m`, keep `json-file` log rotation on every container, keep the early 2 GB `/swapfile` `bootcmd:` in `deploy/cloud-init.yaml`, and stream/bound backups and CSV exports instead of buffering whole tables or multi-copy blobs in RAM.
+  - Enforced automatically by `one_gb_vps_ram_guardrails_are_preserved` in `tests/repo_safety.rs` and the live container idle-memory budget check (`ebp` ≤ 160 MiB, `caddy` ≤ 128 MiB, combined ≤ 256 MiB) in `vps-rehearsal` (`.github/workflows/ci.yml`).
+- **Still feel empowered to suggest heavier ideas:** you are encouraged to propose cool features that would exceed 1 GB RAM (for example local AI helpers, extra embedded services, or richer media/relay features). Just flag them clearly as **> 1 GB RAM / future Advanced edition** candidates before building, so the owner can place them further out on `docs/ROADMAP.md` for a potential future **Beginner (1 GB) vs. Advanced** split while today's single edition stays lightweight and safe at 1 GB RAM.
+
 **Decided product limits (do not change or "fix"; ask first)**
 - EBP takes **no on-chain payments**. The only on-chain things are the sweep to the owner's address and
   fee money for an emergency exit. Customers pay Lightning (default) or Ark.

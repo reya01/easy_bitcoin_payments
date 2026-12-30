@@ -45,6 +45,12 @@ no ability to fix a problem themselves. So:
   words on Home, and tell the owner what to do (or that nothing is needed).
 - No fixed or fake data in a "test mode" code path: test mode should exercise the
   same code that live mode will run.
+- **Stay safe on a 1 GB RAM / 1 vCPU VPS.** While EBP ships as one edition, keep the default
+  stack lightweight enough for the smallest $6/mo droplet (bounded caches, SQLite `cache_size = -4000`,
+  Caddy `GOMEMLIMIT=128MiB`, early 2 GB swap, no extra always-on daemons or containers, and verified
+  by CI's idle-memory budget check). Bigger features that would push RAM above 1 GB are still welcome
+  as ideas — label them clearly so they can live further out on the roadmap for a future
+  Beginner vs. Advanced edition split.
 - Give one curated easy path. Where a beginner must pick something, name the
   recommended choice and the exact next step: "install Noah on Android or Arké on
   iPhone", not "a wallet (Ark or on-chain)". Mention the alternatives briefly,

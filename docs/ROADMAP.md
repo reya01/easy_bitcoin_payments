@@ -11,6 +11,7 @@ Rules that shape every stage:
   Other routes are for advanced users, and are labelled that way.
 - **Money code is Rust.** JavaScript is for design only.
 - **Real volume for every step.** v0.4 needs 1,000,000 sats received on the owner's real-money server (shop payments and invoices together, as Home's "Received so far" counts them). Every 0.1 step after that needs another 1,000,000: 2,000,000 in total for v0.5, 3,000,000 for v0.6, and so on to 7,000,000 for 1.0. Counted from the first payment, never reset.
+- **1 GB RAM beginner VPS budget.** While EBP ships as a single edition, keep it lightweight and safe on a 1 GB RAM / 1 vCPU VPS (such as a $6/month DigitalOcean droplet). Ideas that would push memory above 1 GB are still welcome — we place them further out on the roadmap for a possible future **Beginner (1 GB) vs. Advanced** split.
 - **No tracking.** Nothing new phones home.
 - A change that breaks something for existing users is marked **BREAKING** in the
   release notes and is tested before it ships.

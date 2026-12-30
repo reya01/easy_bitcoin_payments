@@ -52,7 +52,8 @@ $("forgot-link").href = DOCS.forgot;
 // Messages are announced to screen readers: problems as alerts, the rest as status.
 // "Known issues in the docs" becomes a real link.
 function say(id, text, bad) {
-  var m = $(id); m.textContent = "";
+  var m = $(id); if (!m) return;
+  m.textContent = "";
   text = String(text); var phrase = "Known issues in the docs", i = text.indexOf(phrase);
   if (i >= 0) {
     m.appendChild(document.createTextNode(text.slice(0, i)));
@@ -1865,7 +1866,7 @@ function loadHome() {
     // renew coins by itself, and its balance figure does not always show it).
     IN_ROUND = { sats: Number(w.in_round_sats || 0), coins: Number(w.in_round_coins || 0) };
     SWEEP_WAITS = !!(s.payout_set && (Number((s.counters || {}).renewals_waiting || 0) > 0 || IN_ROUND.sats > 0) && Number(w.offchain_sats || 0) + Number(w.in_transit_sats || 0) > 0);
-    var go = { late: "alerts", webhooks: "hooks", reserve: "set", backup: "backup" };
+    var go = { late: "alerts", webhooks: "hooks", custom_webhooks: "custom_hooks", reserve: "set", backup: "backup" };
     var sym = { ok: "\u2713 ", warn: "! ", bad: "\u2715 " };
     // One summary line first: all good (collapsed by default), or auto-expanded when anything needs a look.
     var checks = (s.checks || []).slice(), bad = checks.filter(function (k) { return k.level !== "ok"; }).length;
@@ -1918,6 +1919,7 @@ function loadHome() {
         var openCheck = function () {
           if (go[k.id] === "backup") { show("set"); openFold("fold-backup"); }
           else if (go[k.id] === "hooks") { show("hooks"); openFold("fold-woo-shop"); openFold("fold-deliveries"); }
+          else if (go[k.id] === "custom_hooks") { show("hooks"); openFold("fold-custom-hooks"); openFold("fold-deliveries"); }
           else show(go[k.id]);
         };
         d.style.cursor = "pointer";
@@ -1975,14 +1977,15 @@ function loadHome() {
     var c = s.counters || {}, a = $("attention"), asec = $("attention-sec"), atitle = $("attention-title"); clear(a);
     var n = 0;
     function makeClickableRow(r, view, foldId) {
+      var folds = Array.isArray(foldId) ? foldId : (foldId ? [foldId] : []);
       var openRow = function () {
-        if (view === "inv" && foldId) {
-          invRequestedFold = foldId;
-          if (foldId === "fold-inv-links") delete FRESH.payLinks;
-          if (foldId === "fold-manual-inv") delete FRESH.invSettings;
+        if (view === "inv" && folds.length) {
+          invRequestedFold = folds[0];
+          if (folds.indexOf("fold-inv-links") >= 0) delete FRESH.payLinks;
+          if (folds.indexOf("fold-manual-inv") >= 0) delete FRESH.invSettings;
         }
         show(view);
-        if (foldId) openFold(foldId);
+        folds.forEach(function (fid) { openFold(fid); });
       };
       r.style.cursor = "pointer";
       r.tabIndex = 0;
@@ -2003,7 +2006,7 @@ function loadHome() {
     var shopFail = c.shop_webhooks_failed != null ? c.shop_webhooks_failed : (c.webhooks_failed || 0);
     var customFail = c.custom_webhooks_failed || 0;
     add("Notifications failing to reach your shop", shopFail, "hooks", "fold-deliveries");
-    add("Custom notifications failing", customFail, "hooks", "fold-custom-hooks");
+    add("Custom notifications failing", customFail, "hooks", ["fold-custom-hooks", "fold-deliveries"]);
     add("Orders to fulfill", c.pay_link_orders_open || 0, "inv", "fold-inv-links");
     add("Oversold pay pages", c.oversold_pay_links || 0, "inv", "fold-inv-links");
     var pendingOrders = Number(c.invoices_pending || 0);
@@ -2011,7 +2014,7 @@ function loadHome() {
       var pShop = Number(c.invoices_pending_shop || 0);
       var pManual = Number(c.invoices_pending_manual || 0);
       var pLink = Number(c.invoices_pending_pay_link || 0);
-      var onlyManual = pManual > 0 && pShop === 0 && pLink === 0;
+      var onlyManual = (INV.s === null || INV.enabled) && pManual > 0 && pShop === 0 && pLink === 0;
       var expWord = pendingOrders === 1 ? "expires" : "expire";
       var label, sub, targetView, targetFold;
       if (onlyManual) {
@@ -2286,7 +2289,9 @@ function loadOrders() {
 
 // Both CSV buttons: fetch the file with the session, then save it under a dated name.
 function downloadCsv(btnId, msgId, url, prefix) {
-  var b = $(btnId); b.disabled = true; $(msgId).className = "msg hidden";
+  var b = $(btnId), msgEl = $(msgId);
+  if (b) b.disabled = true;
+  if (msgEl) msgEl.className = "msg hidden";
   fetch(url, { credentials: "same-origin" })
     .catch(function () { throw new Error("Can't reach your server right now. Try again in a minute."); })
     .then(function (r) {
@@ -2303,7 +2308,7 @@ function downloadCsv(btnId, msgId, url, prefix) {
       say(msgId, "Your file is downloading.");
     })
     .catch(function (e) { say(msgId, e.message, true); })
-    .then(function () { b.disabled = false; });
+    .then(function () { if (b) b.disabled = false; });
 }
 $("csv-go").addEventListener("click", function () { downloadCsv("csv-go", "csv-msg", "/api/v1/invoices.csv", "ebp-payments-"); });
 // Files for bookkeeping: the currency menu lists what payments were priced in.
@@ -4231,7 +4236,13 @@ function loadInvSettings() {
   return api("GET", "/api/v1/admin/invoices/settings").then(function (s) {
     INV.s = s; INV.enabled = !!s.enabled;
     if (!INV.enabled) invStopWatch();
+    var wantManualButOff = !INV.enabled && invRequestedFold === "fold-manual-inv"
+      && $("v-inv") && !$("v-inv").classList.contains("hidden");
     updateInvTab();
+    if (wantManualButOff) {
+      invRequestedFold = null;
+      show("orders");
+    }
     // sats first, then each currency the server has a recent price for.
     var unit = $("inv-unit"), keepUnit = unit.value;
     clear(unit);
@@ -4928,7 +4939,7 @@ function renderPayLinksOrders(flashMsg) {
   if (PL.orders.length || totalOpen > 0) {
     var csvBar = el("div", "", "btns btns-gap");
     csvBar.id = "pl-ord-csv-bar";
-    if (totalOpen > 0 && handledOrders.length) {
+    if (totalOpen > 0 && (handledOrders.length || PL.orders.length >= 200)) {
       var bOpen = el("button", "Download open orders (CSV)", "");
       bOpen.type = "button"; bOpen.id = "pl-ord-csv-open";
       bOpen.addEventListener("click", function () {
@@ -7023,7 +7034,8 @@ function renderBranta(d) {
     if (d.key_error) {
       sub.textContent = "Key or signing problem — open to fix.";
     } else if (d.enabled) {
-      sub.textContent = "On · " + (d.used_this_month || 0) + " / " + (d.monthly_cap || 500) + " used this month.";
+      sub.textContent = "On · " + (d.used_this_month || 0) + " / " + (d.monthly_cap || 500) + " used this month"
+        + (minSatsOn ? (" · Min " + fmtSats(minSatsVal)) : " · All amounts") + ".";
     } else {
       sub.textContent = "Let compatible customer wallets check your payment address before paying (optional paid service).";
     }
@@ -7223,9 +7235,15 @@ function renderBranta(d) {
       say("branta-msg", "Paste your Branta API key first.", true);
       return;
     }
-    var capVal = parseInt(capInp.value, 10);
-    if (!Number.isFinite(capVal) || capVal < 1 || capVal > 100000) {
-      say("branta-msg", "Monthly safety cap must be between 1 and 100,000.", true);
+    var rawCap = (capInp.value || "").trim();
+    var capVal = parseInt(rawCap, 10);
+    var validCap = !(capInp.validity && capInp.validity.badInput)
+      && /^\d+$/.test(rawCap)
+      && Number.isSafeInteger(capVal)
+      && capVal >= 1
+      && capVal <= 100000;
+    if (!validCap) {
+      say("branta-msg", "Monthly safety cap must be a whole number between 1 and 100,000.", true);
       return;
     }
     var nextMinOn = !!minChk.checked;
@@ -7237,7 +7255,7 @@ function renderBranta(d) {
       && parsedMin >= 1
       && parsedMin <= 2100000000000000;
     if (nextMinOn && !validMin) {
-      say("branta-msg", "Minimum payment amount must be a whole number of at least 1 sat.", true);
+      say("branta-msg", "Minimum payment amount must be a whole number between 1 and 2,100,000,000,000,000 sats.", true);
       return;
     }
     var nextMinVal = validMin ? parsedMin : minSatsVal;

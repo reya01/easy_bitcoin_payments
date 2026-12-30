@@ -3348,6 +3348,85 @@ def main():
         ok &= run_case(pw, "Home: unpaid manual invoices show calm heading and open Get Paid -> Invoices", home_pending_handler({"invoices_pending": 2, "invoices_pending_shop": 0, "invoices_pending_manual": 2, "invoices_pending_pay_link": 0}), c_home_pending_manual_only)
         ok &= run_case(pw, "Home: keeps Needs attention heading when action items coexist with unpaid requests", home_pending_handler({"pay_link_orders_open": 1, "invoices_pending": 1, "invoices_pending_shop": 1, "invoices_pending_manual": 0, "invoices_pending_pay_link": 0}), c_home_pending_with_real_attention)
 
+        def home_manual_off_handler(path, req, calls):
+            if path == "/api/v1/admin/invoices/settings":
+                return 200, {"enabled": False, "currencies": ["USD"], "default_currency": "USD", "next_number": "INV-0001", "customer_names": []}
+            return home_pending_handler({"invoices_pending": 1, "invoices_pending_shop": 0, "invoices_pending_manual": 1, "invoices_pending_pay_link": 0})(path, req, calls)
+
+        def c_home_manual_off_fallback(p, pr, calls):
+            p.wait_for_timeout(450)
+            p.click('#attention [role="button"]')
+            p.wait_for_timeout(450)
+            if not p.is_visible("#v-orders"):
+                pr.append("when Manual Invoices are off, tapping the unpaid row must open Payments (#v-orders)")
+
+        ok &= run_case(pw, "Home: unpaid manual invoice falls back to Payments when Manual Invoices are off", home_manual_off_handler, c_home_manual_off_fallback)
+
+        def home_custom_hooks_handler(path, req, calls):
+            if path == "/api/v1/admin/status":
+                return 200, {
+                    "checks": [
+                        {"id": "custom_webhooks", "level": "warn", "title": "Custom notifications failing", "detail": "One custom endpoint is failing."},
+                    ],
+                    "counters": {"custom_webhooks_failed": 2},
+                    "wallet": {"offchain_sats": 10000, "in_transit_sats": 0},
+                    "mode": "live",
+                    "usd_per_btc": 67000,
+                    "payout_set": True,
+                }
+            if path == "/api/v1/admin/webhooks":
+                return 200, {"endpoints": []}
+            if path == "/api/v1/admin/webhook-deliveries":
+                return 200, []
+            return signed_in(path, req, calls)
+
+        def c_home_custom_hooks_nav(p, pr, calls):
+            p.wait_for_timeout(400)
+            p.click('#attention [role="button"]:has-text("Custom notifications failing")')
+            p.wait_for_timeout(300)
+            if not p.is_visible("#v-hooks"):
+                pr.append("clicking Custom notifications failing attention row should open Connect")
+            if not p.evaluate("document.getElementById('fold-custom-hooks').open && document.getElementById('fold-deliveries').open"):
+                pr.append("attention row must open both Custom notifications and Notification log folds")
+            p.click('#tabs button[data-v="home"]')
+            p.wait_for_timeout(350)
+            p.click('#health [role="button"]:has-text("Custom notifications failing")')
+            p.wait_for_timeout(300)
+            if not p.is_visible("#v-hooks") or not p.evaluate("document.getElementById('fold-custom-hooks').open && document.getElementById('fold-deliveries').open"):
+                pr.append("custom_webhooks health check must open Connect with both Custom notifications and Notification log folds")
+
+        ok &= run_case(pw, "Home: custom_webhooks check and attention row open Custom notifications + Notification log", home_custom_hooks_handler, c_home_custom_hooks_nav)
+
+        def csv_401_handler(path, req, calls):
+            if path == "/api/v1/admin/pay-links":
+                return 200, {"enabled": True, "links": []}
+            if path == "/api/v1/admin/pay-links/orders":
+                return 200, {
+                    "orders": [{
+                        "invoice_id": "inv_csv_401", "pay_link_title": "Roast", "quantity": 1,
+                        "status": "paid", "paid_sats": 10000, "amount_sats": 10000,
+                        "paid_at": 1764000000, "created_at": 1764000000, "handled_at": None,
+                    }],
+                    "open_count": 1, "handled_count": 0,
+                }
+            if path.startswith("/api/v1/admin/pay-links/orders.csv"):
+                return 401, {"error": "unauthorized"}
+            if path == "/api/v1/admin/invoices/settings":
+                return 200, {"enabled": False, "currencies": ["USD"], "default_currency": "USD", "next_number": "INV-0001", "customer_names": []}
+            if path == "/api/v1/admin/invoices":
+                return 200, []
+            return signed_in(path, req, calls)
+
+        def c_csv_401_no_crash(p, pr, calls):
+            p.click('#tabs button[data-v="inv"]')
+            p.wait_for_timeout(450)
+            p.click("#pl-ord-csv-open")
+            p.wait_for_timeout(350)
+            if not p.is_visible("#v-login"):
+                pr.append("401 from orders.csv should return cleanly to login screen without throwing")
+
+        ok &= run_case(pw, "Store orders CSV 401 signs out cleanly without uncaught TypeError", csv_401_handler, c_csv_401_no_crash)
+
         ok &= run_pay_qty_csp_case(pw)
     print(f"SHARD_SUMMARY shard={_SHARD['k']}/{_SHARD['n']} ran={_SHARD['ran']} total={_SHARD['i']}")
     sys.exit(0 if ok else 1)

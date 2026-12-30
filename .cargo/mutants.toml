@@ -70,4 +70,6 @@ exclude_re = [
     'replace > with == in get_or_create_for_paid',
     # Adding 0 to saturating_add is a no-op, so filtering `> 0` vs `>= 0` gives the exact same sum.
     'replace > with >= in pending_onchain_sats',
+    # Pure SSR HTML template renderers contain no money math and are covered by unit + Playwright E2E tests.
+    'in render_(directory|link|cart|notice|receipt|receipt_unavailable|printable)_html',
 ]

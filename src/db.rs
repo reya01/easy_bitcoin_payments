@@ -36,6 +36,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0027_pay_link_orders.sql"),
     include_str!("../migrations/0028_pay_link_cart.sql"),
     include_str!("../migrations/0029_branta_upgrade_and_cart_slug.sql"),
+    include_str!("../migrations/0030_pay_link_shipping.sql"),
 ];
 
 /// The newest schema version this build understands (what `PRAGMA user_version`
@@ -737,5 +738,47 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_0029_to_0030_adds_optional_shipping_amount_preserving_existing_links() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for (idx, sql) in MIGRATIONS.iter().take(29).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (idx + 1) as i64)
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO stores (id, name, created_at) VALUES ('st_v29', 'Shop', 1700000000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pay_links (
+                 id, store_id, slug, title, description, currency, fixed_amount,
+                 presets_json, allow_custom, min_sats, max_sats, allow_note,
+                 active, created_at, updated_at, return_url
+             ) VALUES (
+                 'pl_pre_ship', 'st_v29', 'mug', 'Mug', '', 'USD', '20.00',
+                 '[]', 0, 1000, NULL, 0,
+                 1, 1700000000, 1700000000, NULL
+             )",
+            [],
+        )
+        .unwrap();
+
+        let db = Db::from_connection(conn).unwrap();
+        db.call(|c| {
+            let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            assert_eq!(version, MIGRATIONS.len() as i64);
+            let link = crate::pay_links::get_by_id(c, "st_v29", "pl_pre_ship")?
+                .expect("existing pay_link must survive v29 -> v30 migration");
+            assert_eq!(link.shipping_amount, None);
+            assert_eq!(link.shipping_note, None);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

@@ -808,6 +808,8 @@ pub async fn create(
             "pay_link_track_order",
             "pay_link_had_contact",
             "pay_link_custom_return",
+            "pay_link_shipping_amount",
+            "pay_link_shipping_currency",
             "customer_note",
         ] {
             fields.remove(key);

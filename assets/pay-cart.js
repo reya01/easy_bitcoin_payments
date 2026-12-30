@@ -27,6 +27,18 @@
     } catch (e) {}
   }
 
+  function storageAvailable() {
+    try {
+      if (!window.sessionStorage) return false;
+      var probe = "__ebp_cart_probe__";
+      window.sessionStorage.setItem(probe, "1");
+      window.sessionStorage.removeItem(probe);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function loadCart(maxItems, maxUnits) {
     var capItems = maxItems || DEFAULT_MAX_ITEMS;
     var capUnits = maxUnits || DEFAULT_MAX_UNITS;
@@ -167,6 +179,7 @@
   // Mode 1: Storefront Catalog (/pay)
   // ---------------------------------------------------------------------------
   function initCatalog(grid) {
+    if (!storageAvailable()) return;
     var maxItems = parseCap(grid, "data-max-items", DEFAULT_MAX_ITEMS);
     var maxUnits = parseCap(grid, "data-max-units", DEFAULT_MAX_UNITS);
     var bar = document.getElementById("cart-bar");
@@ -390,6 +403,7 @@
   // Mode 2: Single Item Page (/pay/{slug})
   // ---------------------------------------------------------------------------
   function initSingle(box) {
+    if (!storageAvailable()) return;
     var slug = (box.getAttribute("data-slug") || "").trim().toLowerCase();
     var currency = (box.getAttribute("data-currency") || "").trim().toUpperCase();
     var unit = (box.getAttribute("data-unit") || "").trim();
@@ -422,13 +436,16 @@
     function showAddedFeedback(cart, leadText) {
       if (!feedback) return;
       clearNode(feedback);
+      var total = totalCartUnits(cart);
       var msg = mk("div", "cart-added-msg", leadText);
       var links = mk("div", "cart-added-links");
-      var go = mk("a", "btn primary cart-added-go", "Review cart (" + String(totalCartUnits(cart)) + ") & pay \u2192");
-      go.href = cartHref(cart.items);
+      if (total > 0) {
+        var go = mk("a", "btn primary cart-added-go", "Review cart (" + String(total) + ") & pay \u2192");
+        go.href = cartHref(cart.items);
+        links.appendChild(go);
+      }
       var shop = mk("a", "cart-added-shop", "Continue shopping");
       shop.href = "/pay";
-      links.appendChild(go);
       links.appendChild(shop);
       feedback.appendChild(msg);
       feedback.appendChild(links);
@@ -467,11 +484,17 @@
       var cart = loadCart(maxItems, maxUnits);
       var idx = findItemIdx(cart, slug);
       var inCart = idx >= 0 ? cart.items[idx].qty : 0;
+      var repaired = false;
       if (idx >= 0 && inCart > maxQty) {
         cart.items[idx].qty = maxQty;
         inCart = maxQty;
-        saveCart(cart);
+        repaired = true;
       }
+      if (idx >= 0 && !cart.currency) {
+        cart.currency = currency;
+        repaired = true;
+      }
+      if (repaired) saveCart(cart);
       updatePill(cart);
       var totalUnits = totalCartUnits(cart);
       var otherUnits = totalUnits - inCart;
@@ -577,6 +600,15 @@
     var isPaused = main.getAttribute("data-paused") === "1"
       || (initialRows.length === 0 && emptyState && emptyState.classList.contains("hidden"));
     if (isPaused) return;
+
+    window.addEventListener("pageshow", function (e) {
+      if (!e || !e.persisted || !storageAvailable()) return;
+      var latest = loadCart(maxItems, maxUnits);
+      var curSpec = itemsInput ? (itemsInput.value || "") : "";
+      if (encodeSpec(latest.items) !== curSpec) {
+        window.location.replace(cartHref(latest.items));
+      }
+    });
 
     // Hydrate bare /pay/cart from sessionStorage once (never loop when ?i= was
     // already evaluated by the server and all items were removed as unavailable).
@@ -706,6 +738,7 @@
 
       if (items.length === 0) {
         saveCart({ currency: "", items: [] });
+        if (itemsInput) itemsInput.value = "";
         if (form) form.classList.add("hidden");
         if (emptyState) emptyState.classList.remove("hidden");
         try { window.history.replaceState(null, "", "/pay/cart"); } catch (e) {}

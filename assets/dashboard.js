@@ -586,7 +586,7 @@ function signedOut() {
   csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null;
   if (typeof CHEER !== "undefined") { CHEER.busy = false; CHEER.fails = 0; CHEER.nextAt = 0; }
   if (typeof decoratePasskeyInputs === "function") decoratePasskeyInputs();
-  INV.enabled = false; PL.enabled = false; PL.links = []; PL.orders = []; PL.loadErr = ""; PL.ordersErr = ""; PL.ordMsg = ""; PL.ordersOpenCount = 0; PL.ordersOpenPage = 0; PL.ordersHandledPage = 0; PL.ordersHandledOpen = false; PL.createKind = "simple"; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.editingFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false; invRequestedFold = null;
+  INV.enabled = false; INV.s = null; PL.enabled = false; PL.links = []; PL.orders = []; PL.loadErr = ""; PL.ordersErr = ""; PL.ordMsg = ""; PL.ordersOpenCount = 0; PL.ordersOpenPage = 0; PL.ordersHandledPage = 0; PL.ordersHandledOpen = false; PL.createKind = "simple"; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.editingFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false; invRequestedFold = null;
   if ($("inv-badge")) { $("inv-badge").textContent = "0"; $("inv-badge").classList.add("hidden"); }
   if ($("deliv-fold-sub")) $("deliv-fold-sub").textContent = "Recent payment notifications sent to your shop and custom tools.";
   $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden");
@@ -2686,9 +2686,9 @@ $("hook-test").addEventListener("click", function () {
         if (epoch !== SESSION_EPOCH || !csrf) { btn.disabled = false; return; }
         var t = null;
         for (var i = 0; i < list.length; i++) if (list[i].event === "webhook.test" && !list[i].endpoint_id) { t = list[i]; break; }
-        if (t && t.status === "delivered") { say("test-msg", "Your shop received the test. You're connected."); celebrate("dad", "Now we\u2019re cookin\u2019!", "Your shop received the test \u2014 you\u2019re connected."); btn.disabled = false; loadDeliveries(); return; }
-        if (t && t.status === "failed") { say("test-msg", "Your shop did not accept it" + (t.last_error ? " (" + String(t.last_error).slice(0, 120) + ")" : "") + ". Check the address and the signing secret.", true); btn.disabled = false; loadDeliveries(); return; }
-        if (++tries > 15) { say("test-msg", "No answer yet. It keeps retrying; see the delivery log below.", true); btn.disabled = false; loadDeliveries(); return; }
+        if (t && t.status === "delivered") { say("test-msg", "Your shop received the test. You're connected."); celebrate("dad", "Now we\u2019re cookin\u2019!", "Your shop received the test \u2014 you\u2019re connected."); btn.disabled = false; PAGE.deliveries = 0; loadDeliveries(); return; }
+        if (t && t.status === "failed") { say("test-msg", "Your shop did not accept it" + (t.last_error ? " (" + String(t.last_error).slice(0, 120) + ")" : "") + ". Check the address and the signing secret.", true); btn.disabled = false; PAGE.deliveries = 0; loadDeliveries(); return; }
+        if (++tries > 15) { say("test-msg", "No answer yet. It keeps retrying; see the delivery log below.", true); btn.disabled = false; PAGE.deliveries = 0; loadDeliveries(); return; }
         if (t && t.attempts > 0 && t.last_error) say("test-msg", "Not there yet, retrying… (" + String(t.last_error).slice(0, 80) + ")", true);
         setTimeout(check, 2000);
       }).catch(function (e) { if (epoch === SESSION_EPOCH && csrf) say("test-msg", e.message, true); btn.disabled = false; });
@@ -2754,6 +2754,7 @@ function loadCustomWebhooks() {
             .then(function (res) {
               var epoch = SESSION_EPOCH;
               var targetId = res && res.delivery_id;
+              PAGE.deliveries = 0;
               loadDeliveries();
               var tries = 0;
               (function check() {
@@ -2767,12 +2768,12 @@ function loadCustomWebhooks() {
                       break;
                     }
                   }
-                  if (t && t.status === "delivered") { say("wh-msg", ep.label + " received the test notification."); btn.disabled = false; loadDeliveries(); return; }
-                  if (t && t.status === "failed") { say("wh-msg", ep.label + " rejected the test" + (t.last_error ? " (" + String(t.last_error).slice(0, 120) + ")" : "") + ".", true); btn.disabled = false; loadDeliveries(); return; }
-                  if (++tries > 6) { say("wh-msg", "Test queued for " + ep.label + ". Check the Notification log below.", false); btn.disabled = false; loadDeliveries(); return; }
+                  if (t && t.status === "delivered") { say("wh-msg", ep.label + " received the test notification."); btn.disabled = false; PAGE.deliveries = 0; loadDeliveries(); return; }
+                  if (t && t.status === "failed") { say("wh-msg", ep.label + " rejected the test" + (t.last_error ? " (" + String(t.last_error).slice(0, 120) + ")" : "") + ".", true); btn.disabled = false; PAGE.deliveries = 0; loadDeliveries(); return; }
+                  if (++tries > 6) { say("wh-msg", "Test queued for " + ep.label + ". Check the Notification log below.", false); btn.disabled = false; PAGE.deliveries = 0; loadDeliveries(); return; }
                   if (t && t.attempts > 0 && t.last_error) say("wh-msg", ep.label + " has not accepted it yet, retrying… (" + String(t.last_error).slice(0, 80) + ")", true);
                   setTimeout(check, 2000);
-                }).catch(function (e) { if (epoch === SESSION_EPOCH && csrf) { say("wh-msg", (e && e.message) || "Could not check test delivery status.", true); loadDeliveries(); } btn.disabled = false; });
+                }).catch(function (e) { if (epoch === SESSION_EPOCH && csrf) { say("wh-msg", (e && e.message) || "Could not check test delivery status.", true); PAGE.deliveries = 0; loadDeliveries(); } btn.disabled = false; });
               })();
             })
             .catch(function (e) { say("wh-msg", e.message, true); btn.disabled = false; });

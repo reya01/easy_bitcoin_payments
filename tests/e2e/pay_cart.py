@@ -452,11 +452,10 @@ def main():
             if not p.locator('[data-slug="tea"] .cart-add-btn').count():
                 pr.append("EUR tea must restore + Add to cart after Clear")
             pr.extend(errs)
+            errs.clear()
             check("catalog add, stepper, sticky bar, mixed-currency Buy separately, Clear (390px)", pr)
 
             # 2. Single-item page: Add to cart, Cart pill, currency mismatch prompt & Clear-and-add.
-            errs = []
-            p.on("pageerror", lambda e: errs.append(str(e)))
             p.goto(srv.origin + "/pay/coffee")
             p.wait_for_timeout(150)
             pr = []
@@ -483,10 +482,10 @@ def main():
             if p.inner_text("#cart-header-pill").strip() != "Cart (1)":
                 pr.append(f"expected Cart (1) after Clear & add, got {p.inner_text('#cart-header-pill')!r}")
             pr.extend(errs)
+            errs.clear()
             check("single-item Add to cart, Cart pill & currency-mismatch recovery", pr)
 
             # 3. /pay/cart hydration, in-place +/-/Remove preserving email & note, contact hiding & empty state.
-            errs = []
             p.evaluate(
                 'window.sessionStorage.setItem("ebp_pay_cart_v1", JSON.stringify({currency:"USD",items:[{slug:"coffee",qty:2},{slug:"mug",qty:1}]}))'
             )
@@ -532,6 +531,7 @@ def main():
             if not p.evaluate('document.activeElement && document.activeElement.closest("#cart-empty-state") !== null'):
                 pr.append("removing last item must focus the Browse items CTA")
             pr.extend(errs)
+            errs.clear()
             check("/pay/cart hydration, in-place edits preserving inputs & empty state", pr)
 
             # 3b. Partial invalid email typed before removing contact-requiring item must NOT block submit or submit stale PII.
@@ -552,6 +552,8 @@ def main():
                     pr.append(f"unexpected submitted items: {srv.last_post!r}")
                 if "contact_email" in srv.last_post or "contact_handle" in srv.last_post or "note" in srv.last_post:
                     pr.append(f"disabled contact/note fields leaked in POST body: {srv.last_post!r}")
+            pr.extend(errs)
+            errs.clear()
             check("hidden contact/note fields disable cleanly and never block submit or leak PII", pr)
 
             # 3c. 48-char slug works across sessionStorage & /pay/cart, and 100-unit cart cap gives clear feedback on /pay/coffee.
@@ -572,6 +574,8 @@ def main():
             p.wait_for_url(f"**/pay/cart?i={LONG_SLUG}:100")
             if p.locator(f'[data-slug="{LONG_SLUG}"]').count() != 1:
                 pr.append("48-char slug item must hydrate and render on /pay/cart")
+            pr.extend(errs)
+            errs.clear()
             check("48-char slug support and 100-unit cart cap feedback on single-item page", pr)
 
             # 3d. Paused /pay/cart preserves sessionStorage (never wipes buyer's saved cart).
@@ -589,6 +593,8 @@ def main():
             stored_after_pause = p.evaluate('window.sessionStorage.getItem("ebp_pay_cart_v1")')
             if not stored_after_pause or '"coffee"' not in stored_after_pause:
                 pr.append(f"paused /pay/cart wiped sessionStorage cart: {stored_after_pause!r}")
+            pr.extend(errs)
+            errs.clear()
             check("paused /pay/cart preserves buyer's sessionStorage cart", pr)
 
             # 3e. Catalog + Add to cart keeps keyboard focus inside the item card across re-render.
@@ -601,6 +607,8 @@ def main():
             p.wait_for_timeout(100)
             if not p.evaluate('document.activeElement && document.activeElement.closest("[data-slug=\\"coffee\\"]") !== null'):
                 pr.append("pressing Enter on catalog + Add to cart dropped keyboard focus out of card")
+            pr.extend(errs)
+            errs.clear()
             check("catalog cart button re-render preserves keyboard focus", pr)
 
             # 4. All-sold-out ?i= clears sessionStorage without redirect loop.
@@ -617,6 +625,8 @@ def main():
                 pr.append("all-sold-out ?i= must clear stale sessionStorage cart")
             if not p.is_visible("#cart-empty-state"):
                 pr.append("all-sold-out ?i= must show #cart-empty-state")
+            pr.extend(errs)
+            errs.clear()
             check("all-sold-out /pay/cart clears storage without redirect loop", pr)
 
             # 5. Checkout preserves cart while pending, clears ONLY when paid, routes paid Back link to /pay.
@@ -640,6 +650,8 @@ def main():
             back_paid = p.get_attribute("#back-link", "href")
             if not back_paid or not back_paid.endswith("/pay"):
                 pr.append(f"paid cart checkout Back link must go to /pay, got {back_paid!r}")
+            pr.extend(errs)
+            errs.clear()
             check("checkout keeps cart while pending and clears only when paid", pr)
             ctx.close()
 
@@ -661,6 +673,28 @@ def main():
                 pr.append("with JS disabled, SSR submit total must remain intact")
             check("zero-JS progressive enhancement hides inert buttons", pr)
             nojs_ctx.close()
+
+            # 7. Blocked sessionStorage (e.g. hardened iframe / privacy mode) keeps cart buttons hidden with zero errors.
+            nostor_ctx = browser.new_context(viewport={"width": 390, "height": 844})
+            nostor_ctx.add_init_script(
+                'Object.defineProperty(window, "sessionStorage", { get() { throw new Error("blocked"); } });'
+            )
+            sp = nostor_ctx.new_page()
+            serrs = []
+            sp.on("pageerror", lambda e: serrs.append(str(e)))
+            watch_csp(sp, serrs)
+            pr = []
+            sp.goto(srv.origin + "/pay")
+            sp.wait_for_timeout(150)
+            if sp.is_visible('.card-actions[data-slug="coffee"]') or sp.is_visible("#cart-bar"):
+                pr.append("with blocked sessionStorage, .card-actions and #cart-bar must stay hidden")
+            sp.goto(srv.origin + "/pay/coffee")
+            sp.wait_for_timeout(150)
+            if sp.is_visible("#item-cart-box"):
+                pr.append("with blocked sessionStorage, #item-cart-box must stay hidden")
+            pr.extend(serrs)
+            check("blocked sessionStorage keeps cart controls hidden without errors", pr)
+            nostor_ctx.close()
             browser.close()
     finally:
         srv.stop()

@@ -184,7 +184,7 @@ for _ in 1 2 3 4 5 6; do
   logs="$(docker compose logs --no-color ebp 2>/dev/null || true)"
   code="$(printf '%s\n' "$logs" | grep -o 'SETUP CODE: *[A-Z0-9-]*' | tail -n 1 | sed 's/SETUP CODE: *//' || true)"
   [ -n "$code" ] && break
-  if printf '%s\n' "$logs" | grep -q 'Easy Bitcoin Payments listening'; then
+  if [[ "$logs" == *"Easy Bitcoin Payments listening"* ]]; then
     break
   fi
   sleep 1

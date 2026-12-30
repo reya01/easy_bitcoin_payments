@@ -1,4 +1,4 @@
-# First real-money release: where things stand (updated 28 December 2026)
+# First real-money release: where things stand (updated 29 December 2026)
 
 This is the one page to read before deciding to cut a release that is meant to be
 tried with real money. It replaces older signet-only wording in
@@ -151,7 +151,7 @@ Needs a real-money check or an answer from someone else:
   custom branding/logo, own-domain settings, and two-step sign-in coming back
   off cleanly).
 - Confirm settling an unclear transfer from `barkd 0.9.1` history on a live send.
-- Try the opt-in Branta wallet checkmark with a Branta-aware wallet, and one real on-chain sweep using the advanced CSV payout address pool (both shipped in `v0.3.8-rc1`).
+- Try one real on-chain sweep using the advanced CSV payout address pool (shipped in `v0.3.8-rc1`).
 - Lightning claims depend on mailbox notifications; a missed one stayed stuck
   for hours in the drills. Ask Second how claims are issued and whether a
   missed one can be retried.

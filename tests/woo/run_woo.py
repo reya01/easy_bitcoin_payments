@@ -277,7 +277,11 @@ def main():
         if woo_source != "/woo-cache/woocommerce.zip":
             raise
         print(f"      Cached WooCommerce zip install failed ({e}); retrying from wordpress.org", flush=True)
-        wpcli("plugin", "install", "woocommerce", "--activate")
+        try:
+            os.unlink(cached_zip)
+        except OSError:
+            pass
+        wpcli("plugin", "install", "woocommerce", "--force", "--activate")
     print("      " + wpcli("eval", "echo 'WordPress ' . get_bloginfo('version') . ', WooCommerce ' . WC()->version . ', PHP ' . PHP_VERSION;"), flush=True)
     # Turn the plugin on and make sure it stays on. WooCommerce finishes its own set-up in the
     # background right after it is installed, and a write from that can undo an activation

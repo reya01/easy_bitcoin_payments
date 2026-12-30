@@ -798,7 +798,23 @@ async fn pay_link_cart_guardrails_max_sats_stock_wording_and_cap_isolation() {
                     fixed_amount: Some("15.00".into()),
                     allow_custom: false,
                     allow_quantity: false,
-                    stock_limit: Some(3),
+                    stock_limit: Some(1),
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            pay_links::create(
+                c,
+                &sid,
+                CreatePayLink {
+                    slug: "unlisted-vip".into(),
+                    title: "VIP Link".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("15.00".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    show_in_directory: false,
                     kind: KIND_STORE.into(),
                     ..Default::default()
                 },
@@ -825,7 +841,8 @@ async fn pay_link_cart_guardrails_max_sats_stock_wording_and_cap_isolation() {
         "{capped_html}"
     );
 
-    // 2. allow_quantity=false with stock_limit=3 requesting qty=4 says "limited to 1 per order", NOT "only 1 left".
+    // 2. allow_quantity=false even with stock_limit=1 (remaining=1) requesting qty=4 says
+    //    "limited to 1 per order", NOT "only 1 left".
     let single_post = client
         .post(format!("{base}/pay/cart"))
         .header("host", "localhost")
@@ -841,6 +858,35 @@ async fn pay_link_cart_guardrails_max_sats_stock_wording_and_cap_isolation() {
         "{single_html}"
     );
     assert!(!single_html.contains("only 1 left"), "{single_html}");
+
+    // 2b. Unlisted (show_in_directory=false) pay pages cannot be added to /pay/cart.
+    let unlisted_get = client
+        .get(format!("{base}/pay/cart?i=unlisted-vip:1"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        unlisted_get.contains("must be paid on its own page"),
+        "{unlisted_get}"
+    );
+    let unlisted_post = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("items", "unlisted-vip:1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlisted_post.status(), 400);
+    let unlisted_post_html = unlisted_post.text().await.unwrap();
+    assert!(
+        unlisted_post_html.contains("must be paid on its own page"),
+        "{unlisted_post_html}"
+    );
 
     // 3. Filling MAX_OPEN_CART_INVOICES multi-item carts blocks further multi-item carts (429)
     //    and enables PoW on GET /pay/cart, WITHOUT starving direct `/pay/coffee`.

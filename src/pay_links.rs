@@ -8450,7 +8450,7 @@ mod tests {
         let dir_sats = render_directory_html_with_opts(
             "Test Store",
             None,
-            &[sats_item.clone()],
+            std::slice::from_ref(&sats_item),
             false,
             false,
             Some(1_700_000_000),

@@ -1906,10 +1906,10 @@ fn evaluate_cart_inputs(
     let mut running_units: u32 = 0;
 
     let all_slugs: Vec<String> = inputs.iter().map(|i| i.slug.clone()).collect();
-    let mut links_by_slug = pay_links::get_by_slugs(conn, store_id, &all_slugs)?;
+    let links_by_slug = pay_links::get_by_slugs(conn, store_id, &all_slugs)?;
 
     for inp in inputs {
-        let Some(link) = links_by_slug.remove(&inp.slug) else {
+        let Some(link) = links_by_slug.get(&inp.slug).cloned() else {
             notices.push(format!(
                 "An item in your cart ({}) is no longer available and was removed.",
                 inp.slug

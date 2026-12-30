@@ -69,7 +69,7 @@ pub const PUBLIC_MEDIA_GLOBAL_PER_MINUTE: u32 = 3_000;
 /// Public static pages (`/`, `/dashboard`, `/admin`) and embedded `/assets/*`:
 /// stops un-rate-limited static asset floods from pinning Caddy compression or
 /// saturating global admission slots on a 1 GB / 1 vCPU VPS.
-pub const PUBLIC_ASSETS_PER_IP_PER_MINUTE: u32 = 300;
+pub const PUBLIC_ASSETS_PER_IP_PER_MINUTE: u32 = 600;
 pub const PUBLIC_ASSETS_GLOBAL_PER_MINUTE: u32 = 3_000;
 /// Non-braked admin and API routes: protects the single SQLite connection from
 /// fake-key/fake-cookie floods while staying well above normal owner and shop-burst use.
@@ -574,7 +574,9 @@ fn has_admin_or_api_credential(headers: &axum::http::HeaderMap) -> bool {
         .any(|line| {
             line.split(';').any(|part| {
                 let p = part.trim();
-                p.starts_with("ebp_admin=") || p.starts_with("__Host-ebp_admin=")
+                p.strip_prefix(crate::admin_auth::COOKIE_NAME)
+                    .or_else(|| p.strip_prefix(crate::admin_auth::COOKIE_NAME_SECURE))
+                    .is_some_and(|rest| rest.starts_with('='))
             })
         })
 }
@@ -940,10 +942,10 @@ mod tests {
         h.insert(header::AUTHORIZATION, "Bearer ebp_test".parse().unwrap());
         assert!(has_admin_or_api_credential(&h));
         h.clear();
-        h.insert(header::COOKIE, "foo=bar; ebp_admin=abc".parse().unwrap());
+        h.insert(header::COOKIE, "foo=bar; ebp_session=abc".parse().unwrap());
         assert!(has_admin_or_api_credential(&h));
         h.clear();
-        h.insert(header::COOKIE, "__Host-ebp_admin=abc".parse().unwrap());
+        h.insert(header::COOKIE, "__Host-ebp_session=abc".parse().unwrap());
         assert!(has_admin_or_api_credential(&h));
         h.clear();
         h.insert(header::COOKIE, "other=123".parse().unwrap());

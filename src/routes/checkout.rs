@@ -1131,11 +1131,15 @@ pub async fn status(
     Path(id): Path<String>,
     Query(q): Query<StatusWait>,
     State(app): State<AppState>,
+    headers: HeaderMap,
     admission: Option<axum::Extension<crate::routes::AdmissionSlot>>,
-    client_ip: Option<axum::Extension<crate::routes::pay_links::ClientIp>>,
+    extensions: axum::http::Extensions,
 ) -> Result<Response, AppError> {
     use axum::http::header::CACHE_CONTROL;
     use axum::response::IntoResponse;
+
+    let ip_key = crate::ratelimit::client_ip(&headers, &extensions, app.config.trust_proxy_headers);
+    drop(extensions);
 
     let reply = |body: serde_json::Value| {
         (
@@ -1171,9 +1175,6 @@ pub async fn status(
     if terminal || wait == 0 || !unchanged(&body, &q) || *stopping.borrow() {
         return Ok(reply(body));
     }
-    let ip_key = client_ip
-        .map(|axum::Extension(c)| c.0)
-        .unwrap_or_else(|| "unknown".to_string());
     let Some(_slot) = WaiterGuard::try_acquire(ip_key, id.clone()) else {
         body["poll_after_ms"] = serde_json::json!(WAITERS_FULL_POLL_AFTER_MS);
         return Ok(reply(body));

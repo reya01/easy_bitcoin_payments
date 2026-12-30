@@ -529,23 +529,39 @@ async fn dos_hardening_admin_api_split_static_assets_pay_page_caps_waiters_and_p
         .unwrap();
     assert_eq!(shop_ok.status(), 200);
 
-    // 2. Static assets (/assets/dashboard.js) are rate-limited per IP without affecting other IPs.
-    let mut asset_429 = false;
-    for _ in 0..(ratelimit::PUBLIC_ASSETS_PER_IP_PER_MINUTE + 10) {
-        let r = client
-            .get(format!("{base}/assets/pay.css"))
-            .header("host", "localhost")
-            .header("x-forwarded-for", "198.51.100.20")
-            .send()
-            .await
-            .unwrap();
-        if r.status() == 429 {
-            asset_429 = true;
-            break;
-        }
+    // 2. Static assets (/assets/pay.css) are rate-limited per IP without affecting other IPs.
+    //    Send concurrent bursts so SmoothLimiter's refill cannot outpace sequential loopback calls.
+    let asset_429 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut asset_tasks = Vec::new();
+    let per_task = (ratelimit::PUBLIC_ASSETS_PER_IP_PER_MINUTE as usize / 4) + 40;
+    for _ in 0..4 {
+        let c = client.clone();
+        let url = format!("{base}/assets/pay.css");
+        let hit = asset_429.clone();
+        asset_tasks.push(tokio::spawn(async move {
+            for _ in 0..per_task {
+                if hit.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let r = c
+                    .get(&url)
+                    .header("host", "localhost")
+                    .header("x-forwarded-for", "198.51.100.20")
+                    .send()
+                    .await
+                    .unwrap();
+                if r.status() == 429 {
+                    hit.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+            }
+        }));
+    }
+    for t in asset_tasks {
+        t.await.unwrap();
     }
     assert!(
-        asset_429,
+        asset_429.load(std::sync::atomic::Ordering::Relaxed),
         "static assets must rate-limit a single flooding IP"
     );
     let other_asset = client

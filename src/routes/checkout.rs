@@ -528,7 +528,7 @@ pub async fn page(
     if meta.had_contact {
         html = html.replacen(
             "<p id=\"checkout-footer\">Bitcoin payments cannot be reversed, so refunds are up to the store. We do not ask for an account or email, and we do not track you.</p>",
-            "<p id=\"checkout-footer\">Bitcoin payments cannot be reversed, so refunds are up to the store. Your contact info is used only to fulfil your order and auto-deleted after 90 days. We do not track you.</p>",
+            "<p id=\"checkout-footer\">Bitcoin payments cannot be reversed, so refunds are up to the store. Your contact info is used only to fulfill your order and auto-deleted after 90 days. We do not track you.</p>",
             1,
         );
     }
@@ -670,13 +670,13 @@ pub async fn page(
                 };
                 let msg = match (is_overpaid, meta.is_store_order) {
                     (true, true) => format!(
-                        "Payment received (you sent a little extra — please contact the store about the difference). The seller has been notified to fulfil your order — save your receipt below for your records.{contact_tail}"
+                        "Payment received (you sent a little extra — please contact the store about the difference). The seller has been notified to fulfill your order — save your receipt below for your records.{contact_tail}"
                     ),
                     (true, false) => {
                         "Payment received (you sent a little extra — please contact the store about the difference).".to_string()
                     }
                     (false, true) => format!(
-                        "Payment received. Thank you! The seller has been notified to fulfil your order — save your receipt below for your records.{contact_tail}"
+                        "Payment received. Thank you! The seller has been notified to fulfill your order — save your receipt below for your records.{contact_tail}"
                     ),
                     (false, false) => "Payment received. Thank you!".to_string(),
                 };

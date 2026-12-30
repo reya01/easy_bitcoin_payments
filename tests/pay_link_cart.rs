@@ -383,6 +383,25 @@ async fn pay_link_cart_end_to_end_checkout_settlement_receipt_orders_csv_and_web
         .unwrap();
     assert_eq!(mixed_post.status(), 400);
 
+    let all_gone_post = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("items", "ghost:1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(all_gone_post.status(), 409);
+    let gone_html = all_gone_post.text().await.unwrap();
+    assert!(
+        gone_html.contains("The items in your cart are no longer available."),
+        "{gone_html}"
+    );
+    assert!(
+        !gone_html.contains("Review your updated cart below."),
+        "empty cart must not instruct buyer to review items below: {gone_html}"
+    );
+
     let missing_contact = client
         .post(format!("{base}/pay/cart"))
         .header("host", "localhost")
@@ -394,6 +413,7 @@ async fn pay_link_cart_end_to_end_checkout_settlement_receipt_orders_csv_and_web
     assert_eq!(missing_contact.status(), 400);
     let mc_html = missing_contact.text().await.unwrap();
     assert!(mc_html.contains("value=\"Leave on porch\""), "{mc_html}");
+    assert!(mc_html.contains("id=\"cart-contact-hint\""), "{mc_html}");
 
     // 7. Valid 2-item cart checkout: 2 * 19.99 + 1 * 15.01 = USD 54.99 = 54,990 sats.
     let sub = client
@@ -1791,7 +1811,7 @@ async fn pay_link_cart_single_item_metadata_and_shared_return_url() {
         .await
         .unwrap();
     assert!(!get_unlisted_active.contains("← All items"));
-    assert!(!get_unlisted_active.contains("View active payment pages"));
+    assert!(!get_unlisted_active.contains("Browse available items"));
 
     let sid_pause = store_id.clone();
     state
@@ -1808,7 +1828,7 @@ async fn pay_link_cart_single_item_metadata_and_shared_return_url() {
     assert_eq!(get_unlisted_paused.status(), 404);
     let paused_html = get_unlisted_paused.text().await.unwrap();
     assert!(
-        paused_html.contains("View active payment pages"),
+        paused_html.contains("Browse available items"),
         "{paused_html}"
     );
 

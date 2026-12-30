@@ -4362,8 +4362,18 @@ pub fn render_directory_html_full(
     }
     let cart_enabled = eligible_by_currency.values().any(|&n| n >= 2);
 
+    let all_sats = !links.is_empty()
+        && links
+            .iter()
+            .all(|l| l.currency.eq_ignore_ascii_case("SATS"));
+    let sats_note_html = if all_sats {
+        "<p class=\"muted\">Prices are in sats (100 million sats = 1 bitcoin), paid via Lightning or Ark.</p>\n"
+    } else {
+        ""
+    };
+
     let items_html = if links.is_empty() {
-        "<p class=\"muted\">No payment pages are active right now.</p>".to_string()
+        "<p class=\"muted\">No items are available right now.</p>".to_string()
     } else {
         let mut buf = if cart_enabled {
             format!(
@@ -4499,6 +4509,7 @@ pub fn render_directory_html_full(
 <article class=\"sheet\">\n\
 <header><div class=\"brand\">{logo}<div><h1>{safe_store}</h1><div class=\"sub\">Pay with Bitcoin (Lightning or Ark)</div></div></div></header>\n\
 {paused_html}\
+{sats_note_html}\
 {items_html}\n\
 <footer><span>Bitcoin payments cannot be reversed.</span><span>Powered by Easy Bitcoin Payments</span></footer>\n\
 </article>\n\
@@ -4668,7 +4679,7 @@ pub fn render_link_html_with_opts(
     };
     let unavail_back_html = match safe_storefront {
         Some(href) => format!(
-            "\n<p><a class=\"btn\" href=\"{}\">View active payment pages</a></p>",
+            "\n<p><a class=\"btn\" href=\"{}\">Browse available items</a></p>",
             escape_html(href)
         ),
         None => String::new(),
@@ -4772,11 +4783,11 @@ pub fn render_link_html_with_opts(
                     .unwrap_or_default();
                 let contact_purpose = if has_shipping {
                     format!(
-                        "The seller will use this to coordinate shipping and fulfil your order; automatically deleted after {CONTACT_RETENTION_DAYS} days."
+                        "The seller will use this to coordinate shipping and fulfill your order; automatically deleted after {CONTACT_RETENTION_DAYS} days."
                     )
                 } else {
                     format!(
-                        "Used only to fulfil your order and automatically deleted after {CONTACT_RETENTION_DAYS} days."
+                        "Used only to fulfill your order and automatically deleted after {CONTACT_RETENTION_DAYS} days."
                     )
                 };
                 fields.push_str(&format!(
@@ -4943,7 +4954,14 @@ pub fn render_link_html_with_opts(
             body.push_str(&build_contact_and_note());
             body.push_str(pow_status_html);
             if !link.presets.is_empty() {
-                body.push_str("<div class=\"lbl\">Pick an amount</div>\n<div class=\"presets\">\n");
+                let preset_heading = if link.require_contact {
+                    "Fill in your contact above, then tap an amount to pay"
+                } else {
+                    "Pick an amount"
+                };
+                body.push_str(&format!(
+                    "<div class=\"lbl\">{preset_heading}</div>\n<div class=\"presets\">\n"
+                ));
                 for p in &link.presets {
                     let safe_p = escape_html(p);
                     let label = escape_html(&format_display_amount(&link.currency, p));
@@ -5014,7 +5032,7 @@ pub fn render_link_html_with_opts(
         ""
     };
     let footer_privacy = if link.require_contact {
-        "Bitcoin payments cannot be reversed. Contact info is used only to fulfil your order."
+        "Bitcoin payments cannot be reversed. Contact info is used only to fulfill your order."
     } else {
         "Bitcoin payments cannot be reversed. No account or tracking."
     };
@@ -5345,11 +5363,11 @@ pub fn render_cart_html(
                 .unwrap_or_default();
             let contact_purpose = if has_shipping {
                 format!(
-                    "The seller will use this to coordinate shipping and fulfil your order; automatically deleted after {CONTACT_RETENTION_DAYS} days."
+                    "The seller will use this to coordinate shipping and fulfill your order; automatically deleted after {CONTACT_RETENTION_DAYS} days."
                 )
             } else {
                 format!(
-                    "Used only to fulfil your order and automatically deleted after {CONTACT_RETENTION_DAYS} days."
+                    "Used only to fulfill your order and automatically deleted after {CONTACT_RETENTION_DAYS} days."
                 )
             };
             body.push_str(&format!(
@@ -5360,7 +5378,7 @@ pub fn render_cart_html(
 <div class=\"contact-or\" aria-hidden=\"true\"><span>or</span></div>\n\
 <label class=\"lbl\" for=\"contact_handle\">Or X @handle / Nostr npub for White Noise chat (optional if email entered)</label>\n\
 <input id=\"contact_handle\" name=\"contact_handle\" type=\"text\" maxlength=\"{MAX_CONTACT_HANDLE_LEN}\" autocomplete=\"off\" autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" placeholder=\"@yourhandle or npub1…\"{handle_val}>\n\
-<p class=\"contact-hint\">For X, enter your @handle. For Nostr, enter your npub1… that can be contacted via White Noise chat. {contact_purpose}</p>\n\
+<p class=\"contact-hint\" id=\"cart-contact-hint\">For X, enter your @handle. For Nostr, enter your npub1… that can be contacted via White Noise chat. {contact_purpose}</p>\n\
 </fieldset>\n"
             ));
         }
@@ -5416,7 +5434,7 @@ pub fn render_cart_html(
         ""
     };
     let footer_privacy = if require_contact {
-        "Bitcoin payments cannot be reversed. Contact info is used only to fulfil your order."
+        "Bitcoin payments cannot be reversed. Contact info is used only to fulfill your order."
     } else {
         "Bitcoin payments cannot be reversed. No account or tracking."
     };
@@ -8297,7 +8315,7 @@ mod tests {
         let pos_contact = html.find("class=\"contact-box\"").unwrap();
         assert!(pos_amt < pos_qty && pos_qty < pos_contact);
         // Honest contact-aware footer.
-        assert!(html.contains("Contact info is used only to fulfil your order."));
+        assert!(html.contains("Contact info is used only to fulfill your order."));
 
         // When only 1 unit remains, collapse the quantity dropdown and show fixed price on button.
         link.stock_limit = Some(1);
@@ -8317,7 +8335,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(sold_out_html.contains("View active payment pages"));
+        assert!(sold_out_html.contains("Browse available items"));
         assert!(sold_out_html.contains("<div class=\"err\" role=\"alert\">Sold out."));
 
         // Presets-only with note/contact renders selectable radio pills + sticky preset + primary submit (no sr-only loop).
@@ -8345,7 +8363,7 @@ mod tests {
         assert!(p_html.contains("<input type=\"radio\" name=\"preset\" value=\"10\" checked>"));
         assert!(p_html.contains("Continue to Bitcoin checkout</button>"));
 
-        // Presets + custom keeps the sr-only default submit button first.
+        // Presets + custom keeps the sr-only default submit button first and prompts contact-first when required.
         let presets_and_custom = PayLink {
             allow_custom: true,
             ..presets_only.clone()
@@ -8357,6 +8375,19 @@ mod tests {
             RenderLinkOpts::default(),
         );
         assert!(pc_html.contains("class=\"sr-only\" type=\"submit\""));
+        assert!(pc_html.contains("Fill in your contact above, then tap an amount to pay"));
+        let presets_no_contact = PayLink {
+            require_contact: false,
+            ..presets_and_custom.clone()
+        };
+        let pc_nc_html = render_link_html_with_opts(
+            "Test Store",
+            None,
+            &presets_no_contact,
+            RenderLinkOpts::default(),
+        );
+        assert!(pc_nc_html.contains("Pick an amount"));
+        assert!(!pc_nc_html.contains("Fill in your contact above"));
 
         // Custom-only JPY uses inputmode="numeric" and drops "Or "; SATS placeholder respects min_sats.
         let custom_jpy = PayLink {
@@ -8406,7 +8437,43 @@ mod tests {
             Some(1_700_000_000),
         );
         assert!(dir_paused.contains("Payments are paused right now."));
-        assert!(dir_paused.contains("No payment pages are active right now."));
+        assert!(dir_paused.contains("No items are available right now."));
+        assert!(!dir_paused.contains("100 million sats = 1 bitcoin"));
+
+        // Sats-only storefront directory shows a beginner-friendly sats explanation; mixed/fiat does not.
+        let sats_item = PayLink {
+            sold_count: 0,
+            stock_limit: None,
+            currency: "SATS".into(),
+            ..link.clone()
+        };
+        let dir_sats = render_directory_html_with_opts(
+            "Test Store",
+            None,
+            &[sats_item.clone()],
+            false,
+            false,
+            Some(1_700_000_000),
+        );
+        assert!(dir_sats.contains(
+            "Prices are in sats (100 million sats = 1 bitcoin), paid via Lightning or Ark."
+        ));
+        let usd_item = PayLink {
+            id: "pl_usd".into(),
+            slug: "usd-item".into(),
+            currency: "USD".into(),
+            fixed_amount: Some("10".into()),
+            ..sats_item
+        };
+        let dir_mixed = render_directory_html_with_opts(
+            "Test Store",
+            None,
+            &[usd_item],
+            false,
+            false,
+            Some(1_700_000_000),
+        );
+        assert!(!dir_mixed.contains("100 million sats = 1 bitcoin"));
     }
 
     #[test]

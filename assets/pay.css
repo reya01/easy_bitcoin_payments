@@ -829,6 +829,9 @@ body.has-cart-bar {
   padding: 8px 0 4px;
 }
 @media (max-width: 420px) {
+  body.has-cart-bar {
+    padding-bottom: calc(132px + env(safe-area-inset-bottom));
+  }
   .cart-bar-inner {
     gap: 8px;
   }

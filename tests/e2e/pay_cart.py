@@ -256,6 +256,11 @@ def render_cart_page(spec, paused=False):
             reqs_inner = f"<p>{ship_note_groups[0][0]}</p>"
         else:
             reqs_inner = "".join(f"<p>{', '.join(ts)}: {note}</p>" for note, ts in ship_note_groups)
+        contact_purpose = (
+            "The seller will use this to coordinate shipping and fulfill your order; automatically deleted after 90 days."
+            if (max_ship_minor > 0 or ship_note_groups)
+            else "Used only to fulfill your order and automatically deleted after 90 days."
+        )
         contact_html = (
             '<fieldset class="contact-box" id="cart-contact-box">'
             '<legend class="contact-legend">How should the seller reach you? (enter at least one)</legend>'
@@ -263,6 +268,7 @@ def render_cart_page(spec, paused=False):
             '<input id="contact_email" name="contact_email" type="email" placeholder="you@example.com">'
             '<label class="lbl" for="contact_handle">Nostr npub (White Noise chat) or X @handle</label>'
             '<input id="contact_handle" name="contact_handle" type="text" placeholder="npub1… or @yourhandle">'
+            f'<p class="contact-hint" id="cart-contact-hint">For X, enter your @handle. For Nostr, enter your npub1… that can be contacted via White Noise chat. {contact_purpose}</p>'
             "</fieldset>"
         ) if any_contact else ""
         note_html = (
@@ -837,6 +843,8 @@ def main():
             reqs_txt = shp.inner_text("#cart-ship-reqs").strip()
             if "Signed Poster: We only ship to the continental 48 US states" not in reqs_txt or "Bitcoin Hoodie: Ships worldwide via tracked post." not in reqs_txt:
                 pr.append(f"expected both labeled shipping notes in #cart-ship-reqs, got {reqs_txt!r}")
+            if "coordinate shipping and fulfill your order" not in shp.inner_text("#cart-contact-hint"):
+                pr.append(f"expected shipping contact hint while shipped items in cart, got {shp.inner_text('#cart-contact-hint')!r}")
             pr.extend(overflow_problem(shp, "/pay/cart shipping breakdown"))
 
             # Remove hoodie ($8 shipping) -> shipping drops to poster's $5.00 and #cart-ship-reqs simplifies to poster's note alone!
@@ -848,13 +856,15 @@ def main():
             if reqs_after != "We only ship to the continental 48 US states — email for elsewhere.":
                 pr.append(f"removing hoodie should show single clean shipping note, got {reqs_after!r}")
 
-            # Remove poster ($5 shipping) -> only coffee (no shipping) remains -> #cart-breakdown and #cart-ship-reqs hide!
+            # Remove poster ($5 shipping) -> only coffee (no shipping) remains -> #cart-breakdown, #cart-ship-reqs hide and contact hint clears shipping wording!
             shp.click('[data-slug="poster"] [data-cart-remove]')
             shp.wait_for_timeout(100)
             if shp.is_visible("#cart-breakdown"):
                 pr.append("#cart-breakdown must hide once all shipped items are removed")
             if shp.is_visible("#cart-ship-reqs"):
                 pr.append("#cart-ship-reqs must hide once all items with shipping notes are removed")
+            if "coordinate shipping" in shp.inner_text("#cart-contact-hint") or "Used only to fulfill your order" not in shp.inner_text("#cart-contact-hint"):
+                pr.append(f"#cart-contact-hint must clear shipping copy once all shipped items are removed, got {shp.inner_text('#cart-contact-hint')!r}")
             if shp.inner_text("#cart-grand-total").strip() != "USD 19.99" or shp.inner_text("#cart-submit-btn").strip() != "Pay USD 19.99 with Bitcoin":
                 pr.append(f"remaining unshipped item total mismatch: {shp.inner_text('#cart-grand-total')!r} / {shp.inner_text('#cart-submit-btn')!r}")
 

@@ -98,6 +98,13 @@ def run(b, name, steps, clock=False):
         if path.startswith("/api/v1/unmatched-payments/") and path.endswith("/resolve"):
             posts.append(("resolve", path.split("/")[4], req.headers.get("x-ebp-csrf")))
             return route.fulfill(status=200, content_type="application/json", body=json.dumps({"resolved": True}))
+        if path.startswith("/api/v1/admin/invoices/") and path.endswith("/lightning") and req.method == "POST":
+            iid = path.split("/")[-2]
+            posts.append(("lightning", iid, req.headers.get("x-ebp-csrf")))
+            num = int(iid.split("_", 1)[1]) if "_" in iid and iid.split("_", 1)[1].isdigit() else 5
+            fresh = inv(num, ln_left=3600, refresh=False)
+            state["list"] = [fresh if x["id"] == iid else x for x in state["list"]]
+            return route.fulfill(status=200, content_type="application/json", body=json.dumps(fresh))
         if path.startswith("/api/v1/admin/invoices/") and req.method == "GET":
             iid = path.rsplit("/", 1)[1]
             state["gets"].append(iid)
@@ -243,10 +250,19 @@ def main():
 
         def s_expired(p, pr, st, posts):
             st["enabled"] = True
-            st["list"] = [inv(5, ln_left=-3600, refresh=True)]
+            st["list"] = [
+                inv(5, ln_left=-3600, refresh=True),
+                inv(15, ln_left=-60, refresh=False),
+            ]
             p.reload(); p.wait_for_timeout(600)
             open_tab(p)
-            p.click("#inv-list .inv-row"); p.wait_for_timeout(300)
+            rows = p.locator("#inv-list .inv-row")
+            rows.nth(1).click(); p.wait_for_timeout(300)
+            if p.is_visible("text=Make a fresh Lightning invoice"):
+                pr.append("grace-window invoice must not show fresh-invoice button yet")
+            if "about 10 minutes after the old one runs out" not in p.inner_text("#inv-out"):
+                pr.append(f"grace-window invoice must explain 10-minute wait: {p.inner_text('#inv-out')!r}")
+            rows.nth(0).click(); p.wait_for_timeout(300)
             text = p.inner_text("#inv-text")
             if "Lightning" in text or BOLT11 in text: pr.append("a run-out Lightning invoice must not be in the text")
             if ARK not in text: pr.append("the Ark address must stay")
@@ -254,7 +270,14 @@ def main():
             if not p.is_visible("#inv-warn"): pr.append("the warning must show under every open invoice")
             texts = decode_picture(p)
             if texts is not None and texts and texts != [ARK]: pr.append(f"the picture must hold only the Ark code: {texts}")
-        ok &= run(pw, "a run-out Lightning invoice leaves Ark only and offers a fresh one", s_expired)
+            p.click("text=Make a fresh Lightning invoice"); p.wait_for_timeout(400)
+            if not any(x[0] == "lightning" for x in posts):
+                pr.append("clicking Make a fresh Lightning invoice must POST /lightning")
+            if "Fresh Lightning invoice ready" not in p.inner_text("#inv-out-msg"):
+                pr.append(f"refreshing Lightning invoice must confirm readiness: {p.inner_text('#inv-out-msg')!r}")
+            if BOLT11 not in p.inner_text("#inv-text"):
+                pr.append("refreshed invoice text must include the fresh Lightning invoice")
+        ok &= run(pw, "a run-out Lightning invoice explains the 10-minute grace window, leaves Ark only, and confirms refresh", s_expired)
 
         def s_paid(p, pr, st, posts):
             st["enabled"] = True

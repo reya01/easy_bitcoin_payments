@@ -325,7 +325,7 @@ function setPaidStatus(status) {
     ? "You sent a little extra, so please contact the store about the difference."
     : "Your payment is complete.");
   if (s.data && s.data.is_store_order) {
-    msg += " The seller has been notified to fulfil your order \u2014 save your receipt below for your records.";
+    msg += " The seller has been notified to fulfill your order \u2014 save your receipt below for your records.";
     if (s.data.has_contact) {
       msg += " They'll reach out using the contact info you provided.";
     }
@@ -496,7 +496,7 @@ function loadInvoice() {
         }
       }
       if (els.footer && d.has_contact === true) {
-        els.footer.textContent = "Bitcoin payments cannot be reversed, so refunds are up to the store. Your contact info is used only to fulfil your order and auto-deleted after 90 days. We do not track you.";
+        els.footer.textContent = "Bitcoin payments cannot be reversed, so refunds are up to the store. Your contact info is used only to fulfill your order and auto-deleted after 90 days. We do not track you.";
       }
       applyBrand(d.brand);
       var effectiveStatus = (s.last && s.last.status) || d.status;

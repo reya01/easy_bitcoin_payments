@@ -851,7 +851,7 @@ pub async fn public_link(
         ));
     }
     let (action_href, action_label) = if has_other_active {
-        (Some("/pay"), Some("View active payment pages"))
+        (Some("/pay"), Some("Browse available items"))
     } else {
         (None, None)
     };
@@ -1223,7 +1223,7 @@ pub async fn public_submit(
         ));
     }
     let (action_href, action_label) = if has_other_active {
-        (Some("/pay"), Some("View active payment pages"))
+        (Some("/pay"), Some("Browse available items"))
     } else {
         (None, None)
     };
@@ -1752,7 +1752,7 @@ pub async fn public_submit(
             }
             Ok(InsertOutcome::Deleted(other_active)) => {
                 let (href, lbl) = if other_active {
-                    (Some("/pay"), Some("View active payment pages"))
+                    (Some("/pay"), Some("Browse available items"))
                 } else {
                     (None, None)
                 };
@@ -1771,7 +1771,7 @@ pub async fn public_submit(
             }
             Ok(InsertOutcome::Paused(title, other_active)) => {
                 let (href, lbl) = if other_active {
-                    (Some("/pay"), Some("View active payment pages"))
+                    (Some("/pay"), Some("Browse available items"))
                 } else {
                     (None, None)
                 };
@@ -2588,21 +2588,26 @@ pub async fn public_cart_submit(
             false,
         ));
     }
+    if eval.review_items.is_empty() {
+        let status = eval
+            .strict_error
+            .as_ref()
+            .map(|(st, _)| *st)
+            .unwrap_or(StatusCode::CONFLICT);
+        return Ok(render_cart_err(
+            &[],
+            &eval.notices,
+            status,
+            Some("The items in your cart are no longer available."),
+            false,
+        ));
+    }
     if let Some((status, msg)) = &eval.strict_error {
         return Ok(render_cart_err(
             &eval.review_items,
             &eval.notices,
             *status,
             Some(msg),
-            false,
-        ));
-    }
-    if eval.review_items.is_empty() {
-        return Ok(render_cart_err(
-            &[],
-            &eval.notices,
-            StatusCode::CONFLICT,
-            Some("Your cart is empty."),
             false,
         ));
     }
@@ -3184,11 +3189,16 @@ pub async fn public_cart_submit(
                 updated_notices,
                 updated_scope,
             )) => {
+                let err_msg = if updated_items.is_empty() {
+                    "The items in your cart are no longer available."
+                } else {
+                    msg.as_str()
+                };
                 return Ok(render_cart_err_with_scope(
                     &updated_items,
                     &updated_notices,
                     StatusCode::CONFLICT,
-                    Some(&msg),
+                    Some(err_msg),
                     false,
                     updated_scope,
                 ));

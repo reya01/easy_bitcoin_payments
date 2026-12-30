@@ -105,11 +105,9 @@ fn argon2id() -> argon2::Argon2<'static> {
 /// (and so existing tests/CLI code need no signature changes); it does not
 /// weaken or control the Argon2id parameters.
 pub fn hash_password(password: &str, _iterations: u32) -> String {
-    use argon2::password_hash::rand_core::OsRng;
-    use argon2::password_hash::{PasswordHasher, SaltString};
-    let salt = SaltString::generate(&mut OsRng);
+    use argon2::password_hash::PasswordHasher;
     argon2id()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .expect("Argon2id hashing in memory cannot fail")
         .to_string()
 }
@@ -119,7 +117,7 @@ pub fn hash_password(password: &str, _iterations: u32) -> String {
 /// password reset is needed when upgrading.
 pub fn verify_password(password: &str, stored: &str) -> bool {
     if stored.starts_with("$argon2") {
-        use argon2::password_hash::{PasswordHash, PasswordVerifier};
+        use argon2::password_hash::{phc::PasswordHash, PasswordVerifier};
         let Ok(parsed) = PasswordHash::new(stored) else {
             return false;
         };
@@ -194,10 +192,8 @@ pub fn verify_login(stored: Option<&str>, password: &str) -> bool {
         None => {
             // Spend a comparable password-hashing cost even when no account
             // exists so timing does not reveal whether a password is set.
-            use argon2::password_hash::rand_core::OsRng;
-            use argon2::password_hash::{PasswordHasher, SaltString};
-            let salt = SaltString::generate(&mut OsRng);
-            let _ = argon2id().hash_password(password.as_bytes(), &salt);
+            use argon2::password_hash::PasswordHasher;
+            let _ = argon2id().hash_password(password.as_bytes());
             false
         }
     }
@@ -440,14 +436,33 @@ mod tests {
     #[test]
     fn hash_and_verify_round_trip() {
         let h = hash_password("correct horse battery", 1_000);
-        assert!(h.starts_with("$argon2id$"), "new hashes are Argon2id: {h}");
+        assert!(
+            h.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
+            "new hashes must keep OWASP Argon2id parameters: {h}"
+        );
         assert!(verify_password("correct horse battery", &h));
         assert!(!verify_password("correct horse batterz", &h));
         assert!(!verify_password("x", "garbage"));
+        assert!(!verify_password("x", "$argon2id$malformed"));
         assert!(
             !verify_password("x", "pbkdf2-sha256$1$aa$bb"),
             "iteration floor"
         );
+    }
+
+    #[test]
+    fn existing_argon2_0_5_phc_hashes_still_verify() {
+        // Official RustCrypto/RFC 9106 Argon2id v=19 PHC test vectors matching
+        // the exact PHC wire format produced by argon2 0.5.3, proving stored
+        // admin password hashes verify unchanged after upgrading to 0.6.0.
+        let kat_64m =
+            "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+        let kat_256k =
+            "$argon2id$v=19$m=256,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4";
+        assert!(verify_password("password", kat_64m));
+        assert!(!verify_password("passworx", kat_64m));
+        assert!(verify_password("password", kat_256k));
+        assert!(!verify_password("wrong", kat_256k));
     }
 
     #[test]

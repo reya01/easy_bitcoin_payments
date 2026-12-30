@@ -9573,4 +9573,822 @@ mod tests {
             render_cart_html("Shop", None, &review_none, &[], RenderCartOpts::default());
         assert!(cart_none.contains("<div class=\"ship-reqs hidden\" id=\"cart-ship-reqs\"></div>"));
     }
+
+    #[test]
+    fn mutation_gap_boundaries_validators_math_and_formatting() {
+        // validate_contact_handle (shard 4): nprofile vs nostr:nprofile, exact len 128 vs 129,
+        // whitespace/control/non-ASCII rejection, and X profile URL character/length checks.
+        let err_np = validate_contact_handle("nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p").unwrap_err();
+        assert!(err_np.to_string().contains("not an nprofile1"));
+        let err_nostr_np = validate_contact_handle("nostr:nprofile1abc").unwrap_err();
+        assert!(err_nostr_np.to_string().contains("not an nprofile1"));
+
+        let pad_128 = format!(
+            "https://x.com/sat_1?{}",
+            "a".repeat(MAX_CONTACT_HANDLE_LEN - 20)
+        );
+        assert_eq!(pad_128.len(), MAX_CONTACT_HANDLE_LEN);
+        assert_eq!(validate_contact_handle(&pad_128).unwrap(), "@sat_1");
+        let pad_129 = format!("{pad_128}a");
+        assert_eq!(pad_129.len(), MAX_CONTACT_HANDLE_LEN + 1);
+        assert!(validate_contact_handle(&pad_129).is_err());
+
+        assert!(validate_contact_handle("@sat oshi").is_err());
+        assert!(validate_contact_handle("@sat\x07oshi").is_err());
+        assert!(validate_contact_handle("@satöshi").is_err());
+        assert!(validate_contact_handle("https://x.com/bad-dash").is_err());
+        assert_eq!(
+            validate_contact_handle("https://x.com/user_name_12345").unwrap(),
+            "@user_name_12345"
+        );
+        assert!(validate_contact_handle("https://x.com/user_name_123456").is_err());
+
+        // validate_return_url (shard 4): leading slash, whitespace, backslash, and port bounds.
+        assert!(validate_return_url(Some("/relative/thanks")).is_err());
+        assert!(validate_return_url(Some("example.com/a b")).is_err());
+        assert!(validate_return_url(Some("example.com\\thanks")).is_err());
+        assert_eq!(
+            validate_return_url(Some("example.com:8443/ok"))
+                .unwrap()
+                .as_deref(),
+            Some("https://example.com:8443/ok")
+        );
+        assert!(validate_return_url(Some("example.com:/ok")).is_err());
+        assert!(validate_return_url(Some("example.com:0/ok")).is_err());
+        assert!(validate_return_url(Some("example.com:65536/ok")).is_err());
+        assert!(validate_return_url(Some("example.com:12a/ok")).is_err());
+        assert!(validate_return_url(Some("example.com:123456/ok")).is_err());
+
+        // validate_slug (shard 5): exact MAX_SLUG_LEN (48) accepted, 49 rejected.
+        let slug48 = "a".repeat(MAX_SLUG_LEN);
+        assert_eq!(validate_slug(&slug48).unwrap(), slug48);
+        assert!(validate_slug(&"a".repeat(MAX_SLUG_LEN + 1)).is_err());
+
+        // strip_thousands_commas & validate_amount_str (shard 5): comma groups, len 24 vs 25, non-digit parts.
+        assert_eq!(strip_thousands_commas("123,456").as_deref(), Some("123456"));
+        assert_eq!(strip_thousands_commas("1234,567"), None);
+        assert_eq!(strip_thousands_commas(",500"), None);
+        assert_eq!(strip_thousands_commas("1a,500"), None);
+        let fiat24 = format!("1{}", "0".repeat(20) + ".00");
+        assert_eq!(fiat24.len(), 24);
+        assert!(validate_amount_str(&fiat24, false).is_ok());
+        assert!(validate_amount_str(&format!("0{fiat24}"), false).is_err());
+        assert!(validate_amount_str("12a.50", false).is_err());
+        assert!(validate_amount_str("12.", false).is_err());
+        assert!(validate_amount_str("12.345", false).is_err());
+        assert!(validate_amount_str("12.3a", false).is_err());
+
+        // effective_max_quantity_with_cap & effective_cart_max_quantity (shards 6, 7): zero/negative guards.
+        let now = 1_764_000_000;
+        let mut sats_zero = sample_link();
+        sats_zero.currency = "SATS".into();
+        sats_zero.fixed_amount = Some("0".into());
+        sats_zero.allow_quantity = true;
+        sats_zero.max_quantity = 5;
+        assert_eq!(
+            effective_max_quantity_with_cap(&sats_zero, None, Some(100_000)),
+            5
+        );
+        assert_eq!(
+            effective_cart_max_quantity(&sats_zero, now, Some(100_000)),
+            0
+        );
+        sats_zero.fixed_amount = Some("5000".into());
+        assert_eq!(
+            effective_max_quantity_with_cap(&sats_zero, None, Some(0)),
+            5
+        );
+        assert_eq!(effective_cart_max_quantity(&sats_zero, now, Some(0)), 0);
+
+        // multiply_fiat_amount & amount_to_minor_units & resolve_charge_with_qty exact floor (shards 6, 7).
+        assert!(multiply_fiat_amount("JPY", "", 1).is_err());
+        assert!(multiply_fiat_amount("JPY", "10a", 1).is_err());
+        assert!(multiply_fiat_amount("USD", "0.00", 1).is_err());
+        assert!(amount_to_minor_units("SATS", "").is_err());
+        assert!(amount_to_minor_units("SATS", "12a").is_err());
+        assert!(amount_to_minor_units("SATS", "0").is_err());
+        assert_eq!(
+            amount_to_minor_units("SATS", &crate::invoice::MAX_INVOICE_SATS.to_string()).unwrap(),
+            i128::from(crate::invoice::MAX_INVOICE_SATS)
+        );
+        assert!(
+            amount_to_minor_units("SATS", &(crate::invoice::MAX_INVOICE_SATS + 1).to_string())
+                .is_err()
+        );
+        assert!(amount_to_minor_units("JPY", "").is_err());
+        assert!(amount_to_minor_units("JPY", "10a").is_err());
+        assert!(amount_to_minor_units("USD", "1.2.3").is_err());
+        assert!(amount_to_minor_units("USD", ".50").is_err());
+        assert!(amount_to_minor_units("USD", "1a.50").is_err());
+        // Shard 8: 1-decimal fiat (* 10) and rejecting 3-digit fraction (`len == 2 && all_digit`).
+        assert_eq!(amount_to_minor_units("USD", "12.5").unwrap(), 1250);
+        assert!(amount_to_minor_units("USD", "12.123").is_err());
+
+        // Shard 8: parse_cart_spec exact 2048 vs 2049 length and rejecting signed "+2".
+        let spec_2048 = format!("{}a:1", ",".repeat(2045));
+        assert_eq!(spec_2048.len(), 2048);
+        assert_eq!(parse_cart_spec(&spec_2048).unwrap().len(), 1);
+        let spec_2049 = format!("{}a:1", ",".repeat(2046));
+        assert_eq!(spec_2049.len(), 2049);
+        assert!(parse_cart_spec(&spec_2049).is_err());
+        assert!(parse_cart_spec("coffee:+2").is_err());
+
+        // Shard 8: bolt11_description_for_label exact 160-byte UTF-8 truncation boundary.
+        let ascii_161 = "a".repeat(MAX_BOLT11_DESC_BYTES + 1);
+        let trunc_ascii = bolt11_description_for_label(&ascii_161);
+        assert_eq!(trunc_ascii.len(), MAX_BOLT11_DESC_BYTES);
+        assert_eq!(trunc_ascii, format!("{}…", "a".repeat(157)));
+        let emoji_162 = "☕".repeat(54); // 162 bytes (3 bytes each)
+        let trunc_emoji = bolt11_description_for_label(&emoji_162);
+        assert_eq!(trunc_emoji, format!("{}…", "☕".repeat(52)));
+
+        // Shard 8: resolve_cart_charge exact MAX_CART_ITEMS (20) allowed, 21 rejected.
+        let cart_links_21: Vec<PayLink> = (0..=MAX_CART_ITEMS)
+            .map(|i| {
+                let mut l = sample_link();
+                l.id = format!("pl_cap_{i}");
+                l.slug = format!("cap-{i}");
+                l.title = format!("Cap {i}");
+                l.currency = "SATS".into();
+                l.fixed_amount = Some("1000".into());
+                l.min_sats = 1000;
+                l.kind = KIND_STORE.into();
+                l
+            })
+            .collect();
+        let pairs_20: Vec<(&PayLink, u32)> = cart_links_21[..MAX_CART_ITEMS]
+            .iter()
+            .map(|l| (l, 1))
+            .collect();
+        assert_eq!(
+            resolve_cart_charge(&pairs_20, None, 10_000_000)
+                .unwrap()
+                .amount_sats,
+            20_000
+        );
+        let pairs_21: Vec<(&PayLink, u32)> = cart_links_21.iter().map(|l| (l, 1)).collect();
+        assert!(resolve_cart_charge(&pairs_21, None, 10_000_000).is_err());
+
+        let mut floor_link = sample_link();
+        floor_link.currency = "SATS".into();
+        floor_link.fixed_amount = Some("2000".into());
+        floor_link.min_sats = 2000;
+        let exact_floor =
+            resolve_charge_with_qty(&floor_link, None, None, None, None, 100_000).unwrap();
+        assert_eq!(exact_floor.amount_sats, 2000);
+
+        // format_fiat_amount & safe_image_src (shard 13).
+        assert_eq!(format_fiat_amount("JPY", ""), "");
+        assert_eq!(format_fiat_amount("JPY", "12a"), "12a");
+        assert_eq!(format_fiat_amount("USD", "01.25"), "1.25");
+        assert_eq!(format_fiat_amount("USD", "01.2a"), "01.2a");
+
+        let mut img_link = sample_link();
+        img_link.image_version = Some("a".repeat(32));
+        assert!(safe_image_src(&img_link).is_some());
+        img_link.image_version = Some("a".repeat(33));
+        assert!(safe_image_src(&img_link).is_none());
+        img_link.image_version = Some(String::new());
+        assert!(safe_image_src(&img_link).is_none());
+        img_link.image_version = Some("ABCDEF01".into());
+        assert!(safe_image_src(&img_link).is_none());
+    }
+
+    #[tokio::test]
+    async fn mutation_gap_update_oversold_and_cart_settlement_boundaries() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let now = 1_764_000_000;
+            let (s, _, _) = crate::store::create(conn, "Boundary Shop", None)?;
+
+            // 1. SATS update accepts exact min_sats and exact max_sats (ceiling), rejects outside.
+            let sats_link = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "sats-bound".into(),
+                    title: "Sats Bound".into(),
+                    currency: "SATS".into(),
+                    fixed_amount: Some("5000".into()),
+                    min_sats: Some(2000),
+                    max_sats: Some(10_000),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    stock_limit: Some(3),
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            assert!(update(
+                conn,
+                &s.id,
+                &sats_link.id,
+                UpdatePayLink {
+                    fixed_amount: Some("2000".into()),
+                    ..Default::default()
+                },
+                now + 1
+            )?
+            .is_some());
+            assert!(update(
+                conn,
+                &s.id,
+                &sats_link.id,
+                UpdatePayLink {
+                    fixed_amount: Some("10000".into()),
+                    ..Default::default()
+                },
+                now + 2
+            )?
+            .is_some());
+            assert!(update(
+                conn,
+                &s.id,
+                &sats_link.id,
+                UpdatePayLink {
+                    fixed_amount: Some("1999".into()),
+                    ..Default::default()
+                },
+                now + 3
+            )
+            .is_err());
+            assert!(update(
+                conn,
+                &s.id,
+                &sats_link.id,
+                UpdatePayLink {
+                    fixed_amount: Some("10001".into()),
+                    ..Default::default()
+                },
+                now + 4
+            )
+            .is_err());
+
+            // 2. is_oversold_by_id & stock_limit == sold_count boundary.
+            conn.execute(
+                "UPDATE pay_links SET sold_count = 3 WHERE id = ?1",
+                params![&sats_link.id],
+            )?;
+            assert!(!is_oversold_by_id(conn, &s.id, &sats_link.id)?);
+            // Raising limit to 5 then lowering back to exact sold_count (3) succeeds; 2 fails.
+            update(
+                conn,
+                &s.id,
+                &sats_link.id,
+                UpdatePayLink {
+                    stock_limit: Some(Some(5)),
+                    ..Default::default()
+                },
+                now + 5,
+            )?;
+            assert!(update(
+                conn,
+                &s.id,
+                &sats_link.id,
+                UpdatePayLink {
+                    stock_limit: Some(Some(3)),
+                    ..Default::default()
+                },
+                now + 6
+            )?
+            .is_some());
+            assert!(update(
+                conn,
+                &s.id,
+                &sats_link.id,
+                UpdatePayLink {
+                    stock_limit: Some(Some(2)),
+                    ..Default::default()
+                },
+                now + 7
+            )
+            .is_err());
+
+            // Switching to simple must fail when ONLY one store feature remains on.
+            assert!(update(
+                conn,
+                &s.id,
+                &sats_link.id,
+                UpdatePayLink {
+                    kind: Some(KIND_SIMPLE.into()),
+                    stock_limit: Some(None),
+                    require_contact: Some(false),
+                    allow_quantity: Some(true),
+                    ..Default::default()
+                },
+                now + 8
+            )
+            .is_err());
+            assert!(update(
+                conn,
+                &s.id,
+                &sats_link.id,
+                UpdatePayLink {
+                    kind: Some(KIND_SIMPLE.into()),
+                    stock_limit: Some(Some(5)),
+                    require_contact: Some(false),
+                    allow_quantity: Some(false),
+                    ..Default::default()
+                },
+                now + 9
+            )
+            .is_err());
+
+            // 3. record_paid_sale_and_order with line_items (shard 11):
+            //    - 1-item simple link (no store flags, no pay_link_track_order) -> NO fulfillment row!
+            //    - 2-item simple links (no pay_link_track_order) -> line_items.len() > 1 forces fulfillment!
+            //    - 1-item link with each individual store flag (kind=store, require_contact, stock_limit, allow_quantity)
+            //      forces fulfillment, and sold_count == stock_limit is NOT oversold while sold_count > stock_limit IS.
+            let simple_a = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "simple-a".into(),
+                    title: "Simple A".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("5.00".into()),
+                    allow_custom: false,
+                    kind: KIND_SIMPLE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            let simple_b = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "simple-b".into(),
+                    title: "Simple B".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("6.00".into()),
+                    allow_custom: false,
+                    kind: KIND_SIMPLE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+
+            let make_inv = |c: &Connection, id: &str, ark: &str| -> Result<(), AppError> {
+                crate::invoice::insert(
+                    c,
+                    &crate::invoice::NewInvoice {
+                        id: id.into(),
+                        store_id: s.id.clone(),
+                        order_id: None,
+                        amount_sats: 5_000,
+                        fiat_currency: Some("USD".into()),
+                        fiat_amount: Some("5.00".into()),
+                        rate: Some("100000.00".into()),
+                        rate_source: Some("test".into()),
+                        rate_locked_at: Some(now),
+                        ark_address: ark.into(),
+                        expires_at: now + 900,
+                        confs_required: 1,
+                        metadata_json: "{}".into(),
+                    },
+                )?;
+                c.execute(
+                    "UPDATE invoices SET source = 'pay_link', status = 'paid', paid_sats = 5000, paid_at = ?2 WHERE id = ?1",
+                    params![id, now],
+                )?;
+                Ok(())
+            };
+
+            // 1-item simple link -> is_store_link stays false -> no fulfillment created.
+            make_inv(conn, "inv_li_simple1", "tark1lisimple1")?;
+            store_invoice_line_items(
+                conn,
+                &s.id,
+                "inv_li_simple1",
+                &[StoredLineItem {
+                    pay_link_id: Some(simple_a.id.clone()),
+                    slug: "simple-a".into(),
+                    title: "Simple A".into(),
+                    currency: "USD".into(),
+                    unit_amount: "5.00".into(),
+                    unit_amount_minor: 500,
+                    quantity: 1,
+                    line_total_display: "USD 5.00".into(),
+                }],
+            )?;
+            let out_s1 = record_paid_sale_and_order(conn, &s.id, "inv_li_simple1", "{}", now)?;
+            assert!(!out_s1.oversold);
+            assert!(!out_s1.order_tracked);
+
+            // 2-item cart of simple links -> line_items.len() > 1 -> order_tracked = true!
+            make_inv(conn, "inv_li_simple2", "tark1lisimple2")?;
+            store_invoice_line_items(
+                conn,
+                &s.id,
+                "inv_li_simple2",
+                &[
+                    StoredLineItem {
+                        pay_link_id: Some(simple_a.id.clone()),
+                        slug: "simple-a".into(),
+                        title: "Simple A".into(),
+                        currency: "USD".into(),
+                        unit_amount: "5.00".into(),
+                        unit_amount_minor: 500,
+                        quantity: 1,
+                        line_total_display: "USD 5.00".into(),
+                    },
+                    StoredLineItem {
+                        pay_link_id: Some(simple_b.id.clone()),
+                        slug: "simple-b".into(),
+                        title: "Simple B".into(),
+                        currency: "USD".into(),
+                        unit_amount: "6.00".into(),
+                        unit_amount_minor: 600,
+                        quantity: 1,
+                        line_total_display: "USD 6.00".into(),
+                    },
+                ],
+            )?;
+            let out_s2 = record_paid_sale_and_order(conn, &s.id, "inv_li_simple2", "{}", now)?;
+            assert!(!out_s2.oversold);
+            assert!(out_s2.order_tracked);
+
+            // Test each individual store flag on a 1-item line_items invoice (kind, require_contact, stock_limit, allow_quantity)
+            // plus exact stock_limit == sold_count (not oversold) vs sold_count > stock_limit (oversold).
+            for (idx, (kind_val, req_contact, stock_lim, allow_qty)) in [
+                ("store", 0_i64, None::<i64>, 0_i64),
+                ("simple", 1_i64, None::<i64>, 0_i64),
+                ("simple", 0_i64, Some(1_i64), 0_i64),
+                ("simple", 0_i64, None::<i64>, 1_i64),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let slug = format!("flag-{idx}");
+                let lnk = create(
+                    conn,
+                    &s.id,
+                    CreatePayLink {
+                        slug: slug.clone(),
+                        title: format!("Flag {idx}"),
+                        currency: "USD".into(),
+                        fixed_amount: Some("5.00".into()),
+                        allow_custom: false,
+                        kind: KIND_SIMPLE.into(),
+                        ..Default::default()
+                    },
+                    now,
+                )?;
+                conn.execute(
+                    "UPDATE pay_links
+                     SET kind = ?1, require_contact = ?2, stock_limit = ?3, allow_quantity = ?4
+                     WHERE id = ?5",
+                    params![kind_val, req_contact, stock_lim, allow_qty, &lnk.id],
+                )?;
+                let inv_id = format!("inv_flag_{idx}");
+                make_inv(conn, &inv_id, &format!("tark1flag{idx}"))?;
+                store_invoice_line_items(
+                    conn,
+                    &s.id,
+                    &inv_id,
+                    &[StoredLineItem {
+                        pay_link_id: Some(lnk.id.clone()),
+                        slug: slug.clone(),
+                        title: format!("Flag {idx}"),
+                        currency: "USD".into(),
+                        unit_amount: "5.00".into(),
+                        unit_amount_minor: 500,
+                        quantity: 1,
+                        line_total_display: "USD 5.00".into(),
+                    }],
+                )?;
+                let out = record_paid_sale_and_order(conn, &s.id, &inv_id, "{}", now)?;
+                assert!(
+                    out.order_tracked,
+                    "flag {idx} (kind={kind_val}, contact={req_contact}, stock={stock_lim:?}, qty={allow_qty}) must create order"
+                );
+                assert!(
+                    !out.oversold,
+                    "exact sold_count == stock_limit (1) must not be oversold"
+                );
+
+                if idx == 2 {
+                    // Second sale pushes sold_count to 2 > stock_limit 1 -> oversold!
+                    make_inv(conn, "inv_flag_2_over", "tark1flag2over")?;
+                    store_invoice_line_items(
+                        conn,
+                        &s.id,
+                        "inv_flag_2_over",
+                        &[StoredLineItem {
+                            pay_link_id: Some(lnk.id.clone()),
+                            slug,
+                            title: "Flag 2".into(),
+                            currency: "USD".into(),
+                            unit_amount: "5.00".into(),
+                            unit_amount_minor: 500,
+                            quantity: 1,
+                            line_total_display: "USD 5.00".into(),
+                        }],
+                    )?;
+                    let out_over =
+                        record_paid_sale_and_order(conn, &s.id, "inv_flag_2_over", "{}", now)?;
+                    assert!(out_over.oversold);
+                    assert!(is_oversold_by_id(conn, &s.id, &lnk.id)?);
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mutation_gap_domain_escape_csv_create_and_cart_bounds() {
+        // 1. valid_ascii_domain boundaries (shard 3).
+        assert!(!valid_ascii_domain(""));
+        assert!(!valid_ascii_domain("localhost"));
+        assert!(!valid_ascii_domain(".example.com"));
+        assert!(!valid_ascii_domain("example.com."));
+        assert!(!valid_ascii_domain("a..example.com"));
+        assert!(!valid_ascii_domain("-bad.example.com"));
+        assert!(!valid_ascii_domain("bad-.example.com"));
+        assert!(!valid_ascii_domain("bad_label.example.com"));
+        assert!(!valid_ascii_domain("example.a"));
+        assert!(!valid_ascii_domain("example.xn--a"));
+        assert!(!valid_ascii_domain("example.xn--a-b"));
+        // 3+ labels must be accepted (kills `<` -> `>` in `labels.len() < 2`).
+        assert!(valid_ascii_domain("shop.sub.example.com"));
+        assert!(valid_ascii_domain("example.io"));
+        assert!(valid_ascii_domain("example.xn--p1ai"));
+        // Exact label length boundary: 63 accepted, 64 rejected.
+        let lbl63 = "a".repeat(63);
+        let lbl64 = "a".repeat(64);
+        assert!(valid_ascii_domain(&format!("{lbl63}.com")));
+        assert!(!valid_ascii_domain(&format!("{lbl64}.com")));
+        // Exact domain length boundary: 253 accepted, 254 rejected.
+        // 63 + 1 + 63 + 1 + 63 + 1 + 57 + 1 + 3 = 253
+        let d253 = format!("{lbl63}.{lbl63}.{lbl63}.{}.com", "b".repeat(57));
+        assert_eq!(d253.len(), 253);
+        assert!(valid_ascii_domain(&d253));
+        let d254 = format!("{lbl63}.{lbl63}.{lbl63}.{}.com", "b".repeat(58));
+        assert_eq!(d254.len(), 254);
+        assert!(!valid_ascii_domain(&d254));
+
+        // 2. escape_html escapes `&` as well as `< > " '` (shard 12).
+        assert_eq!(
+            escape_html("A & B <tag> \"q\" 's'"),
+            "A &amp; B &lt;tag&gt; &quot;q&quot; &#39;s&#39;"
+        );
+
+        // 3. render_orders_csv exact boundaries (shard 12):
+        //    - meta_qty == 1 uses plain `meta_title` as default_label (so a buyer note literally
+        //      equal to `"Mug × 1"` is preserved, while `"Mug"` is stripped as default label).
+        //    - `line_items.len() == 1` outputs `only.title` (not `"title × qty"`).
+        //    - `raw_note` matching `default_label` (`"Mug × 2"`) is stripped, while a custom note
+        //      is kept.
+        let csv_rows = vec![
+            OrdersCsvRow {
+                invoice_id: "inv_q1".into(),
+                handled_at: None,
+                status: "paid".into(),
+                amount_sats: 10_000,
+                paid_sats: 10_000,
+                fiat_currency: Some("USD".into()),
+                fiat_amount: Some("10.00".into()),
+                paid_at_ts: 1_700_000_000,
+                meta_raw: r#"{"pay_link_slug":"mug","pay_link_title":"Mug","pay_link_qty":1}"#
+                    .into(),
+                raw_note: Some("Mug × 1".into()),
+                contact_enc: None,
+                receipt_id: None,
+                line_items: vec![OrdersCsvLineItem {
+                    title: "Mug".into(),
+                    slug: "mug".into(),
+                    quantity: 1,
+                }],
+            },
+            OrdersCsvRow {
+                invoice_id: "inv_q2_default".into(),
+                handled_at: None,
+                status: "paid".into(),
+                amount_sats: 20_000,
+                paid_sats: 20_000,
+                fiat_currency: Some("USD".into()),
+                fiat_amount: Some("20.00".into()),
+                paid_at_ts: 1_700_000_010,
+                meta_raw: r#"{"pay_link_slug":"mug","pay_link_title":"Mug","pay_link_qty":2}"#
+                    .into(),
+                raw_note: Some("Mug × 2".into()),
+                contact_enc: None,
+                receipt_id: None,
+                line_items: vec![],
+            },
+            OrdersCsvRow {
+                invoice_id: "inv_q2_title".into(),
+                handled_at: None,
+                status: "paid".into(),
+                amount_sats: 20_000,
+                paid_sats: 20_000,
+                fiat_currency: Some("USD".into()),
+                fiat_amount: Some("20.00".into()),
+                paid_at_ts: 1_700_000_020,
+                meta_raw: r#"{"pay_link_slug":"mug","pay_link_title":"Mug","pay_link_qty":2}"#
+                    .into(),
+                raw_note: Some("Mug".into()),
+                contact_enc: None,
+                receipt_id: None,
+                line_items: vec![],
+            },
+        ];
+        let csv_out = render_orders_csv("st_csv", &csv_rows);
+        let csv_lines: Vec<&str> = csv_out
+            .trim_start_matches('\u{feff}')
+            .split("\r\n")
+            .collect();
+        // Row 1: single line item -> title is "Mug" (not "Mug × 1"), note "Mug × 1" is preserved!
+        assert!(
+            csv_lines[1].ends_with(",Mug,mug,1,paid,10000,10000,USD,10.00,,,Mug × 1,inv_q1,"),
+            "{}",
+            csv_lines[1]
+        );
+        // Row 2: note == default_label ("Mug × 2") -> stripped to empty!
+        assert!(
+            csv_lines[2].ends_with(",,,inv_q2_default,"),
+            "{}",
+            csv_lines[2]
+        );
+        // Row 3: note == meta_title ("Mug") -> stripped to empty!
+        assert!(
+            csv_lines[3].ends_with(",,,inv_q2_title,"),
+            "{}",
+            csv_lines[3]
+        );
+
+        // 4. resolve_cart_charge exact min_floor and ceiling equality boundaries (shard 9).
+        let mut exact_sats = sample_link();
+        exact_sats.id = "pl_exact".into();
+        exact_sats.slug = "exact".into();
+        exact_sats.title = "Exact".into();
+        exact_sats.currency = "SATS".into();
+        exact_sats.fixed_amount = Some("5000".into());
+        exact_sats.min_sats = 5_000;
+        exact_sats.max_sats = Some(5_000);
+        exact_sats.kind = KIND_STORE.into();
+        let exact_res = resolve_cart_charge(&[(&exact_sats, 1)], None, 5_000).unwrap();
+        assert_eq!(exact_res.amount_sats, 5_000);
+
+        // 5. create() boundaries (shard 9):
+        //    - whitespace-only fixed_amount treated as None when allow_custom = true
+        //    - individual store-promotion flags (kind=store alone, stock_limit alone, allow_quantity alone)
+        //    - min_sats == MAX_INVOICE_SATS allowed, MAX_INVOICE_SATS + 1 rejected
+        //    - max_sats == min_sats allowed, max_sats < min_sats rejected
+        //    - SATS fixed_amount == max_sats allowed, max_sats + 1 rejected
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Create Bounds Shop", None)?;
+            let now = 1_700_000_000;
+
+            let ws_fixed = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "ws-fixed".into(),
+                    title: "WS Fixed".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("   ".into()),
+                    allow_custom: true,
+                    kind: KIND_SIMPLE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            assert_eq!(ws_fixed.fixed_amount, None);
+            assert_eq!(ws_fixed.kind, KIND_SIMPLE);
+
+            // Individual store-promotion flags (with all other store flags off):
+            let by_kind = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "by-kind".into(),
+                    title: "By Kind".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("10".into()),
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            assert_eq!(by_kind.kind, KIND_STORE);
+
+            let by_stock = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "by-stock".into(),
+                    title: "By Stock".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("10".into()),
+                    stock_limit: Some(5),
+                    kind: KIND_SIMPLE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            assert_eq!(by_stock.kind, KIND_STORE);
+
+            let by_qty = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "by-qty".into(),
+                    title: "By Qty".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("10".into()),
+                    allow_quantity: true,
+                    kind: KIND_SIMPLE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            assert_eq!(by_qty.kind, KIND_STORE);
+
+            // min_sats == MAX_INVOICE_SATS allowed; +1 rejected.
+            let max_min = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "max-min".into(),
+                    title: "Max Min".into(),
+                    currency: "USD".into(),
+                    allow_custom: true,
+                    min_sats: Some(crate::invoice::MAX_INVOICE_SATS),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            assert_eq!(max_min.min_sats, crate::invoice::MAX_INVOICE_SATS);
+            assert!(create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "over-max-min".into(),
+                    title: "Over Max Min".into(),
+                    currency: "USD".into(),
+                    allow_custom: true,
+                    min_sats: Some(crate::invoice::MAX_INVOICE_SATS + 1),
+                    ..Default::default()
+                },
+                now,
+            )
+            .is_err());
+
+            // max_sats == min_sats AND SATS fixed_amount == max_sats allowed; max_sats < min_sats rejected.
+            let eq_bounds = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "eq-bounds".into(),
+                    title: "Eq Bounds".into(),
+                    currency: "SATS".into(),
+                    fixed_amount: Some("5000".into()),
+                    min_sats: Some(5_000),
+                    max_sats: Some(5_000),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            assert_eq!(eq_bounds.min_sats, 5_000);
+            assert_eq!(eq_bounds.max_sats, Some(5_000));
+            assert!(create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "bad-max".into(),
+                    title: "Bad Max".into(),
+                    currency: "SATS".into(),
+                    allow_custom: true,
+                    min_sats: Some(5_000),
+                    max_sats: Some(4_999),
+                    ..Default::default()
+                },
+                now,
+            )
+            .is_err());
+            assert!(create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "bad-sats-hi".into(),
+                    title: "Bad Sats Hi".into(),
+                    currency: "SATS".into(),
+                    fixed_amount: Some("5001".into()),
+                    min_sats: Some(5_000),
+                    max_sats: Some(5_000),
+                    ..Default::default()
+                },
+                now,
+            )
+            .is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 }

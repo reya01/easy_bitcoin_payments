@@ -771,12 +771,12 @@ async fn process_once_with_cache(
 
     let hmac_trimmed = hmac_secret.map(str::trim).filter(|s| !s.is_empty());
     let reuse = cached.as_ref().is_some_and(|c| {
-        crate::auth::ct_eq(c.api_key.as_str(), api_key.as_str())
-            && match (c.hmac_secret.as_ref().map(|s| s.as_str()), hmac_trimmed) {
-                (Some(a), Some(b)) => crate::auth::ct_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            }
+        cached_credentials_match(
+            c.api_key.as_str(),
+            c.hmac_secret.as_ref().map(|s| s.as_str()),
+            api_key.as_str(),
+            hmac_trimmed,
+        )
     });
     if !reuse {
         *cached = Some(CachedService {
@@ -1104,7 +1104,29 @@ async fn process_once_with_cache(
         }
     }
 
-    Ok((registered, hit_batch_limit && !halted))
+    Ok((registered, has_more_batch_work(hit_batch_limit, halted)))
+}
+
+fn cached_credentials_match(
+    cached_key: &str,
+    cached_hmac: Option<&str>,
+    api_key: &str,
+    hmac_trimmed: Option<&str>,
+) -> bool {
+    crate::auth::ct_eq(cached_key, api_key)
+        && match (cached_hmac, hmac_trimmed) {
+            (Some(a), Some(b)) => crate::auth::ct_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
+fn has_more_batch_work(hit_batch_limit: bool, halted: bool) -> bool {
+    hit_batch_limit && !halted
+}
+
+fn should_continue_immediately(has_more: bool, registered: usize, stopping: bool) -> bool {
+    has_more && registered > 0 && !stopping
 }
 
 /// Remove outbox rows older than 40 days so the table stays small while
@@ -1134,7 +1156,7 @@ pub async fn run(db: Db, environment: BrantaEnvironment) {
         match process_once_with_cache(&db, environment, hmac.as_deref(), &mut cached_service).await
         {
             Ok((registered, has_more)) => {
-                if has_more && registered > 0 && !*stopping.borrow() {
+                if should_continue_immediately(has_more, registered, *stopping.borrow()) {
                     continue_immediately = true;
                 }
             }
@@ -1620,5 +1642,84 @@ mod tests {
             .await
             .unwrap();
         });
+    }
+
+    #[test]
+    fn wake_worker_signals_notified_waiter() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let fut = worker_notify().notified();
+            tokio::pin!(fut);
+            fut.as_mut().enable();
+            wake_worker();
+            tokio::time::timeout(Duration::from_millis(200), fut)
+                .await
+                .expect("wake_worker must wake an armed worker_notify waiter immediately");
+        });
+    }
+
+    #[test]
+    fn ensure_outbox_index_skips_missing_table_and_creates_when_present() {
+        // 1. Fresh connection with no branta_outbox table must succeed without error.
+        let bare = Connection::open_in_memory().unwrap();
+        ensure_outbox_index(&bare).unwrap();
+        let bare_idx: i64 = bare
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_branta_outbox_invoice_dest'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bare_idx, 0);
+
+        // 2. Migrated DB with branta_outbox table must recreate the covering index if dropped.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let db = test_db();
+            db.call(|c| {
+                c.execute_batch("DROP INDEX IF EXISTS idx_branta_outbox_invoice_dest;")?;
+                ensure_outbox_index(c)?;
+                let present: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_branta_outbox_invoice_dest'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(present, 1);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn cached_credentials_and_batch_continuation_helpers() {
+        assert!(cached_credentials_match("k1", None, "k1", None));
+        assert!(cached_credentials_match("k1", Some("h1"), "k1", Some("h1")));
+        assert!(!cached_credentials_match(
+            "k1",
+            Some("h1"),
+            "k1",
+            Some("h2")
+        ));
+        assert!(!cached_credentials_match("k1", Some("h1"), "k1", None));
+        assert!(!cached_credentials_match("k1", None, "k1", Some("h1")));
+        assert!(!cached_credentials_match(
+            "k1",
+            Some("h1"),
+            "k2",
+            Some("h1")
+        ));
+        assert!(!cached_credentials_match("k1", None, "k2", None));
+
+        assert!(has_more_batch_work(true, false));
+        assert!(!has_more_batch_work(true, true));
+        assert!(!has_more_batch_work(false, false));
+        assert!(!has_more_batch_work(false, true));
+
+        assert!(should_continue_immediately(true, 1, false));
+        assert!(!should_continue_immediately(true, 0, false));
+        assert!(!should_continue_immediately(false, 1, false));
+        assert!(!should_continue_immediately(true, 1, true));
     }
 }

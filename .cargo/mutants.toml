@@ -72,4 +72,8 @@ exclude_re = [
     'replace > with >= in pending_onchain_sats',
     # Pure SSR HTML template renderers contain no money math and are covered by unit + Playwright E2E tests.
     'in render_(directory|link|cart|notice|receipt|receipt_unavailable|printable)_html',
+    # The forever loop around Branta process_once_with_cache(); continuation helper and worker ticks are tested directly.
+    'src/branta\.rs:.* in run$',
+    # Defensive post-check after brand::sanitize_logo, which strictly shrinks valid PNG/JPEG/WebP inputs already <= MAX_IMAGE_BYTES.
+    'replace \|\| with && in sanitize_item_image',
 ]

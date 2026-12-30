@@ -1,9 +1,12 @@
 //! Rolling cleanup so the database cannot grow without bound.
 //!
-//! Only operational logs are trimmed. NEVER touched: invoices, payments,
-//! unmatched payments, settlements, stores, keys (the merchant's accounting
-//! record). Deleted pages are reused by SQLite, so the file stops growing
-//! even though it does not shrink.
+//! Operational logs and abandoned unpaid Pay Page invoices (`source = 'pay_link'`,
+//! `status = 'expired'`, `paid_sats = 0`, older than 7 days, with zero payment /
+//! unmatched / on-chain / webhook rows) are trimmed. NEVER touched: paid or
+//! part-paid invoices, WooCommerce or manual invoices, payments, unmatched
+//! payments, settlements, stores, keys (the merchant's accounting record).
+//! Deleted pages are reused by SQLite, so the file stops growing even though it
+//! does not shrink.
 
 use std::time::Duration;
 
@@ -22,6 +25,11 @@ const AUDIT_MAX_ROWS: i64 = 20_000;
 const DELIVERED_WEBHOOK_DAYS: i64 = 90;
 const FAILED_WEBHOOK_DAYS: i64 = 180;
 const ONCHAIN_SEEN_DAYS: i64 = 90;
+/// Expired, completely unpaid (`paid_sats = 0`) public Pay Page invoices are
+/// pruned after 7 days (well past the 3-hour late-payment window) so spam
+/// floods cannot bloat SQLite or OOM backups on a 1 GB VPS.
+const UNPAID_PAY_LINK_DAYS: i64 = 7;
+const UNPAID_PAY_LINK_BATCH: i64 = 2_000;
 const SWEEP_EVERY: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -31,6 +39,7 @@ pub struct Swept {
     pub onchain_seen: usize,
     pub sessions: usize,
     pub contacts: usize,
+    pub unpaid_pay_links: usize,
 }
 
 pub fn sweep(conn: &Connection) -> Result<Swept, AppError> {
@@ -88,6 +97,26 @@ pub fn sweep_at(conn: &Connection, now: i64) -> Result<Swept, AppError> {
         "DELETE FROM invoice_contacts WHERE created_at < ?1",
         params![now - crate::pay_links::CONTACT_RETENTION_DAYS * DAY],
     )?;
+
+    // Prune abandoned unpaid expired public Pay Page invoices (and their
+    // cascaded line items / BOLT11 rows) after 7 days, strictly excluding any
+    // invoice touched by money, on-chain sightings, or webhook deliveries.
+    out.unpaid_pay_links += conn.execute(
+        "DELETE FROM invoices
+         WHERE id IN (
+             SELECT i.id FROM invoices i
+             WHERE i.source = 'pay_link'
+               AND i.status = 'expired'
+               AND i.paid_sats = 0
+               AND i.expires_at < ?1
+               AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.invoice_id = i.id)
+               AND NOT EXISTS (SELECT 1 FROM unmatched_payments u WHERE u.invoice_id = i.id)
+               AND NOT EXISTS (SELECT 1 FROM onchain_seen o WHERE o.invoice_id = i.id)
+               AND NOT EXISTS (SELECT 1 FROM webhook_deliveries w WHERE w.invoice_id = i.id)
+             LIMIT ?2
+         )",
+        params![now - UNPAID_PAY_LINK_DAYS * DAY, UNPAID_PAY_LINK_BATCH],
+    )?;
     Ok(out)
 }
 
@@ -133,9 +162,14 @@ mod tests {
         db.execute_batch(
             "CREATE TABLE invoices (
                 id TEXT PRIMARY KEY,
+                source TEXT NOT NULL DEFAULT 'shop',
                 status TEXT NOT NULL,
                 paid_sats INTEGER NOT NULL DEFAULT 0,
                 expires_at INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE payments (
+                id TEXT PRIMARY KEY,
+                invoice_id TEXT NOT NULL
              );
              CREATE TABLE onchain_seen (invoice_id TEXT, txid TEXT, vout INTEGER, amount_sats INTEGER,
                first_seen_at INTEGER, confirmations INTEGER);
@@ -243,6 +277,49 @@ mod tests {
         );
         // Idempotent.
         assert_eq!(sweep_at(&c, now).unwrap(), Swept::default());
+    }
+
+    #[test]
+    fn prunes_only_abandoned_old_unpaid_pay_link_invoices() {
+        let c = conn();
+        let now = 20_000_000_i64;
+        let old = now - 8 * DAY;
+        let recent = now - 2 * DAY;
+        c.execute(
+            "INSERT INTO invoices (id, source, status, paid_sats, expires_at) VALUES
+                ('pl_old_unpaid', 'pay_link', 'expired', 0, ?1),
+                ('pl_recent_unpaid', 'pay_link', 'expired', 0, ?2),
+                ('pl_old_paid', 'pay_link', 'paid', 5000, ?1),
+                ('pl_old_with_payment', 'pay_link', 'expired', 0, ?1),
+                ('pl_old_with_unmatched', 'pay_link', 'expired', 0, ?1),
+                ('shop_old_unpaid', 'shop', 'expired', 0, ?1),
+                ('manual_old_unpaid', 'manual', 'expired', 0, ?1)",
+            params![old, recent],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO payments (id, invoice_id) VALUES ('p1', 'pl_old_with_payment')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO unmatched_payments (id, store_id, rail, external_id, amount_sats, address, invoice_id, reason, created_at)
+             VALUES ('u1', 's', 'ark', 'ext1', 1000, 'addr', 'pl_old_with_unmatched', 'late', ?1)",
+            params![old],
+        )
+        .unwrap();
+
+        let s = sweep_at(&c, now).unwrap();
+        assert_eq!(s.unpaid_pay_links, 1);
+        assert_eq!(
+            count(
+                &c,
+                "SELECT COUNT(*) FROM invoices WHERE id = 'pl_old_unpaid'"
+            ),
+            0
+        );
+        // Every other invoice must survive untouched.
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM invoices"), 6);
     }
 
     #[test]

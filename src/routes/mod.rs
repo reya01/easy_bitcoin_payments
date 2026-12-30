@@ -92,8 +92,9 @@ async fn has_session(state: &AppState, headers: &axum::http::HeaderMap) -> bool 
 /// turned away immediately with 401 without burning the global login budget.
 /// CPU is protected separately (two slow password checks at once).
 async fn overall_brake(
-    axum::extract::State((state, limiter)): axum::extract::State<(
+    axum::extract::State((state, password_limiter, passkey_limiter)): axum::extract::State<(
         AppState,
+        Arc<crate::ratelimit::RateLimiter>,
         Arc<crate::ratelimit::RateLimiter>,
     )>,
     request: axum::extract::Request,
@@ -116,16 +117,13 @@ async fn overall_brake(
     if signed_in {
         return next.run(request).await;
     }
-    let is_login_route = matches!(
-        request.uri().path(),
-        "/admin/login"
-            | "/admin/login/passkey"
-            | "/admin/login/passkey/begin"
-            | "/admin/login/passkey/finish"
-    );
-    if !is_login_route {
-        return crate::error::AppError::Unauthorized.into_response();
-    }
+    let limiter = match request.uri().path() {
+        "/admin/login" => &password_limiter,
+        "/admin/login/passkey" | "/admin/login/passkey/begin" | "/admin/login/passkey/finish" => {
+            &passkey_limiter
+        }
+        _ => return crate::error::AppError::Unauthorized.into_response(),
+    };
     if limiter.allow("global", crate::util::now_unix()) {
         next.run(request).await
     } else {
@@ -273,22 +271,23 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             setup::setup_token_guard,
         ))
-        // Brute-force brake on the setup code: per-client request cap on the
-        // whole wizard (60/min is far above real use and far below guessing a
-        // 59-bit code).
+        // Whole-wizard cap runs INSIDE the per-IP brake so one noisy IP cannot
+        // exhaust SETUP_GLOBAL_PER_MINUTE for the legitimate owner setting up.
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::RateLimiter::new_global(
+                crate::ratelimit::SETUP_GLOBAL_PER_MINUTE,
+            )),
+            crate::ratelimit::limit,
+        ))
+        // Brute-force brake on the setup code (outermost): per-client request cap
+        // on the whole wizard (60/min is far above real use and far below guessing
+        // a 59-bit code).
         .layer(middleware::from_fn_with_state(
             Arc::new(crate::ratelimit::SmoothLimiter::new(
                 60,
                 state.config.trust_proxy_headers,
             )),
             crate::ratelimit::limit_smooth,
-        ))
-        // Whole-wizard cap outermost so distributed floods stop before touching the per-IP table.
-        .layer(middleware::from_fn_with_state(
-            Arc::new(crate::ratelimit::RateLimiter::new_global(
-                crate::ratelimit::SETUP_GLOBAL_PER_MINUTE,
-            )),
-            crate::ratelimit::limit,
         ))
         .with_state(state.clone());
 
@@ -377,22 +376,17 @@ pub fn router(state: AppState) -> Router {
         ));
 
     // Public Payment Link invoice creation (POST /pay/cart and POST /pay/{slug}):
-    // reject cross-site POSTs FIRST (outermost layer), then enforce per-IP caps
-    // BEFORE the global cap so one IP cannot exhaust CREATE_GLOBAL_PER_MINUTE
-    // for all legitimate buyers, with friendly HTML 429 responses.
+    // reject cross-site POSTs FIRST (outermost layer), then enforce per-IP caps.
+    // The shared CREATE_GLOBAL_PER_MINUTE cap runs inside the handlers ONLY after
+    // valid active slug/cart resolution and PoW verification so unauthenticated
+    // junk probes cannot burn global quota.
     let public_pay_submit = Router::new()
         .route("/pay/cart", post(pay_links::public_cart_submit))
         .route("/pay/{slug}", post(pay_links::public_submit))
-        .layer(DefaultBodyLimit::max(4 * 1024))
+        .layer(DefaultBodyLimit::max(8 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             pay_links::stamp_client_ip,
-        ))
-        .layer(middleware::from_fn_with_state(
-            Arc::new(crate::ratelimit::SmoothLimiter::new_global(
-                crate::pay_links::CREATE_GLOBAL_PER_MINUTE,
-            )),
-            crate::ratelimit::limit_smooth_html,
         ))
         .layer(middleware::from_fn_with_state(
             Arc::new(crate::ratelimit::SmoothLimiter::with_window(
@@ -612,10 +606,47 @@ pub fn router(state: AppState) -> Router {
         ))
         .with_state(state.clone());
 
-    Router::new()
+    // Static shell pages (`/`, `/dashboard`, `/admin`) and embedded `/assets/*`:
+    // rate-limited per-IP outside global so repeated uncached fetches of large
+    // bundles like `dashboard.js` cannot pin Caddy CPU or saturate `admission`.
+    let static_pages_and_assets = Router::new()
         .route("/", get(dashboard::root))
         .route("/dashboard", get(dashboard::dashboard))
         .route("/admin", get(dashboard::dashboard))
+        .route("/assets/qr.js", get(checkout::qr_js))
+        .route("/assets/checkout.js", get(page_assets::checkout_js))
+        .route("/assets/checkout.css", get(page_assets::checkout_css))
+        .route("/assets/dashboard.js", get(page_assets::dashboard_js))
+        .route("/assets/dashboard.css", get(page_assets::dashboard_css))
+        .route(
+            "/assets/invoice-print.css",
+            get(page_assets::invoice_print_css),
+        )
+        .route("/assets/pay.css", get(page_assets::pay_css))
+        .route("/assets/pay-pow.js", get(page_assets::pay_pow_js))
+        .route("/assets/pay-qty.js", get(page_assets::pay_qty_js))
+        .route("/assets/pay-cart.js", get(page_assets::pay_cart_js))
+        .route("/assets/embed.js", get(page_assets::embed_js))
+        .route("/assets/setup.js", get(page_assets::setup_js))
+        .route("/assets/setup.css", get(page_assets::setup_css))
+        .route("/assets/mascot/{name}", get(checkout::mascot))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::SmoothLimiter::new_global(
+                crate::ratelimit::PUBLIC_ASSETS_GLOBAL_PER_MINUTE,
+            )),
+            crate::ratelimit::limit_smooth,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::SmoothLimiter::new(
+                crate::ratelimit::PUBLIC_ASSETS_PER_IP_PER_MINUTE,
+                state.config.trust_proxy_headers,
+            )),
+            crate::ratelimit::limit_smooth,
+        ))
+        .with_state(state.clone());
+
+    Router::new()
+        .merge(static_pages_and_assets)
         .route("/admin/session", get(admin_session::session))
         .merge(signed_in_admin)
         .merge(
@@ -718,10 +749,15 @@ pub fn router(state: AppState) -> Router {
                 // An overall cap that does not depend on trusting any client
                 // address (covers a misconfigured proxy setup). Added first so
                 // it runs AFTER the per-client brake: one noisy client is
-                // refused before it can use up everyone else's share.
+                // refused before it can use up everyone else's share. Password
+                // and passkey login use separate global buckets so flooding one
+                // cannot lock the owner out of the other.
                 .layer(middleware::from_fn_with_state(
                     (
                         state.clone(),
+                        Arc::new(crate::ratelimit::RateLimiter::new_global(
+                            crate::ratelimit::PASSWORD_TRIES_ALL_CLIENTS_PER_MINUTE,
+                        )),
                         Arc::new(crate::ratelimit::RateLimiter::new_global(
                             crate::ratelimit::PASSWORD_TRIES_ALL_CLIENTS_PER_MINUTE,
                         )),
@@ -756,23 +792,6 @@ pub fn router(state: AppState) -> Router {
                 ))
                 .with_state(state.clone()),
         )
-        .route("/assets/qr.js", get(checkout::qr_js))
-        .route("/assets/checkout.js", get(page_assets::checkout_js))
-        .route("/assets/checkout.css", get(page_assets::checkout_css))
-        .route("/assets/dashboard.js", get(page_assets::dashboard_js))
-        .route("/assets/dashboard.css", get(page_assets::dashboard_css))
-        .route(
-            "/assets/invoice-print.css",
-            get(page_assets::invoice_print_css),
-        )
-        .route("/assets/pay.css", get(page_assets::pay_css))
-        .route("/assets/pay-pow.js", get(page_assets::pay_pow_js))
-        .route("/assets/pay-qty.js", get(page_assets::pay_qty_js))
-        .route("/assets/pay-cart.js", get(page_assets::pay_cart_js))
-        .route("/assets/embed.js", get(page_assets::embed_js))
-        .route("/assets/setup.js", get(page_assets::setup_js))
-        .route("/assets/setup.css", get(page_assets::setup_css))
-        .route("/assets/mascot/{name}", get(checkout::mascot))
         .merge(probes)
         .merge(setup)
         .merge(gated)
@@ -780,15 +799,7 @@ pub fn router(state: AppState) -> Router {
         // Caps `/admin` and `/api/` families (fake keys/cookies included); the
         // stricter password and public limiters run inside this one.
         .layer(middleware::from_fn_with_state(
-            (
-                Arc::new(crate::ratelimit::RateLimiter::new(
-                    crate::ratelimit::ADMIN_API_PER_IP_PER_MINUTE,
-                    state.config.trust_proxy_headers,
-                )),
-                Arc::new(crate::ratelimit::RateLimiter::new_global(
-                    crate::ratelimit::ADMIN_API_GLOBAL_PER_MINUTE,
-                )),
-            ),
+            crate::ratelimit::AdminApiLimiters::new(state.config.trust_proxy_headers),
             crate::ratelimit::limit_admin_and_api,
         ))
         // A panic inside a handler must become a clean 500, not a dropped

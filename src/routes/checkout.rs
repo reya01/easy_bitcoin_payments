@@ -1048,11 +1048,72 @@ pub struct StatusWait {
 /// The longest a status request is held open.
 const MAX_WAIT_SECS: u64 = 25;
 /// At most this many requests are held at once; beyond that they are answered
-/// at once (the page then simply asks again a second later, as before).
+/// immediately with a `poll_after_ms` backoff hint.
 const MAX_WAITERS: usize = 128;
+/// At most this many concurrent long-poll waiters per client IP (prevents 1–2
+/// IPs from saturating the shared 128-waiter pool).
+const MAX_WAITERS_PER_IP: usize = 8;
+/// At most this many concurrent long-poll waiters on one invoice (prevents
+/// multi-IP flooding on a single unpaid invoice from saturating global waiters).
+const MAX_WAITERS_PER_INVOICE: usize = 6;
+/// Backoff hint (ms) returned when a long-poll slot is unavailable so checkout
+/// pages poll every ~4 s instead of amplifying into 1 req/s bursts.
+const WAITERS_FULL_POLL_AFTER_MS: u64 = 4_000;
 
 pub(crate) static WAITERS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_WAITERS)));
+
+#[derive(Default)]
+struct WaiterCounts {
+    per_ip: std::collections::HashMap<String, usize>,
+    per_invoice: std::collections::HashMap<String, usize>,
+}
+
+static WAITER_COUNTS: std::sync::LazyLock<std::sync::Mutex<WaiterCounts>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(WaiterCounts::default()));
+
+struct WaiterGuard {
+    _global: tokio::sync::OwnedSemaphorePermit,
+    ip: String,
+    invoice_id: String,
+}
+
+impl WaiterGuard {
+    fn try_acquire(ip: String, invoice_id: String) -> Option<Self> {
+        let mut counts = WAITER_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        if counts.per_ip.get(&ip).copied().unwrap_or(0) >= MAX_WAITERS_PER_IP
+            || counts.per_invoice.get(&invoice_id).copied().unwrap_or(0) >= MAX_WAITERS_PER_INVOICE
+        {
+            return None;
+        }
+        let global = WAITERS.clone().try_acquire_owned().ok()?;
+        *counts.per_ip.entry(ip.clone()).or_insert(0) += 1;
+        *counts.per_invoice.entry(invoice_id.clone()).or_insert(0) += 1;
+        Some(Self {
+            _global: global,
+            ip,
+            invoice_id,
+        })
+    }
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        let mut counts = WAITER_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = counts.per_ip.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                counts.per_ip.remove(&self.ip);
+            }
+        }
+        if let Some(n) = counts.per_invoice.get_mut(&self.invoice_id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                counts.per_invoice.remove(&self.invoice_id);
+            }
+        }
+    }
+}
 
 /// Does the answer still say what the page already shows?
 fn unchanged(body: &serde_json::Value, q: &StatusWait) -> bool {
@@ -1071,6 +1132,7 @@ pub async fn status(
     Query(q): Query<StatusWait>,
     State(app): State<AppState>,
     admission: Option<axum::Extension<crate::routes::AdmissionSlot>>,
+    client_ip: Option<axum::Extension<crate::routes::pay_links::ClientIp>>,
 ) -> Result<Response, AppError> {
     use axum::http::header::CACHE_CONTROL;
     use axum::response::IntoResponse;
@@ -1109,7 +1171,11 @@ pub async fn status(
     if terminal || wait == 0 || !unchanged(&body, &q) || *stopping.borrow() {
         return Ok(reply(body));
     }
-    let Ok(_slot) = WAITERS.clone().try_acquire_owned() else {
+    let ip_key = client_ip
+        .map(|axum::Extension(c)| c.0)
+        .unwrap_or_else(|| "unknown".to_string());
+    let Some(_slot) = WaiterGuard::try_acquire(ip_key, id.clone()) else {
+        body["poll_after_ms"] = serde_json::json!(WAITERS_FULL_POLL_AFTER_MS);
         return Ok(reply(body));
     };
     // Release the global request admission slot before parking so idle

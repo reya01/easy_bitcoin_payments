@@ -499,6 +499,13 @@ pub fn expire_due_excluding(
         rows.collect::<Result<Vec<_>, _>>()?
     };
 
+    if due.is_empty() {
+        let _ =
+            crate::pay_links::purge_expired_unpaid_contacts_excluding(conn, now, skip_addresses)?;
+        return Ok(Vec::new());
+    }
+
+    let tx = conn.unchecked_transaction()?;
     let mut expired = Vec::with_capacity(due.len());
     for mut invoice in due {
         if !skip_addresses.is_empty() {
@@ -506,7 +513,7 @@ pub fn expire_due_excluding(
                 continue;
             }
             let bolt11_hit = {
-                let mut hstmt = conn.prepare(
+                let mut hstmt = tx.prepare(
                     "SELECT bolt11 FROM ln_invoice_history WHERE invoice_id = ?1
                      UNION
                      SELECT bolt11 FROM ln_invoices WHERE invoice_id = ?1",
@@ -524,7 +531,7 @@ pub fn expire_due_excluding(
                 continue;
             }
         }
-        let changed = conn.execute(
+        let changed = tx.execute(
             "UPDATE invoices SET status = ?1
              WHERE id = ?2 AND status IN ('pending', 'underpaid')",
             params![InvoiceStatus::Expired.as_str(), invoice.id],
@@ -534,7 +541,8 @@ pub fn expire_due_excluding(
             expired.push(invoice);
         }
     }
-    let _ = crate::pay_links::purge_expired_unpaid_contacts_excluding(conn, now, skip_addresses)?;
+    let _ = crate::pay_links::purge_expired_unpaid_contacts_excluding(&tx, now, skip_addresses)?;
+    tx.commit()?;
     Ok(expired)
 }
 

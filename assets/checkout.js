@@ -537,8 +537,12 @@ function stop() { s.done = true; if (s.poll) { clearTimeout(s.poll); s.poll = nu
 function again() {
   if (s.done) return;
   if (Date.now() - s.t0 > 300000) s.delay = Math.min(s.delay * 2, 30000);
-  // Right away after a held answer, or after the first plain one (the next one asks to wait).
-  s.poll = setTimeout(poll, s.took >= 900 || s.quick ? 0 : Math.max(0, s.delay - s.took));
+  // Right away after a held answer, or after the first plain one (the next one asks to wait),
+  // unless the server returned a poll_after_ms backoff hint because long-poll waiters are full.
+  var waitMs = s.hintMs
+    ? Math.max(0, Math.max(s.hintMs, s.delay) - s.took)
+    : (s.took >= 900 || s.quick ? 0 : Math.max(0, s.delay - s.took));
+  s.poll = setTimeout(poll, waitMs);
 }
 // Back from the wallet app: phones slow or freeze pages in the background, so ask right away.
 function wake() {
@@ -652,6 +656,7 @@ function poll() {
       s.inflight = null; s.took = Date.now() - started; s.quick = q === "";
       if (!b) throw 0;
       s.last = b;
+      s.hintMs = Number(b.poll_after_ms) > 0 ? Math.min(30000, Number(b.poll_after_ms)) : 0;
       s.fails = 0; s.lastOk = Date.now();
       if (s.lost || s.offExp) {
         // The server answered, so it decides (this also covers a wrong clock on the phone).

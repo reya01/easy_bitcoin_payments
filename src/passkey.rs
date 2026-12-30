@@ -33,8 +33,6 @@ use crate::error::AppError;
 pub const MAX_PASSKEYS: i64 = 10;
 /// How long a challenge we issued stays valid.
 const CHALLENGE_SECS: i64 = 120;
-/// Most challenges waiting at once (a flood cannot grow memory).
-const MAX_PENDING: usize = 32;
 const USER_HANDLE_KEY: &str = "passkey_user_handle";
 const PASSKEY_FIRST_KEY: &str = "passkey_first";
 const MAX_CBOR_DEPTH: u32 = 8;
@@ -620,10 +618,19 @@ pub enum Purpose {
     PasswordlessStepUp,
 }
 
+/// Most challenges waiting at once per `Purpose` (keeps memory tiny while
+/// isolating authenticated `Register`/`StepUp` challenges from unauthenticated
+/// `PasswordlessSignIn` floods).
+const MAX_PENDING_PER_PURPOSE: usize = 16;
+/// Most unauthenticated challenges one client IP may hold before evicting its
+/// own oldest entry instead of another visitor's.
+const MAX_PENDING_PER_IP: usize = 4;
+
 struct Pending {
     challenge: Vec<u8>,
     purpose: Purpose,
     binding: String,
+    client_ip: Option<String>,
     made_at: i64,
 }
 
@@ -642,17 +649,47 @@ impl Challenges {
 
     /// A fresh 32-byte random challenge.
     pub fn issue(&self, purpose: Purpose, binding: &str, now: i64) -> Vec<u8> {
+        self.issue_for_client(purpose, binding, None, now)
+    }
+
+    /// Like [`issue`](Self::issue), tagging an optional client IP so one noisy
+    /// IP evicts its own oldest challenge before touching another client's.
+    pub fn issue_for_client(
+        &self,
+        purpose: Purpose,
+        binding: &str,
+        client_ip: Option<&str>,
+        now: i64,
+    ) -> Vec<u8> {
         let mut challenge = vec![0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut challenge);
         let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         p.retain(|x| now - x.made_at <= CHALLENGE_SECS);
-        if p.len() >= MAX_PENDING {
-            p.remove(0);
+        if let Some(ip) = client_ip {
+            let ip_count = p
+                .iter()
+                .filter(|x| x.purpose == purpose && x.client_ip.as_deref() == Some(ip))
+                .count();
+            if ip_count >= MAX_PENDING_PER_IP {
+                if let Some(pos) = p
+                    .iter()
+                    .position(|x| x.purpose == purpose && x.client_ip.as_deref() == Some(ip))
+                {
+                    p.remove(pos);
+                }
+            }
+        }
+        let purpose_count = p.iter().filter(|x| x.purpose == purpose).count();
+        if purpose_count >= MAX_PENDING_PER_PURPOSE {
+            if let Some(pos) = p.iter().position(|x| x.purpose == purpose) {
+                p.remove(pos);
+            }
         }
         p.push(Pending {
             challenge: challenge.clone(),
             purpose,
             binding: binding.to_string(),
+            client_ip: client_ip.map(str::to_string),
             made_at: now,
         });
         challenge

@@ -16,8 +16,8 @@
 			read_header    5s
 			read_body      5m
 			read_body_idle 30s
-			write          10m
-			write_idle     30s
+			write          3m
+			write_idle     20s
 			idle           2m
 		}
 		max_header_size 32KiB
@@ -25,15 +25,20 @@
 }
 
 {$EBP_SITE_NAMES} {
-	encode zstd gzip
+	# Fast gzip only (skip CPU-heavy on-the-fly zstd on 1 vCPU / 0.5-core Caddy).
+	encode gzip
 	# Tell browsers to use https only for this address (about six months), so
 	# nobody can be tricked into the plain http version of the admin page.
 	# Not sent for the local test name, where it would only get in the way.
 	@public not host localhost
 	header @public Strict-Transport-Security "max-age=15552000"
-	@uploads path /setup/restore-backup /admin/backup/check /admin/payout/pool/upload /admin/brand/logo
+	@uploads path /setup/restore-backup /admin/backup/check
 	request_body @uploads {
 		max_size 260MiB
+	}
+	@small_uploads path /admin/payout/pool/upload /admin/brand/logo
+	request_body @small_uploads {
+		max_size 1MiB
 	}
 	@pay_link_images path /api/v1/admin/pay-links/*/image
 	request_body @pay_link_images {

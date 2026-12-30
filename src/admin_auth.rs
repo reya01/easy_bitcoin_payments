@@ -156,6 +156,13 @@ pub fn password_is_set(conn: &Connection) -> Result<bool, AppError> {
 pub fn set_password(conn: &Connection, password: &str, iterations: u32) -> Result<(), AppError> {
     validate_password(password)?;
     let hash = hash_password(password, iterations);
+    store_password_hash(conn, &hash)
+}
+
+/// Persist a precomputed admin password hash and revoke every active session
+/// atomically in one transaction (used with [`hash_password_slow`] so Argon2id
+/// never blocks the single SQLite connection).
+pub fn store_password_hash(conn: &Connection, hash: &str) -> Result<(), AppError> {
     // One transaction: a crash can never leave the new password in place
     // with the old sessions still signed in.
     let tx = conn.unchecked_transaction()?;
@@ -168,6 +175,16 @@ pub fn set_password(conn: &Connection, password: &str, iterations: u32) -> Resul
     tx.execute("DELETE FROM admin_sessions", [])?;
     tx.commit()?;
     Ok(())
+}
+
+/// Hash a validated new admin password on a blocking thread via [`run_slow`]
+/// (bounded to [`SLOW_CHECK_SLOTS`], off the SQLite mutex).
+pub async fn hash_password_slow(
+    password: zeroize::Zeroizing<String>,
+    iterations: u32,
+) -> Result<String, AppError> {
+    validate_password(&password)?;
+    run_slow(move || hash_password(&password, iterations)).await
 }
 
 /// The stored password hash, if a password has been set. Cheap: callers read

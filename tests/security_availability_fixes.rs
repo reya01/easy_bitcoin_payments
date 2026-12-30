@@ -440,3 +440,347 @@ async fn pre_release_security_headers_unmatched_guard_and_webhook_delete_resend(
         .unwrap();
     assert_eq!(deleted_resend.status(), 400);
 }
+
+#[tokio::test]
+async fn dos_hardening_admin_api_split_static_assets_pay_page_caps_waiters_and_passkeys() {
+    use easy_bitcoin_payments::{passkey, pay_links, ratelimit};
+
+    // Start a server with trust_proxy_headers = true so we can simulate distinct client IPs.
+    let config = Arc::new(Config {
+        public_base_url: "http://localhost:8080".into(),
+        public_rate_limit_per_min: 1000,
+        trust_proxy_headers: true,
+        ..Config::default()
+    });
+    let db = Db::open(":memory:").unwrap();
+    let (shop, api_key, _) = db
+        .call(|conn| store::create(conn, "DoS Test Shop", None))
+        .await
+        .unwrap();
+    db.call(|conn| {
+        easy_bitcoin_payments::settings::set(conn, "setup_wallet_created", "true")?;
+        easy_bitcoin_payments::settings::set(conn, "setup_backup_confirmed", "true")?;
+        easy_bitcoin_payments::settings::set(conn, "setup_token_verified", "true")?;
+        easy_bitcoin_payments::settings::set(conn, "setup_complete", "true")?;
+        pay_links::set_enabled(conn, true)
+    })
+    .await
+    .unwrap();
+    let state = AppState {
+        db,
+        config,
+        rates: Arc::new(RateService::new()),
+        wallet: Arc::new(StubWallet),
+        webhooks: Arc::new(WebhookEmitter::new(5)),
+        pow: easy_bitcoin_payments::pow::PowTracker::new(),
+        logo_cache: easy_bitcoin_payments::routes::brand::LogoCache::new(),
+        pay_link_image_cache: easy_bitcoin_payments::routes::pay_links::PayLinkImageCache::new(),
+    };
+    let app = router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (cookie, _csrf) = owner_session(&base, &state).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Forged Bearer flood from 1 IP hits 429 at ADMIN_API_ANON_PER_IP_PER_MINUTE (120)
+    //    and NEVER locks out the signed-in owner or real WooCommerce shop on another IP.
+    let mut attacker_429 = false;
+    for _ in 0..(ratelimit::ADMIN_API_ANON_PER_IP_PER_MINUTE + 5) {
+        let r = client
+            .get(format!("{base}/api/v1/invoices"))
+            .header("host", "localhost")
+            .header("x-forwarded-for", "198.51.100.10")
+            .bearer_auth("ebp_forged_key_value")
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 429 {
+            attacker_429 = true;
+            break;
+        }
+    }
+    assert!(
+        attacker_429,
+        "forged Bearer flood from 1 IP must hit 429 at the anon cap"
+    );
+    let owner_ok = client
+        .get(format!("{base}/api/v1/admin/status"))
+        .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.100.99")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(owner_ok.status(), 200);
+    let shop_ok = client
+        .get(format!("{base}/api/v1/invoices"))
+        .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.100.98")
+        .bearer_auth(&api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shop_ok.status(), 200);
+
+    // 2. Static assets (/assets/dashboard.js) are rate-limited per IP without affecting other IPs.
+    let mut asset_429 = false;
+    for _ in 0..(ratelimit::PUBLIC_ASSETS_PER_IP_PER_MINUTE + 10) {
+        let r = client
+            .get(format!("{base}/assets/pay.css"))
+            .header("host", "localhost")
+            .header("x-forwarded-for", "198.51.100.20")
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 429 {
+            asset_429 = true;
+            break;
+        }
+    }
+    assert!(
+        asset_429,
+        "static assets must rate-limit a single flooding IP"
+    );
+    let other_asset = client
+        .get(format!("{base}/assets/pay.css"))
+        .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.100.21")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_asset.status(), 200);
+
+    // 3. Pay Page junk probes across 10 IPs (40 requests > CREATE_GLOBAL_PER_MINUTE=30)
+    //    do NOT exhaust global Pay Page creation quota; and 1 IP hits 429 at 3 open unpaid
+    //    invoices, then immediately succeeds once one invoice is paid.
+    let sid = shop.id.clone();
+    state
+        .db
+        .call(move |c| {
+            pay_links::create(
+                c,
+                &sid,
+                &pay_links::CreatePayLink {
+                    slug: "tea".into(),
+                    title: "Tea".into(),
+                    description: "".into(),
+                    currency: "SATS".into(),
+                    fixed_amount: Some("5000".into()),
+                    presets: vec![],
+                    allow_custom: false,
+                    min_sats: None,
+                    max_sats: None,
+                    allow_note: false,
+                    return_url: None,
+                    allow_quantity: false,
+                    max_quantity: None,
+                    stock_limit: None,
+                    closes_at: None,
+                    show_in_directory: true,
+                    hide_when_sold_out: false,
+                    sort_order: 0,
+                    require_contact: false,
+                    kind: Some("simple".into()),
+                    shipping_amount: None,
+                    shipping_note: None,
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    for ip_idx in 0..10 {
+        for _ in 0..4 {
+            let r = client
+                .post(format!("{base}/pay/does-not-exist-{ip_idx}"))
+                .header("host", "localhost")
+                .header("sec-fetch-site", "same-origin")
+                .header("x-forwarded-for", format!("198.51.100.{}", 100 + ip_idx))
+                .form(&[("amount", "5000")])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 404);
+        }
+    }
+    let mut created_ids = Vec::new();
+    for _ in 0..pay_links::MAX_OPEN_INVOICES_PER_IP {
+        let r = client
+            .post(format!("{base}/pay/tea"))
+            .header("host", "localhost")
+            .header("sec-fetch-site", "same-origin")
+            .header("x-forwarded-for", "198.51.100.200")
+            .form(&[("amount", "5000")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 303);
+        let id = r.headers()["location"]
+            .to_str()
+            .unwrap()
+            .strip_prefix("/i/")
+            .unwrap()
+            .to_string();
+        created_ids.push(id);
+    }
+    // 4th unpaid open invoice from the same IP is rejected with 429 (even before PoW).
+    let fourth = client
+        .post(format!("{base}/pay/tea"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .header("x-forwarded-for", "198.51.100.200")
+        .form(&[("amount", "5000")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fourth.status(), 429);
+    // Marking one invoice paid frees the IP's slot immediately (next POST from
+    // that IP passes the per-IP open cap and reaches the PoW check -> 400, not 429).
+    let paid_id = created_ids[0].clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE invoices SET status = 'paid', paid_sats = amount_sats WHERE id = ?1",
+                rusqlite::params![paid_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let after_paid = client
+        .post(format!("{base}/pay/tea"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .header("x-forwarded-for", "198.51.100.200")
+        .form(&[("amount", "5000")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_paid.status(),
+        400,
+        "paying one invoice must free the per-IP open slot immediately"
+    );
+    // Another IP also succeeds cleanly despite the 40 junk probes above.
+    let other_buyer = client
+        .post(format!("{base}/pay/tea"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .header("x-forwarded-for", "198.51.100.201")
+        .form(&[("amount", "5000")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_buyer.status(), 303);
+
+    // 4. Long-poll per-invoice cap returns `poll_after_ms: 4000` beyond 6 waiters
+    //    without starving a second buyer long-polling a different invoice.
+    let inv1 = created_ids[1].clone();
+    let inv2 = created_ids[2].clone();
+    let mut waiters = Vec::new();
+    for i in 0..6 {
+        let c = client.clone();
+        let url = format!("{base}/i/{inv1}/status?wait=5&seen=pending&got=0");
+        waiters.push(tokio::spawn(async move {
+            c.get(url)
+                .header("host", "localhost")
+                .header("x-forwarded-for", format!("198.51.100.{}", 210 + i))
+                .send()
+                .await
+        }));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let seventh: Value = client
+        .get(format!("{base}/i/{inv1}/status?wait=5&seen=pending&got=0"))
+        .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.100.220")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        seventh["poll_after_ms"].as_u64(),
+        Some(4000),
+        "7th waiter on same invoice must return immediately with poll_after_ms backoff hint"
+    );
+    // Second invoice from another IP has no backoff hint when woken.
+    let inv2_wake = inv2.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        easy_bitcoin_payments::wake::invoice_changed_for(&inv2_wake);
+    });
+    let t0 = std::time::Instant::now();
+    let other_poll: Value = client
+        .get(format!("{base}/i/{inv2}/status?wait=5&seen=pending&got=0"))
+        .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.100.221")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        t0.elapsed() >= std::time::Duration::from_millis(90),
+        "second buyer on different invoice must park in long-poll"
+    );
+    assert!(other_poll.get("poll_after_ms").is_none());
+    easy_bitcoin_payments::wake::invoice_changed_for(&inv1);
+    for h in waiters {
+        let _ = h.await;
+    }
+
+    // 5. Passkey challenges are partitioned by Purpose and per-IP so unauthenticated
+    //    PasswordlessSignIn floods cannot evict an owner's Register/StepUp challenge
+    //    or another IP's PasswordlessSignIn challenge.
+    let store = passkey::Challenges::new();
+    let now = now_unix();
+    let stepup = store.issue(passkey::Purpose::StepUp, "sess_owner", now);
+    let victim_login = store.issue_for_client(
+        passkey::Purpose::PasswordlessSignIn,
+        "login",
+        Some("1.1.1.1"),
+        now,
+    );
+    for i in 0..40 {
+        let _ = store.issue_for_client(
+            passkey::Purpose::PasswordlessSignIn,
+            "login",
+            Some("2.2.2.2"),
+            now + i / 20,
+        );
+    }
+    assert!(
+        store
+            .take(
+                &passkey::b64url_encode(&stepup),
+                passkey::Purpose::StepUp,
+                "sess_owner",
+                now + 2,
+            )
+            .is_some(),
+        "PasswordlessSignIn flood must never evict owner StepUp challenges"
+    );
+    assert!(
+        store
+            .take(
+                &passkey::b64url_encode(&victim_login),
+                passkey::Purpose::PasswordlessSignIn,
+                "login",
+                now + 2,
+            )
+            .is_some(),
+        "one IP flooding PasswordlessSignIn must only evict its own entries"
+    );
+}

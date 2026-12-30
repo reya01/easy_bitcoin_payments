@@ -66,10 +66,20 @@ pub const PUBLIC_CHECKOUT_GLOBAL_PER_MINUTE: u32 = 600;
 /// exhaust live checkout rate limits.
 pub const PUBLIC_MEDIA_PER_IP_PER_MINUTE: u32 = 600;
 pub const PUBLIC_MEDIA_GLOBAL_PER_MINUTE: u32 = 3_000;
+/// Public static pages (`/`, `/dashboard`, `/admin`) and embedded `/assets/*`:
+/// stops un-rate-limited static asset floods from pinning Caddy compression or
+/// saturating global admission slots on a 1 GB / 1 vCPU VPS.
+pub const PUBLIC_ASSETS_PER_IP_PER_MINUTE: u32 = 300;
+pub const PUBLIC_ASSETS_GLOBAL_PER_MINUTE: u32 = 3_000;
 /// Non-braked admin and API routes: protects the single SQLite connection from
 /// fake-key/fake-cookie floods while staying well above normal owner and shop-burst use.
 pub const ADMIN_API_PER_IP_PER_MINUTE: u32 = 1_200;
 pub const ADMIN_API_GLOBAL_PER_MINUTE: u32 = 3_600;
+/// Tighter, isolated bucket for unauthenticated `/admin` and `/api/` requests
+/// (and repeated forged-credential `401`s) so unauthenticated bots cannot drain
+/// the authenticated owner/WooCommerce global budget.
+pub const ADMIN_API_ANON_PER_IP_PER_MINUTE: u32 = 120;
+pub const ADMIN_API_ANON_GLOBAL_PER_MINUTE: u32 = 600;
 
 fn overflow_shard_key(state: &RandomState, key: &str) -> String {
     let shard = (state.hash_one(key) as usize) % OVERFLOW_SHARDS;
@@ -175,6 +185,26 @@ impl RateLimiter {
         }
     }
 
+    /// True when `key` has already reached or exceeded its quota in the current
+    /// window (read-only: does not increment the bucket).
+    pub fn is_exhausted(&self, key: &str, now: i64) -> bool {
+        if self.per_minute == 0 {
+            return false;
+        }
+        let hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        let lookup = if let Some(entry) = hits.get(key) {
+            Some(entry)
+        } else if hits.len() > PRUNE_ABOVE {
+            let shard = overflow_shard_key(&self.hash_state, key);
+            hits.get(&shard)
+        } else {
+            None
+        };
+        lookup.is_some_and(|(start, count)| {
+            now.saturating_sub(*start) < self.window_secs && *count >= self.per_minute
+        })
+    }
+
     fn client_key(&self, req: &Request) -> String {
         if self.global {
             return "global".to_string();
@@ -183,7 +213,7 @@ impl RateLimiter {
     }
 }
 
-/// Canonicalize an IP string without `/64` prefix truncation: strips IPv6
+/// Canonicalize an IP string without `/56` prefix truncation: strips IPv6
 /// brackets and unwraps IPv4-mapped IPv6 (`::ffff:203.0.113.9` -> `203.0.113.9`)
 /// while preserving full IPv6 host addresses for exact allowlist matching.
 fn normalize_exact_ip(raw: &str) -> String {
@@ -204,10 +234,10 @@ fn normalize_exact_ip(raw: &str) -> String {
     }
 }
 
-/// Collapse IPv6 client addresses to their `/64` prefix (and unwrap IPv4-mapped
+/// Collapse IPv6 client addresses to their `/56` prefix (and unwrap IPv4-mapped
 /// IPv6 addresses like `::ffff:203.0.113.9` to plain IPv4) so one visitor with
-/// an IPv6 `/64` allocation cannot rotate addresses to bypass per-IP rate
-/// limits or poison the `"overflow"` bucket.
+/// a residential or VPS IPv6 allocation cannot rotate `/64` subnets to bypass
+/// per-IP rate limits or poison overflow shards.
 fn normalize_ip(raw: &str) -> String {
     let trimmed = raw.trim();
     let bare = trimmed
@@ -221,7 +251,13 @@ fn normalize_ip(raw: &str) -> String {
                 return v4.to_string();
             }
             let seg = v6.segments();
-            format!("{:x}:{:x}:{:x}:{:x}::/64", seg[0], seg[1], seg[2], seg[3])
+            format!(
+                "{:x}:{:x}:{:x}:{:x}::/56",
+                seg[0],
+                seg[1],
+                seg[2],
+                seg[3] & 0xff00
+            )
         }
         Err(_) => trimmed.to_string(),
     }
@@ -490,27 +526,103 @@ pub async fn limit(State(limiter): State<Arc<RateLimiter>>, req: Request, next: 
     }
 }
 
+/// Split rate-limiters for `/admin` and `/api/` traffic:
+/// - Requests without a session cookie or Bearer header use the tighter `anon_*`
+///   buckets and can never touch `cred_global`.
+/// - Requests carrying a session cookie or Bearer header check `cred_per_ip`
+///   STRICTLY BEFORE `cred_global` so one noisy IP cannot drain the global pool;
+///   forged credentials that return `401` also charge `anon_per_ip`, capping a
+///   single IP at `ADMIN_API_ANON_PER_IP_PER_MINUTE` forged attempts/min.
+#[derive(Clone)]
+pub struct AdminApiLimiters {
+    pub cred_per_ip: Arc<RateLimiter>,
+    pub cred_global: Arc<RateLimiter>,
+    pub anon_per_ip: Arc<RateLimiter>,
+    pub anon_global: Arc<RateLimiter>,
+}
+
+impl AdminApiLimiters {
+    pub fn new(trust_proxy_headers: bool) -> Self {
+        Self {
+            cred_per_ip: Arc::new(RateLimiter::new(
+                ADMIN_API_PER_IP_PER_MINUTE,
+                trust_proxy_headers,
+            )),
+            cred_global: Arc::new(RateLimiter::new_global(ADMIN_API_GLOBAL_PER_MINUTE)),
+            anon_per_ip: Arc::new(RateLimiter::new(
+                ADMIN_API_ANON_PER_IP_PER_MINUTE,
+                trust_proxy_headers,
+            )),
+            anon_global: Arc::new(RateLimiter::new_global(ADMIN_API_ANON_GLOBAL_PER_MINUTE)),
+        }
+    }
+}
+
+fn has_admin_or_api_credential(headers: &axum::http::HeaderMap) -> bool {
+    if headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|v| v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer "))
+    {
+        return true;
+    }
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|line| {
+            line.split(';').any(|part| {
+                let p = part.trim();
+                p.starts_with("ebp_admin=") || p.starts_with("__Host-ebp_admin=")
+            })
+        })
+}
+
 /// Per-IP and global request caps for the admin and API route families.
 ///
-/// These routes were previously only limited when they happened to be in the
-/// password-braked group or a public checkout group. A flood of fake bearer
-/// tokens or fake session cookies could therefore queue unlimited SQLite work
-/// on the single database connection. This middleware applies to `/admin` and
-/// `/api/` paths; the stricter route-specific limiters still run inside it.
+/// Enforces per-IP limits strictly BEFORE global limits so one IP can never
+/// drain the shared global bucket, and isolates unauthenticated traffic (plus
+/// forged-credential `401` floods) from the authenticated owner/shop budget.
 pub async fn limit_admin_and_api(
-    State((per_ip, global)): State<(Arc<RateLimiter>, Arc<RateLimiter>)>,
+    State(limiters): State<AdminApiLimiters>,
     req: Request,
     next: Next,
 ) -> Response {
     let path = req.uri().path();
     let is_probe = path == "/api/v1/health" || path.starts_with("/.well-known/ebp-check/");
     if !is_probe && (path.starts_with("/admin") || path.starts_with("/api/")) {
-        let key = per_ip.client_key(&req);
+        let key = limiters.cred_per_ip.client_key(&req);
         let now = now_unix();
-        if !global.allow("global", now) || !per_ip.allow(&key, now) {
+        let has_cred = has_admin_or_api_credential(req.headers());
+        if has_cred {
+            if limiters.anon_per_ip.is_exhausted(&key, now)
+                || !limiters.cred_per_ip.allow(&key, now)
+                || !limiters.cred_global.allow("global", now)
+            {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(
+                        header::RETRY_AFTER,
+                        limiters.cred_per_ip.window_secs.to_string(),
+                    )],
+                    "rate limit exceeded",
+                )
+                    .into_response();
+            }
+            let resp = next.run(req).await;
+            if resp.status() == StatusCode::UNAUTHORIZED {
+                let _ = limiters.anon_per_ip.allow(&key, now);
+            }
+            return resp;
+        }
+        if !limiters.anon_per_ip.allow(&key, now) || !limiters.anon_global.allow("global", now) {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
-                [(header::RETRY_AFTER, per_ip.window_secs.to_string())],
+                [(
+                    header::RETRY_AFTER,
+                    limiters.anon_per_ip.window_secs.to_string(),
+                )],
                 "rate limit exceeded",
             )
                 .into_response();
@@ -788,21 +900,21 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_clients_share_a_slash_64_bucket() {
+    fn ipv6_clients_share_a_slash_56_bucket() {
         let l = RateLimiter::new(2, true);
         let req_a = axum::http::Request::builder()
-            .header("x-forwarded-for", "2001:db8:abcd:1::1")
+            .header("x-forwarded-for", "2001:db8:abcd:1201::1")
             .body(axum::body::Body::empty())
             .unwrap();
         let req_b = axum::http::Request::builder()
-            .header("x-forwarded-for", "2001:db8:abcd:1:dead:beef:cafe:99")
+            .header("x-forwarded-for", "2001:db8:abcd:12fe:dead:beef:cafe:99")
             .body(axum::body::Body::empty())
             .unwrap();
         let req_other = axum::http::Request::builder()
-            .header("x-forwarded-for", "2001:db8:abcd:2::1")
+            .header("x-forwarded-for", "2001:db8:abcd:1300::1")
             .body(axum::body::Body::empty())
             .unwrap();
-        assert_eq!(l.client_key(&req_a), "2001:db8:abcd:1::/64");
+        assert_eq!(l.client_key(&req_a), "2001:db8:abcd:1200::/56");
         assert_eq!(l.client_key(&req_a), l.client_key(&req_b));
         assert_ne!(l.client_key(&req_a), l.client_key(&req_other));
 
@@ -811,6 +923,31 @@ mod tests {
             .body(axum::body::Body::empty())
             .unwrap();
         assert_eq!(l.client_key(&mapped), "203.0.113.9");
+    }
+
+    #[test]
+    fn is_exhausted_and_credential_detection_behave_accurately() {
+        let l = RateLimiter::new(2, false);
+        assert!(!l.is_exhausted("1.2.3.4", 1000));
+        assert!(l.allow("1.2.3.4", 1000));
+        assert!(!l.is_exhausted("1.2.3.4", 1001));
+        assert!(l.allow("1.2.3.4", 1001));
+        assert!(l.is_exhausted("1.2.3.4", 1002));
+        assert!(!l.is_exhausted("1.2.3.4", 1060), "resets on next window");
+
+        let mut h = axum::http::HeaderMap::new();
+        assert!(!has_admin_or_api_credential(&h));
+        h.insert(header::AUTHORIZATION, "Bearer ebp_test".parse().unwrap());
+        assert!(has_admin_or_api_credential(&h));
+        h.clear();
+        h.insert(header::COOKIE, "foo=bar; ebp_admin=abc".parse().unwrap());
+        assert!(has_admin_or_api_credential(&h));
+        h.clear();
+        h.insert(header::COOKIE, "__Host-ebp_admin=abc".parse().unwrap());
+        assert!(has_admin_or_api_credential(&h));
+        h.clear();
+        h.insert(header::COOKIE, "other=123".parse().unwrap());
+        assert!(!has_admin_or_api_credential(&h));
     }
 
     #[test]
@@ -842,16 +979,16 @@ mod tests {
             );
             let _ = client_ip(&headers, &exts, true);
 
-            // 2. Any two IPv6 hosts in the same /64 MUST share one bucket, even behind spoofed leftmost entries.
+            // 2. Any two IPv6 hosts in the same /56 MUST share one bucket, even behind spoofed leftmost entries.
             let p0 = rng.below(0x10000) as u16;
             let p1 = rng.below(0x10000) as u16;
             let p2 = rng.below(0x10000) as u16;
-            let p3 = rng.below(0x10000) as u16;
+            let p3_hi = (rng.below(0x100) as u16) << 8;
             let v6_a = Ipv6Addr::new(
                 p0,
                 p1,
                 p2,
-                p3,
+                p3_hi | (rng.below(0x100) as u16),
                 rng.below(0x10000) as u16,
                 rng.below(0x10000) as u16,
                 rng.below(0x10000) as u16,
@@ -861,14 +998,14 @@ mod tests {
                 p0,
                 p1,
                 p2,
-                p3,
+                p3_hi | (rng.below(0x100) as u16),
                 rng.below(0x10000) as u16,
                 rng.below(0x10000) as u16,
                 rng.below(0x10000) as u16,
                 rng.below(0x10000) as u16,
             );
             // Skip IPv4-mapped prefix ::ffff:0:0/96 which intentionally unwraps to IPv4.
-            if !(p0 == 0 && p1 == 0 && p2 == 0 && p3 == 0) {
+            if !(p0 == 0 && p1 == 0 && p2 == 0 && p3_hi == 0) {
                 let mut ha = axum::http::HeaderMap::new();
                 ha.insert(
                     "x-forwarded-for",
@@ -881,10 +1018,10 @@ mod tests {
                 );
                 let ka = client_ip(&ha, &exts, true);
                 let kb = client_ip(&hb, &exts, true);
-                assert_eq!(ka, kb, "case {case}: same /64 split into {ka} vs {kb}");
+                assert_eq!(ka, kb, "case {case}: same /56 split into {ka} vs {kb}");
                 assert!(
-                    ka.ends_with("::/64"),
-                    "case {case}: expected /64 key, got {ka}"
+                    ka.ends_with("::/56"),
+                    "case {case}: expected /56 key, got {ka}"
                 );
             }
 

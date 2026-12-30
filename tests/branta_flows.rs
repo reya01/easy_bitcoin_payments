@@ -13,6 +13,8 @@
 //!   6. HTTP 401/403 records `key_error` and halts retries immediately.
 //!   7. `branta::status` never exposes the raw API key.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
@@ -34,10 +36,13 @@ struct CapturedRequest {
     sig: Option<String>,
 }
 
+type PostHook = Arc<dyn Fn(usize) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 #[derive(Clone, Default)]
 struct MockState {
     mode: Arc<Mutex<MockMode>>,
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
+    on_post: Arc<Mutex<Option<PostHook>>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -46,6 +51,8 @@ enum MockMode {
     Ok,
     Unauthorized,
     ServerError,
+    RateLimited,
+    BadRequest,
 }
 
 async fn mock_health(State(st): State<MockState>, headers: HeaderMap) -> StatusCode {
@@ -78,17 +85,27 @@ async fn mock_post_payment(
         .get("x-hmac-signature")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    st.requests.lock().unwrap().push(CapturedRequest {
-        auth,
-        sdk,
-        body: body.clone(),
-        sig,
-    });
+    let count = {
+        let mut reqs = st.requests.lock().unwrap();
+        reqs.push(CapturedRequest {
+            auth,
+            sdk,
+            body: body.clone(),
+            sig,
+        });
+        reqs.len()
+    };
+    let hook = st.on_post.lock().unwrap().clone();
+    if let Some(cb) = hook {
+        cb(count).await;
+    }
 
     match *st.mode.lock().unwrap() {
         MockMode::Ok => (StatusCode::CREATED, body),
         MockMode::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".into()),
         MockMode::ServerError => (StatusCode::INTERNAL_SERVER_ERROR, "server error".into()),
+        MockMode::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate limited".into()),
+        MockMode::BadRequest => (StatusCode::BAD_REQUEST, "bad request".into()),
     }
 }
 
@@ -369,6 +386,23 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
     assert_eq!(mock.requests.lock().unwrap().len(), 1);
     let st_500 = db.call(|c| br::status(c)).await.unwrap();
     assert_eq!(st_500.failed_count, 1);
+    let err_500: Option<String> = db
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT last_error FROM branta_outbox WHERE invoice_id = 'inv_500'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(
+        err_500
+            .as_deref()
+            .unwrap_or("")
+            .contains("Branta returned HTTP 500; not retried to avoid a duplicate registration"),
+        "expected 5xx non-retry error phrasing, got {err_500:?}"
+    );
     let sent = br::process_once(&db, env, None).await.unwrap();
     assert_eq!(sent, 0);
     assert_eq!(
@@ -609,4 +643,430 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
             ("inv_up_open".to_string(), "registered".to_string()),
         ]
     );
+
+    // 9. With pay_pages = true, a pay_page row registers cleanly; mid-batch Gate 2
+    //    re-checks stop rows whose pay_pages opt-in was turned off, status changed,
+    //    expired, or whose invoice became underpaid (BOLT11 immediately, Ark once
+    //    the 15-minute top-up window closes).
+    let db3 = Db::open(":memory:").unwrap();
+    *mock.mode.lock().unwrap() = MockMode::Ok;
+    mock.requests.lock().unwrap().clear();
+    let now3 = now_unix();
+    let exp3 = now3 + 900;
+    db3.call(move |c| {
+        br::save_settings(c, true, Some("branta_test_key_9876"), true, 50)?;
+        let (shop, _, _) = easy_bitcoin_payments::store::create(c, "MidBatch Shop", None)?;
+        for (inv_id, ark) in [
+            ("inv_mb_1_pp_ok", "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq2201"),
+            ("inv_mb_2_pp_off", "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq2202"),
+            ("inv_mb_3_status", "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq2203"),
+            ("inv_mb_4_expired", "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq2204"),
+            ("inv_mb_5_up_ln", "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq2205"),
+            ("inv_mb_6_up_ark", "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq2206"),
+        ] {
+            easy_bitcoin_payments::invoice::insert(
+                c,
+                &easy_bitcoin_payments::invoice::NewInvoice {
+                    id: inv_id.into(),
+                    store_id: shop.id.clone(),
+                    order_id: None,
+                    amount_sats: 25_000,
+                    fiat_currency: None,
+                    fiat_amount: None,
+                    rate: None,
+                    rate_source: None,
+                    rate_locked_at: None,
+                    ark_address: ark.into(),
+                    expires_at: exp3,
+                    confs_required: 1,
+                    metadata_json: "{}".into(),
+                },
+            )?;
+        }
+        assert!(br::enqueue_for_invoice(
+            c,
+            "inv_mb_1_pp_ok",
+            "pay_page",
+            25_000,
+            Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq2201"),
+            None,
+            900,
+            exp3
+        )?);
+        assert!(br::enqueue_for_invoice(
+            c,
+            "inv_mb_2_pp_off",
+            "pay_page",
+            25_000,
+            Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq2202"),
+            None,
+            900,
+            exp3
+        )?);
+        assert!(br::enqueue_for_invoice(
+            c,
+            "inv_mb_3_status",
+            "shop",
+            25_000,
+            Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq2203"),
+            None,
+            900,
+            exp3
+        )?);
+        assert!(br::enqueue_for_invoice(
+            c,
+            "inv_mb_4_expired",
+            "shop",
+            25_000,
+            Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq2204"),
+            None,
+            900,
+            exp3
+        )?);
+        assert!(br::enqueue_for_invoice(
+            c,
+            "inv_mb_5_up_ln",
+            "shop",
+            25_000,
+            None,
+            Some("lnbc100n1ptestmidbatch000000000000000"),
+            900,
+            exp3
+        )?);
+        assert!(br::enqueue_for_invoice(
+            c,
+            "inv_mb_6_up_ark",
+            "shop",
+            25_000,
+            Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq2206"),
+            None,
+            900,
+            exp3
+        )?);
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Mutate DB state right after row 1 (`inv_mb_1_pp_ok`) is posted so rows 2..6
+    // all exercise Gate 2 inside the same `process_once` batch!
+    let db3_hook = db3.clone();
+    *mock.on_post.lock().unwrap() = Some(Arc::new(move |n| {
+        let db_inner = db3_hook.clone();
+        Box::pin(async move {
+            if n == 1 {
+                let now_h = now_unix();
+                db_inner
+                    .call(move |c| {
+                        // Row 2: turn off pay_pages mid-batch -> skipped_disabled.
+                        br::save_settings(c, true, None, false, 50)?;
+                        // Row 3: outbox status no longer pending (still unexpired) -> skipped.
+                        c.execute(
+                            "UPDATE branta_outbox SET status = 'manual_skip' WHERE invoice_id = 'inv_mb_3_status'",
+                            [],
+                        )?;
+                        // Row 4: outbox expires mid-batch (still pending) -> skipped.
+                        c.execute(
+                            "UPDATE branta_outbox SET expires_at = ?1 WHERE invoice_id = 'inv_mb_4_expired'",
+                            rusqlite::params![now_h - 10],
+                        )?;
+                        // Row 5: BOLT11 invoice becomes underpaid with OPEN top-up window -> skipped_closed.
+                        c.execute(
+                            "UPDATE invoices SET status = 'underpaid', paid_sats = 10000 WHERE id = 'inv_mb_5_up_ln'",
+                            [],
+                        )?;
+                        c.execute(
+                            "INSERT INTO payments (id, invoice_id, rail, amount_sats, detected_at, confirmed_at)
+                             VALUES ('pay_mb_5', 'inv_mb_5_up_ln', 'ark', 10000, ?1, ?1)",
+                            rusqlite::params![now_h - 60],
+                        )?;
+                        // Row 6: Ark-only invoice becomes underpaid with CLOSED top-up window -> skipped_closed.
+                        c.execute(
+                            "UPDATE invoices SET status = 'underpaid', paid_sats = 10000 WHERE id = 'inv_mb_6_up_ark'",
+                            [],
+                        )?;
+                        c.execute(
+                            "INSERT INTO payments (id, invoice_id, rail, amount_sats, detected_at, confirmed_at)
+                             VALUES ('pay_mb_6', 'inv_mb_6_up_ark', 'ark', 10000, ?1, ?1)",
+                            rusqlite::params![
+                                now_h - easy_bitcoin_payments::invoice::TOPUP_WINDOW_SECS - 60
+                            ],
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }
+        })
+    }));
+
+    let sent3 = br::process_once(&db3, env, None).await.unwrap();
+    *mock.on_post.lock().unwrap() = None;
+    assert_eq!(sent3, 1, "only row 1 (inv_mb_1_pp_ok) must send");
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+
+    let mb_statuses: Vec<(String, String)> = db3
+        .call(|c| {
+            let mut stmt =
+                c.prepare("SELECT invoice_id, status FROM branta_outbox ORDER BY invoice_id ASC")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        mb_statuses,
+        vec![
+            ("inv_mb_1_pp_ok".to_string(), "registered".to_string()),
+            (
+                "inv_mb_2_pp_off".to_string(),
+                "skipped_disabled".to_string()
+            ),
+            ("inv_mb_3_status".to_string(), "manual_skip".to_string()),
+            ("inv_mb_4_expired".to_string(), "pending".to_string()),
+            ("inv_mb_5_up_ln".to_string(), "skipped_closed".to_string()),
+            ("inv_mb_6_up_ark".to_string(), "skipped_closed".to_string()),
+        ]
+    );
+
+    // 10. HTTP 429 retries with backoff up to MAX_ATTEMPTS (6), HTTP 400 fails
+    //     without the 5xx duplicate-warning phrasing, and Gate 1/Gate 2 halt
+    //     cleanly when `enabled` turns false (even with a key saved) or
+    //     `branta_key_error` is set mid-batch.
+    let db4 = Db::open(":memory:").unwrap();
+    let now4 = now_unix();
+    let exp4 = now4 + 900;
+    db4.call(move |c| {
+        br::save_settings(c, true, Some("branta_test_key_9876"), false, 50)?;
+        assert!(br::enqueue_for_invoice(
+            c,
+            "inv_429",
+            "shop",
+            25_000,
+            Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq4290"),
+            None,
+            900,
+            exp4
+        )?);
+        // Disable Branta while keeping the API key saved (and no key_error) to
+        // prove Gate 1 checks `!is_enabled` independently of `key_error`.
+        br::save_settings(c, false, None, false, 50)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    *mock.mode.lock().unwrap() = MockMode::RateLimited;
+    mock.requests.lock().unwrap().clear();
+    assert_eq!(br::process_once(&db4, env, None).await.unwrap(), 0);
+    assert_eq!(
+        mock.requests.lock().unwrap().len(),
+        0,
+        "Gate 1 must not send when disabled even if API key is still saved"
+    );
+
+    // Re-enable and hit HTTP 429 on attempt 0 -> stays pending with attempts=1 and +15s backoff.
+    db4.call(|c| br::save_settings(c, true, None, false, 50))
+        .await
+        .unwrap();
+    let before_429 = now_unix();
+    assert_eq!(br::process_once(&db4, env, None).await.unwrap(), 0);
+    let after_429 = now_unix();
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+    let (st_429, att_429, next_429, err_429): (String, i64, i64, Option<String>) = db4
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT status, attempts, next_attempt_at, last_error
+                 FROM branta_outbox WHERE invoice_id = 'inv_429'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(st_429, "pending");
+    assert_eq!(att_429, 1);
+    assert!(
+        next_429 >= before_429 + 15 && next_429 <= after_429 + 15,
+        "expected +15s backoff, got next_attempt_at={next_429} (now in {before_429}..={after_429})"
+    );
+    assert_eq!(err_429.as_deref(), Some("Branta returned HTTP 429"));
+
+    // Fast-forward to attempts = 5 (one below MAX_ATTEMPTS = 6) -> next 429 marks `failed`.
+    db4.call(move |c| {
+        c.execute(
+            "UPDATE branta_outbox SET attempts = 5, next_attempt_at = ?1 WHERE invoice_id = 'inv_429'",
+            rusqlite::params![now_unix() - 1],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(br::process_once(&db4, env, None).await.unwrap(), 0);
+    let (st_exhaust, att_exhaust): (String, i64) = db4
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT status, attempts FROM branta_outbox WHERE invoice_id = 'inv_429'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(st_exhaust, "failed");
+    assert_eq!(att_exhaust, 6);
+
+    // HTTP 400 fails immediately without the 5xx duplicate-registration message.
+    *mock.mode.lock().unwrap() = MockMode::BadRequest;
+    db4.call(move |c| {
+        assert!(br::enqueue_for_invoice(
+            c,
+            "inv_400",
+            "shop",
+            25_000,
+            Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq4000"),
+            None,
+            900,
+            exp4
+        )?);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(br::process_once(&db4, env, None).await.unwrap(), 0);
+    let (st_400, err_400): (String, Option<String>) = db4
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT status, last_error FROM branta_outbox WHERE invoice_id = 'inv_400'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(st_400, "failed");
+    let err_400_str = err_400.unwrap_or_default();
+    assert!(
+        !err_400_str.is_empty(),
+        "4xx failure should record last_error"
+    );
+    assert!(
+        !err_400_str.contains("not retried to avoid a duplicate registration"),
+        "4xx should not use the 5xx duplicate-registration error template: {err_400_str}"
+    );
+
+    // Gate 2 mid-batch halt: turning `enabled` off after row 1 stops row 2.
+    *mock.mode.lock().unwrap() = MockMode::Ok;
+    mock.requests.lock().unwrap().clear();
+    db4.call(move |c| {
+        assert!(br::enqueue_for_invoice(
+            c,
+            "inv_g2_dis_1",
+            "shop",
+            25_000,
+            Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq5101"),
+            None,
+            900,
+            exp4
+        )?);
+        assert!(br::enqueue_for_invoice(
+            c,
+            "inv_g2_dis_2",
+            "shop",
+            25_000,
+            Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq5102"),
+            None,
+            900,
+            exp4
+        )?);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let db4_hook = db4.clone();
+    *mock.on_post.lock().unwrap() = Some(Arc::new(move |n| {
+        let db_inner = db4_hook.clone();
+        Box::pin(async move {
+            if n == 1 {
+                db_inner
+                    .call(|c| br::save_settings(c, false, None, false, 50))
+                    .await
+                    .unwrap();
+            }
+        })
+    }));
+    let sent_dis = br::process_once(&db4, env, None).await.unwrap();
+    *mock.on_post.lock().unwrap() = None;
+    assert_eq!(
+        sent_dis, 1,
+        "Gate 2 must stop batch once enabled turns false"
+    );
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+    let dis2_status: String = db4
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT status FROM branta_outbox WHERE invoice_id = 'inv_g2_dis_2'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(dis2_status, "pending");
+
+    // Gate 2 mid-batch halt: setting `branta_key_error` while enabled stays true stops row 2.
+    mock.requests.lock().unwrap().clear();
+    db4.call(move |c| {
+        br::save_settings(c, true, None, false, 50)?;
+        assert!(br::enqueue_for_invoice(
+            c,
+            "inv_g2_err_2",
+            "shop",
+            25_000,
+            Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq5202"),
+            None,
+            900,
+            exp4
+        )?);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let db4_hook2 = db4.clone();
+    *mock.on_post.lock().unwrap() = Some(Arc::new(move |n| {
+        let db_inner = db4_hook2.clone();
+        Box::pin(async move {
+            if n == 1 {
+                db_inner
+                    .call(|c| {
+                        easy_bitcoin_payments::settings::set(
+                            c,
+                            "branta_key_error",
+                            "halted mid-batch",
+                        )
+                    })
+                    .await
+                    .unwrap();
+            }
+        })
+    }));
+    let sent_err = br::process_once(&db4, env, None).await.unwrap();
+    *mock.on_post.lock().unwrap() = None;
+    assert_eq!(
+        sent_err, 1,
+        "Gate 2 must stop batch once branta_key_error is set mid-batch"
+    );
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+    let err2_status: String = db4
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT status FROM branta_outbox WHERE invoice_id = 'inv_g2_err_2'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(err2_status, "pending");
 }

@@ -1548,3 +1548,642 @@ async fn pay_link_flat_shipping_single_cart_toctou_receipt_webhook_and_csv() {
         .unwrap();
     assert_eq!(open2, 0);
 }
+
+#[tokio::test]
+async fn pay_link_cart_quantity_clamping_distinguishes_stock_max_qty_and_cart_budget() {
+    let (base, state, store_id) = serve_with_rates(
+        Config::default(),
+        RateService::seeded_for_tests(&[("USD", 100_000.0)]),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let sid = store_id.clone();
+    state
+        .db
+        .call(move |c| {
+            let now = now_unix();
+            pay_links::set_enabled(c, true)?;
+            for (slug, title, max_q, stock) in [
+                ("cap-five", "Cap Five", 5u32, None),
+                ("stock-four", "Stock Four", 2u32, Some(4i64)),
+                ("stock-three", "Stock Three", 5u32, Some(3i64)),
+                ("stock-one", "Stock One", 5u32, Some(1i64)),
+            ] {
+                pay_links::create(
+                    c,
+                    &sid,
+                    CreatePayLink {
+                        slug: slug.into(),
+                        title: title.into(),
+                        currency: "USD".into(),
+                        fixed_amount: Some("1.00".into()),
+                        allow_custom: false,
+                        allow_quantity: true,
+                        max_quantity: Some(max_q),
+                        stock_limit: stock,
+                        kind: KIND_STORE.into(),
+                        ..Default::default()
+                    },
+                    now,
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 1. Unlimited stock item clamped by max_quantity (5) returns 400 with max_qty wording (NOT stock wording).
+    let r1 = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("items", "cap-five:8")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 400);
+    let h1 = r1.text().await.unwrap();
+    assert!(
+        h1.contains("Cap Five allows a quantity between 1 and 5."),
+        "{h1}"
+    );
+    assert!(!h1.contains("left in stock"), "{h1}");
+
+    // 2. Stock limit (4) > max_quantity (2), requesting 5 -> clamped by max_quantity (2), NOT stock (4).
+    let r2 = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("items", "stock-four:5")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 400);
+    let h2 = r2.text().await.unwrap();
+    assert!(
+        h2.contains("Stock Four allows a quantity between 1 and 2."),
+        "{h2}"
+    );
+    assert!(!h2.contains("left in stock"), "{h2}");
+
+    // 3. Stock limit (3) < max_quantity (5), requesting 4 -> clamped by stock (409 Conflict).
+    let r3 = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("items", "stock-three:4")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), 409);
+    let h3 = r3.text().await.unwrap();
+    assert!(h3.contains("Only 3 left in stock for Stock Three."), "{h3}");
+    assert!(
+        h3.contains("Quantity for Stock Three was adjusted to 3 (only 3 left)."),
+        "{h3}"
+    );
+
+    // 4. Stock limit (1) < max_quantity (5), requesting 2 -> singular "only 1 left" notice (409 Conflict).
+    let r4 = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("items", "stock-one:2")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r4.status(), 409);
+    let h4 = r4.text().await.unwrap();
+    assert!(
+        h4.contains("Quantity for Stock One was adjusted to 1 (only 1 left)."),
+        "{h4}"
+    );
+}
+
+#[tokio::test]
+async fn pay_link_cart_single_item_metadata_and_shared_return_url() {
+    let (base, state, store_id) = serve_with_rates(
+        Config::default(),
+        RateService::seeded_for_tests(&[("USD", 100_000.0)]),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let sid = store_id.clone();
+    let unlisted_id = state
+        .db
+        .call(move |c| {
+            let now = now_unix();
+            pay_links::set_enabled(c, true)?;
+            pay_links::create(
+                c,
+                &sid,
+                CreatePayLink {
+                    slug: "ret-a".into(),
+                    title: "Ret A".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("10.00".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(5),
+                    return_url: Some("https://shop.example.com/thanks".into()),
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            pay_links::create(
+                c,
+                &sid,
+                CreatePayLink {
+                    slug: "ret-b".into(),
+                    title: "Ret B".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("12.00".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(5),
+                    return_url: Some("https://shop.example.com/thanks".into()),
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            let unlisted = pay_links::create(
+                c,
+                &sid,
+                CreatePayLink {
+                    slug: "secret-drop".into(),
+                    title: "Secret Drop".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("10.00".into()),
+                    allow_custom: false,
+                    show_in_directory: false,
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            Ok(unlisted.id)
+        })
+        .await
+        .unwrap();
+
+    // 1. Idle GET /pay/{slug} and GET /pay/cart (0 attempts so far) show test banner and NO PoW,
+    //    and unlisted active links hide storefront links while paused links offer `/pay`.
+    let get_ret_a = client
+        .get(format!("{base}/pay/ret-a"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_ret_a.status(), 200);
+    let get_ret_a_html = get_ret_a.text().await.unwrap();
+    assert!(get_ret_a_html.contains("← All items"), "{get_ret_a_html}");
+    assert!(
+        get_ret_a_html.contains("TEST MODE: play money"),
+        "{get_ret_a_html}"
+    );
+    assert!(
+        !get_ret_a_html.contains("pow_challenge"),
+        "idle GET /pay/ret-a must not emit PoW challenge"
+    );
+
+    let get_cart_idle = client
+        .get(format!("{base}/pay/cart?i=ret-a:1"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_cart_idle.status(), 200);
+    let get_cart_idle_html = get_cart_idle.text().await.unwrap();
+    assert!(
+        get_cart_idle_html.contains("TEST MODE: play money"),
+        "{get_cart_idle_html}"
+    );
+    assert!(
+        !get_cart_idle_html.contains("pow_challenge"),
+        "idle GET /pay/cart must not emit PoW challenge"
+    );
+
+    let get_unlisted_active = client
+        .get(format!("{base}/pay/secret-drop"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!get_unlisted_active.contains("← All items"));
+    assert!(!get_unlisted_active.contains("View active payment pages"));
+
+    let sid_pause = store_id.clone();
+    state
+        .db
+        .call(move |c| pay_links::set_active(c, &sid_pause, &unlisted_id, false, now_unix()))
+        .await
+        .unwrap();
+    let get_unlisted_paused = client
+        .get(format!("{base}/pay/secret-drop"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_unlisted_paused.status(), 404);
+    let paused_html = get_unlisted_paused.text().await.unwrap();
+    assert!(
+        paused_html.contains("View active payment pages"),
+        "{paused_html}"
+    );
+
+    // 2. Direct POST /pay/ret-a with invalid qty returns 400 with NO Retry-After (POST #1, rejected before PoW).
+    let direct_bad = client
+        .post(format!("{base}/pay/ret-a"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("quantity", "99")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct_bad.status(), 400);
+    assert!(
+        direct_bad.headers().get("retry-after").is_none(),
+        "400 must not send Retry-After"
+    );
+
+    // 3. Single-item store cart (qty=1, POST #2, attempt #1) sets pay_link_track_order=true, plain title
+    //    note (no × 1), and ignores unsolicited contact when require_contact=false.
+    let single1 = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[
+            ("items", "ret-a:1"),
+            ("contact_email", "ignored@example.com"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(single1.status(), 303);
+    let inv1 = single1.headers()["location"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("/i/")
+        .unwrap()
+        .to_string();
+    let j1: serde_json::Value = client
+        .get(format!("{base}/i/{inv1}/json?qr=0"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(j1["is_store_order"], true);
+    assert_eq!(j1["has_contact"], false);
+    assert_eq!(j1["auto_return"], true);
+    assert_eq!(j1["return_url"], "https://shop.example.com/thanks");
+    let note1: Option<String> = state
+        .db
+        .call({
+            let id = inv1.clone();
+            move |c| {
+                Ok(
+                    c.query_row("SELECT note FROM invoices WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })?,
+                )
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(note1.as_deref(), Some("Ret A"));
+
+    // 4. Single-item store cart (qty=2, POST #3, attempt #2) stamps default note "Ret A × 2".
+    let single2 = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("items", "ret-a:2")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(single2.status(), 303);
+    let inv2 = single2.headers()["location"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("/i/")
+        .unwrap()
+        .to_string();
+    let note2: Option<String> = state
+        .db
+        .call({
+            let id = inv2.clone();
+            move |c| {
+                Ok(
+                    c.query_row("SELECT note FROM invoices WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })?,
+                )
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(note2.as_deref(), Some("Ret A × 2"));
+
+    // 5. 2-item cart sharing exact custom return_url (POST #4, attempt #3) keeps it (auto_return=true).
+    let shared_ret = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("items", "ret-a:1,ret-b:1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shared_ret.status(), 303);
+    let inv_shared = shared_ret.headers()["location"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("/i/")
+        .unwrap()
+        .to_string();
+    let j_shared: serde_json::Value = client
+        .get(format!("{base}/i/{inv_shared}/json?qr=0"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(j_shared["auto_return"], true);
+    assert_eq!(j_shared["return_url"], "https://shop.example.com/thanks");
+}
+
+#[tokio::test]
+async fn pay_link_cart_diff_return_direct_submit_and_per_link_cap() {
+    let (base, state, store_id) = serve_with_rates(
+        Config::default(),
+        RateService::seeded_for_tests(&[("USD", 100_000.0)]),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let sid = store_id.clone();
+    let cap_link_id = state
+        .db
+        .call(move |c| {
+            let now = now_unix();
+            pay_links::set_enabled(c, true)?;
+            let store_a = pay_links::create(
+                c,
+                &sid,
+                CreatePayLink {
+                    slug: "ret-a".into(),
+                    title: "Ret A".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("10.00".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(5),
+                    return_url: Some("https://shop.example.com/thanks".into()),
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            pay_links::create(
+                c,
+                &sid,
+                CreatePayLink {
+                    slug: "ret-b".into(),
+                    title: "Ret B".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("12.00".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(5),
+                    return_url: Some("https://shop.example.com/thanks".into()),
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            pay_links::create(
+                c,
+                &sid,
+                CreatePayLink {
+                    slug: "ret-c".into(),
+                    title: "Ret C".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("14.00".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(5),
+                    return_url: Some("https://shop.example.com/other".into()),
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            Ok(store_a.id)
+        })
+        .await
+        .unwrap();
+
+    // 1. 2-item cart with DIFFERENT return_urls (POST #1, attempt #1) falls back cleanly to /pay (auto_return=false).
+    let diff_ret = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("items", "ret-a:1,ret-c:1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diff_ret.status(), 303);
+    let inv_diff = diff_ret.headers()["location"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("/i/")
+        .unwrap()
+        .to_string();
+    let j_diff: serde_json::Value = client
+        .get(format!("{base}/i/{inv_diff}/json?qr=0"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(j_diff["auto_return"], false);
+    assert!(
+        j_diff["return_url"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("/pay"),
+        "{j_diff}"
+    );
+
+    // 2. Direct POST /pay/ret-a with qty=1 (POST #2, attempt #2) ignores unsolicited contact
+    //    and stamps plain title note (no "× 1").
+    let direct_ok = client
+        .post(format!("{base}/pay/ret-a"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("quantity", "1"), ("contact_email", "ignored@example.com")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct_ok.status(), 303);
+    let direct_inv = direct_ok.headers()["location"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("/i/")
+        .unwrap()
+        .to_string();
+    let j_direct: serde_json::Value = client
+        .get(format!("{base}/i/{direct_inv}/json?qr=0"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(j_direct["has_contact"], false);
+    let direct_note: Option<String> = state
+        .db
+        .call({
+            let id = direct_inv.clone();
+            move |c| {
+                Ok(
+                    c.query_row("SELECT note FROM invoices WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })?,
+                )
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(direct_note.as_deref(), Some("Ret A"));
+
+    // 3. Exact per-link MAX_OPEN_INVOICES_PER_LINK cap returns 429 + Retry-After on both
+    //    single-item cart (POST #3) and direct /pay/ret-a (POST #4), while a 2-item cart
+    //    (POST #5, attempt #3 — still within CREATE_PER_IP_PER_MINUTE = 5) succeeds!
+    let sid_cap = store_id.clone();
+    let lid_cap = cap_link_id.clone();
+    state
+        .db
+        .call(move |c| {
+            let now = now_unix();
+            let existing = pay_links::count_open_invoices_for_link(c, &lid_cap, now)?;
+            let needed = (pay_links::MAX_OPEN_INVOICES_PER_LINK - existing).max(0);
+            let meta = serde_json::json!({
+                "pay_link_id": lid_cap,
+                "pay_link_slug": "ret-a",
+                "pay_link_title": "Ret A",
+                "pay_link_qty": 1,
+            })
+            .to_string();
+            for i in 0..needed {
+                let id = format!("inv_linkcap_{i}");
+                invoice::insert(
+                    c,
+                    &invoice::NewInvoice {
+                        id: id.clone(),
+                        store_id: sid_cap.clone(),
+                        order_id: None,
+                        amount_sats: 10_000,
+                        fiat_currency: Some("USD".into()),
+                        fiat_amount: Some("10.00".into()),
+                        rate: Some("100000.00".into()),
+                        rate_source: Some("test".into()),
+                        rate_locked_at: Some(now),
+                        ark_address: format!("tark1linkcap{i:03}"),
+                        expires_at: now + 900,
+                        confs_required: 1,
+                        metadata_json: meta.clone(),
+                    },
+                )?;
+                pay_links::finish_new_invoice(c, &sid_cap, &id, None)?;
+            }
+            assert_eq!(
+                pay_links::count_open_invoices_for_link(c, &lid_cap, now)?,
+                pay_links::MAX_OPEN_INVOICES_PER_LINK
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let single_429 = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("items", "ret-a:1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(single_429.status(), 429);
+    assert_eq!(
+        single_429
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("60")
+    );
+    let single_429_body = single_429.text().await.unwrap();
+    assert!(
+        single_429_body.contains("This payment page has too many open payments right now."),
+        "{single_429_body}"
+    );
+
+    let direct_429 = client
+        .post(format!("{base}/pay/ret-a"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("quantity", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct_429.status(), 429);
+    assert_eq!(
+        direct_429
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("60")
+    );
+    let direct_429_body = direct_429.text().await.unwrap();
+    assert!(
+        direct_429_body.contains("This payment page has too many open payments right now."),
+        "{direct_429_body}"
+    );
+
+    let multi_still_ok = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("items", "ret-a:1,ret-b:1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        multi_still_ok.status(),
+        303,
+        "2-item cart must use cart pool, not ret-a per-link cap"
+    );
+}

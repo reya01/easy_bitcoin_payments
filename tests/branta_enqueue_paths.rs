@@ -559,6 +559,66 @@ async fn branta_enqueues_every_invoice_creation_path() {
     assert_eq!(saved["min_sats_enabled"], false);
     assert_eq!(saved["min_sats"], 25000);
 
+    // Whitespace-only api_key keeps saved key (no outbound Branta check), and
+    // updating `min_sats` or `min_sats_enabled` independently must persist.
+    let only_min = client
+        .post(format!("{base}/admin/branta/save"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&json!({
+            "enabled": true,
+            "api_key": "   ",
+            "pay_pages": true,
+            "min_sats": 30000,
+            "admin_password": "a good long password"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(only_min.status(), 200);
+    let saved_min: Value = only_min.json().await.unwrap();
+    assert_eq!(saved_min["min_sats_enabled"], false);
+    assert_eq!(saved_min["min_sats"], 30000);
+
+    let only_flag_on = client
+        .post(format!("{base}/admin/branta/save"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&json!({
+            "enabled": true,
+            "pay_pages": true,
+            "min_sats_enabled": true,
+            "admin_password": "a good long password"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(only_flag_on.status(), 200);
+    let saved_flag_on: Value = only_flag_on.json().await.unwrap();
+    assert_eq!(saved_flag_on["min_sats_enabled"], true);
+    assert_eq!(saved_flag_on["min_sats"], 30000);
+
+    let only_flag_off = client
+        .post(format!("{base}/admin/branta/save"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&json!({
+            "enabled": true,
+            "pay_pages": true,
+            "min_sats_enabled": false,
+            "admin_password": "a good long password"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(only_flag_off.status(), 200);
+    let saved_flag_off: Value = only_flag_off.json().await.unwrap();
+    assert_eq!(saved_flag_off["min_sats_enabled"], false);
+    assert_eq!(saved_flag_off["min_sats"], 30000);
+
     let tiny_res = client
         .post(format!("{base}/api/v1/invoices"))
         .header("host", "localhost")
@@ -618,4 +678,136 @@ async fn branta_enqueues_ark_up_front_when_lightning_is_off_and_dedupes_qr() {
         .unwrap();
     assert_eq!(ark_qr.status(), 200);
     assert_eq!(branta_rows(&state, inv_id).await.len(), 1);
+}
+
+#[tokio::test]
+async fn branta_lazy_ark_qr_underpaid_topup_window_and_ttl() {
+    let (base, state, store_id, _api_key) = serve().await;
+    let client = reqwest::Client::new();
+    let now = easy_bitcoin_payments::util::now_unix();
+    let exp = now + 900;
+
+    state
+        .db
+        .call(move |c| {
+            br::save_settings(c, true, Some("branta_test_key"), false, 500)?;
+            for (inv_id, ark, paid_sats, detected_at) in [
+                // 1. Underpaid with OPEN 15-minute top-up window and remaining sats > 0 -> payable.
+                (
+                    "inv_qr_up_open",
+                    "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq1101",
+                    5_000_i64,
+                    now - 60,
+                ),
+                // 2. Underpaid with CLOSED top-up window -> NOT payable (410 Gone, zero Branta rows).
+                (
+                    "inv_qr_up_closed",
+                    "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq1102",
+                    5_000_i64,
+                    now - easy_bitcoin_payments::invoice::TOPUP_WINDOW_SECS - 60,
+                ),
+                // 3. Underpaid status row whose paid_sats == amount_sats -> NOT payable (410 Gone).
+                (
+                    "inv_qr_up_exact",
+                    "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq1103",
+                    15_000_i64,
+                    now - 60,
+                ),
+                // 4. Underpaid status row whose paid_sats > amount_sats -> NOT payable (410 Gone).
+                (
+                    "inv_qr_up_over",
+                    "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq1104",
+                    16_000_i64,
+                    now - 60,
+                ),
+            ] {
+                invoice::insert(
+                    c,
+                    &invoice::NewInvoice {
+                        id: inv_id.into(),
+                        store_id: store_id.clone(),
+                        order_id: None,
+                        amount_sats: 15_000,
+                        fiat_currency: None,
+                        fiat_amount: None,
+                        rate: None,
+                        rate_source: None,
+                        rate_locked_at: None,
+                        ark_address: ark.into(),
+                        expires_at: exp,
+                        confs_required: 1,
+                        metadata_json: "{}".into(),
+                    },
+                )?;
+                c.execute(
+                    "UPDATE invoices SET status = 'underpaid', paid_sats = ?2 WHERE id = ?1",
+                    rusqlite::params![inv_id, paid_sats],
+                )?;
+                c.execute(
+                    "INSERT INTO payments (id, invoice_id, rail, amount_sats, detected_at, confirmed_at)
+                     VALUES (?1, ?2, 'ark', ?3, ?4, ?4)",
+                    rusqlite::params![format!("pay_{inv_id}"), inv_id, paid_sats, detected_at],
+                )?;
+                invoice::set_lightning_invoice(c, inv_id, FUTURE_BOLT11, None)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Open underpaid top-up: LN QR is refused (404) to avoid overpay, Ark QR succeeds (200)
+    // and enqueues Ark with a realistic remaining TTL (not ark_exp + now or 60s from division).
+    let ln_open = client
+        .get(format!("{base}/i/inv_qr_up_open/qr/ln.svg"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ln_open.status(), 404);
+    assert!(branta_rows(&state, "inv_qr_up_open").await.is_empty());
+
+    let ark_open = client
+        .get(format!("{base}/i/inv_qr_up_open/qr/ark.svg"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ark_open.status(), 200);
+    let rows = branta_rows(&state, "inv_qr_up_open").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].1.as_deref(),
+        Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq1101")
+    );
+    assert_eq!(rows[0].2, None);
+    let ttl_secs: i64 = state
+        .db
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT ttl_secs FROM branta_outbox WHERE invoice_id = 'inv_qr_up_open'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(
+        (700..=900).contains(&ttl_secs),
+        "expected remaining top-up TTL ~840s (ark_exp - now), got {ttl_secs}"
+    );
+
+    // Closed top-up window, paid == amount, and paid > amount must all return 404 and enqueue zero rows.
+    for closed_id in ["inv_qr_up_closed", "inv_qr_up_exact", "inv_qr_up_over"] {
+        let resp = client
+            .get(format!("{base}/i/{closed_id}/qr/ark.svg"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "{closed_id} must not serve Ark QR");
+        assert!(
+            branta_rows(&state, closed_id).await.is_empty(),
+            "{closed_id} must not enqueue Branta Ark row"
+        );
+    }
 }

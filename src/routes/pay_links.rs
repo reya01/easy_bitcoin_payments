@@ -1439,7 +1439,8 @@ pub async fn public_submit(
             rate_source: charge.rate_source.clone(),
             rate_locked_at: charge.rate_locked_at,
             ark_address: addresses.ark_address,
-            expires_at: now + pay_links::OPEN_SECS,
+            // Stamped from `tx_now` inside the insert transaction right before commit.
+            expires_at: 0,
             confs_required: 1,
             metadata_json: "{}".to_string(),
         };
@@ -2011,10 +2012,8 @@ fn evaluate_cart_inputs(
                 let eff_cap = max_qty.min(budget);
                 let final_qty = inp.quantity.clamp(1, eff_cap);
                 if final_qty < inp.quantity {
-                    let stock_clamped = link.allow_quantity
-                        && remaining.is_some_and(|r| {
-                            i64::from(inp.quantity) > r && i64::from(final_qty) == r
-                        });
+                    let stock_clamped =
+                        link.allow_quantity && remaining.is_some_and(|r| i64::from(final_qty) == r);
                     if !link.allow_quantity {
                         notices.push(format!(
                             "{} is limited to 1 per order (adjusted to 1).",
@@ -2111,12 +2110,10 @@ fn evaluate_cart_inputs(
         }
     }
 
-    let open_scope_count = if review_items.len() == 1 {
-        pay_links::count_open_invoices_for_link(conn, &review_items[0].link.id, now)?
-    } else if review_items.len() > 1 {
-        pay_links::count_open_cart_invoices(conn, now)?
-    } else {
-        0
+    let open_scope_count = match review_items.len() {
+        0 => 0,
+        1 => pay_links::count_open_invoices_for_link(conn, &review_items[0].link.id, now)?,
+        _ => pay_links::count_open_cart_invoices(conn, now)?,
     };
 
     Ok(EvaluatedCart {
@@ -2682,7 +2679,8 @@ pub async fn public_cart_submit(
             rate_source: charge.rate_source.clone(),
             rate_locked_at: charge.rate_locked_at,
             ark_address: addresses.ark_address,
-            expires_at: now + pay_links::OPEN_SECS,
+            // Stamped from `tx_now` inside the insert transaction right before commit.
+            expires_at: 0,
             confs_required: 1,
             metadata_json: "{}".to_string(),
         };
@@ -3937,5 +3935,188 @@ mod cross_site_tests {
             set.shipping_note,
             Some(Some("US 48 states only".to_string()))
         );
+    }
+
+    #[test]
+    fn pay_link_image_cache_generation_and_budget_bounds() {
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        assert_eq!(super::MAX_CACHED_IMAGE_BYTES, 8_388_608);
+
+        let cache = super::PayLinkImageCache::new();
+        let gen0 = match cache.lookup("coffee") {
+            super::ImageCacheLookup::Miss(g) => g,
+            _ => panic!("cold cache must miss"),
+        };
+        let img = Arc::new(super::CachedPayLinkImage::new(
+            "image/png",
+            vec![0x89, b'P', b'N', b'G'],
+        ));
+        let mut slugs = HashSet::new();
+        slugs.insert("coffee".to_string());
+        cache.populate_if_unchanged(
+            gen0,
+            slugs.clone(),
+            Some(("coffee".to_string(), img.clone())),
+        );
+
+        assert!(matches!(
+            cache.lookup("coffee"),
+            super::ImageCacheLookup::Hit(_)
+        ));
+        assert!(matches!(
+            cache.lookup("unknown-slug"),
+            super::ImageCacheLookup::NotFound
+        ));
+
+        // Invalidating bumps generation so stale cold reads cannot repopulate either enabled or disabled.
+        cache.invalidate_all();
+        let gen1 = match cache.lookup("coffee") {
+            super::ImageCacheLookup::Miss(g) => g,
+            _ => panic!("invalidated cache must miss"),
+        };
+        assert_ne!(gen0, gen1);
+
+        cache.populate_if_unchanged(gen0, slugs, Some(("coffee".to_string(), img)));
+        assert!(matches!(
+            cache.lookup("coffee"),
+            super::ImageCacheLookup::Miss(g) if g == gen1
+        ));
+
+        cache.populate_disabled_if_unchanged(gen0);
+        assert!(matches!(
+            cache.lookup("coffee"),
+            super::ImageCacheLookup::Miss(g) if g == gen1
+        ));
+
+        cache.populate_disabled_if_unchanged(gen1);
+        assert!(matches!(
+            cache.lookup("coffee"),
+            super::ImageCacheLookup::NotFound
+        ));
+    }
+
+    #[tokio::test]
+    async fn evaluate_cart_inputs_budget_boundaries() {
+        use crate::pay_links::{self, CartItemInput, CreatePayLink, KIND_STORE};
+
+        let db = crate::db::Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let now = 1_764_000_000;
+            let (s, _, _) = crate::store::create(conn, "Budget Shop", None)?;
+            for (slug, title, max_q) in [
+                ("bulk-a", "Bulk A", 50u32),
+                ("bulk-b", "Bulk B", 50u32),
+                ("cap-five", "Cap Five", 5u32),
+                ("cap-ten", "Cap Ten", 10u32),
+            ] {
+                pay_links::create(
+                    conn,
+                    &s.id,
+                    CreatePayLink {
+                        slug: slug.into(),
+                        title: title.into(),
+                        currency: "USD".into(),
+                        fixed_amount: Some("1.00".into()),
+                        allow_custom: false,
+                        allow_quantity: true,
+                        max_quantity: Some(max_q),
+                        kind: KIND_STORE.into(),
+                        ..Default::default()
+                    },
+                    now,
+                )?;
+            }
+
+            // 1. budget (5) < max_qty (10) -> clamped by cart total budget.
+            let eval_lt = super::evaluate_cart_inputs(
+                conn,
+                &s.id,
+                &[
+                    CartItemInput {
+                        slug: "bulk-a".into(),
+                        quantity: 50,
+                    },
+                    CartItemInput {
+                        slug: "bulk-b".into(),
+                        quantity: 45,
+                    },
+                    CartItemInput {
+                        slug: "cap-ten".into(),
+                        quantity: 10,
+                    },
+                ],
+                now,
+                10_000_000,
+            )?;
+            assert_eq!(eval_lt.review_items.len(), 3);
+            assert_eq!(eval_lt.review_items[2].quantity, 5);
+            assert!(eval_lt.notices.iter().any(|n| n.contains(
+                "Quantity for Cap Ten was adjusted to 5 (cart is limited to 100 total units)."
+            )));
+
+            // 2. budget (5) == max_qty (5) -> clamped by item max_quantity, NOT cart total budget.
+            let eval_eq = super::evaluate_cart_inputs(
+                conn,
+                &s.id,
+                &[
+                    CartItemInput {
+                        slug: "bulk-a".into(),
+                        quantity: 50,
+                    },
+                    CartItemInput {
+                        slug: "bulk-b".into(),
+                        quantity: 45,
+                    },
+                    CartItemInput {
+                        slug: "cap-five".into(),
+                        quantity: 10,
+                    },
+                ],
+                now,
+                10_000_000,
+            )?;
+            assert_eq!(eval_eq.review_items.len(), 3);
+            assert_eq!(eval_eq.review_items[2].quantity, 5);
+            assert!(eval_eq
+                .notices
+                .iter()
+                .any(|n| n == "Quantity for Cap Five was adjusted to 5."));
+            assert!(!eval_eq
+                .notices
+                .iter()
+                .any(|n| n.contains("100 total units")));
+
+            // 3. budget == 0 -> third item removed with budget-exhausted notice.
+            let eval_zero = super::evaluate_cart_inputs(
+                conn,
+                &s.id,
+                &[
+                    CartItemInput {
+                        slug: "bulk-a".into(),
+                        quantity: 50,
+                    },
+                    CartItemInput {
+                        slug: "bulk-b".into(),
+                        quantity: 50,
+                    },
+                    CartItemInput {
+                        slug: "cap-five".into(),
+                        quantity: 1,
+                    },
+                ],
+                now,
+                10_000_000,
+            )?;
+            assert_eq!(eval_zero.review_items.len(), 2);
+            assert!(eval_zero
+                .notices
+                .iter()
+                .any(|n| n.contains("Cap Five was removed")));
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

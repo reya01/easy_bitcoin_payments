@@ -222,11 +222,11 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
         )),
         "own_address_problem" => Some((
             "Your own address is not working",
-            "Your server could not reach itself at your own address with a valid padlock certificate. Your backup address still works. Open your dashboard, Settings, Your address: you can go back to the backup with one tap, then check your domain's DNS record.",
+            "Your server could not reach itself at your own address with a valid padlock certificate. Your backup address still works. Open your dashboard, Settings, Use your own address: you can go back to the backup with one tap, then check your domain's DNS record.",
         )),
         "own_address_backup_soon" => Some((
             "Your backup address will be given up in 3 days",
-            "Your own address has worked for weeks, so the free sslip.io backup address will be given up in 3 days. Nothing else changes. To keep it a little longer, open your dashboard, Settings, Your address.",
+            "Your own address has worked for weeks, so the free sslip.io backup address will be given up in 3 days. Nothing else changes. To keep it a little longer, open your dashboard, Settings, Use your own address.",
         )),
         "own_address_backup_retired" => Some((
             "Your backup address was given up",

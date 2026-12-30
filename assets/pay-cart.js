@@ -851,6 +851,13 @@
         contactBox.disabled = !anyContact;
         if (anyContact) contactBox.classList.remove("hidden");
         else contactBox.classList.add("hidden");
+        var contactHint = document.getElementById("cart-contact-hint");
+        if (contactHint) {
+          var purpose = (maxShipMinor > 0 || shipNoteGroups.length > 0)
+            ? "The seller will use this to coordinate shipping and fulfill your order; automatically deleted after 90 days."
+            : "Used only to fulfill your order and automatically deleted after 90 days.";
+          contactHint.textContent = "For X, enter your @handle. For Nostr, enter your npub1\u2026 that can be contacted via White Noise chat. " + purpose;
+        }
       }
       if (noteWrap) {
         if (noteInput) noteInput.disabled = !anyNote;

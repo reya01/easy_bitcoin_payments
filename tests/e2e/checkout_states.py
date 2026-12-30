@@ -516,7 +516,10 @@ def main():
             if not pg.is_visible("#item-label") or pg.inner_text("#item-label").strip() != "Bitcoin Zine × 2":
                 pr.append(f"expected item label 'Bitcoin Zine × 2', saw {pg.inner_text('#item-label')!r}")
             has(a, pr, "contact-honest footer", "auto-deleted after 90 days", pg.inner_text("#checkout-footer"))
-            has(a, pr, "store-order paid copy", "seller has been notified to fulfil your order")
+            has(a, pr, "store-order paid copy", "seller has been notified to fulfill your order")
+            faq = pg.locator('details.help:has-text("Bitcoin Payments Common Questions")')
+            faq.locator("summary").click()
+            has(a, pr, "softened wallet FAQ", "you'll need a Lightning or Ark Bitcoin wallet app", faq.inner_text())
             if pg.is_visible("#auto-return"):
                 pr.append("default Pay Page without custom return_url must NOT auto-redirect away from Paid/receipt screen")
             if pg.get_attribute("#back-link", "href") != "/pay/zine":

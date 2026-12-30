@@ -273,6 +273,14 @@ def main():
             want(pr, "Payments row renders buyer receipt_ref", ord_txt, "RCPT-ABCDEF12")
             want(pr, "Payments row renders Pay Page title + qty", ord_txt, "Zine Drop × 2")
             want(pr, "Payments row renders buyer contact", ord_txt, "Contact: buyer@example.com · @satoshi_btc")
+            if not p.locator('#orders button:text-is("Copy contact")').count():
+                pr.append("Payments row with buyer contact must include Copy contact button")
+            else:
+                p.evaluate("window.__copied = null; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: function (t) { window.__copied = t; return Promise.resolve(); } } })")
+                p.click('#orders button:text-is("Copy contact")'); p.wait_for_timeout(150)
+                want(pr, "Payments Copy contact flashes copied feedback", p.inner_text('#orders [data-copy-contact="inv_pl_contact"]'), "Copied!")
+                if p.evaluate("window.__copied") != "buyer@example.com · @satoshi_btc":
+                    pr.append(f"Payments Copy contact copied unexpected text: {p.evaluate('window.__copied')!r}")
             p.click('#orders button:text-is("Clear contact")'); p.wait_for_timeout(150)
             want(pr, "Clear contact shows confirmation dialog", p.inner_text("#dlg-body"), "permanently erases")
             p.click('#dlg-back button:text-is("Keep it")'); p.wait_for_timeout(150)
@@ -2723,6 +2731,7 @@ def main():
             want(pr, "Orders to fulfill heading rendered", p.inner_text("#pl-orders-wrap"), "Orders to fulfill (1)")
             want(pr, "order title and qty rendered", p.inner_text("#pl-open-orders"), "Bitcoin Zine × 2")
             want(pr, "overpaid order shows expected + extra sats", p.inner_text("#pl-open-orders"), "45,776 sats (expected 44,776, +1,000 sats extra)")
+            want(pr, "overpaid order shows calm next-action guidance", p.inner_text("#pl-open-orders"), "Buyer sent extra — fulfill as usual, or reach out to refund the difference.")
             want(pr, "order shows included flat shipping", p.inner_text("#pl-open-orders"), "incl. USD 4.50 shipping")
             want(pr, "order buyer contact rendered", p.inner_text("#pl-open-orders"), "buyer@example.com · @satoshi")
             if not p.locator('[data-pl-order-contact="inv_ord_1"] button:text-is("Copy email")').count():

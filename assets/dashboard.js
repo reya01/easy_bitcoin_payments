@@ -795,7 +795,7 @@ function verifyLine(v) {
     box.appendChild(el("div", "Checked " + new Date(st.at * 1000).toLocaleString() + ". A signature shows who built it, not that it has no bugs.", "muted"));
   } else if (st.code === "running_mismatch") {
     box.appendChild(el("div", "\u2715 This server is NOT running the signed " + v.current + " release", "bad"));
-    box.appendChild(el("div", "Something changed the program this server runs. Pause new payments (Settings, Pause payments), do not change any settings, and ask for help.", "muted"));
+    box.appendChild(el("div", "Something changed the program this server runs. Pause new payments (Settings, Pause new payments), do not change any settings, and ask for help.", "muted"));
   } else if (st.code === "built_locally") {
     box.appendChild(el("div", "This server runs a copy built on this computer, so there is no signed release to compare it with.", "muted"));
   } else {
@@ -2332,6 +2332,23 @@ function loadOrders() {
           var cRow = el("div", "", "ord-contact");
           cRow.setAttribute("data-ord-contact", i.id);
           cRow.appendChild(el("span", "Contact: " + contactText));
+          var copyBtn = button("Copy contact", function (btn) {
+            var orig = btn.getAttribute("data-orig-label") || btn.textContent;
+            btn.setAttribute("data-orig-label", orig);
+            plCopyText(
+              contactText,
+              function () {
+                btn.textContent = "\u2713 Copied!";
+                setTimeout(function () { btn.textContent = orig; }, 1800);
+              },
+              function () {
+                cErr.textContent = "Your browser blocked clipboard access \u2014 copy it from the text above.";
+                cErr.classList.remove("hidden");
+              }
+            );
+          }, "small");
+          copyBtn.setAttribute("data-copy-contact", i.id);
+          cRow.appendChild(copyBtn);
           var clrBtn = el("button", "Clear contact", "small");
           clrBtn.type = "button";
           clrBtn.setAttribute("data-clear-contact", i.id);
@@ -2482,14 +2499,14 @@ $("tcsv-go").addEventListener("click", function () { downloadCsv("tcsv-go", "tcs
 
 var ALERT_WHY = {
   invoice_closed: "money arrived for an order that was already paid or closed (the customer may have paid twice) \u2014 refund the extra or handle it by hand",
-  invoice_expired: "money arrived after the payment window closed \u2014 fulfil the order by hand or refund",
-  paid_after_expiry: "money arrived after the payment window closed \u2014 fulfil the order by hand or refund",
-  topup_window_closed: "a top-up arrived too late to count toward the order \u2014 refund it or fulfil by hand",
-  could_not_be_recorded: "money arrived for this order but could not be counted toward it, so the order was not marked paid. The money is in your wallet. Fulfil the order by hand or refund it",
+  invoice_expired: "money arrived after the payment window closed \u2014 fulfill the order by hand or refund",
+  paid_after_expiry: "money arrived after the payment window closed \u2014 fulfill the order by hand or refund",
+  topup_window_closed: "a top-up arrived too late to count toward the order \u2014 refund it or fulfill by hand",
+  could_not_be_recorded: "money arrived for this order but could not be counted toward it, so the order was not marked paid. The money is in your wallet. Fulfill the order by hand or refund it",
   onchain_rail_disabled: "money arrived by regular (on-chain) Bitcoin, which this shop does not accept. It was not counted toward any order. Refund it or handle it by hand"
 };
 
-// The same reasons for an invoice made on the Invoices tab: no shop order to fulfil.
+// The same reasons for an invoice made on the Invoices tab: no shop order to fulfill.
 var INV_ALERT_WHY = {
   paid_after_expiry: "this invoice was paid after its 24 hours ran out. The money is in your wallet and the invoice shows it. If you are happy with it, mark it handled; if not, refund your customer",
   invoice_expired: "this invoice was paid after its 24 hours ran out. The money is in your wallet and the invoice shows it. If you are happy with it, mark it handled; if not, refund your customer",
@@ -2765,7 +2782,7 @@ $("hook-test").addEventListener("click", function () {
         for (var i = 0; i < list.length; i++) if (list[i].event === "webhook.test" && !list[i].endpoint_id) { t = list[i]; break; }
         if (t && t.status === "delivered") { say("test-msg", "Your shop received the test. You're connected."); celebrate("dad", "Now we\u2019re cookin\u2019!", "Your shop received the test \u2014 you\u2019re connected."); btn.disabled = false; PAGE.deliveries = 0; loadDeliveries(); return; }
         if (t && t.status === "failed") { say("test-msg", "Your shop did not accept it" + (t.last_error ? " (" + String(t.last_error).slice(0, 120) + ")" : "") + ". Check the address and the signing secret.", true); btn.disabled = false; PAGE.deliveries = 0; loadDeliveries(); return; }
-        if (++tries > 15) { say("test-msg", "No answer yet. It keeps retrying; see the delivery log below.", true); btn.disabled = false; PAGE.deliveries = 0; loadDeliveries(); return; }
+        if (++tries > 15) { say("test-msg", "No answer yet. It keeps retrying; see Notification log below.", true); btn.disabled = false; PAGE.deliveries = 0; loadDeliveries(); return; }
         if (t && t.attempts > 0 && t.last_error) say("test-msg", "Not there yet, retrying… (" + String(t.last_error).slice(0, 80) + ")", true);
         setTimeout(check, 2000);
       }).catch(function (e) { if (epoch === SESSION_EPOCH && csrf) say("test-msg", e.message, true); btn.disabled = false; });
@@ -4794,6 +4811,9 @@ function plBuildOrderCard(o, isHandled) {
   if (o.paid_at) amtParts.push(when(o.paid_at));
   if (o.receipt_ref) amtParts.push(o.receipt_ref);
   card.appendChild(el("div", amtParts.join(" \u00b7 "), "muted"));
+  if (o.status === "overpaid" && !isHandled) {
+    card.appendChild(el("div", "Buyer sent extra \u2014 fulfill as usual, or reach out to refund the difference.", "muted"));
+  }
 
   if (Array.isArray(o.items) && o.items.length > 1) {
     var ul = el("ul", "", "pl-ord-items");
@@ -6912,11 +6932,20 @@ function renderInvoice(r) {
     box.appendChild(b2);
     var w = el("div", "", "warnbox"); w.id = "inv-warn"; w.setAttribute("role", "note");
     w.appendChild(el("strong", INV_WARN_T)); w.appendChild(document.createTextNode(INV_WARN)); box.appendChild(w);
-    if (!invLightningLive(r)) box.appendChild(el("p", r.lightning_invoice ? "The Lightning invoice has run out. The Ark address still works." : "No Lightning invoice right now. The Ark address works.", "muted"));
+    if (!invLightningLive(r)) {
+      var lnMsg = r.lightning_invoice
+        ? ("The Lightning invoice has run out. The Ark address still works." + (!r.can_refresh_lightning ? " A fresh Lightning invoice will be available about 10 minutes after the old one runs out." : ""))
+        : "No Lightning invoice right now. The Ark address works.";
+      box.appendChild(el("p", lnMsg, "muted"));
+    }
     var b3 = el("div", "", "btns");
     if (r.can_refresh_lightning) b3.appendChild(button("Make a fresh Lightning invoice", function (btn) {
       btn.disabled = true;
-      api("POST", "/api/v1/admin/invoices/" + encodeURIComponent(r.id) + "/lightning", {}).then(function (x) { renderInvoice(x); loadInvList(); })
+      api("POST", "/api/v1/admin/invoices/" + encodeURIComponent(r.id) + "/lightning", {}).then(function (x) {
+        renderInvoice(x);
+        loadInvList();
+        say(msgId, "Fresh Lightning invoice ready \u2014 send the updated text or picture to your customer.");
+      })
         .catch(function (e) { btn.disabled = false; say(msgId, e.message, true); });
     }));
     if (r.status === "pending") b3.appendChild(button("Cancel this invoice", function (btn) {

@@ -789,6 +789,42 @@ body.has-cart-bar {
   font-size: 13px;
   margin: 4px 0 8px;
 }
+.cart-cap-hint {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+  margin-top: 4px;
+}
+.contact-or {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0 4px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.contact-or::before,
+.contact-or::after {
+  content: "";
+  flex: 1;
+  height: 1.5px;
+  background: var(--soft);
+}
+.note-hint {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.pow-reload-btn {
+  margin-top: 8px;
+}
+.open-limit-action {
+  margin: 10px 0 0;
+}
 .cart-empty {
   padding: 8px 0 4px;
 }

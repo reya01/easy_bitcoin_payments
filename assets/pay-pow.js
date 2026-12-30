@@ -29,9 +29,17 @@
   }
   function showPowErr(msg) {
     if (!status) return;
-    status.textContent = msg;
+    status.textContent = msg + " ";
     status.classList.remove("muted");
     status.classList.add("err");
+    var reloadBtn = document.createElement("button");
+    reloadBtn.type = "button";
+    reloadBtn.className = "btn pow-reload-btn";
+    reloadBtn.textContent = "Reload page";
+    reloadBtn.addEventListener("click", function () {
+      window.location.reload();
+    });
+    status.appendChild(reloadBtn);
   }
   form.addEventListener("submit", function (e) {
     if (submitting) {

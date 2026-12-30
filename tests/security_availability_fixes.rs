@@ -659,6 +659,19 @@ async fn dos_hardening_admin_api_split_static_assets_pay_page_caps_waiters_and_p
         .await
         .unwrap();
     assert_eq!(fourth.status(), 429);
+    let fourth_body = fourth.text().await.unwrap();
+    assert!(
+        fourth_body.contains("id=\"pay-open-limit-err\""),
+        "per-IP open-limit 429 must mark #pay-open-limit-err: {fourth_body}"
+    );
+    assert!(
+        fourth_body.contains("wait about"),
+        "per-IP open-limit 429 must include dynamic wait estimate: {fourth_body}"
+    );
+    assert!(
+        fourth_body.contains("/assets/pay-cart.js"),
+        "per-IP open-limit 429 must load pay-cart.js for the Return to open payment link"
+    );
     // Marking one invoice paid frees the IP's slot immediately (next POST from
     // that IP passes the per-IP open cap and reaches the PoW check -> 400, not 429).
     let paid_id = created_ids[0].clone();

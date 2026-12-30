@@ -116,6 +116,10 @@ pub struct Facts {
     /// Seconds since the payout address last changed from an earlier address;
     /// `None` if it has never been changed after initial setup.
     pub payout_changed_age_secs: Option<i64>,
+    /// True when Branta is enabled and reported a key/signing problem.
+    pub branta_key_error: bool,
+    /// True when Pay Pages or Manual Invoices are enabled on the Get Paid tab.
+    pub get_paid_active: bool,
 }
 
 /// How long Home warns after the payout address changes (72 hours).
@@ -435,12 +439,14 @@ pub fn build(f: &Facts) -> Vec<Check> {
             &format!("{} shop notification(s) failed", f.webhooks_failed),
             "Your shop was not told about some payments. Check the shop address on the Connect tab and send a test.",
         );
-    } else if !f.webhook_configured && (f.custom_webhooks_active == 0 || f.plugin_seen.is_some()) {
+    } else if !f.webhook_configured
+        && (f.plugin_seen.is_some() || (f.custom_webhooks_active == 0 && !f.get_paid_active))
+    {
         push(
             "webhooks",
             Level::Warn,
             "Your shop is not connected yet",
-            "Orders will not be marked paid automatically. Open the Connect tab to finish.",
+            "WooCommerce orders will not be marked paid automatically. Open the Connect tab to finish (or skip this if you only plan to use Get Paid).",
         );
     } else if f.webhook_configured {
         push(
@@ -449,12 +455,19 @@ pub fn build(f: &Facts) -> Vec<Check> {
             "Your shop is receiving payment notices",
             "No failed notifications.",
         );
-    } else if f.custom_webhooks_failed == 0 {
+    } else if f.custom_webhooks_active > 0 && f.custom_webhooks_failed == 0 {
         push(
             "webhooks",
             Level::Ok,
             "Custom payment notifications are on",
             "No failed notifications.",
+        );
+    } else if f.get_paid_active {
+        push(
+            "webhooks",
+            Level::Ok,
+            "Get Paid is active (no WooCommerce shop linked)",
+            "Pay Pages and Invoices work without a WooCommerce shop. Open Connect anytime if you also want to link WooCommerce.",
         );
     }
 
@@ -464,6 +477,15 @@ pub fn build(f: &Facts) -> Vec<Check> {
             Level::Warn,
             &format!("{} custom notification(s) failed", f.custom_webhooks_failed),
             "Some notifications to your own tools failed. Check Paid notifications for your own tools and the notification log on the Connect tab.",
+        );
+    }
+
+    if f.branta_key_error {
+        push(
+            "branta",
+            Level::Warn,
+            "Wallet checkmark (Branta) needs attention",
+            "Branta rejected your saved API key or could not sign requests. Normal payments still work. Open Settings → Safety → Wallet checkmark (Branta) to fix or turn it off.",
         );
     }
 
@@ -1122,5 +1144,32 @@ mod tests {
             f.payout_changed_age_secs = Some(age);
             assert!(build(&f).iter().all(|x| x.id != "payout_changed_recently"));
         }
+    }
+
+    #[test]
+    fn branta_key_error_surfaces_as_home_warning() {
+        let mut f = healthy();
+        assert!(build(&f).iter().all(|x| x.id != "branta"));
+        f.branta_key_error = true;
+        let c = build(&f);
+        let line = find(&c, "branta");
+        assert_eq!(line.level, Level::Warn);
+        assert!(line.title.contains("Branta"));
+        assert!(line.detail.contains("Normal payments still work"));
+    }
+
+    #[test]
+    fn get_paid_only_server_does_not_warn_about_unconnected_woocommerce() {
+        let mut f = healthy();
+        f.webhook_configured = false;
+        f.get_paid_active = true;
+        f.plugin_seen = None;
+        let c = build(&f);
+        assert_eq!(find(&c, "webhooks").level, Level::Ok);
+        assert!(find(&c, "webhooks").title.contains("Get Paid"));
+
+        // Once WooCommerce plugin is seen, missing shop webhook warns again.
+        f.plugin_seen = Some("0.4.0-rc1".into());
+        assert_eq!(find(&build(&f), "webhooks").level, Level::Warn);
     }
 }

@@ -51,6 +51,14 @@ main {
   color: var(--fg);
 }
 
+.noprint-back {
+  display: inline-block;
+  margin-top: 8px;
+  font-weight: 700;
+  color: var(--fg);
+  text-decoration: underline;
+}
+
 .banner {
   background: var(--warn-bg);
   border: 2px solid var(--line);

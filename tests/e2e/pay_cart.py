@@ -92,11 +92,21 @@ CATALOG_HTML = """<!doctype html>
 </html>"""
 
 
-def single_item_html(slug, title, unit, currency, max_qty, allow_qty, shipping=None, shipping_note=None):
+def single_item_html(slug, title, unit, currency, max_qty, allow_qty, shipping=None, shipping_note=None, cart_enabled=True, open_limit_err=False):
     qty_block = ""
     ship_attr = f' data-shipping="{shipping}"' if shipping else ""
     ship_note = f'<div class="ship-note">+ {currency} {shipping} flat shipping (once per order)</div>' if shipping else ""
     ship_reqs = f'<div class="ship-reqs">{shipping_note}</div>' if shipping_note else ""
+    cart_box = (
+        f'<div id="item-cart-box" class="item-cart-box hidden" data-cart-single data-slug="{slug}" data-title="{title}" data-unit="{unit}" data-currency="{currency}" data-max-qty="{max_qty}" data-max-items="20" data-max-units="100">'
+        f'<button type="button" class="btn cart-secondary-btn" id="item-add-cart-btn">Add to cart</button>'
+        f'<div id="item-cart-feedback" class="cart-added-box hidden" role="status" aria-live="polite"></div>'
+        f'</div>'
+        f'<div id="item-solo-divider" class="contact-or hidden"><span>or buy just this item now</span></div>'
+    ) if cart_enabled else ""
+    err_html = (
+        '<div class="err" id="pay-open-limit-err" data-open-limit="1" role="alert">You already have several open unpaid payment requests on this connection. Finish paying one or wait about 10 minutes for the oldest one to expire before starting another.</div>'
+    ) if open_limit_err else ""
     if allow_qty and max_qty > 1:
         opts = "".join(f'<option value="{q}">{q}</option>' for q in range(1, max_qty + 1))
         qty_block = (
@@ -106,6 +116,7 @@ def single_item_html(slug, title, unit, currency, max_qty, allow_qty, shipping=N
             f'<div class="amt-total" id="qty-total" aria-live="polite"></div></div>'
             f'<label class="lbl" for="quantity">Quantity</label>'
             f'<select id="quantity" name="quantity">{opts}</select>'
+            f'{cart_box}'
             f'<button class="btn primary" id="pay-submit-btn" type="submit">Pay with Bitcoin</button>'
         )
         qty_js = '<script src="/assets/pay-qty.js" defer></script>'
@@ -113,7 +124,8 @@ def single_item_html(slug, title, unit, currency, max_qty, allow_qty, shipping=N
         qty_block = (
             f'<div class="amt-box"><div class="amt-lbl">Amount</div>'
             f'<div class="amt">{currency} {unit}</div>{ship_note}{ship_reqs}</div>'
-            f'<button class="btn primary" type="submit">Pay {currency} {unit} with Bitcoin</button>'
+            f'{cart_box}'
+            f'<button class="btn primary" id="pay-submit-btn" type="submit">Pay {currency} {unit} with Bitcoin</button>'
         )
         qty_js = ""
     return f"""<!doctype html>
@@ -130,13 +142,10 @@ def single_item_html(slug, title, unit, currency, max_qty, allow_qty, shipping=N
 <header><div class="brand"><span class="dot" aria-hidden="true"></span><div><h1>Roast &amp; Press</h1><div class="sub">Bitcoin payment (Lightning or Ark)</div></div></div></header>
 <div class="back-catalog-wrap cart-top-row"><a class="back-catalog" href="/pay">← All items</a><a id="cart-header-pill" class="cart-pill hidden" href="/pay/cart">Cart (0)</a></div>
 <h2 class="title">{title}</h2>
+{err_html}
 <form method="post" action="/pay/{slug}">
 {qty_block}
 </form>
-<div id="item-cart-box" class="item-cart-box hidden" data-cart-single data-slug="{slug}" data-title="{title}" data-unit="{unit}" data-currency="{currency}" data-max-qty="{max_qty}" data-max-items="20" data-max-units="100">
-<button type="button" class="btn cart-secondary-btn" id="item-add-cart-btn">Add to cart</button>
-<div id="item-cart-feedback" class="cart-added-box hidden" role="status" aria-live="polite"></div>
-</div>
 <footer><span>No account or tracking.</span><span>Easy Bitcoin Payments</span></footer>
 </article>
 </main>
@@ -364,6 +373,16 @@ class CartServer:
                         200, "text/html; charset=utf-8",
                         single_item_html("tea", "Euro Tea", "10.00", "EUR", 5, False).encode("utf-8"),
                     )
+                if path == "/pay/tips":
+                    return self.send_with_headers(
+                        200, "text/html; charset=utf-8",
+                        single_item_html("tips", "Tip Jar", "5.00", "USD", 1, False, cart_enabled=False).encode("utf-8"),
+                    )
+                if path == "/pay/open-limit":
+                    return self.send_with_headers(
+                        429, "text/html; charset=utf-8",
+                        single_item_html("coffee", "Coffee Beans", "19.99", "USD", 3, True, open_limit_err=True).encode("utf-8"),
+                    )
                 if path == "/pay/poster":
                     return self.send_with_headers(
                         200, "text/html; charset=utf-8",
@@ -479,9 +498,16 @@ def main():
                 pr.append(f"expected USD 19.99 in bar, got {p.inner_text('#cart-bar-total')!r}")
             if not p.locator('[data-slug="tea"] a.cart-sep-btn:text-is("Buy separately")').count():
                 pr.append("EUR tea item must switch to 'Buy separately' link while cart has USD items")
+            if "Different currency" not in p.inner_text('[data-slug="tea"] .cart-cap-hint'):
+                pr.append(f"EUR tea must explain why it says Buy separately, got {p.inner_text('[data-slug=\"tea\"]')!r}")
 
-            # Increment coffee to 2, add mug (maxQty=1).
+            # Increment coffee to 2, then 3 (maxQty=3) to verify cap hint, then back to 2 and add mug (maxQty=1).
             p.click('[data-slug="coffee"] button[aria-label="Increase quantity of Coffee Beans"]')
+            p.click('[data-slug="coffee"] button[aria-label="Increase quantity of Coffee Beans"]')
+            p.wait_for_timeout(80)
+            if "Max 3 per order" not in p.inner_text('[data-slug="coffee"] .cart-cap-hint'):
+                pr.append("coffee at maxQty=3 must explain 'Max 3 per order'")
+            p.click('[data-slug="coffee"] button[aria-label="Decrease quantity of Coffee Beans"]')
             p.click('[data-slug="mug"] .cart-add-btn')
             p.wait_for_timeout(100)
             if p.inner_text("#cart-bar-count").strip() != "3 items":
@@ -513,11 +539,21 @@ def main():
             p.select_option("#quantity", "2")
             p.click("#item-add-cart-btn")
             p.wait_for_timeout(100)
+            if not p.is_visible("#item-solo-divider"):
+                pr.append("single-item page must reveal #item-solo-divider once cart CTA is shown")
+            if "primary" in (p.get_attribute("#pay-submit-btn", "class") or "").split():
+                pr.append("single-item submit button must demote from .primary when Review cart & pay CTA is visible")
             if not p.is_visible("#cart-header-pill") or p.inner_text("#cart-header-pill").strip() != "Cart (2)":
                 pr.append(f"expected visible 'Cart (2)' pill, got {p.inner_text('#cart-header-pill')!r}")
             if "Added to cart" not in p.inner_text("#item-cart-feedback"):
                 pr.append(f"expected added confirmation, got {p.inner_text('#item-cart-feedback')!r}")
             pr.extend(overflow_problem(p, "/pay/coffee added"))
+
+            # Non-cart directory page (/pay/tips) still hydrates Cart (2) pill so the buyer never loses their cart.
+            p.goto(srv.origin + "/pay/tips")
+            p.wait_for_timeout(150)
+            if not p.is_visible("#cart-header-pill") or p.inner_text("#cart-header-pill").strip() != "Cart (2)":
+                pr.append(f"non-cart page /pay/tips must still hydrate Cart (2) pill, got {p.inner_text('#cart-header-pill')!r}")
 
             p.goto(srv.origin + "/pay/tea")
             p.wait_for_timeout(150)
@@ -825,6 +861,32 @@ def main():
             pr.extend(sherrs)
             check("flat-rate shipping live previews on /pay/{slug}, /pay bar, and /pay/cart breakdown (390px)", pr)
             ship_ctx.close()
+
+            # 9. Open-limit recovery: pending checkout records ebp_last_open_invoice_v1 and
+            #    #pay-open-limit-err appends a 'Return to your open payment →' link.
+            ol_ctx = browser.new_context(viewport={"width": 390, "height": 844})
+            olp = ol_ctx.new_page()
+            olerrs = []
+            olp.on("pageerror", lambda e: olerrs.append(str(e)))
+            watch_csp(olp, olerrs)
+            pr = []
+            srv.inv_status = "pending"
+            olp.goto(srv.origin + "/i/inv_cart_1")
+            olp.wait_for_timeout(400)
+            olp.goto(srv.origin + "/pay/open-limit")
+            olp.wait_for_timeout(150)
+            ret_link = olp.locator('#pay-open-limit-err .open-limit-action a')
+            if not ret_link.count():
+                pr.append("#pay-open-limit-err must append Return to your open payment link when open invoice is tracked")
+            else:
+                if ret_link.get_attribute("href") != "/i/inv_cart_1":
+                    pr.append(f"unexpected open-limit return href: {ret_link.get_attribute('href')!r}")
+                if "Return to your open payment" not in ret_link.inner_text():
+                    pr.append(f"unexpected open-limit return text: {ret_link.inner_text()!r}")
+            pr.extend(overflow_problem(olp, "/pay/open-limit"))
+            pr.extend(olerrs)
+            check("per-IP open-limit banner links back to the buyer's last open checkout", pr)
+            ol_ctx.close()
             browser.close()
     finally:
         srv.stop()

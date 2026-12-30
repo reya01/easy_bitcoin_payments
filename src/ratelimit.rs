@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use governor::{DefaultKeyedRateLimiter, Quota};
@@ -404,7 +404,96 @@ impl SmoothLimiter {
     }
 }
 
+/// True when the request explicitly asks for an HTML browser page rather than
+/// JSON/API data (e.g. a shopper navigating to `/pay`, `/i/{id}`, or `/r/{token}`).
+pub fn prefers_html(headers: &HeaderMap) -> bool {
+    let Some(accept) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let lower = accept.to_ascii_lowercase();
+    lower.contains("text/html") && !lower.trim_start().starts_with("application/json")
+}
+
+/// Choose a safe same-origin recovery href for an HTML wait/rate-limit page.
+fn safe_retry_href(path: &str) -> &str {
+    if matches!(
+        path,
+        "/" | "/admin" | "/dashboard" | "/setup" | "/pay" | "/pay/cart"
+    ) {
+        return path;
+    }
+    if let Some(rest) = path.strip_prefix("/pay/") {
+        if !rest.is_empty()
+            && rest.len() <= 64
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return path;
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/i/") {
+        if !rest.is_empty()
+            && rest.len() <= 64
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return path;
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/r/") {
+        if !rest.is_empty()
+            && rest.len() <= 96
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return path;
+        }
+    }
+    "/pay"
+}
+
+/// Render a friendly self-contained HTML wait card for rate-limited (`429`) or
+/// temporarily busy (`503`) browser navigations (zero inline JS, strict CSP).
+pub fn html_wait_response(
+    status: StatusCode,
+    retry_after_secs: u64,
+    title: &str,
+    body: &str,
+    path: &str,
+    action_label: &str,
+) -> Response {
+    let href = safe_retry_href(path);
+    let safe_html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
+         <meta name=\"color-scheme\" content=\"light dark\">\
+         <meta name=\"robots\" content=\"noindex, nofollow\">\
+         <title>Please wait a moment</title>\
+         <link rel=\"stylesheet\" href=\"/assets/pay.css\"></head>\
+         <body><main><article class=\"sheet\">\
+         <h2 class=\"title\">{title}</h2>\
+         <p class=\"desc\">{body}</p>\
+         <p><a class=\"btn primary\" href=\"{href}\">{action_label}</a></p>\
+         </article></main></body></html>"
+    );
+    (
+        status,
+        [
+            (header::RETRY_AFTER, retry_after_secs.to_string()),
+            (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        safe_html,
+    )
+        .into_response()
+}
+
 /// axum middleware for [`SmoothLimiter`]: 429 + Retry-After when over quota.
+/// Returns a styled HTML wait page for browser `GET` navigations and plain text
+/// for JSON/API callers.
 pub async fn limit_smooth(
     State(limiter): State<Arc<SmoothLimiter>>,
     req: Request,
@@ -413,6 +502,19 @@ pub async fn limit_smooth(
     let key = limiter.client_key(&req);
     if limiter.allow(&key) {
         next.run(req).await
+    } else if prefers_html(req.headers()) {
+        let wait = limiter.retry_after_secs;
+        let body = format!(
+            "Too many requests arrived from this connection at once. Please wait about {wait} seconds, then try again."
+        );
+        html_wait_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            wait,
+            "Please wait a moment",
+            &body,
+            req.uri().path(),
+            "Try again",
+        )
     } else {
         (
             StatusCode::TOO_MANY_REQUESTS,
@@ -435,41 +537,15 @@ pub async fn limit_smooth_html(
         next.run(req).await
     } else {
         let wait = limiter.retry_after_secs;
-        let path = req.uri().path();
-        let back_href = if path == "/pay"
-            || (path.starts_with("/pay/")
-                && path.len() <= 64
-                && path[5..]
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-        {
-            path
-        } else {
-            "/pay"
-        };
-        let safe_html = format!(
-            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-             <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
-             <meta name=\"color-scheme\" content=\"light dark\">\
-             <meta name=\"robots\" content=\"noindex, nofollow\">\
-             <title>Please wait a moment</title>\
-             <link rel=\"stylesheet\" href=\"/assets/pay.css\"></head>\
-             <body><main><article class=\"sheet\">\
-             <h2 class=\"title\">Too many payment attempts</h2>\
-             <p class=\"desc\">Please wait about {wait} seconds, then go back and try again.</p>\
-             <p><a class=\"btn\" href=\"{back_href}\">Back to payment page</a></p>\
-             </article></main></body></html>"
-        );
-        (
+        let body = format!("Please wait about {wait} seconds, then go back and try again.");
+        html_wait_response(
             StatusCode::TOO_MANY_REQUESTS,
-            [
-                (header::RETRY_AFTER, wait.to_string()),
-                (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
-                (header::CACHE_CONTROL, "no-store".to_string()),
-            ],
-            safe_html,
+            wait,
+            "Too many payment attempts",
+            &body,
+            req.uri().path(),
+            "Back to payment page",
         )
-            .into_response()
     }
 }
 
@@ -512,10 +588,25 @@ pub fn allow_keyed(limit: u32, key: &str, now: i64) -> bool {
 }
 
 /// axum middleware: 429 + `Retry-After` when the client is over the limit.
+/// Returns a styled HTML wait page for browser navigations and plain text for
+/// JSON/API callers.
 pub async fn limit(State(limiter): State<Arc<RateLimiter>>, req: Request, next: Next) -> Response {
     let key = limiter.client_key(&req);
     if limiter.allow(&key, now_unix()) {
         next.run(req).await
+    } else if prefers_html(req.headers()) {
+        let wait = u64::try_from(limiter.window_secs.max(1)).unwrap_or(60);
+        let body = format!(
+            "The server is handling many requests right now. Please wait about {wait} seconds, then try again."
+        );
+        html_wait_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            wait,
+            "Please wait a moment",
+            &body,
+            req.uri().path(),
+            "Try again",
+        )
     } else {
         (
             StatusCode::TOO_MANY_REQUESTS,
@@ -1152,5 +1243,31 @@ mod tests {
         // After the window expires, the next request triggers a single prune and clears the flood.
         assert!(l.allow("after_flood", now + WINDOW_SECS));
         assert_eq!(l.hits.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn prefers_html_distinguishes_browsers_from_api_callers_and_keeps_retry_href_safe() {
+        let mut h = HeaderMap::new();
+        assert!(!prefers_html(&h));
+        h.insert(header::ACCEPT, "application/json".parse().unwrap());
+        assert!(!prefers_html(&h));
+        h.insert(
+            header::ACCEPT,
+            "application/json, text/html;q=0.5".parse().unwrap(),
+        );
+        assert!(!prefers_html(&h));
+        h.insert(
+            header::ACCEPT,
+            "text/html,application/xhtml+xml,*/*;q=0.8".parse().unwrap(),
+        );
+        assert!(prefers_html(&h));
+
+        assert_eq!(safe_retry_href("/pay"), "/pay");
+        assert_eq!(safe_retry_href("/pay/coffee"), "/pay/coffee");
+        assert_eq!(safe_retry_href("/pay/cart"), "/pay/cart");
+        assert_eq!(safe_retry_href("/i/inv_abc123"), "/i/inv_abc123");
+        assert_eq!(safe_retry_href("/r/rcpt_deadbeef"), "/r/rcpt_deadbeef");
+        assert_eq!(safe_retry_href("/pay/coffee?x=1"), "/pay");
+        assert_eq!(safe_retry_href("//evil.example/pay"), "/pay");
     }
 }

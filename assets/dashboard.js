@@ -493,6 +493,39 @@ function renderBrand(b) {
   function say2(t) { var m = $("brand-msg"); if (m) { m.textContent = t; m.className = "msg ok"; } }
 }
 
+var pendingScrollTarget = null;
+function flushPendingScroll() {
+  if (!pendingScrollTarget) return;
+  var target = $(pendingScrollTarget);
+  if (!target || target.offsetParent === null) return;
+  // Wait until dynamic containers actually have children before consuming the scroll target.
+  if ((pendingScrollTarget === "pl-orders-wrap" || pendingScrollTarget === "pl-list-wrap") && !target.childNodes.length) return;
+  pendingScrollTarget = null;
+  try { target.scrollIntoView({ behavior: "smooth", block: "start" }); } catch (x) {}
+}
+function updateConnectSubtitles(shopConfigured, customActiveCount, customTotalCount) {
+  var wooSub = $("woo-fold-sub");
+  if (wooSub && typeof shopConfigured === "boolean") {
+    wooSub.textContent = (shopConfigured ? "Connected" : "Not set up yet")
+      + " \u00b7 Server address, API key, shop notifications, and a test button.";
+  }
+  var customSub = $("custom-hooks-fold-sub");
+  if (customSub && typeof customActiveCount === "number") {
+    var prefix;
+    if (customActiveCount > 0) {
+      prefix = customActiveCount + " active";
+      if (typeof customTotalCount === "number" && customTotalCount > customActiveCount) {
+        prefix += " (" + (customTotalCount - customActiveCount) + " paused)";
+      }
+    } else if (typeof customTotalCount === "number" && customTotalCount > 0) {
+      prefix = customTotalCount + " paused";
+    } else {
+      prefix = "None set up";
+    }
+    customSub.textContent = prefix + " \u00b7 Send signed paid notices to Zapier, n8n, Make, or your own script.";
+  }
+}
+
 // Settings sections start folded; open the one a link or button is sending the owner to.
 function openFold(id) {
   try { var e = $(id); var d = e && e.closest("details.fold"); if (d) d.open = true; } catch (x) {}
@@ -586,8 +619,10 @@ function signedOut() {
   csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null;
   if (typeof CHEER !== "undefined") { CHEER.busy = false; CHEER.fails = 0; CHEER.nextAt = 0; }
   if (typeof decoratePasskeyInputs === "function") decoratePasskeyInputs();
-  INV.enabled = false; INV.s = null; PL.enabled = false; PL.links = []; PL.orders = []; PL.loadErr = ""; PL.ordersErr = ""; PL.ordMsg = ""; PL.ordersOpenCount = 0; PL.ordersOpenPage = 0; PL.ordersHandledPage = 0; PL.ordersHandledOpen = false; PL.createKind = "simple"; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.editingFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false; invRequestedFold = null;
+  INV.enabled = false; INV.s = null; PL.enabled = false; PL.links = []; PL.orders = []; PL.loadErr = ""; PL.ordersErr = ""; PL.ordMsg = ""; PL.ordersOpenCount = 0; PL.ordersOpenPage = 0; PL.ordersHandledPage = 0; PL.ordersHandledOpen = false; PL.createKind = "simple"; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.editingFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false; invRequestedFold = null; pendingScrollTarget = null;
   if ($("inv-badge")) { $("inv-badge").textContent = "0"; $("inv-badge").classList.add("hidden"); }
+  if ($("woo-fold-sub")) $("woo-fold-sub").textContent = "Server address, API key, shop notifications, and a test button.";
+  if ($("custom-hooks-fold-sub")) $("custom-hooks-fold-sub").textContent = "Send signed paid notices to Zapier, n8n, Make, or your own script.";
   if ($("deliv-fold-sub")) $("deliv-fold-sub").textContent = "Recent payment notifications sent to your shop and custom tools.";
   $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden");
   applyLoginPasskeyFirst(); show("login");
@@ -1858,6 +1893,11 @@ function loadHome() {
     if (!$("fold-sources") || !$("fold-sources").open || !$("src-card").contains(document.activeElement)) renderPriceSources();
     tpPreview();
     loadTestPrompt();
+    var conn = s.connections || {};
+    updateConnectSubtitles(
+      typeof conn.shop_notifications === "boolean" ? conn.shop_notifications : null,
+      typeof conn.custom_webhooks === "number" ? conn.custom_webhooks : null
+    );
     var w = s.wallet || {};
     NEXT_ROUND_AT = w.next_round_at || null;
     // The automatic transfer sends everything in one piece, so it waits while any coin is being
@@ -1866,7 +1906,19 @@ function loadHome() {
     // renew coins by itself, and its balance figure does not always show it).
     IN_ROUND = { sats: Number(w.in_round_sats || 0), coins: Number(w.in_round_coins || 0) };
     SWEEP_WAITS = !!(s.payout_set && (Number((s.counters || {}).renewals_waiting || 0) > 0 || IN_ROUND.sats > 0) && Number(w.offchain_sats || 0) + Number(w.in_transit_sats || 0) > 0);
-    var go = { late: "alerts", webhooks: "hooks", custom_webhooks: "custom_hooks", reserve: "set", backup: "backup" };
+    var go = {
+      late: "alerts",
+      webhooks: "hooks",
+      custom_webhooks: "custom_hooks",
+      payout: "payout",
+      payout_changed_recently: "payout",
+      exit: "exit",
+      reserve: "exit",
+      withdrawals: "withdrawals",
+      balance: "balance",
+      backup: "backup",
+      branta: "branta"
+    };
     var sym = { ok: "\u2713 ", warn: "! ", bad: "\u2715 " };
     // One summary line first: all good (collapsed by default), or auto-expanded when anything needs a look.
     var checks = (s.checks || []).slice(), bad = checks.filter(function (k) { return k.level !== "ok"; }).length;
@@ -1917,10 +1969,22 @@ function loadHome() {
       }
       if (go[k.id] && k.level !== "ok") {
         var openCheck = function () {
-          if (go[k.id] === "backup") { show("set"); openFold("fold-backup"); }
-          else if (go[k.id] === "hooks") { show("hooks"); openFold("fold-woo-shop"); openFold("fold-deliveries"); }
-          else if (go[k.id] === "custom_hooks") { show("hooks"); openFold("fold-custom-hooks"); openFold("fold-deliveries"); }
-          else show(go[k.id]);
+          var dest = go[k.id];
+          if (dest === "backup") { show("set"); openFold("fold-backup"); }
+          else if (dest === "payout") { show("set"); openFold("fold-payout"); }
+          else if (dest === "exit") { show("set"); openFold("ex-box"); }
+          else if (dest === "withdrawals") {
+            show("set");
+            if (s.payout_set) openFold("fold-send-now");
+            else openFold("fold-payout");
+          } else if (dest === "balance") {
+            show("set");
+            if (s.payout_set) { openFold("fold-when"); openFold("fold-send-now"); }
+            else openFold("fold-payout");
+          } else if (dest === "branta") { show("set"); openFold("fold-branta"); }
+          else if (dest === "hooks") { show("hooks"); openFold("fold-woo-shop"); openFold("fold-deliveries"); }
+          else if (dest === "custom_hooks") { show("hooks"); openFold("fold-custom-hooks"); openFold("fold-deliveries"); }
+          else show(dest);
         };
         d.style.cursor = "pointer";
         d.tabIndex = 0;
@@ -1976,9 +2040,10 @@ function loadHome() {
     } else { bal.classList.add("hidden"); }
     var c = s.counters || {}, a = $("attention"), asec = $("attention-sec"), atitle = $("attention-title"); clear(a);
     var n = 0;
-    function makeClickableRow(r, view, foldId) {
+    function makeClickableRow(r, view, foldId, scrollId) {
       var folds = Array.isArray(foldId) ? foldId : (foldId ? [foldId] : []);
       var openRow = function () {
+        pendingScrollTarget = scrollId || null;
         if (view === "inv" && folds.length) {
           invRequestedFold = folds[0];
           if (folds.indexOf("fold-inv-links") >= 0) delete FRESH.payLinks;
@@ -1986,6 +2051,7 @@ function loadHome() {
         }
         show(view);
         folds.forEach(function (fid) { openFold(fid); });
+        if (scrollId) flushPendingScroll();
       };
       r.style.cursor = "pointer";
       r.tabIndex = 0;
@@ -1996,19 +2062,25 @@ function loadHome() {
       });
       return r;
     }
-    function add(label, count, view, foldId) {
+    function add(label, sub, count, view, foldId, scrollId) {
       if (count > 0) {
         n++;
-        a.appendChild(makeClickableRow(row(label, String(count), "bad"), view, foldId));
+        var r = el("div", "", "row");
+        var left = el("span", "", "attn-txt");
+        left.appendChild(el("span", label));
+        if (sub) left.appendChild(el("span", sub, "muted attn-sub"));
+        r.appendChild(left);
+        r.appendChild(el("span", String(count) + " \u203a", "attn-num bad"));
+        a.appendChild(makeClickableRow(r, view, foldId, scrollId));
       }
     }
-    add("Payments that need you", c.unmatched_payments_open || 0, "alerts");
+    add("Payments that need you", "Tap to review and resolve in Alerts.", c.unmatched_payments_open || 0, "alerts");
     var shopFail = c.shop_webhooks_failed != null ? c.shop_webhooks_failed : (c.webhooks_failed || 0);
     var customFail = c.custom_webhooks_failed || 0;
-    add("Notifications failing to reach your shop", shopFail, "hooks", "fold-deliveries");
-    add("Custom notifications failing", customFail, "hooks", ["fold-custom-hooks", "fold-deliveries"]);
-    add("Orders to fulfill", c.pay_link_orders_open || 0, "inv", "fold-inv-links");
-    add("Oversold pay pages", c.oversold_pay_links || 0, "inv", "fold-inv-links");
+    add("Notifications failing to reach your shop", "Tap to inspect the notification log in Connect.", shopFail, "hooks", "fold-deliveries");
+    add("Custom notifications failing", "Tap to inspect custom webhooks in Connect.", customFail, "hooks", ["fold-custom-hooks", "fold-deliveries"]);
+    add("Orders to fulfill", "Tap to contact buyers and mark orders processed.", c.pay_link_orders_open || 0, "inv", "fold-inv-links", "pl-orders-wrap");
+    add("Oversold pay pages", "Tap to restock or pause affected pages.", c.oversold_pay_links || 0, "inv", "fold-inv-links", "pl-list-wrap");
     var pendingOrders = Number(c.invoices_pending || 0);
     if (pendingOrders > 0) {
       var pShop = Number(c.invoices_pending_shop || 0);
@@ -2016,12 +2088,13 @@ function loadHome() {
       var pLink = Number(c.invoices_pending_pay_link || 0);
       var onlyManual = (INV.s === null || INV.enabled) && pManual > 0 && pShop === 0 && pLink === 0;
       var expWord = pendingOrders === 1 ? "expires" : "expire";
-      var label, sub, targetView, targetFold;
+      var label, sub, targetView, targetFold, targetScroll;
       if (onlyManual) {
         label = pendingOrders === 1 ? "Unpaid invoice" : "Unpaid invoices";
         sub = "Waiting for payment \u2014 " + expWord + " automatically if unpaid. Tap to view or cancel in Get Paid.";
         targetView = "inv";
         targetFold = "fold-manual-inv";
+        targetScroll = null;
       } else {
         label = pendingOrders === 1 ? "Unpaid payment request" : "Unpaid payment requests";
         var parts = [];
@@ -2029,9 +2102,11 @@ function loadHome() {
         if (pManual > 0) parts.push(pManual + (pManual === 1 ? " invoice" : " invoices"));
         if (pLink > 0) parts.push(pLink + (pLink === 1 ? " Pay Page" : " Pay Pages"));
         sub = (parts.length ? parts.join(", ") + " waiting for payment" : "Customers have not paid yet")
-          + " \u2014 " + expWord + " automatically if unpaid. Tap to view in Payments.";
+          + " \u2014 " + expWord + " automatically if unpaid. Tap to view in Payments."
+          + (pManual > 0 ? " Manage manual invoices under Get Paid \u2192 Invoices." : "");
         targetView = "orders";
         targetFold = null;
+        targetScroll = "orders-heading";
       }
       var prRow = el("div", "", "row");
       var left = el("span", "", "attn-txt");
@@ -2039,7 +2114,7 @@ function loadHome() {
       left.appendChild(el("span", sub, "muted attn-sub"));
       prRow.appendChild(left);
       prRow.appendChild(el("span", String(pendingOrders) + " \u203a", "attn-num"));
-      a.appendChild(makeClickableRow(prRow, targetView, targetFold));
+      a.appendChild(makeClickableRow(prRow, targetView, targetFold, targetScroll));
     }
     if (atitle) atitle.textContent = n > 0 ? "Needs attention" : "Waiting for payment";
     if (asec) asec.classList.toggle("hidden", n === 0 && pendingOrders === 0);
@@ -2284,6 +2359,7 @@ function loadOrders() {
     });
     if (!list.length) o.appendChild(el("span", "No payments yet. Try one above to see your checkout.", "muted"));
     pagerFor(o, "orders", list.length, loadOrders);
+    flushPendingScroll();
   }).catch(function (e) { if (g === GEN.orders) $("orders").textContent = e.message; });
 }
 
@@ -2657,6 +2733,7 @@ function hook(body, doneMsg) {
     if ($("hook-code")) $("hook-code").value = "";
     resetPkInputs();
     say("hook-msg", doneMsg);
+    updateConnectSubtitles(body.url !== null, null);
     var box = $("hook-secret-box");
     if (r && r.webhook_secret) { $("hook-secret").textContent = r.webhook_secret; box.classList.remove("hidden"); } else box.classList.add("hidden");
   }).catch(function (e) { say("hook-msg", e.message, true); });
@@ -2727,6 +2804,8 @@ function loadCustomWebhooks() {
   api("GET", "/api/v1/admin/webhook-endpoints").then(function (r) {
     clear(box);
     var eps = (r && r.endpoints) || [];
+    var activeCount = eps.filter(function (ep) { return ep.active; }).length;
+    updateConnectSubtitles(null, activeCount, eps.length);
     var max = (r && r.max_endpoints) || 5;
     var addBtn = $("wh-add");
     if (addBtn) addBtn.disabled = eps.length >= max;
@@ -4590,14 +4669,26 @@ function renderPayLinksSettings() {
   var tb = el("div", "", "btns");
   tb.appendChild(button(PL.enabled ? "Turn Pay Pages off" : "Turn Pay Pages on", function (btn) {
     var turningOn = !PL.enabled;
-    btn.disabled = true;
-    api("POST", "/api/v1/admin/pay-links/enabled", { enabled: turningOn })
-      .then(function () {
-        if (turningOn) celebrate("cool", "Pay Pages are live!", "Congrats — share your link and get paid in Bitcoin.");
-        return loadPayLinks(true);
-      })
-      .catch(function (e) { say("pl-set-msg", e.message, true); })
-      .then(function () { btn.disabled = false; });
+    var doToggle = function () {
+      btn.disabled = true;
+      api("POST", "/api/v1/admin/pay-links/enabled", { enabled: turningOn })
+        .then(function () {
+          if (turningOn) celebrate("cool", "Pay Pages are live!", "Congrats — share your link and get paid in Bitcoin.");
+          return loadPayLinks(true);
+        })
+        .catch(function (e) { say("pl-set-msg", e.message, true); })
+        .then(function () { btn.disabled = false; });
+    };
+    if (!turningOn) {
+      askConfirm({
+        title: "Turn Pay Pages off?",
+        body: "Your /pay pages will stop accepting new payments right away. Past payments and any open Orders to fulfill stay accessible here.",
+        cancel: "Keep on",
+        ok: "Turn off"
+      }).then(function (yes) { if (yes) doToggle(); });
+    } else {
+      doToggle();
+    }
   }, PL.enabled ? "" : "primary"));
   sbox.appendChild(tb);
   var sm = el("p", "", "msg hidden"); sm.id = "pl-set-msg"; sbox.appendChild(sm);
@@ -4725,19 +4816,37 @@ function plBuildOrderCard(o, isHandled) {
     var cRow = el("div", "", "pl-ord-contact");
     cRow.setAttribute("data-pl-order-contact", o.invoice_id);
     cRow.appendChild(el("span", "Contact: " + contactText));
-    var copyBtn = button("Copy contact", function (btn) {
-      var orig = btn.getAttribute("data-orig-label") || btn.textContent;
-      btn.setAttribute("data-orig-label", orig);
-      plCopyText(
-        contactText,
-        function () {
-          btn.textContent = "\u2713 Copied!";
-          setTimeout(function () { btn.textContent = orig; }, 1800);
-        },
-        function () { say("pl-ord-msg", "Could not copy automatically. Copy the contact above manually.", true); }
-      );
-    }, "small");
-    cRow.appendChild(copyBtn);
+    function makeCopyAction(label, value) {
+      return button(label, function (btn) {
+        var orig = btn.getAttribute("data-orig-label") || btn.textContent;
+        btn.setAttribute("data-orig-label", orig);
+        plCopyText(
+          value,
+          function () {
+            btn.textContent = "\u2713 Copied!";
+            setTimeout(function () { btn.textContent = orig; }, 1800);
+          },
+          function () { say("pl-ord-msg", "Could not copy automatically. Copy the contact above manually.", true); }
+        );
+      }, "small");
+    }
+    var emailVal = (o.buyer_contact && o.buyer_contact.email) ? String(o.buyer_contact.email).trim() : "";
+    var handleVal = (o.buyer_contact && o.buyer_contact.handle) ? String(o.buyer_contact.handle).trim() : "";
+    if (emailVal) {
+      cRow.appendChild(makeCopyAction("Copy email", emailVal));
+      if (/^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/.test(emailVal)) {
+        var mailLink = el("a", "Email buyer", "btn small");
+        mailLink.href = "mailto:" + emailVal + "?subject=" + encodeURIComponent("Your order: " + (o.pay_link_title || "Bitcoin payment"));
+        cRow.appendChild(mailLink);
+      }
+    }
+    if (handleVal) {
+      var hLabel = /^npub1/i.test(handleVal) ? "Copy npub (White Noise)" : "Copy @handle";
+      cRow.appendChild(makeCopyAction(hLabel, handleVal));
+    }
+    if (!emailVal && !handleVal) {
+      cRow.appendChild(makeCopyAction("Copy contact", contactText));
+    }
     card.appendChild(cRow);
   }
   if (o.note) {
@@ -5144,6 +5253,7 @@ function renderPayLinksList() {
         eKind.setAttribute("data-pl-edit-kind", l.slug);
         var optSimple = el("option", "Simple pay page (tips & donations)"); optSimple.value = "simple";
         var optStore = el("option", "One-page store \u2014 Early testing (orders & phone alerts)"); optStore.value = "store";
+        if (!l.fixed_amount) optStore.disabled = true;
         eKind.appendChild(optSimple);
         eKind.appendChild(optStore);
         eKind.value = l.kind === "store" ? "store" : "simple";
@@ -5190,7 +5300,7 @@ function renderPayLinksList() {
           var eShipL = el("label", "Flat shipping (" + l.currency + ", optional)");
           eShipL.appendChild(eShip);
           ebox.appendChild(eShipL);
-          ebox.appendChild(el("div", "Added once per order \u2014 never multiplied by quantity. In a multi-item cart, only the highest flat shipping fee applies. Leave blank for none.", "muted"));
+          ebox.appendChild(el("div", "Added once per order \u2014 never multiplied by quantity. In a multi-item cart, only the highest flat shipping fee applies. EBP does not collect street addresses \u2014 after payment, contact the buyer in Orders to fulfill to arrange shipping.", "muted"));
         }
         if (eShipNote) {
           var eShipNoteL = el("label", "Shipping requirements / note (optional)");
@@ -5241,6 +5351,7 @@ function renderPayLinksList() {
         eSortWrap.appendChild(el("div", "Lower numbers appear first on /pay.", "muted"));
         eGrid.appendChild(eSortWrap);
 
+        var syncEditQty = null;
         if (l.fixed_amount) {
           eMaxQty = el("input"); eMaxQty.type = "number"; eMaxQty.min = "1"; eMaxQty.max = "50"; eMaxQty.step = "1";
           eMaxQty.value = String(l.max_quantity || 10);
@@ -5248,26 +5359,47 @@ function renderPayLinksList() {
           var eMaxWrap = el("div");
           var eMaxL = el("label", "Max per order (1–50)"); eMaxL.appendChild(eMaxQty); eMaxWrap.appendChild(eMaxL);
           eGrid.appendChild(eMaxWrap);
-          var syncEditQty = function () { eMaxQty.disabled = !eAllowQty.checked; };
+          syncEditQty = function () { eMaxQty.disabled = !eAllowQty.checked; };
           syncEditQty();
           eAllowQty.addEventListener("change", syncEditQty);
         }
 
+        var autoClearedForSimple = false;
         function syncEditKindHint() {
           if (eFixedL && eFixedL.firstChild) {
             eFixedL.firstChild.nodeValue = (eKind.value === "store" ? "Price per item (" : "Fixed price (") + l.currency + ")";
           }
           if (eKind.value === "store") {
+            autoClearedForSimple = false;
             eKindHint.textContent = "One-page store pages show up in Orders to fulfill when paid and alert your phone (when Phone alerts are on).";
             return;
           }
           var hasStoreFlags = eReqContact.checked || !!(eShip && eShip.value.trim()) || !!(eShipNote && eShipNote.value.trim()) || eStock.value.trim() !== "" || !!(eAllowQty && eAllowQty.checked);
-          eKindHint.textContent = hasStoreFlags
-            ? "Note: turning off buyer contact, shipping, stock limit, and quantity below is required for this page to act as a Simple pay page."
-            : "Simple pay pages skip the Orders to fulfill checklist.";
+          if (hasStoreFlags) {
+            autoClearedForSimple = false;
+            eKindHint.textContent = "Note: turning off buyer contact, shipping, stock limit, and quantity below is required for this page to act as a Simple pay page.";
+          } else if (autoClearedForSimple) {
+            eKindHint.textContent = "Store-only options (buyer contact, shipping, stock limit, and quantity) were cleared for Simple mode \u2014 click Save changes to apply.";
+          } else if (!l.fixed_amount) {
+            eKindHint.textContent = "Simple pay pages skip the Orders to fulfill checklist. To switch to a fixed-price One-page store, create a new page with a fixed price.";
+          } else {
+            eKindHint.textContent = "Simple pay pages skip the Orders to fulfill checklist.";
+          }
         }
         eKind.addEventListener("change", function () {
-          if (eKind.value === "store" && !eReqContact.checked) eReqContact.checked = true;
+          if (eKind.value === "store") {
+            if (!eReqContact.checked) eReqContact.checked = true;
+          } else {
+            var hadStoreFlags = eReqContact.checked || !!(eShip && eShip.value.trim()) || !!(eShipNote && eShipNote.value.trim()) || eStock.value.trim() !== "" || !!(eAllowQty && eAllowQty.checked);
+            if (hadStoreFlags) {
+              eReqContact.checked = false;
+              if (eShip) eShip.value = "";
+              if (eShipNote) eShipNote.value = "";
+              eStock.value = "";
+              if (eAllowQty) { eAllowQty.checked = false; if (syncEditQty) syncEditQty(); }
+              autoClearedForSimple = true;
+            }
+          }
           syncEditKindHint();
         });
         eReqContact.addEventListener("change", syncEditKindHint);
@@ -5666,15 +5798,32 @@ function renderPayLinks() {
       box.appendChild(offListWrap);
       renderPayLinksList();
     }
+    flushPendingScroll();
     return;
   }
 
   // 1. Compact top bar: your public /pay page + New pay page CTA.
   var intro = el("div", "", "card");
-  intro.appendChild(el("strong", "Your public Pay Pages address"));
   var dirUrl = PL.base + "/pay";
+  var hasLinks = PL.links.length > 0;
+  var cartCurrencyCounts = {};
+  var cartReady = false;
+  PL.links.forEach(function (item) {
+    if (item && item.active && item.show_in_directory !== false && item.fixed_amount) {
+      var cc = String(item.currency || "").toUpperCase();
+      cartCurrencyCounts[cc] = (cartCurrencyCounts[cc] || 0) + 1;
+      if (cartCurrencyCounts[cc] >= 2) cartReady = true;
+    }
+  });
+  intro.appendChild(el("strong", cartReady ? "Your storefront & multi-item cart" : "Your public Pay Pages address"));
   intro.appendChild(el("div", dirUrl, "pl-url"));
-  intro.appendChild(el("p", "Share this main page or any individual page below. Every visitor gets a fresh Lightning & Ark checkout.", "muted"));
+  if (!hasLinks) {
+    intro.appendChild(el("p", "Create your first pay page below \u2014 once you add one, your shareable /pay storefront will go live at this address.", "muted"));
+  } else if (cartReady) {
+    intro.appendChild(el("p", "Share this storefront link so customers can add multiple items to one cart and pay once \u2014 or copy any individual item link below. (Items in different currencies are bought separately.)", "muted"));
+  } else {
+    intro.appendChild(el("p", "Share this main page or any individual page below. Every visitor gets a fresh Lightning & Ark checkout.", "muted"));
+  }
   if (plIsLocalBase(PL.base)) {
     intro.appendChild(el("p", "This uses your server\u2019s current address. Once you connect your own domain (Settings \u2192 Use your own address), share that address instead.", "muted"));
   }
@@ -5685,14 +5834,16 @@ function renderPayLinks() {
     PL.msg = ""; PL.msgErr = false;
     renderPayLinks();
   }, PL.creating ? "" : "primary"));
-  var dirOpen = plOpenLink(dirUrl, "Open");
-  if (dirOpen) dirRow.appendChild(dirOpen);
-  if (typeof navigator.share === "function") {
-    dirRow.appendChild(button("Share main link", function (btn) {
-      plShareUrl("Pay with Bitcoin", "Choose a payment option:", dirUrl, btn);
-    }, "small"));
+  if (hasLinks) {
+    var dirOpen = plOpenLink(dirUrl, "Open");
+    if (dirOpen) dirRow.appendChild(dirOpen);
+    if (typeof navigator.share === "function") {
+      dirRow.appendChild(button("Share main link", function (btn) {
+        plShareUrl("Pay with Bitcoin", "Choose a payment option:", dirUrl, btn);
+      }, "small"));
+    }
+    dirRow.appendChild(button("Copy main link", function (btn) { plCopyUrl(dirUrl, btn); }, "small"));
   }
-  dirRow.appendChild(button("Copy main link", function (btn) { plCopyUrl(dirUrl, btn); }, "small"));
   dirRow.appendChild(button("How One-page store works", function () { openHelpTopic("rich-pay-pages"); }, "small"));
   intro.appendChild(dirRow);
   var msg = el("p", topMsg, "msg" + (topMsg ? (topMsgErr ? " bad" : " ok") : " hidden"));
@@ -5723,7 +5874,7 @@ function renderPayLinks() {
     var fShip = el("input"); fShip.type = "text"; fShip.id = "pl-shipping"; fShip.inputMode = "decimal"; fShip.autocomplete = "off";
     fShip.placeholder = "Leave blank for none (e.g. " + plShippingPlaceholder(fCur.value) + ")";
     var fShipLabel = el("label", "Flat shipping (optional)"); fShipLabel.setAttribute("for", "pl-shipping");
-    var fShipHint = el("div", "Charged once per order (same currency as price, never multiplied by quantity). In a multi-item cart, only the highest flat shipping fee applies.", "muted");
+    var fShipHint = el("div", "Charged once per order (same currency as price, never multiplied by quantity). In a multi-item cart, only the highest flat shipping fee applies. EBP does not collect street addresses \u2014 after payment, contact the buyer in Orders to fulfill to arrange shipping.", "muted");
     var fShipNote = el("input"); fShipNote.type = "text"; fShipNote.id = "pl-shipping-note"; fShipNote.maxLength = 160; fShipNote.autocomplete = "off";
     fShipNote.placeholder = "e.g. Continental 48 US states only \u2014 email for elsewhere";
     var fShipNoteLabel = el("label", "Shipping requirements / note (optional)"); fShipNoteLabel.setAttribute("for", "pl-shipping-note");
@@ -5749,6 +5900,7 @@ function renderPayLinks() {
 
     var tplBtns = {};
     var onFixedChanged = null;
+    var more = null;
     var storeOpts = null;
     var fAllowQty = null;
     var fStock = null;
@@ -5757,6 +5909,9 @@ function renderPayLinks() {
     var fShowDir = null;
     var fHideSold = null;
     var fSort = null;
+    function isMoreOptsUntouched() {
+      return !fDesc.value.trim() && !fReturn.value.trim() && !fNote.dataset.edited;
+    }
     function isStoreOptsUntouched() {
       return (!fAllowQty || !fAllowQty.dataset.edited)
         && (!fStock || !fStock.value.trim())
@@ -5804,6 +5959,13 @@ function renderPayLinks() {
       fTitle.placeholder = isStoreMode ? "Signed poster" : "Buy me a coffee";
       fSlug.placeholder = isStoreMode ? "signed-poster" : "coffee";
       fDesc.placeholder = isStoreMode ? "Limited run \u2014 ships in 3 days" : "Thanks for supporting what I build!";
+      if (more) {
+        if (isStoreMode) {
+          more.open = true;
+        } else if (!keepFields && isMoreOptsUntouched()) {
+          more.open = false;
+        }
+      }
       if (storeOpts) {
         if (isStoreMode) {
           storeOpts.open = true;
@@ -5876,6 +6038,9 @@ function renderPayLinks() {
       PL.tpl = tpl.id;
       var tplKind = tpl.kind || "simple";
       applyCreateKind(tplKind, true);
+      if (tplKind === "simple" && more && isMoreOptsUntouched()) {
+        more.open = false;
+      }
       if (tplKind === "simple" && storeOpts && isStoreOptsUntouched()) {
         storeOpts.open = false;
       }
@@ -5944,7 +6109,7 @@ function renderPayLinks() {
     f.appendChild(fReqContactWrap);
     f.appendChild(el("div", "Off by default for simple pay pages; turned on automatically when you pick One-page store so orders never get lost. Encrypted on this server and auto-deleted after 90 days.", "muted"));
 
-    var more = el("details", "", "more"); more.id = "pl-more";
+    more = el("details", "", "more"); more.id = "pl-more";
     more.appendChild(el("summary", "More options (description, return page, visitor note)"));
     [
       ["Description (optional)", fDesc, "A short line shown to visitors on the payment page."],
@@ -6142,6 +6307,7 @@ function renderPayLinks() {
   listWrap.id = "pl-list-wrap";
   box.appendChild(listWrap);
   renderPayLinksList();
+  flushPendingScroll();
 }
 
 // Settings, Use your own address (in testing; docs/OWN_DOMAIN.md). Every check and
@@ -7103,14 +7269,34 @@ function renderBranta(d) {
 
   var minSatsOn = d.min_sats_enabled !== false;
   var minSatsVal = (typeof d.min_sats === "number" && d.min_sats >= 1) ? d.min_sats : 10000;
+  var used = d.used_this_month || 0;
+  var cap = d.monthly_cap || 500;
+  var hasHourly = typeof d.hourly_cap === "number" && d.hourly_cap > 0;
+  var usedHour = d.used_last_hour || 0;
+  var hourlyCap = hasHourly ? d.hourly_cap : 0;
+  var monthlyHit = used >= cap;
+  var hourlyHit = hasHourly && usedHour >= hourlyCap;
+  var hasPpSubcap = !!d.pay_pages && typeof d.pay_page_monthly_cap === "number" && d.pay_page_monthly_cap > 0;
+  var ppMonthUsed = d.pay_page_used_this_month || 0;
+  var ppMonthCap = d.pay_page_monthly_cap || 0;
+  var ppHourUsed = d.pay_page_used_last_hour || 0;
+  var ppHourCap = d.pay_page_hourly_cap || 0;
 
   var sub = $("branta-sub");
   if (sub) {
     if (d.key_error) {
       sub.textContent = "Key or signing problem — open to fix.";
     } else if (d.enabled) {
-      sub.textContent = "On · " + (d.used_this_month || 0) + " / " + (d.monthly_cap || 500) + " used this month"
-        + (minSatsOn ? (" · Min " + fmtSats(minSatsVal)) : " · All amounts") + ".";
+      if (monthlyHit) {
+        sub.textContent = "On · Monthly cap reached (" + used + " / " + cap + ")"
+          + (minSatsOn ? (" · Min " + fmtSats(minSatsVal)) : " · All amounts") + ".";
+      } else if (hourlyHit) {
+        sub.textContent = "On · Paused for this hour (" + usedHour + " / " + hourlyCap + ")"
+          + (minSatsOn ? (" · Min " + fmtSats(minSatsVal)) : " · All amounts") + ".";
+      } else {
+        sub.textContent = "On · " + used + " / " + cap + " used this month"
+          + (minSatsOn ? (" · Min " + fmtSats(minSatsVal)) : " · All amounts") + ".";
+      }
     } else {
       sub.textContent = "Let compatible customer wallets check your payment address before paying (optional paid service).";
     }
@@ -7134,15 +7320,32 @@ function renderBranta(d) {
     warn.appendChild(el("p", d.key_error));
     box.appendChild(warn);
   } else if (d.enabled) {
-    var used = d.used_this_month || 0;
-    var cap = d.monthly_cap || 500;
-    var st = el("div", "", used >= cap ? "notice warn" : "notice ok");
-    st.appendChild(el("strong", used >= cap ? "Monthly safety cap reached" : "Connected to Branta"));
+    var stClass = (monthlyHit || hourlyHit) ? "notice warn" : "notice ok";
+    var stTitle = monthlyHit
+      ? "Monthly safety cap reached"
+      : (hourlyHit ? "Paused for this hour (unusual spike)" : "Connected to Branta");
+    var st = el("div", "", stClass);
+    st.appendChild(el("strong", stTitle));
     var detail = used + " of " + cap + " codes registered this month";
+    if (hasHourly) detail += " · Last hour: " + usedHour + " / " + hourlyCap;
     if (d.key_masked) detail += " · Saved key: " + d.key_masked;
     detail += minSatsOn ? (" · Minimum: " + fmtSats(minSatsVal)) : " · Minimum: off (all amounts)";
-    if (used >= cap) detail += ". New payments will skip Branta until next month (or until you raise the cap).";
+    if (monthlyHit) {
+      detail += ". New payments will skip Branta until next month (or until you raise the cap).";
+    } else if (hourlyHit) {
+      detail += ". Normal payments still work; Branta resumes automatically as the rolling hour clears.";
+    }
     st.appendChild(el("p", detail));
+    if (hasPpSubcap) {
+      var ppLine = "Pay Pages sub-cap: " + ppMonthUsed + " / " + ppMonthCap + " this month";
+      if (ppHourCap > 0) ppLine += " · " + ppHourUsed + " / " + ppHourCap + " last hour";
+      if (ppMonthUsed >= ppMonthCap) {
+        ppLine += " — Pay Pages paused until next month (shop & manual invoices still use the rest of your cap).";
+      } else if (ppHourCap > 0 && ppHourUsed >= ppHourCap) {
+        ppLine += " — Pay Pages paused for this hour (resumes automatically; shop & manual invoices unaffected).";
+      }
+      st.appendChild(el("p", ppLine, "muted"));
+    }
     if (d.failed_count > 0) st.appendChild(el("p", d.failed_count + " registration" + (d.failed_count === 1 ? "" : "s") + " failed in the last 24 hours. Check the server log if this keeps happening.", "muted"));
     if (d.sending_count > 0) st.appendChild(el("p", d.sending_count + " registration" + (d.sending_count === 1 ? "" : "s") + " stopped mid-send (not retried automatically to avoid double charges). Check the server log.", "muted"));
     box.appendChild(st);
@@ -7192,7 +7395,7 @@ function renderBranta(d) {
   box.appendChild(ppRow);
   box.appendChild(el(
     "p",
-    "Off by default. Because Pay Pages are public, leaving this off prevents strangers from using up your monthly cap.",
+    "Off by default. Because Pay Pages are public, turning this on limits Pay Pages to a 20% monthly sub-cap (and at most 20/hour) so public traffic can never drain your shop or manual invoice cap.",
     "muted"
   ));
 
@@ -7230,7 +7433,7 @@ function renderBranta(d) {
   box.appendChild(capInp);
   box.appendChild(el(
     "p",
-    "Stops registering new payment codes once this many succeed in a calendar month so you never get a surprise bill. Most payments use 1 code (Lightning only, or Ark only if Lightning is off); switching to Ark uses 1 extra code.",
+    "Stops registering new payment codes once this many succeed in a calendar month so you never get a surprise bill. EBP also enforces an automatic rolling hourly cap (60/hour by default, scaling with larger monthly caps) that pauses briefly during spikes and resumes automatically. Most payments use 1 code (Lightning only, or Ark only if Lightning is off); switching to Ark uses 1 extra code.",
     "muted"
   ));
 

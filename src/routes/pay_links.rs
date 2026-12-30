@@ -694,6 +694,34 @@ fn is_plain_http_lan(config: &crate::config::Config, headers: &HeaderMap, ip: &s
     is_lan_hostname(host) && is_private_lan_ip(ip)
 }
 
+fn storefront_has_cart(pub_links: &[PayLink], now: i64, max_sats: i64) -> bool {
+    let mut cur_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for l in pub_links {
+        if pay_links::is_cart_eligible(l, now)
+            && pay_links::effective_cart_max_quantity(l, now, Some(max_sats)) > 0
+        {
+            let entry = cur_counts
+                .entry(l.currency.to_ascii_uppercase())
+                .or_insert(0);
+            *entry += 1;
+            if *entry >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn open_limit_message(oldest_exp: Option<i64>, now: i64) -> String {
+    let wait_mins = oldest_exp
+        .map(|exp| (exp.saturating_sub(now).max(60) + 59) / 60)
+        .unwrap_or(15);
+    let min_word = if wait_mins == 1 { "minute" } else { "minutes" };
+    format!(
+        "You already have several open unpaid payment requests on this connection. Finish paying one or wait about {wait_mins} {min_word} for the oldest one to expire before starting another."
+    )
+}
+
 /// `GET /pay/{slug}` — public payment link form (zero JS unless PoW triggers, strict CSP).
 pub async fn public_link(
     State(state): State<AppState>,
@@ -712,6 +740,7 @@ pub async fn public_link(
         paused,
         has_other_active,
         cart_enabled,
+        storefront_cart_enabled,
         open_count,
         open_for_link,
     ) = state
@@ -724,6 +753,7 @@ pub async fn public_link(
                     None,
                     None,
                     serde_json::Value::Null,
+                    false,
                     false,
                     false,
                     false,
@@ -743,12 +773,13 @@ pub async fn public_link(
                 Some(l) => pay_links::count_open_invoices_for_link(conn, &l.id, now)?,
                 None => 0,
             };
-            let (has_other_active, cart_enabled) = if paused {
-                (false, false)
+            let (has_other_active, cart_enabled, storefront_cart) = if paused {
+                (false, false, false)
             } else {
                 match (&s, &link) {
                     (Some(st), None) => (
                         pay_links::has_any_available_public(conn, &st.id, now)?,
+                        false,
                         false,
                     ),
                     (Some(st), Some(l)) => {
@@ -783,9 +814,11 @@ pub async fn public_link(
                             && pay_links::is_cart_eligible(l, now)
                             && pay_links::effective_cart_max_quantity(l, now, Some(max_sats)) > 0
                             && other_cart_eligible;
-                        (has_other, cart_on)
+                        let sf_cart =
+                            l.show_in_directory && storefront_has_cart(&pub_links, now, max_sats);
+                        (has_other, cart_on, sf_cart)
                     }
-                    _ => (false, false),
+                    _ => (false, false, false),
                 }
             };
             Ok((
@@ -796,6 +829,7 @@ pub async fn public_link(
                 paused,
                 has_other_active,
                 cart_enabled,
+                storefront_cart,
                 open_count,
                 open_for_link,
             ))
@@ -889,6 +923,7 @@ pub async fn public_link(
             server_max_sats: Some(state.config.max_invoice_sats),
             storefront_href: has_other_active.then_some("/pay"),
             cart_enabled,
+            storefront_cart_enabled,
             ..Default::default()
         },
     );
@@ -1061,8 +1096,10 @@ pub async fn public_submit(
         open_count,
         has_other_active,
         cart_enabled,
+        storefront_cart_enabled,
         open_for_link,
         still_open_for_ip,
+        oldest_open_exp,
     ) = state
         .db
         .call(move |conn| {
@@ -1077,8 +1114,10 @@ pub async fn public_submit(
                     0,
                     false,
                     false,
+                    false,
                     0,
                     Vec::new(),
+                    None,
                 ));
             }
             let link = pay_links::get_by_slug(conn, &slug)?;
@@ -1095,12 +1134,19 @@ pub async fn public_submit(
             };
             let still_open_for_ip =
                 pay_links::filter_still_open_invoice_ids(conn, &candidate_ip_open, now)?;
-            let (has_other_active, cart_enabled) = if paused {
-                (false, false)
+            let oldest_open_exp = if still_open_for_ip.len() >= pay_links::MAX_OPEN_INVOICES_PER_IP
+            {
+                pay_links::oldest_open_invoice_expires_at(conn, &still_open_for_ip, now)?
+            } else {
+                None
+            };
+            let (has_other_active, cart_enabled, storefront_cart) = if paused {
+                (false, false, false)
             } else {
                 match (&s, &link) {
                     (Some(st), None) => (
                         pay_links::has_any_available_public(conn, &st.id, now)?,
+                        false,
                         false,
                     ),
                     (Some(st), Some(l)) => {
@@ -1135,9 +1181,11 @@ pub async fn public_submit(
                             && pay_links::is_cart_eligible(l, now)
                             && pay_links::effective_cart_max_quantity(l, now, Some(max_sats)) > 0
                             && other_cart_eligible;
-                        (has_other, cart_on)
+                        let sf_cart =
+                            l.show_in_directory && storefront_has_cart(&pub_links, now, max_sats);
+                        (has_other, cart_on, sf_cart)
                     }
-                    _ => (false, false),
+                    _ => (false, false, false),
                 }
             };
             Ok((
@@ -1149,8 +1197,10 @@ pub async fn public_submit(
                 open,
                 has_other_active,
                 cart_enabled,
+                storefront_cart,
                 open_for_link,
                 still_open_for_ip,
+                oldest_open_exp,
             ))
         })
         .await?;
@@ -1236,49 +1286,55 @@ pub async fn public_submit(
         .as_deref()
         .and_then(|s| s.trim().parse::<u32>().ok());
 
-    let render_err_for = |current: &PayLink, status: StatusCode, msg: Option<&str>| {
-        let eval_now = now_unix();
-        let avail_cur = pay_links::availability(current, eval_now);
-        let challenge = if !paused
-            && matches!(avail_cur, pay_links::LinkAvailability::Available { .. })
-            && !plain_lan
-        {
-            state
-                .pow
-                .difficulty_for_link(&ip, open_count, open_for_link, eval_now)
-                .map(|bits| crate::pow::issue_with_difficulty(&current.slug, eval_now, bits))
-        } else {
-            None
-        };
-        let html = pay_links::render_link_html_with_opts(
-            &s.name,
-            brand["logo"].as_str(),
-            current,
-            pay_links::RenderLinkOpts {
-                is_test_mode: is_test,
-                paused,
-                error_msg: msg,
-                pow: challenge.as_ref(),
-                now: Some(eval_now),
-                contact_email: form.contact_email.as_deref(),
-                contact_handle: form.contact_handle.as_deref(),
-                note: form.note.as_deref(),
-                amount: form.amount.as_deref(),
-                preset: form.preset.as_deref(),
-                quantity: submitted_qty,
-                server_max_sats: Some(state.config.max_invoice_sats),
-                storefront_href: has_other_active.then_some("/pay"),
-                cart_enabled,
-            },
-        );
-        let mut resp = html_no_store_response(status, html);
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            resp.headers_mut().insert(
-                axum::http::header::RETRY_AFTER,
-                HeaderValue::from_static("60"),
+    let render_err_opts =
+        |current: &PayLink, status: StatusCode, msg: Option<&str>, open_limit_hit: bool| {
+            let eval_now = now_unix();
+            let avail_cur = pay_links::availability(current, eval_now);
+            let challenge = if !paused
+                && matches!(avail_cur, pay_links::LinkAvailability::Available { .. })
+                && !plain_lan
+            {
+                state
+                    .pow
+                    .difficulty_for_link(&ip, open_count, open_for_link, eval_now)
+                    .map(|bits| crate::pow::issue_with_difficulty(&current.slug, eval_now, bits))
+            } else {
+                None
+            };
+            let html = pay_links::render_link_html_with_opts(
+                &s.name,
+                brand["logo"].as_str(),
+                current,
+                pay_links::RenderLinkOpts {
+                    is_test_mode: is_test,
+                    paused,
+                    error_msg: msg,
+                    pow: challenge.as_ref(),
+                    now: Some(eval_now),
+                    contact_email: form.contact_email.as_deref(),
+                    contact_handle: form.contact_handle.as_deref(),
+                    note: form.note.as_deref(),
+                    amount: form.amount.as_deref(),
+                    preset: form.preset.as_deref(),
+                    quantity: submitted_qty,
+                    server_max_sats: Some(state.config.max_invoice_sats),
+                    storefront_href: has_other_active.then_some("/pay"),
+                    cart_enabled,
+                    storefront_cart_enabled,
+                    open_limit_hit,
+                },
             );
-        }
-        resp
+            let mut resp = html_no_store_response(status, html);
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                resp.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    HeaderValue::from_static("60"),
+                );
+            }
+            resp
+        };
+    let render_err_for = |current: &PayLink, status: StatusCode, msg: Option<&str>| {
+        render_err_opts(current, status, msg, false)
     };
     let render_err = |status: StatusCode, msg: &str| render_err_for(&link, status, Some(msg));
     let render_avail_err = |current: &PayLink, err: pay_links::AvailabilityError| {
@@ -1297,9 +1353,12 @@ pub async fn public_submit(
         return Ok(render_avail_err(&link, err));
     }
     if still_open_for_ip.len() >= pay_links::MAX_OPEN_INVOICES_PER_IP {
-        return Ok(render_err(
+        let msg = open_limit_message(oldest_open_exp, now);
+        return Ok(render_err_opts(
+            &link,
             StatusCode::TOO_MANY_REQUESTS,
-            "You already have several open unpaid payment requests. Please finish paying one or wait a few minutes for it to expire before starting another.",
+            Some(&msg),
+            true,
         ));
     }
     if open_count >= pay_links::MAX_OPEN_INVOICES {
@@ -1396,7 +1455,7 @@ pub async fn public_submit(
             crate::pow::VerifyOutcome::Invalid => {
                 return Ok(render_err(
                     StatusCode::BAD_REQUEST,
-                    "The quick anti-spam check did not finish. Wait a moment for the check to finish and try again.",
+                    "Please wait a moment for the quick anti-spam check below to finish, then try again.",
                 ));
             }
         }
@@ -2320,59 +2379,69 @@ pub async fn public_cart_submit(
     };
     let inputs_for_db = lenient_inputs.clone();
 
-    let (enabled, store_opt, brand, paused, open_count, eval, still_open_for_ip) = state
-        .db
-        .call(move |conn| {
-            let enabled = pay_links::is_enabled(conn)?;
-            if !enabled {
-                return Ok((
-                    false,
-                    None,
-                    serde_json::Value::Null,
-                    false,
-                    0,
-                    EvaluatedCart {
-                        review_items: Vec::new(),
-                        notices: Vec::new(),
-                        strict_error: None,
-                        open_scope_count: 0,
-                    },
-                    Vec::new(),
-                ));
-            }
-            let Some(s) = store::first(conn)? else {
-                return Ok((
+    let (enabled, store_opt, brand, paused, open_count, eval, still_open_for_ip, oldest_open_exp) =
+        state
+            .db
+            .call(move |conn| {
+                let enabled = pay_links::is_enabled(conn)?;
+                if !enabled {
+                    return Ok((
+                        false,
+                        None,
+                        serde_json::Value::Null,
+                        false,
+                        0,
+                        EvaluatedCart {
+                            review_items: Vec::new(),
+                            notices: Vec::new(),
+                            strict_error: None,
+                            open_scope_count: 0,
+                        },
+                        Vec::new(),
+                        None,
+                    ));
+                }
+                let Some(s) = store::first(conn)? else {
+                    return Ok((
+                        true,
+                        None,
+                        serde_json::Value::Null,
+                        false,
+                        0,
+                        EvaluatedCart {
+                            review_items: Vec::new(),
+                            notices: Vec::new(),
+                            strict_error: None,
+                            open_scope_count: 0,
+                        },
+                        Vec::new(),
+                        None,
+                    ));
+                };
+                let brand = crate::brand::view(conn)?;
+                let paused = crate::shopkey::is_paused(conn)?;
+                let open_count = pay_links::count_open_invoices(conn, now)?;
+                let eval = evaluate_cart_inputs(conn, &s.id, &inputs_for_db, now, max_sats)?;
+                let still_open_for_ip =
+                    pay_links::filter_still_open_invoice_ids(conn, &candidate_ip_open, now)?;
+                let oldest_open_exp =
+                    if still_open_for_ip.len() >= pay_links::MAX_OPEN_INVOICES_PER_IP {
+                        pay_links::oldest_open_invoice_expires_at(conn, &still_open_for_ip, now)?
+                    } else {
+                        None
+                    };
+                Ok((
                     true,
-                    None,
-                    serde_json::Value::Null,
-                    false,
-                    0,
-                    EvaluatedCart {
-                        review_items: Vec::new(),
-                        notices: Vec::new(),
-                        strict_error: None,
-                        open_scope_count: 0,
-                    },
-                    Vec::new(),
-                ));
-            };
-            let brand = crate::brand::view(conn)?;
-            let paused = crate::shopkey::is_paused(conn)?;
-            let open_count = pay_links::count_open_invoices(conn, now)?;
-            let eval = evaluate_cart_inputs(conn, &s.id, &inputs_for_db, now, max_sats)?;
-            let still_open_for_ip =
-                pay_links::filter_still_open_invoice_ids(conn, &candidate_ip_open, now)?;
-            Ok((
-                true,
-                Some(s),
-                brand,
-                paused,
-                open_count,
-                eval,
-                still_open_for_ip,
-            ))
-        })
-        .await?;
+                    Some(s),
+                    brand,
+                    paused,
+                    open_count,
+                    eval,
+                    still_open_for_ip,
+                    oldest_open_exp,
+                ))
+            })
+            .await?;
     state
         .pow
         .retain_open_invoice_ids(&ip, &still_open_for_ip, now);
@@ -2413,12 +2482,13 @@ pub async fn public_cart_submit(
             .pow
             .needs_challenge_for_link(&ip, open_count, eval.open_scope_count, now);
 
-    let render_cart_err_with_scope = |items: &[pay_links::CartReviewItem],
-                                      notices: &[String],
-                                      status: StatusCode,
-                                      msg: Option<&str>,
-                                      override_paused: bool,
-                                      open_scope: i64| {
+    let render_cart_err_opts = |items: &[pay_links::CartReviewItem],
+                                notices: &[String],
+                                status: StatusCode,
+                                msg: Option<&str>,
+                                override_paused: bool,
+                                open_scope: i64,
+                                open_limit_hit: bool| {
         let eval_now = now_unix();
         let eff_paused = paused || override_paused;
         let challenge = if !eff_paused && !items.is_empty() && !plain_lan {
@@ -2443,6 +2513,7 @@ pub async fn public_cart_submit(
                 contact_handle: form.contact_handle.as_deref(),
                 note: form.note.as_deref(),
                 had_query_items: true,
+                open_limit_hit,
             },
         );
         let mut resp = html_no_store_response(status, html);
@@ -2453,6 +2524,22 @@ pub async fn public_cart_submit(
             );
         }
         resp
+    };
+    let render_cart_err_with_scope = |items: &[pay_links::CartReviewItem],
+                                      notices: &[String],
+                                      status: StatusCode,
+                                      msg: Option<&str>,
+                                      override_paused: bool,
+                                      open_scope: i64| {
+        render_cart_err_opts(
+            items,
+            notices,
+            status,
+            msg,
+            override_paused,
+            open_scope,
+            false,
+        )
     };
     let render_cart_err = |items: &[pay_links::CartReviewItem],
                            notices: &[String],
@@ -2520,12 +2607,15 @@ pub async fn public_cart_submit(
         ));
     }
     if still_open_for_ip.len() >= pay_links::MAX_OPEN_INVOICES_PER_IP {
-        return Ok(render_cart_err(
+        let msg = open_limit_message(oldest_open_exp, now);
+        return Ok(render_cart_err_opts(
             &eval.review_items,
             &eval.notices,
             StatusCode::TOO_MANY_REQUESTS,
-            Some("You already have several open unpaid payment requests. Please finish paying one or wait a few minutes for it to expire before starting another."),
+            Some(&msg),
             false,
+            eval.open_scope_count,
+            true,
         ));
     }
     if open_count >= pay_links::MAX_OPEN_INVOICES {
@@ -2667,7 +2757,7 @@ pub async fn public_cart_submit(
                     &eval.review_items,
                     &eval.notices,
                     StatusCode::BAD_REQUEST,
-                    Some("The quick anti-spam check did not finish. Wait a moment for the check to finish and try again."),
+                    Some("Please wait a moment for the quick anti-spam check below to finish, then try again."),
                     false,
                 ));
             }

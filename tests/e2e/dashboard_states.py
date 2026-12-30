@@ -2365,10 +2365,14 @@ def main():
             if p.is_visible("#fold-manual-inv"): pr.append("Invoices fold must stay hidden while Invoices is off")
             if not p.is_visible("#fold-inv-links"): pr.append("Pay Pages section must show once turned on")
             want(pr, "directory shown straight away (single-view)", p.inner_text("#inv-links-body"), "https://pay.example.com/pay")
+            if p.locator('#inv-links-body button:text-is("Copy main link")').count():
+                pr.append("empty Pay Pages must hide Copy main link until at least one page exists")
             want(pr, "empty state shows starter templates", p.inner_text("#pl-empty"), "Tip / Coffee")
             # Click Fixed price starter (One-page store), test auto-slug from title, then switch to Simple pay page and Tip / Coffee starter.
             p.click('#pl-empty button[data-tpl="fixed"]'); p.wait_for_timeout(200)
             if p.input_value("#pl-fixed") != "25" or p.is_visible("#pl-custom") or p.is_visible("#pl-presets-box") or p.is_visible("#pl-tpl-box"): pr.append("Fixed price template sets fixed=25 and hides quick-pick/custom/starters")
+            if not p.evaluate("document.getElementById('pl-more').open"): pr.append("One-page store mode must open More options so optional visitor note is visible")
+            want(pr, "create shipping hint explains no street addresses", p.inner_text("#pl-shipping-box"), "does not collect street addresses")
             p.fill("#pl-title", "Support My Podcast!")
             if p.input_value("#pl-slug") != "support-my-podcast": pr.append("typing title auto-fills slug")
             p.click('#pl-create-card [data-pl-kind="simple"]'); p.wait_for_timeout(100)
@@ -2401,6 +2405,8 @@ def main():
             p.click('#inv-links-body button:text-is("Create pay page")'); p.wait_for_timeout(400)
             want(pr, "created message stays visible", p.inner_text("#pl-msg"), "Pay page created.")
             if p.locator("#pl-create-card").count(): pr.append("creation form closes after creating a pay page")
+            if not p.locator('#inv-links-body button:text-is("Copy main link")').count():
+                pr.append("Copy main link must appear once at least one pay page exists")
             want(pr, "page listed", p.inner_text("#inv-links-body"), "Buy me a coffee")
             want(pr, "slug listed", p.inner_text("#inv-links-body"), "/pay/coffee")
             want(pr, "fiat presets formatted with 2 decimals", p.inner_text("#inv-links-body"), "USD · 3.00, 5.00, 10.00 + custom amount")
@@ -2719,6 +2725,12 @@ def main():
             want(pr, "overpaid order shows expected + extra sats", p.inner_text("#pl-open-orders"), "45,776 sats (expected 44,776, +1,000 sats extra)")
             want(pr, "order shows included flat shipping", p.inner_text("#pl-open-orders"), "incl. USD 4.50 shipping")
             want(pr, "order buyer contact rendered", p.inner_text("#pl-open-orders"), "buyer@example.com · @satoshi")
+            if not p.locator('[data-pl-order-contact="inv_ord_1"] button:text-is("Copy email")').count():
+                pr.append("order card with email must show Copy email button")
+            if not p.locator('[data-pl-order-contact="inv_ord_1"] a:text-is("Email buyer")[href^="mailto:buyer@example.com"]').count():
+                pr.append("order card with email must show Email buyer mailto link")
+            if not p.locator('[data-pl-order-contact="inv_ord_1"] button:text-is("Copy @handle")').count():
+                pr.append("order card with X handle must show Copy @handle button")
             want(pr, "order note rendered", p.inner_text("#pl-open-orders"), "Note: Ship fast")
             p.click('[data-pl-handle="inv_ord_1"]'); p.wait_for_timeout(250)
             if p.is_visible("#inv-badge"):
@@ -2777,11 +2789,16 @@ def main():
             if p.input_value('[data-pl-edit-kind="zine"]') != "store":
                 pr.append("Edit / Restock must select current kind='store'")
             want(pr, "edit drawer shows immutable fields note", p.inner_text('[data-pl-edit-box="zine"]'), "cannot be changed after creation")
+            want(pr, "edit drawer shipping hint notes no street addresses", p.inner_text('[data-pl-edit-box="zine"]'), "does not collect street addresses")
             want(pr, "edit drawer shows sold count hint", p.inner_text('[data-pl-edit-box="zine"]'), "Sold so far: 4")
             if p.input_value('[data-pl-edit-price="zine"]') != "15.00":
                 pr.append(f"Edit / Restock must prefill current price '15.00', got {p.input_value('[data-pl-edit-price=\"zine\"]')!r}")
             p.select_option('[data-pl-edit-kind="zine"]', "simple"); p.wait_for_timeout(100)
-            want(pr, "switching Store->Simple with stock/qty warns owner", p.inner_text('[data-pl-edit-kind-hint="zine"]'), "turning off buyer contact, shipping, stock limit, and quantity")
+            if p.input_value('[data-pl-edit-stock="zine"]') != "" or p.is_checked('[data-pl-edit-contact="zine"]'):
+                pr.append("switching Store->Simple must auto-clear store-only fields")
+            want(pr, "switching Store->Simple explains cleared store options", p.inner_text('[data-pl-edit-kind-hint="zine"]'), "were cleared for Simple mode")
+            p.check('[data-pl-edit-contact="zine"]'); p.wait_for_timeout(50)
+            want(pr, "re-enabling contact in Simple mode warns owner", p.inner_text('[data-pl-edit-kind-hint="zine"]'), "turning off buyer contact, shipping, stock limit, and quantity")
             p.select_option('[data-pl-edit-kind="zine"]', "store"); p.wait_for_timeout(100)
             p.fill('[data-pl-edit-title="zine"]', "Bitcoin Zine (Restocked)")
             p.fill('[data-pl-edit-price="zine"]', "19.50")
@@ -2938,7 +2955,13 @@ def main():
             if not p.evaluate("document.getElementById('fold-handled-pl-orders').open"):
                 p.click("#fold-handled-pl-orders summary"); p.wait_for_timeout(150)
             p.click('[data-pl-reopen="inv_ord_1"]'); p.wait_for_timeout(200)
-            p.click('#pay-links-card button:text-is("Turn Pay Pages off")'); p.wait_for_timeout(350)
+            p.click('#pay-links-card button:text-is("Turn Pay Pages off")'); p.wait_for_timeout(150)
+            want(pr, "Turn Pay Pages off confirmation explains open orders stay accessible", p.inner_text("#dlg-body"), "Orders to fulfill stay accessible")
+            p.click('#dlg-back button:text-is("Keep on")'); p.wait_for_timeout(150)
+            if not p.locator('#pay-links-card button:text-is("Turn Pay Pages off")').count():
+                pr.append("canceling Turn Pay Pages off must keep Pay Pages on")
+            p.click('#pay-links-card button:text-is("Turn Pay Pages off")'); p.wait_for_timeout(150)
+            p.click('#dlg-back button:text-is("Turn off")'); p.wait_for_timeout(350)
             if not p.is_visible("#fold-inv-links") or not p.evaluate("document.getElementById('fold-inv-links').open"):
                 pr.append("turning Pay Pages off while open orders exist must keep #fold-inv-links visible and open")
             want(pr, "off-mode banner explains orders remain actionable", p.inner_text("#pl-off-attention"), "Pay Pages are currently off")
@@ -3052,7 +3075,8 @@ def main():
                 pr.append(f"Switching template -> Store item must clear untouched template title/slug, saw title={p.input_value('#pl-title')!r} slug={p.input_value('#pl-slug')!r}")
 
             # 4. Turning Pay Pages off and resolving the final order with buyer contact points to Payments tab.
-            p.click('#pay-links-card button:text-is("Turn Pay Pages off")'); p.wait_for_timeout(300)
+            p.click('#pay-links-card button:text-is("Turn Pay Pages off")'); p.wait_for_timeout(150)
+            p.click('#dlg-back button:text-is("Turn off")'); p.wait_for_timeout(300)
             p.click('[data-pl-handle="inv_off_contact"]'); p.wait_for_timeout(250)
             want(pr, "off-mode last order with contact points to Payments tab", p.inner_text("#pl-set-msg"), "on the Payments tab")
 
@@ -3437,6 +3461,127 @@ def main():
                 pr.append("401 from orders.csv should return cleanly to login screen without throwing")
 
         ok &= run_case(pw, "Store orders CSV 401 signs out cleanly without uncaught TypeError", csv_401_handler, c_csv_401_no_crash)
+
+        def beginner_ux_handler(path, req, calls):
+            if path == "/api/v1/admin/status":
+                return 200, {
+                    "checks": [
+                        {"id": "branta", "level": "warn", "title": "Wallet checkmark (Branta) needs attention", "detail": "Branta rejected your API key.", "help_topic": "branta-checkmark"},
+                        {"id": "payout", "level": "warn", "title": "Where your money goes is not set", "detail": "Set a payout address."},
+                        {"id": "exit", "level": "warn", "title": "Emergency withdrawal needs attention", "detail": "Check your emergency withdrawal."},
+                        {"id": "balance", "level": "warn", "title": "A lot of money is sitting on this server", "detail": "Lower your threshold or send now."},
+                    ],
+                    "counters": {
+                        "unmatched_payments_open": 1,
+                        "pay_link_orders_open": 1,
+                        "invoices_pending": 2,
+                        "invoices_pending_shop": 1,
+                        "invoices_pending_manual": 1,
+                        "invoices_pending_pay_link": 0,
+                    },
+                    "connections": {"shop_notifications": True, "custom_webhooks": 1},
+                    "wallet": {"offchain_sats": 10000, "in_transit_sats": 0},
+                    "mode": "live",
+                    "usd_per_btc": 67000,
+                    "payout_set": True,
+                }
+            if path == "/api/v1/admin/webhook-endpoints":
+                return 200, {
+                    "max_endpoints": 5,
+                    "endpoints": [
+                        {"id": "wh_1", "label": "Zapier", "url": "https://hooks.example.com/1", "events": ["pay_link.paid"], "active": True},
+                        {"id": "wh_2", "label": "Make", "url": "https://hooks.example.com/2", "events": ["pay_link.paid"], "active": False},
+                    ],
+                }
+            if path == "/api/v1/admin/invoices/settings":
+                return 200, {"enabled": False, "currencies": ["USD"], "default_currency": "USD", "next_number": "INV-0001", "customer_names": []}
+            if path == "/api/v1/admin/invoices":
+                return 200, []
+            if path == "/api/v1/admin/pay-links":
+                return 200, {
+                    "enabled": True,
+                    "public_base": "https://pay.example.com",
+                    "accent": "#F7931A",
+                    "links": [
+                        {
+                            "id": "pl_a", "slug": "coffee", "title": "Coffee", "description": "",
+                            "currency": "USD", "fixed_amount": "15.00", "presets": [], "allow_custom": False,
+                            "allow_note": False, "return_url": None, "active": True,
+                            "created_at": "2026-12-20T00:00:00Z", "kind": "store", "require_contact": True,
+                            "allow_quantity": True, "max_quantity": 5, "stock_limit": None, "sold_count": 0,
+                            "closes_at": None, "show_in_directory": True, "hide_when_sold_out": False,
+                            "sort_order": 0, "has_image": False, "image_version": None, "image_url": None,
+                            "admin_image_url": None, "oversold": False,
+                        },
+                        {
+                            "id": "pl_b", "slug": "mug", "title": "Mug", "description": "",
+                            "currency": "USD", "fixed_amount": "20.00", "presets": [], "allow_custom": False,
+                            "allow_note": False, "return_url": None, "active": True,
+                            "created_at": "2026-12-20T00:00:00Z", "kind": "store", "require_contact": True,
+                            "allow_quantity": True, "max_quantity": 5, "stock_limit": None, "sold_count": 0,
+                            "closes_at": None, "show_in_directory": True, "hide_when_sold_out": False,
+                            "sort_order": 1, "has_image": False, "image_version": None, "image_url": None,
+                            "admin_image_url": None, "oversold": False,
+                        },
+                        {
+                            "id": "pl_flex", "slug": "tips", "title": "Tips", "description": "",
+                            "currency": "USD", "fixed_amount": None, "presets": ["5", "10"], "allow_custom": True,
+                            "allow_note": False, "return_url": None, "active": True,
+                            "created_at": "2026-12-20T00:00:00Z", "kind": "simple", "require_contact": False,
+                            "allow_quantity": False, "max_quantity": None, "stock_limit": None, "sold_count": 0,
+                            "closes_at": None, "show_in_directory": True, "hide_when_sold_out": False,
+                            "sort_order": 2, "has_image": False, "image_version": None, "image_url": None,
+                            "admin_image_url": None, "oversold": False,
+                        },
+                    ],
+                }
+            if path == "/api/v1/admin/pay-links/orders":
+                return 200, {
+                    "orders": [{
+                        "invoice_id": "inv_npub_1", "pay_link_title": "Coffee", "quantity": 1,
+                        "status": "paid", "paid_sats": 15000, "amount_sats": 15000,
+                        "paid_at": "2026-12-29T10:00:00Z", "handled_at": None,
+                        "buyer_contact": {"handle": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqs705336"},
+                    }],
+                    "open_count": 1, "handled_count": 0,
+                }
+            return signed_in(path, req, calls)
+
+        def c_beginner_next_actions(p, pr, calls):
+            p.wait_for_timeout(400)
+            attn_txt = p.inner_text("#attention")
+            want(pr, "urgent attention row shows tap cue", attn_txt, "Tap to review and resolve in Alerts.")
+            want(pr, "urgent attention row shows chevron", attn_txt, "1 ›")
+            want(pr, "mixed pending requests mention Get Paid -> Invoices", attn_txt, "Manage manual invoices under Get Paid → Invoices.")
+            # Click Branta, Payout, Exit, and Balance Home checks and verify each opens its exact Settings fold.
+            for label, fold_id in [
+                ("Wallet checkmark (Branta)", "fold-branta"),
+                ("Where your money goes", "fold-payout"),
+                ("Emergency withdrawal", "ex-box"),
+                ("A lot of money", "fold-when"),
+            ]:
+                p.click(f'#health [role="button"]:has-text("{label}")'); p.wait_for_timeout(250)
+                if not p.is_visible("#v-set") or not p.evaluate(f"document.getElementById('{fold_id}').open"):
+                    pr.append(f"Home check '{label}' must open Settings fold #{fold_id}")
+                p.click('#tabs button[data-v="home"]'); p.wait_for_timeout(250)
+
+            # Connect tab live fold subtitles.
+            p.click('#tabs button[data-v="hooks"]'); p.wait_for_timeout(300)
+            want(pr, "WooCommerce fold subtitle shows Connected", p.inner_text("#woo-fold-sub"), "Connected ·")
+            want(pr, "Custom hooks fold subtitle shows active + paused count", p.inner_text("#custom-hooks-fold-sub"), "1 active (1 paused) ·")
+
+            # Get Paid -> Pay Pages cart-ready storefront copy, npub copy button, and flexible page Edit/Restock guard.
+            p.click("#tab-inv"); p.wait_for_timeout(350)
+            want(pr, "2+ same-currency fixed items show multi-item cart storefront heading", p.inner_text("#inv-links-body"), "Your storefront & multi-item cart")
+            if not p.locator('[data-pl-order-contact="inv_npub_1"] button:text-is("Copy npub (White Noise)")').count():
+                pr.append("npub order card must render Copy npub (White Noise) button")
+            p.click('#pl-list-wrap [data-pl-slug="tips"] button:text-is("Edit / Restock")'); p.wait_for_timeout(150)
+            store_disabled = p.evaluate('document.querySelector(\'[data-pl-edit-kind="tips"] option[value="store"]\').disabled')
+            if not store_disabled:
+                pr.append("flexible pay page Edit / Restock must disable One-page store option")
+            want(pr, "flexible page kind hint explains creating fixed-price page", p.inner_text('[data-pl-edit-kind-hint="tips"]'), "create a new page with a fixed price")
+
+        ok &= run_case(pw, "Beginner next-actions: Home check jumps, urgent tap cues, Connect subtitles, cart storefront copy, npub copy, flexible edit guard", beginner_ux_handler, c_beginner_next_actions)
 
         ok &= run_pay_qty_csp_case(pw)
     print(f"SHARD_SUMMARY shard={_SHARD['k']}/{_SHARD['n']} ran={_SHARD['ran']} total={_SHARD['i']}")

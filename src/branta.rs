@@ -132,10 +132,14 @@ pub struct BrantaStatus {
     pub pay_pages: bool,
     pub monthly_cap: i64,
     pub hourly_cap: i64,
+    pub pay_page_monthly_cap: i64,
+    pub pay_page_hourly_cap: i64,
     pub min_sats_enabled: bool,
     pub min_sats: i64,
     pub used_this_month: i64,
     pub used_last_hour: i64,
+    pub pay_page_used_this_month: i64,
+    pub pay_page_used_last_hour: i64,
     pub key_error: Option<String>,
     pub pending_count: i64,
     pub sending_count: i64,
@@ -412,10 +416,15 @@ pub fn status(conn: &Connection) -> Result<BrantaStatus, AppError> {
     let pay_pages = pay_pages_enabled(conn)?;
     let monthly_cap = monthly_cap(conn)?;
     let hourly_cap = hourly_cap_for_monthly(monthly_cap);
+    let pay_page_monthly_cap = pay_page_monthly_subcap(monthly_cap);
+    let pay_page_hourly_cap = pay_page_hourly_subcap(monthly_cap);
     let min_sats_enabled = min_sats_enabled(conn)?;
     let min_sats = min_sats(conn)?;
     let used_this_month = used_this_month(conn, now)?;
     let used_last_hour = used_last_hour(conn, now)?;
+    let pay_page_used_this_month = used_since_for_source(conn, "pay_page", month_start_unix(now))?;
+    let pay_page_used_last_hour =
+        used_since_for_source(conn, "pay_page", now.saturating_sub(3_600))?;
     let key_error = key_error(conn)?.or(decrypt_error);
     let pending_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM branta_outbox WHERE status = 'pending' AND expires_at > ?1",
@@ -442,10 +451,14 @@ pub fn status(conn: &Connection) -> Result<BrantaStatus, AppError> {
         pay_pages,
         monthly_cap,
         hourly_cap,
+        pay_page_monthly_cap,
+        pay_page_hourly_cap,
         min_sats_enabled,
         min_sats,
         used_this_month,
         used_last_hour,
+        pay_page_used_this_month,
+        pay_page_used_last_hour,
         key_error,
         pending_count,
         sending_count,

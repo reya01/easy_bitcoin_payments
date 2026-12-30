@@ -213,6 +213,39 @@ def main():
         print("PASS branta_key_error_state")
         ctx.close()
 
+        # Case 3: Rolling hourly velocity cap paused + Pay Pages sub-cap visibility
+        hourly = base_branta()
+        hourly.update({
+            "enabled": True,
+            "has_key": True,
+            "key_masked": "••••••••2222",
+            "pay_pages": True,
+            "monthly_cap": 500,
+            "used_this_month": 80,
+            "hourly_cap": 60,
+            "used_last_hour": 60,
+            "pay_page_monthly_cap": 100,
+            "pay_page_hourly_cap": 20,
+            "pay_page_used_this_month": 100,
+            "pay_page_used_last_hour": 20,
+        })
+        ctx, p, errs, _ = open_settings(browser, hourly)
+        card_text = p.locator("#branta-card").inner_text()
+        sub_text = p.locator("#branta-sub").inner_text()
+        assert "Paused for this hour (unusual spike)" in card_text, card_text
+        assert "Last hour: 60 / 60" in card_text, card_text
+        assert "resumes automatically as the rolling hour clears" in card_text, card_text
+        assert "Pay Pages sub-cap: 100 / 100 this month · 20 / 20 last hour" in card_text, card_text
+        assert "Pay Pages paused until next month" in card_text, card_text
+        assert "Paused for this hour (60 / 60)" in sub_text, sub_text
+        assert "rolling hourly cap" in card_text, card_text
+        assert "20% monthly sub-cap" in card_text, card_text
+        overflow = p.evaluate("document.documentElement.scrollWidth > window.innerWidth")
+        assert not overflow, "horizontal overflow on phone width in hourly paused state"
+        assert not errs, f"errors: {errs}"
+        print("PASS branta_hourly_cap_and_pay_page_subcap")
+        ctx.close()
+
         browser.close()
 
 

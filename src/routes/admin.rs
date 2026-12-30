@@ -311,6 +311,7 @@ struct StatusSnapshot {
     price_sources_config: Value,
     phone_alerts: &'static str,
     branta: &'static str,
+    get_paid_active: bool,
 }
 
 fn read_status_snapshot(
@@ -504,6 +505,8 @@ fn read_status_snapshot(
         crate::alerts::State::Undecided => "not_set_up",
     };
     let branta = crate::branta::home_summary(conn, mode);
+    let get_paid_active = crate::pay_links::is_enabled(conn).unwrap_or(false)
+        || crate::manual_invoice::is_enabled(conn).unwrap_or(false);
     Ok(StatusSnapshot {
         counters,
         recent_settlements,
@@ -525,6 +528,7 @@ fn read_status_snapshot(
         price_sources_config,
         phone_alerts,
         branta,
+        get_paid_active,
     })
 }
 
@@ -967,6 +971,8 @@ pub async fn status(
     }
     facts.server_version = crate::VERSION.to_string();
     facts.plugin_seen = snap.plugin_seen;
+    facts.branta_key_error = snap.branta == "on_problem";
+    facts.get_paid_active = snap.get_paid_active;
     // An automatic sweep is upcoming if a payment arrived recently (within two sweep
     // intervals plus a minute, so the sweep timer has not had time to run yet) or if
     // coins are currently renewing in an Ark round before sweeping.

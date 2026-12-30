@@ -25,6 +25,7 @@ from http.cookiejar import CookieJar
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -235,20 +236,48 @@ def main():
     woo_source = "woocommerce"
     if WOO_CACHE_DIR and not WC_VERSION:
         cached_zip = os.path.join(os.path.abspath(WOO_CACHE_DIR), "woocommerce.zip")
-        if not os.path.isfile(cached_zip) or os.path.getsize(cached_zip) < 1_000_000:
+        cache_valid = False
+        if os.path.isfile(cached_zip) and os.path.getsize(cached_zip) >= 1_000_000:
             try:
-                tmp_zip = cached_zip + ".tmp"
-                urllib.request.urlretrieve(
+                with zipfile.ZipFile(cached_zip) as zf:
+                    cache_valid = zf.testzip() is None
+            except Exception:  # noqa: BLE001
+                cache_valid = False
+            if not cache_valid:
+                try:
+                    os.unlink(cached_zip)
+                except OSError:
+                    pass
+        if not cache_valid:
+            tmp_zip = cached_zip + ".tmp"
+            try:
+                os.makedirs(os.path.dirname(cached_zip), exist_ok=True)
+                with urllib.request.urlopen(
                     "https://downloads.wordpress.org/plugin/woocommerce.latest-stable.zip",
-                    tmp_zip,
-                )
+                    timeout=60,
+                ) as resp, open(tmp_zip, "wb") as dst:
+                    shutil.copyfileobj(resp, dst)
+                with zipfile.ZipFile(tmp_zip) as zf:
+                    if zf.testzip() is not None:
+                        raise zipfile.BadZipFile("corrupt entry in WooCommerce zip")
                 os.chmod(tmp_zip, 0o644)
                 os.replace(tmp_zip, cached_zip)
+                cache_valid = True
             except Exception as e:  # noqa: BLE001
+                try:
+                    os.unlink(tmp_zip)
+                except OSError:
+                    pass
                 print(f"      WooCommerce zip cache prefetch skipped ({e}); falling back to wp plugin install", flush=True)
-        if os.path.isfile(cached_zip) and os.path.getsize(cached_zip) >= 1_000_000:
+        if cache_valid and os.path.isfile(cached_zip) and os.path.getsize(cached_zip) >= 1_000_000:
             woo_source = "/woo-cache/woocommerce.zip"
-    wpcli("plugin", "install", woo_source, "--activate", *([f"--version={WC_VERSION}"] if (WC_VERSION and woo_source == "woocommerce") else []))
+    try:
+        wpcli("plugin", "install", woo_source, "--activate", *([f"--version={WC_VERSION}"] if (WC_VERSION and woo_source == "woocommerce") else []))
+    except Exception as e:  # noqa: BLE001
+        if woo_source != "/woo-cache/woocommerce.zip":
+            raise
+        print(f"      Cached WooCommerce zip install failed ({e}); retrying from wordpress.org", flush=True)
+        wpcli("plugin", "install", "woocommerce", "--activate")
     print("      " + wpcli("eval", "echo 'WordPress ' . get_bloginfo('version') . ', WooCommerce ' . WC()->version . ', PHP ' . PHP_VERSION;"), flush=True)
     # Turn the plugin on and make sure it stays on. WooCommerce finishes its own set-up in the
     # background right after it is installed, and a write from that can undo an activation

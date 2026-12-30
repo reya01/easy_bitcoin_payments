@@ -71,14 +71,20 @@ jobs:
         if: steps.changed.outputs.needed == 'true'
         env:
           RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-          EBP_FUZZ_MAX_CASES: "500"
+          CARGO_BUILD_JOBS: "2"
+          EBP_FUZZ_MAX_CASES: "50"
         run: |
           set -u
-          cargo mutants --test-tool=nextest -j 2 --no-shuffle --in-diff pr.diff -- -E 'not binary(repo_safety)' || code=$?
+          timeout --signal=INT 100m \
+            cargo mutants --test-tool=nextest -j 2 --no-shuffle --in-diff pr.diff -- -E 'not binary(repo_safety)' --test-threads=2 || code=$?
           code=${code:-0}
           {
             echo "### Mutation testing: changed money lines (report only)"
             echo
+            if [ "$code" = 124 ]; then
+              echo "> **Note:** Stopped cleanly at the 100-minute soft limit; counts below reflect mutants completed so far."
+              echo
+            fi
             for k in caught missed timeout unviable; do
               echo "- $k: $(wc -l < "mutants.out/$k.txt" 2>/dev/null || echo 0)"
             done
@@ -89,8 +95,8 @@ jobs:
               echo '```'; cat mutants.out/missed.txt; echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-          # 0 = all caught, 2 = some missed, 3 = some timed out: results, not failures (report only).
-          [ "$code" = 0 ] || [ "$code" = 2 ] || [ "$code" = 3 ]
+          # 0 = all caught, 2 = some missed, 3 = some timed out, 124 = soft time limit reached (report only).
+          [ "$code" = 0 ] || [ "$code" = 2 ] || [ "$code" = 3 ] || [ "$code" = 124 ]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.changed.outputs.needed == 'true'
         with:

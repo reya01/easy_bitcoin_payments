@@ -148,9 +148,21 @@ def main():
         assert "Connected to Branta" in card_text, card_text
         assert "12 of 250 codes registered this month" in card_text, card_text
         assert "Minimum: 25,000 sats" in card_text, card_text
+        assert "Min 25,000 sats" in p.locator("#branta-sub").inner_text(), p.locator("#branta-sub").inner_text()
         assert "••••••••9876" in card_text, card_text
         assert "branta_live_demo_9876" not in card_text
         print("PASS branta_save_and_connected")
+
+        # Exponential notation in monthly cap must be rejected client-side (never parsed as 1).
+        prev_posts = len(posts)
+        p.locator("#branta-cap").fill("1e3")
+        p.locator("#branta-pw").fill("correct horse battery")
+        p.locator("#branta-save").click()
+        p.wait_for_timeout(150)
+        assert len(posts) == prev_posts, "invalid cap '1e3' must not POST to server"
+        assert "whole number between 1 and 100,000" in p.locator("#branta-msg").inner_text()
+        p.locator("#branta-cap").fill("250")
+        print("PASS branta_cap_rejects_exponent")
 
         # Toggle minimum sats filter off and save.
         p.locator("#branta-min-sats-on").uncheck()
@@ -160,6 +172,7 @@ def main():
         p.wait_for_function(
             "() => document.querySelector('#branta-card').innerText.includes('Minimum: off (all amounts)')"
         )
+        assert "All amounts" in p.locator("#branta-sub").inner_text(), p.locator("#branta-sub").inner_text()
         assert posts[-1][0] == "save"
         assert posts[-1][1]["min_sats_enabled"] is False
         assert posts[-1][1]["min_sats"] == 25000

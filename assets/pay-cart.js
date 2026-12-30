@@ -6,7 +6,7 @@
   "use strict";
 
   var STORAGE_KEY = "ebp_pay_cart_v1";
-  var SLUG_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+  var SLUG_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
   var MAX_FIAT_MINOR = 900000000000000;
   var DEFAULT_MAX_ITEMS = 20;
   var DEFAULT_MAX_UNITS = 100;
@@ -231,6 +231,17 @@
     }
 
     function render() {
+      var active = document.activeElement;
+      var focusSlug = "";
+      var focusAct = "";
+      if (active && grid.contains(active)) {
+        var host = active.closest ? active.closest("[data-cart-item]") : null;
+        if (host) {
+          focusSlug = (host.getAttribute("data-slug") || "").trim().toLowerCase();
+          focusAct = active.getAttribute("data-cart-act") || "";
+        }
+      }
+
       var cart = loadCart(maxItems, maxUnits);
       // Clamp quantities for items visible in this catalog (e.g. stock dropped).
       var changed = false;
@@ -260,6 +271,7 @@
         if (activeCur && activeCur !== item.currency) {
           var sep = mk("a", "btn cart-sep-btn", "Buy separately");
           sep.href = item.href;
+          sep.setAttribute("data-cart-act", "sep");
           item.el.appendChild(sep);
           continue;
         }
@@ -272,6 +284,7 @@
           row.appendChild(mk("span", "cart-in-badge", "\u2713 In cart"));
           var remBtn = mk("button", "cart-remove-btn", "Remove");
           remBtn.type = "button";
+          remBtn.setAttribute("data-cart-act", "remove");
           remBtn.setAttribute("aria-label", "Remove " + item.title + " from cart");
           (function (it) {
             remBtn.addEventListener("click", function () { setItemQty(it, 0); });
@@ -282,10 +295,12 @@
           var step = mk("div", "cart-step cart-step-card");
           var dec = mk("button", "cart-step-btn", "\u2212");
           dec.type = "button";
+          dec.setAttribute("data-cart-act", "dec");
           dec.setAttribute("aria-label", qty === 1 ? ("Remove " + item.title + " from cart") : ("Decrease quantity of " + item.title));
           var num = mk("span", "cart-step-qty", String(qty));
           var inc = mk("button", "cart-step-btn", "+");
           inc.type = "button";
+          inc.setAttribute("data-cart-act", "inc");
           inc.setAttribute("aria-label", "Increase quantity of " + item.title);
           if (qty >= item.maxQty || totalUnits >= maxUnits) inc.disabled = true;
           (function (it, q) {
@@ -299,6 +314,7 @@
         } else {
           var addBtn = mk("button", "btn cart-add-btn", "+ Add to cart");
           addBtn.type = "button";
+          addBtn.setAttribute("data-cart-act", "add");
           if (cart.items.length >= maxItems || totalUnits >= maxUnits) {
             addBtn.disabled = true;
             addBtn.textContent = "Cart full";
@@ -308,6 +324,28 @@
             })(item);
           }
           item.el.appendChild(addBtn);
+        }
+      }
+
+      if (focusSlug && bySlug[focusSlug]) {
+        var box = bySlug[focusSlug].el;
+        var order = focusAct === "add"
+          ? ["inc", "dec", "remove", "add"]
+          : (focusAct === "inc"
+              ? ["inc", "dec", "remove", "add"]
+              : (focusAct === "dec" || focusAct === "remove"
+                  ? ["dec", "add", "remove", "inc"]
+                  : [focusAct, "add", "dec", "inc", "remove"]));
+        var nextFocus = null;
+        for (var f = 0; f < order.length; f++) {
+          if (!order[f]) continue;
+          var cand = box.querySelector('[data-cart-act="' + order[f] + '"]:not(:disabled)');
+          if (cand) { nextFocus = cand; break; }
+        }
+        if (!nextFocus) nextFocus = box.querySelector("button:not(:disabled), a");
+        if (nextFocus) {
+          try { nextFocus.focus({ preventScroll: true }); }
+          catch (e) { try { nextFocus.focus(); } catch (e2) {} }
         }
       }
 
@@ -427,24 +465,48 @@
 
     function syncView(justAdded, noteText) {
       var cart = loadCart(maxItems, maxUnits);
-      updatePill(cart);
       var idx = findItemIdx(cart, slug);
       var inCart = idx >= 0 ? cart.items[idx].qty : 0;
+      if (idx >= 0 && inCart > maxQty) {
+        cart.items[idx].qty = maxQty;
+        inCart = maxQty;
+        saveCart(cart);
+      }
+      updatePill(cart);
+      var totalUnits = totalCartUnits(cart);
+      var otherUnits = totalUnits - inCart;
+      var capForThis = Math.min(maxQty, Math.max(0, maxUnits - otherUnits));
 
       if (inCart > 0 && cart.currency === currency) {
-        if (inCart >= maxQty) {
+        if (inCart >= capForThis) {
           addBtn.disabled = true;
-          addBtn.textContent = maxQty === 1 ? "\u2713 In cart" : ("In cart (" + String(inCart) + " max)");
+          addBtn.textContent = inCart >= maxQty
+            ? (maxQty === 1 ? "\u2713 In cart" : ("In cart (" + String(inCart) + " max)"))
+            : ("In cart (" + String(inCart) + " \u00b7 cart full)");
         } else {
           addBtn.disabled = false;
           addBtn.textContent = "Add more to cart (" + String(inCart) + " in cart)";
         }
-        var lead = noteText || (justAdded ? "\u2713 Added to cart" : ("In your cart: " + String(inCart)));
+        var lead = noteText
+          || (justAdded
+              ? "\u2713 Added to cart"
+              : (inCart < maxQty && totalUnits >= maxUnits
+                  ? ("Cart is limited to " + String(maxUnits) + " total items.")
+                  : ("In your cart: " + String(inCart))));
         showAddedFeedback(cart, lead);
+      } else if (cart.items.length > 0 && cart.currency === currency && (cart.items.length >= maxItems || totalUnits >= maxUnits)) {
+        addBtn.disabled = true;
+        addBtn.textContent = "Cart full";
+        var fullLead = noteText || (cart.items.length >= maxItems
+          ? ("Cart is limited to " + String(maxItems) + " different items.")
+          : ("Cart is limited to " + String(maxUnits) + " total items."));
+        showAddedFeedback(cart, fullLead);
       } else {
         addBtn.disabled = false;
         addBtn.textContent = "Add to cart";
-        if (!justAdded && feedback) {
+        if (noteText) {
+          showAddedFeedback(cart, noteText);
+        } else if (!justAdded && feedback) {
           clearNode(feedback);
           feedback.classList.add("hidden");
         }
@@ -463,12 +525,15 @@
       var curQty = idx >= 0 ? cart.items[idx].qty : 0;
       var otherUnits = totalCartUnits(cart) - curQty;
       if (idx < 0 && cart.items.length >= maxItems) {
-        showAddedFeedback(cart, "Cart is limited to " + String(maxItems) + " different items.");
+        syncView(true, "Cart is limited to " + String(maxItems) + " different items.");
         return;
       }
       var capForThis = Math.min(maxQty, Math.max(0, maxUnits - otherUnits));
       if (curQty >= capForThis) {
-        syncView(true, "Maximum available quantity is already in your cart.");
+        var capMsg = (totalCartUnits(cart) >= maxUnits && curQty < maxQty)
+          ? ("Cart is limited to " + String(maxUnits) + " total items.")
+          : "Maximum available quantity is already in your cart.";
+        syncView(true, capMsg);
         return;
       }
       var nextQty = Math.min(capForThis, curQty + desired);
@@ -501,9 +566,17 @@
     var submitBtn = document.getElementById("cart-submit-btn");
     var contactBox = document.getElementById("cart-contact-box");
     var noteWrap = document.getElementById("cart-note-wrap");
+    var noteInput = document.getElementById("note");
     var capNote = document.getElementById("cart-cap-note");
 
     var initialRows = list ? list.querySelectorAll("[data-cart-row]") : [];
+
+    // When payments are temporarily paused, render_cart_html omits the form
+    // (and keeps #cart-empty-state hidden). Never redirect or wipe the buyer's
+    // saved cart while paused so they can retry once the store resumes.
+    var isPaused = main.getAttribute("data-paused") === "1"
+      || (initialRows.length === 0 && emptyState && emptyState.classList.contains("hidden"));
+    if (isPaused) return;
 
     // Hydrate bare /pay/cart from sessionStorage once (never loop when ?i= was
     // already evaluated by the server and all items were removed as unavailable).
@@ -590,6 +663,17 @@
             if (pos >= 0) rows.splice(pos, 1);
             if (m.el.parentNode) m.el.parentNode.removeChild(m.el);
             syncCartDom();
+            var nextFocus = null;
+            if (rows.length > 0) {
+              var nextRow = rows[Math.min(Math.max(pos, 0), rows.length - 1)].el;
+              nextFocus = nextRow.querySelector("[data-cart-remove], .cart-row-title");
+            } else if (emptyState) {
+              nextFocus = emptyState.querySelector("a");
+            }
+            if (nextFocus) {
+              try { nextFocus.focus({ preventScroll: true }); }
+              catch (e) { try { nextFocus.focus(); } catch (e2) {} }
+            }
           });
         }
       })(model);
@@ -637,10 +721,12 @@
       if (submitBtn && totalDisp) submitBtn.textContent = "Pay " + totalDisp + " with Bitcoin";
 
       if (contactBox) {
+        contactBox.disabled = !anyContact;
         if (anyContact) contactBox.classList.remove("hidden");
         else contactBox.classList.add("hidden");
       }
       if (noteWrap) {
+        if (noteInput) noteInput.disabled = !anyNote;
         if (anyNote) noteWrap.classList.remove("hidden");
         else noteWrap.classList.add("hidden");
       }

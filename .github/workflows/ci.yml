@@ -307,7 +307,7 @@ jobs:
         run: python3 -m pip install --user jsonschema
       - name: Compute weekly WooCommerce cache key
         id: woo-week
-        run: echo "week=$(date -u +%Y-W%V)" >> "$GITHUB_OUTPUT"
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
       - name: Cache latest WooCommerce plugin zip (refreshed weekly)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

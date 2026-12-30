@@ -134,14 +134,17 @@ def single_item_html(slug, title, unit, currency, max_qty, allow_qty):
 </html>"""
 
 
+LONG_SLUG = "a" * 48
+
 ITEMS_META = {
     "coffee": ("Coffee Beans", "19.99", "USD", 1999, 3, True, True),
     "mug": ("Bitcoin Mug", "15.01", "USD", 1501, 1, False, False),
     "tea": ("Euro Tea", "10.00", "EUR", 1000, 5, False, False),
+    LONG_SLUG: ("Long Slug Item", "5.00", "USD", 500, 100, False, False),
 }
 
 
-def render_cart_page(spec):
+def render_cart_page(spec, paused=False):
     had_query = bool(spec.strip())
     rows_html = []
     notices = []
@@ -196,12 +199,16 @@ def render_cart_page(spec):
             f"</div></div>"
         )
 
+    paused_html = (
+        '<div class="err" role="alert">Payments are paused right now. Please try again later.</div>'
+        if paused else ""
+    )
     notice_html = ""
     if notices:
         notice_html = '<div class="cart-notice" role="status">' + "".join(f"<p>{n}</p>" for n in notices) + "</div>"
 
     form_html = ""
-    if rows_html:
+    if not paused and rows_html:
         total_disp = f"{cur} {total_minor // 100}.{total_minor % 100:02d}"
         unit_word = "item" if total_units == 1 else "items"
         contact_html = (
@@ -221,14 +228,14 @@ def render_cart_page(spec):
             f'<form method="post" action="/pay/cart" id="cart-checkout-form">'
             f'<input type="hidden" name="items" id="cart-items-input" value="{",".join(pairs)}">'
             f'<div class="cart-list" id="cart-list">{"".join(rows_html)}</div>'
-            f'<div class="amt-box cart-total-box"><div class="amt-lbl">Total (<span id="cart-unit-count">{total_units} {unit_word}</span>)</div>'
+            f'<div class="amt-box cart-total-box" aria-live="polite" aria-atomic="true"><div class="amt-lbl">Total (<span id="cart-unit-count">{total_units} {unit_word}</span>)</div>'
             f'<div class="amt" id="cart-grand-total">{total_disp}</div></div>'
             f"{contact_html}{note_html}"
             f'<p class="muted cart-cap-note hidden" id="cart-cap-note" role="status" aria-live="polite"></p>'
             f'<button class="btn primary" id="cart-submit-btn" type="submit">Pay {total_disp} with Bitcoin</button>'
             f"</form>"
         )
-    empty_cls = "cart-empty" if not rows_html else "cart-empty hidden"
+    empty_cls = "cart-empty" if (not paused and not rows_html) else "cart-empty hidden"
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -238,11 +245,12 @@ def render_cart_page(spec):
 <link rel="stylesheet" href="/assets/pay.css">
 </head>
 <body>
-<main data-cart-page="1" data-had-query="{1 if had_query else 0}" data-currency="{cur}" data-max-items="20" data-max-units="100">
+<main data-cart-page="1" data-had-query="{1 if had_query else 0}" data-paused="{1 if paused else 0}" data-currency="{cur}" data-max-items="20" data-max-units="100">
 <article class="sheet">
 <header><div class="brand"><span class="dot" aria-hidden="true"></span><div><h1>Roast &amp; Press</h1><div class="sub">Your cart · Bitcoin checkout</div></div></div></header>
 <p class="back-catalog-wrap"><a class="back-catalog" href="/pay">← All items</a></p>
 <h2 class="title">Review your cart</h2>
+{paused_html}
 {notice_html}
 {form_html}
 <div id="cart-empty-state" class="{empty_cls}">
@@ -261,6 +269,8 @@ class CartServer:
     def __init__(self):
         self.inv_status = "pending"
         self.cart_hits = 0
+        self.paused = False
+        self.last_post = None
         srv = self
 
         class H(BaseHTTPRequestHandler):
@@ -272,6 +282,20 @@ class CartServer:
                     self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(body)
+
+            def do_POST(self):
+                parsed = urlparse(self.path)
+                if parsed.path == "/pay/cart":
+                    n = int(self.headers.get("Content-Length") or "0")
+                    body = self.rfile.read(n).decode("utf-8", errors="replace")
+                    srv.last_post = parse_qs(body)
+                    self.send_response(303)
+                    self.send_header("Location", "/i/inv_cart_1")
+                    for k, v in HEADERS.items():
+                        self.send_header(k, v)
+                    self.end_headers()
+                    return
+                return self.send_with_headers(404, "text/plain", b"not found")
 
             def do_GET(self):
                 parsed = urlparse(self.path)
@@ -298,11 +322,16 @@ class CartServer:
                         200, "text/html; charset=utf-8",
                         single_item_html("tea", "Euro Tea", "10.00", "EUR", 5, False).encode("utf-8"),
                     )
+                if path == f"/pay/{LONG_SLUG}":
+                    return self.send_with_headers(
+                        200, "text/html; charset=utf-8",
+                        single_item_html(LONG_SLUG, "Long Slug Item", "5.00", "USD", 100, True).encode("utf-8"),
+                    )
                 if path == "/pay/cart":
                     srv.cart_hits += 1
                     q = parse_qs(parsed.query)
                     spec = (q.get("i") or [""])[0]
-                    return self.send_with_headers(200, "text/html; charset=utf-8", render_cart_page(spec).encode("utf-8"))
+                    return self.send_with_headers(200, "text/html; charset=utf-8", render_cart_page(spec, paused=srv.paused).encode("utf-8"))
                 if path == "/i/inv_cart_1":
                     return self.send_with_headers(200, "text/html; charset=utf-8", CHECKOUT_HTML)
                 if path == "/i/inv_cart_1/json":
@@ -481,23 +510,98 @@ def main():
                 pr.append("coffee + button must disable at maxQty=3")
             pr.extend(overflow_problem(p, "/pay/cart populated"))
 
-            # Remove coffee (only item requiring contact & note) -> contact & note hide, total USD 15.01.
+            # Remove coffee (only item requiring contact & note) -> contact & note hide & disable, focus moves cleanly.
             p.click('[data-slug="coffee"] [data-cart-remove]')
             p.wait_for_timeout(100)
             if p.inner_text("#cart-grand-total").strip() != "USD 15.01":
                 pr.append(f"expected USD 15.01 after removing coffee, got {p.inner_text('#cart-grand-total')!r}")
             if p.is_visible("#cart-contact-box") or p.is_visible("#cart-note-wrap"):
                 pr.append("contact and note fields must hide when remaining items don't use them")
+            if not p.is_disabled("#contact_email") or not p.is_disabled("#note"):
+                pr.append("hidden contact and note inputs must be disabled so stale values don't submit or block validation")
+            if not p.evaluate('document.activeElement && document.activeElement.closest("[data-slug=\\"mug\\"]") !== null'):
+                pr.append("removing a cart row must move focus to the remaining row instead of dropping to body")
 
-            # Remove last item -> empty state with Browse items CTA, sessionStorage cleared.
+            # Remove last item -> empty state with Browse items CTA focused, sessionStorage cleared.
             p.click('[data-slug="mug"] [data-cart-remove]')
             p.wait_for_timeout(100)
             if p.is_visible("#cart-checkout-form") or not p.is_visible("#cart-empty-state"):
                 pr.append("removing last item must show #cart-empty-state")
             if p.evaluate('window.sessionStorage.getItem("ebp_pay_cart_v1")') is not None:
                 pr.append("removing last item must clear sessionStorage cart")
+            if not p.evaluate('document.activeElement && document.activeElement.closest("#cart-empty-state") !== null'):
+                pr.append("removing last item must focus the Browse items CTA")
             pr.extend(errs)
             check("/pay/cart hydration, in-place edits preserving inputs & empty state", pr)
+
+            # 3b. Partial invalid email typed before removing contact-requiring item must NOT block submit or submit stale PII.
+            pr = []
+            srv.last_post = None
+            p.goto(srv.origin + "/pay/cart?i=coffee:1,mug:1")
+            p.wait_for_timeout(150)
+            p.fill("#contact_email", "not-an-email")
+            p.fill("#note", "Secret stale note")
+            p.click('[data-slug="coffee"] [data-cart-remove]')
+            p.wait_for_timeout(100)
+            p.click("#cart-submit-btn")
+            p.wait_for_url("**/i/inv_cart_1")
+            if not srv.last_post:
+                pr.append("form submission failed when hidden contact_email held an invalid partial value")
+            else:
+                if srv.last_post.get("items") != ["mug:1"]:
+                    pr.append(f"unexpected submitted items: {srv.last_post!r}")
+                if "contact_email" in srv.last_post or "contact_handle" in srv.last_post or "note" in srv.last_post:
+                    pr.append(f"disabled contact/note fields leaked in POST body: {srv.last_post!r}")
+            check("hidden contact/note fields disable cleanly and never block submit or leak PII", pr)
+
+            # 3c. 48-char slug works across sessionStorage & /pay/cart, and 100-unit cart cap gives clear feedback on /pay/coffee.
+            pr = []
+            p.goto(srv.origin + f"/pay/{LONG_SLUG}")
+            p.wait_for_timeout(150)
+            p.evaluate(
+                f'window.sessionStorage.setItem("ebp_pay_cart_v1", JSON.stringify({{currency:"USD",items:[{{slug:"{LONG_SLUG}",qty:100}}]}}))'
+            )
+            p.goto(srv.origin + "/pay/coffee")
+            p.wait_for_timeout(150)
+            if not p.is_disabled("#item-add-cart-btn") or p.inner_text("#item-add-cart-btn").strip() != "Cart full":
+                pr.append(f"100-unit full cart must disable #item-add-cart-btn with 'Cart full', got {p.inner_text('#item-add-cart-btn')!r}")
+            fb_cap = p.inner_text("#item-cart-feedback")
+            if "Cart is limited to 100 total items." not in fb_cap or "Review cart (100)" not in fb_cap:
+                pr.append(f"expected 100-unit cap feedback with review link, got {fb_cap!r}")
+            p.goto(srv.origin + "/pay/cart")
+            p.wait_for_url(f"**/pay/cart?i={LONG_SLUG}:100")
+            if p.locator(f'[data-slug="{LONG_SLUG}"]').count() != 1:
+                pr.append("48-char slug item must hydrate and render on /pay/cart")
+            check("48-char slug support and 100-unit cart cap feedback on single-item page", pr)
+
+            # 3d. Paused /pay/cart preserves sessionStorage (never wipes buyer's saved cart).
+            pr = []
+            p.evaluate(
+                'window.sessionStorage.setItem("ebp_pay_cart_v1", JSON.stringify({currency:"USD",items:[{slug:"coffee",qty:2}]}))'
+            )
+            srv.paused = True
+            hits_before = srv.cart_hits
+            p.goto(srv.origin + "/pay/cart?i=coffee:2")
+            p.wait_for_timeout(200)
+            srv.paused = False
+            if srv.cart_hits - hits_before != 1:
+                pr.append("paused /pay/cart must not redirect-loop")
+            stored_after_pause = p.evaluate('window.sessionStorage.getItem("ebp_pay_cart_v1")')
+            if not stored_after_pause or '"coffee"' not in stored_after_pause:
+                pr.append(f"paused /pay/cart wiped sessionStorage cart: {stored_after_pause!r}")
+            check("paused /pay/cart preserves buyer's sessionStorage cart", pr)
+
+            # 3e. Catalog + Add to cart keeps keyboard focus inside the item card across re-render.
+            pr = []
+            p.evaluate('window.sessionStorage.removeItem("ebp_pay_cart_v1")')
+            p.goto(srv.origin + "/pay")
+            p.wait_for_timeout(150)
+            p.focus('[data-slug="coffee"] .cart-add-btn')
+            p.keyboard.press("Enter")
+            p.wait_for_timeout(100)
+            if not p.evaluate('document.activeElement && document.activeElement.closest("[data-slug=\\"coffee\\"]") !== null'):
+                pr.append("pressing Enter on catalog + Add to cart dropped keyboard focus out of card")
+            check("catalog cart button re-render preserves keyboard focus", pr)
 
             # 4. All-sold-out ?i= clears sessionStorage without redirect loop.
             pr = []
@@ -544,7 +648,9 @@ def main():
             np = nojs_ctx.new_page()
             pr = []
             np.goto(srv.origin + "/pay")
-            if np.is_visible('[data-slug="coffee"] .card-actions') or np.is_visible("#cart-bar"):
+            if np.locator('.card-actions[data-slug="coffee"]').count() != 1:
+                pr.append("expected .card-actions[data-slug='coffee'] element in DOM")
+            if np.is_visible('.card-actions[data-slug="coffee"]') or np.is_visible("#cart-bar"):
                 pr.append("with JS disabled, .card-actions and #cart-bar must remain hidden")
             np.goto(srv.origin + "/pay/cart?i=coffee:2,mug:1")
             if np.is_visible('[data-slug="coffee"] [data-cart-step]') or np.is_visible('[data-slug="coffee"] [data-cart-remove]'):

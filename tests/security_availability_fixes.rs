@@ -567,7 +567,7 @@ async fn dos_hardening_admin_api_split_static_assets_pay_page_caps_waiters_and_p
             pay_links::create(
                 c,
                 &sid,
-                &pay_links::CreatePayLink {
+                pay_links::CreatePayLink {
                     slug: "tea".into(),
                     title: "Tea".into(),
                     description: "".into(),
@@ -587,10 +587,11 @@ async fn dos_hardening_admin_api_split_static_assets_pay_page_caps_waiters_and_p
                     hide_when_sold_out: false,
                     sort_order: 0,
                     require_contact: false,
-                    kind: Some("simple".into()),
+                    kind: "simple".into(),
                     shipping_amount: None,
                     shipping_note: None,
                 },
+                now_unix(),
             )?;
             Ok(())
         })

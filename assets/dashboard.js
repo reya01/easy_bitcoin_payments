@@ -1972,28 +1972,31 @@ function loadHome() {
       }
       bal.classList.remove("hidden");
     } else { bal.classList.add("hidden"); }
-    var c = s.counters || {}, a = $("attention"), asec = $("attention-sec"); clear(a);
+    var c = s.counters || {}, a = $("attention"), asec = $("attention-sec"), atitle = $("attention-title"); clear(a);
     var n = 0;
+    function makeClickableRow(r, view, foldId) {
+      var openRow = function () {
+        if (view === "inv" && foldId) {
+          invRequestedFold = foldId;
+          if (foldId === "fold-inv-links") delete FRESH.payLinks;
+          if (foldId === "fold-manual-inv") delete FRESH.invSettings;
+        }
+        show(view);
+        if (foldId) openFold(foldId);
+      };
+      r.style.cursor = "pointer";
+      r.tabIndex = 0;
+      r.setAttribute("role", "button");
+      r.addEventListener("click", openRow);
+      r.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openRow(); }
+      });
+      return r;
+    }
     function add(label, count, view, foldId) {
       if (count > 0) {
         n++;
-        var r = row(label, String(count), "bad");
-        var openRow = function () {
-          if (view === "inv" && foldId) {
-            invRequestedFold = foldId;
-            if (foldId === "fold-inv-links") delete FRESH.payLinks;
-          }
-          show(view);
-          if (foldId) openFold(foldId);
-        };
-        r.style.cursor = "pointer";
-        r.tabIndex = 0;
-        r.setAttribute("role", "button");
-        r.addEventListener("click", openRow);
-        r.addEventListener("keydown", function (ev) {
-          if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openRow(); }
-        });
-        a.appendChild(r);
+        a.appendChild(makeClickableRow(row(label, String(count), "bad"), view, foldId));
       }
     }
     add("Payments that need you", c.unmatched_payments_open || 0, "alerts");
@@ -2004,7 +2007,38 @@ function loadHome() {
     add("Orders to fulfill", c.pay_link_orders_open || 0, "inv", "fold-inv-links");
     add("Oversold pay pages", c.oversold_pay_links || 0, "inv", "fold-inv-links");
     var pendingOrders = Number(c.invoices_pending || 0);
-    if (pendingOrders > 0) a.appendChild(row("Pending checkouts", String(pendingOrders)));
+    if (pendingOrders > 0) {
+      var pShop = Number(c.invoices_pending_shop || 0);
+      var pManual = Number(c.invoices_pending_manual || 0);
+      var pLink = Number(c.invoices_pending_pay_link || 0);
+      var onlyManual = pManual > 0 && pShop === 0 && pLink === 0;
+      var expWord = pendingOrders === 1 ? "expires" : "expire";
+      var label, sub, targetView, targetFold;
+      if (onlyManual) {
+        label = pendingOrders === 1 ? "Unpaid invoice" : "Unpaid invoices";
+        sub = "Waiting for payment \u2014 " + expWord + " automatically if unpaid. Tap to view or cancel in Get Paid.";
+        targetView = "inv";
+        targetFold = "fold-manual-inv";
+      } else {
+        label = pendingOrders === 1 ? "Unpaid payment request" : "Unpaid payment requests";
+        var parts = [];
+        if (pShop > 0) parts.push(pShop + (pShop === 1 ? " shop checkout" : " shop checkouts"));
+        if (pManual > 0) parts.push(pManual + (pManual === 1 ? " invoice" : " invoices"));
+        if (pLink > 0) parts.push(pLink + (pLink === 1 ? " Pay Page" : " Pay Pages"));
+        sub = (parts.length ? parts.join(", ") + " waiting for payment" : "Customers have not paid yet")
+          + " \u2014 " + expWord + " automatically if unpaid. Tap to view in Payments.";
+        targetView = "orders";
+        targetFold = null;
+      }
+      var prRow = el("div", "", "row");
+      var left = el("span", "", "attn-txt");
+      left.appendChild(el("span", label));
+      left.appendChild(el("span", sub, "muted attn-sub"));
+      prRow.appendChild(left);
+      prRow.appendChild(el("span", String(pendingOrders) + " \u203a", "attn-num"));
+      a.appendChild(makeClickableRow(prRow, targetView, targetFold));
+    }
+    if (atitle) atitle.textContent = n > 0 ? "Needs attention" : "Waiting for payment";
     if (asec) asec.classList.toggle("hidden", n === 0 && pendingOrders === 0);
     var b = $("alert-badge"); var open = c.unmatched_payments_open || 0; b.textContent = String(open); b.classList.toggle("hidden", !open);
     var openPlOrders = Number(c.pay_link_orders_open || 0);
@@ -4188,7 +4222,7 @@ function updateInvTab() {
     if ((single && plShow) || (plShow && invRequestedFold === "fold-inv-links") || (both && !invDualMode && !invRequestedFold && plAttention)) fl.open = true;
     else if (!plShow || (both && !invDualMode && invRequestedFold !== "fold-inv-links")) fl.open = false;
   }
-  invRequestedFold = null;
+  if (both) invRequestedFold = null;
   invDualMode = both;
   renderInvSettings();
   renderPayLinksSettings();

@@ -371,8 +371,23 @@ fn read_status_snapshot(
         None => (0, 0, 0, 0, 0),
     };
     let webhooks_failed = shop_webhooks_failed + custom_webhooks_failed;
+    let (pending_total, pending_shop, pending_manual, pending_pay_link): (i64, i64, i64, i64) =
+        conn.query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN source = 'shop' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN source = 'manual' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN source = 'pay_link' THEN 1 ELSE 0 END), 0)
+             FROM invoices
+             WHERE status = 'pending'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
     let counters = json!({
-        "invoices_pending": count("SELECT COUNT(*) FROM invoices WHERE status = 'pending'")?,
+        "invoices_pending": pending_total,
+        "invoices_pending_shop": pending_shop,
+        "invoices_pending_manual": pending_manual,
+        "invoices_pending_pay_link": pending_pay_link,
         "unmatched_payments_open":
             count("SELECT COUNT(*) FROM unmatched_payments WHERE resolved_at IS NULL")?,
         "oversold_pay_links": oversold_pay_links,
@@ -1148,9 +1163,11 @@ mod status_snapshot_tests {
             let (store, _, _) =
                 crate::store::create(conn, "Snapshot Shop", Some("https://shop.example/hook"))?;
             conn.execute(
-                "INSERT INTO invoices (id, store_id, status, amount_sats, ark_address, onchain_address, expires_at, created_at)
-                 VALUES ('inv_1', ?1, 'paid', 120000, 'tark1a', 'tb1a', ?2, ?2),
-                        ('inv_2', ?1, 'pending', 5000, 'tark1b', 'tb1b', ?2, ?2)",
+                "INSERT INTO invoices (id, store_id, status, amount_sats, ark_address, onchain_address, expires_at, created_at, source)
+                 VALUES ('inv_1', ?1, 'paid', 120000, 'tark1a', 'tb1a', ?2, ?2, 'shop'),
+                        ('inv_2', ?1, 'pending', 5000, 'tark1b', 'tb1b', ?2, ?2, 'shop'),
+                        ('inv_3', ?1, 'pending', 6000, 'tark1c', 'tb1c', ?2, ?2, 'manual'),
+                        ('inv_4', ?1, 'pending', 7000, 'tark1d', 'tb1d', ?2, ?2, 'pay_link')",
                 params![store.id, now - 60],
             )?;
             conn.execute(
@@ -1175,7 +1192,10 @@ mod status_snapshot_tests {
             .await
             .unwrap();
 
-        assert_eq!(snap.counters["invoices_pending"], 1);
+        assert_eq!(snap.counters["invoices_pending"], 3);
+        assert_eq!(snap.counters["invoices_pending_shop"], 1);
+        assert_eq!(snap.counters["invoices_pending_manual"], 1);
+        assert_eq!(snap.counters["invoices_pending_pay_link"], 1);
         assert_eq!(snap.counters["received_sats_total"], 120_000);
         assert_eq!(snap.counters["payments_counted"], 2);
         assert_eq!(snap.counters["milestone_sats"], 100_000);

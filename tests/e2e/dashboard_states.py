@@ -3278,6 +3278,63 @@ def main():
 
         ok &= run_case(pw, "Connect tab: WooCommerce, custom webhooks, and Notification log start collapsed, re-fold on leave, and log shows 10 per page", connect_folds_handler, c_connect_folds_and_log)
 
+        def home_pending_handler(counters):
+            def h(path, req, calls):
+                if path == "/api/v1/admin/status":
+                    return 200, {
+                        "checks": [],
+                        "counters": counters,
+                        "wallet": {"offchain_sats": 10000, "in_transit_sats": 0},
+                        "mode": "live",
+                        "usd_per_btc": 67000,
+                        "payout_set": True,
+                    }
+                if path == "/api/v1/admin/invoices/settings":
+                    return 200, {"enabled": True, "currencies": ["USD"], "default_currency": "USD", "next_number": "INV-0001", "customer_names": []}
+                if path == "/api/v1/admin/invoices":
+                    return 200, []
+                if path == "/api/v1/admin/pay-links":
+                    return 200, {"enabled": True, "links": []}
+                if path == "/api/v1/admin/pay-links/orders":
+                    return 200, {"orders": [], "open_count": 0, "handled_count": 0}
+                if path.startswith("/api/v1/invoices"):
+                    return 200, []
+                return signed_in(path, req, calls)
+            return h
+
+        def c_home_pending_mixed(p, pr, calls):
+            p.wait_for_timeout(400)
+            want(pr, "calm heading when only unpaid requests exist", p.inner_text("#attention-title"), "Waiting for payment")
+            txt = p.inner_text("#attention")
+            want(pr, "clear unpaid label", txt, "Unpaid payment requests")
+            want(pr, "source breakdown + auto-expiry + action hint", txt, "1 shop checkout, 1 Pay Page waiting for payment — expire automatically if unpaid. Tap to view in Payments.")
+            p.click('#attention [role="button"]:has-text("Unpaid payment requests")')
+            p.wait_for_timeout(250)
+            if not p.is_visible("#v-orders"):
+                pr.append("clicking unpaid payment requests should open Payments tab")
+
+        def c_home_pending_manual_only(p, pr, calls):
+            p.wait_for_timeout(400)
+            want(pr, "calm heading for manual invoices only", p.inner_text("#attention-title"), "Waiting for payment")
+            txt = p.inner_text("#attention")
+            want(pr, "manual-only label", txt, "Unpaid invoices")
+            want(pr, "manual-only action hint", txt, "Tap to view or cancel in Get Paid.")
+            p.click('#attention [role="button"]:has-text("Unpaid invoices")')
+            p.wait_for_timeout(450)
+            if not p.is_visible("#v-inv") or not p.evaluate("document.getElementById('fold-manual-inv').open"):
+                pr.append("clicking unpaid manual invoices should open Get Paid -> Invoices")
+
+        def c_home_pending_with_real_attention(p, pr, calls):
+            p.wait_for_timeout(400)
+            want(pr, "Needs attention heading stays when real action items exist", p.inner_text("#attention-title"), "Needs attention")
+            txt = p.inner_text("#attention")
+            want(pr, "shows real action item", txt, "Orders to fulfill")
+            want(pr, "also shows unpaid request clearly", txt, "Unpaid payment request")
+
+        ok &= run_case(pw, "Home: unpaid shop + Pay Page requests show calm heading, breakdown, and open Payments", home_pending_handler({"invoices_pending": 2, "invoices_pending_shop": 1, "invoices_pending_manual": 0, "invoices_pending_pay_link": 1}), c_home_pending_mixed)
+        ok &= run_case(pw, "Home: unpaid manual invoices show calm heading and open Get Paid -> Invoices", home_pending_handler({"invoices_pending": 2, "invoices_pending_shop": 0, "invoices_pending_manual": 2, "invoices_pending_pay_link": 0}), c_home_pending_manual_only)
+        ok &= run_case(pw, "Home: keeps Needs attention heading when action items coexist with unpaid requests", home_pending_handler({"pay_link_orders_open": 1, "invoices_pending": 1, "invoices_pending_shop": 1, "invoices_pending_manual": 0, "invoices_pending_pay_link": 0}), c_home_pending_with_real_attention)
+
         ok &= run_pay_qty_csp_case(pw)
     print(f"SHARD_SUMMARY shard={_SHARD['k']}/{_SHARD['n']} ran={_SHARD['ran']} total={_SHARD['i']}")
     sys.exit(0 if ok else 1)

@@ -809,3 +809,104 @@ fn caddyfile_overwrites_client_x_forwarded_for() {
         "docker/Caddyfile @not_uploads must exclude /api/v1/admin/pay-links/*/image"
     );
 }
+
+#[test]
+fn one_gb_vps_ram_guardrails_are_preserved() {
+    // 1. Default docker-compose.yml stays lean (ebp + caddy only, bounded Caddy
+    //    GC/memory, log rotation for 25 GB disks, and no cpus > 1 on ebp).
+    let compose = fs::read_to_string(repo_root().join("docker-compose.yml")).unwrap();
+    let mut in_services = false;
+    let mut services: Vec<String> = Vec::new();
+    let mut current_service = String::new();
+    let mut ebp_cpus_over_one = false;
+    for line in compose.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') {
+            in_services = trimmed == "services:";
+            current_service.clear();
+            continue;
+        }
+        if in_services
+            && line.starts_with("  ")
+            && !line.starts_with("   ")
+            && trimmed.ends_with(':')
+        {
+            current_service = trimmed.trim_end_matches(':').to_string();
+            services.push(current_service.clone());
+            continue;
+        }
+        if in_services && current_service == "ebp" && trimmed.starts_with("cpus:") {
+            let val = trimmed
+                .trim_start_matches("cpus:")
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if val.parse::<f64>().is_ok_and(|n| n > 1.0) {
+                ebp_cpus_over_one = true;
+            }
+        }
+    }
+    assert_eq!(
+        services,
+        vec!["ebp", "caddy"],
+        "default docker-compose.yml must only run `ebp` and `caddy` to stay within the 1 GB RAM beginner VPS budget"
+    );
+    assert!(
+        !ebp_cpus_over_one,
+        "docker-compose.yml must not set `cpus` > 1 on `ebp` (rejected on 1-vCPU droplets)"
+    );
+    assert!(
+        compose.contains("GOMEMLIMIT: \"128MiB\""),
+        "docker-compose.yml must keep GOMEMLIMIT: \"128MiB\" on caddy for 1 GB RAM VPSs"
+    );
+    assert!(
+        compose.contains("mem_limit: 256m"),
+        "docker-compose.yml must keep mem_limit: 256m on caddy"
+    );
+    assert!(
+        compose.matches("driver: json-file").count() >= 2
+            && compose.matches("max-size:").count() >= 2
+            && compose.matches("max-file:").count() >= 2,
+        "docker-compose.yml must keep json-file log rotation (max-size + max-file) on both ebp and caddy"
+    );
+
+    // 2. Cloud-init creates 2 GB swap early in bootcmd (before package_upgrade).
+    let cloud_init = fs::read_to_string(repo_root().join("deploy/cloud-init.yaml")).unwrap();
+    let bootcmd_pos = cloud_init
+        .find("bootcmd:")
+        .expect("deploy/cloud-init.yaml must define bootcmd: for early 1 GB VPS swap");
+    let swap_pos = cloud_init
+        .find("/swapfile")
+        .expect("deploy/cloud-init.yaml must create /swapfile for 1 GB VPSs");
+    let upgrade_pos = cloud_init
+        .find("package_upgrade:")
+        .expect("deploy/cloud-init.yaml missing package_upgrade:");
+    assert!(
+        bootcmd_pos < swap_pos && swap_pos < upgrade_pos,
+        "deploy/cloud-init.yaml must create /swapfile inside bootcmd: before package_upgrade:"
+    );
+
+    // 3. SQLite keeps bounded 4 MiB page cache and mmap disabled on both live
+    //    connections and backup/restore connections.
+    for rel in ["src/db.rs", "src/backup.rs"] {
+        let src = fs::read_to_string(repo_root().join(rel)).unwrap();
+        assert!(
+            src.contains("PRAGMA cache_size = -4000;"),
+            "{rel} must preserve PRAGMA cache_size = -4000; for 1 GB RAM VPSs"
+        );
+        assert!(
+            src.contains("PRAGMA mmap_size = 0;"),
+            "{rel} must preserve PRAGMA mmap_size = 0; for 1 GB RAM VPSs"
+        );
+    }
+
+    // 4. Pay Page image cache remains explicitly byte-bounded (<= 8 MiB).
+    let pay_links_routes = fs::read_to_string(repo_root().join("src/routes/pay_links.rs")).unwrap();
+    assert!(
+        pay_links_routes.contains("const MAX_CACHED_IMAGE_BYTES: usize = 8 * 1024 * 1024;"),
+        "src/routes/pay_links.rs must keep PayLinkImageCache capped at <= 8 MiB"
+    );
+}

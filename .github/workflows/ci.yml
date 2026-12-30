@@ -444,10 +444,47 @@ jobs:
           sudo /opt/ebp/scripts/install-update-helper.sh --refresh
           test "$(/opt/ebp/updates/bin/ebp host-helper self-test)" = "ok"
 
-      # Not a pass/fail check: a first number for "how much memory does the
-      # server need" (used when choosing a hosting plan).
-      - name: Idle memory of the running containers
-        run: docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}'
+      # 1 GB RAM beginner VPS budget check: print real idle memory of the
+      # running containers and fail on big memory regressions (generous caps so
+      # normal variance never flakes, while keeping plenty of headroom for
+      # Ubuntu, Docker, barkd, and bursts on a 1 GB droplet).
+      - name: Idle memory of the running containers (1 GB VPS budget)
+        run: |
+          docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}'
+          python3 - <<'PY'
+          import re, subprocess, sys
+
+          out = subprocess.check_output(
+              ["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}"],
+              text=True,
+          )
+          units = {"B": 1 / (1024 * 1024), "KiB": 1 / 1024, "MiB": 1.0, "GiB": 1024.0,
+                   "kB": 1000 / (1024 * 1024), "MB": 1000 * 1000 / (1024 * 1024), "GB": 1000**3 / (1024 * 1024)}
+          by_role = {}
+          for line in out.strip().splitlines():
+              parts = line.split("\t")
+              if len(parts) < 2:
+                  continue
+              name, mem = parts[0].strip(), parts[1].split("/")[0].strip()
+              m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)$", mem)
+              if not m or m.group(2) not in units:
+                  sys.exit(f"Could not parse docker stats memory {mem!r} for {name!r}")
+              mib = float(m.group(1)) * units[m.group(2)]
+              lower = name.lower()
+              if "caddy" in lower:
+                  by_role["caddy"] = by_role.get("caddy", 0.0) + mib
+              elif "ebp" in lower:
+                  by_role["ebp"] = by_role.get("ebp", 0.0) + mib
+          assert "ebp" in by_role and "caddy" in by_role, f"expected ebp + caddy containers, saw {by_role}"
+          ebp_mib, caddy_mib = by_role["ebp"], by_role["caddy"]
+          total_mib = ebp_mib + caddy_mib
+          print(f"1 GB VPS idle memory check: ebp={ebp_mib:.1f} MiB (<=160), caddy={caddy_mib:.1f} MiB (<=128), total={total_mib:.1f} MiB (<=256)")
+          if ebp_mib > 160.0 or caddy_mib > 128.0 or total_mib > 256.0:
+              sys.exit(
+                  f"Idle container memory exceeded 1 GB VPS budget: "
+                  f"ebp={ebp_mib:.1f} MiB, caddy={caddy_mib:.1f} MiB, total={total_mib:.1f} MiB"
+              )
+          PY
 
       - name: Logs on failure
         if: failure()

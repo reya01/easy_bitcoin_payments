@@ -1,9 +1,10 @@
 //! Opt-in Branta Guardrail v2 integration (wallet-side address verification).
 //!
-//! When enabled by the merchant in Settings, EBP registers newly issued Ark
-//! addresses and Lightning BOLT11 invoices with Branta Guardrail v2 in the
-//! background so compatible customer wallets can show a verified checkmark
-//! before paying.
+//! When enabled by the merchant in Settings, EBP registers newly issued
+//! Lightning BOLT11 invoices (and Ark addresses lazily only when a customer
+//! views the Ark rail, or up front when Lightning is unavailable) with Branta
+//! Guardrail v2 in the background so compatible customer wallets can show a
+//! verified checkmark before paying.
 //!
 //! Hard guarantees:
 //! * Off by default. When off (or when no API key is saved), EBP inserts zero
@@ -13,7 +14,9 @@
 //! * Zero personal data. Only the zero-knowledge derived-key ciphertext of the
 //!   Ark address / BOLT11 invoice and a numeric TTL are sent — never customer
 //!   names, emails, order IDs, amounts, or notes.
-//! * Bill-shock protection. Pay Pages are off by default (opt-in), and a
+//! * Bill-shock protection. Pay Pages are off by default (opt-in), a
+//!   toggleable minimum payment size (default ON at 10,000 sats) skips tiny
+//!   payments, Ark is registered lazily only if the buyer opens Ark, and a
 //!   configurable monthly safety cap (default 500 billable destination codes)
 //!   stops further API calls once reached.
 //! * Uses the official `branta` Rust SDK (Guardrail v2) for zero-knowledge
@@ -22,6 +25,7 @@
 //!   servers use Branta Staging; real-money (`live`) servers use Production.
 //! * At-rest API key encryption uses `crate::secrets::SecretBox`.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use branta::{
@@ -31,6 +35,7 @@ use branta::{
 use chrono::{Datelike, TimeZone, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use tokio::sync::Notify;
 
 use crate::db::Db;
 use crate::error::AppError;
@@ -43,6 +48,12 @@ pub const DEFAULT_MONTHLY_CAP: i64 = 500;
 pub const MIN_MONTHLY_CAP: i64 = 1;
 /// Maximum allowed monthly cap.
 pub const MAX_MONTHLY_CAP: i64 = 100_000;
+/// Default minimum invoice size in sats for Branta registration (enabled by default).
+pub const DEFAULT_MIN_SATS: i64 = 10_000;
+/// Lowest configurable minimum invoice threshold in sats.
+pub const MIN_THRESHOLD_SATS: i64 = 1;
+/// Highest configurable minimum invoice threshold in sats.
+pub const MAX_THRESHOLD_SATS: i64 = crate::invoice::MAX_INVOICE_SATS;
 /// Maximum delivery attempts for retryable failures (connection refused / HTTP 429).
 const MAX_ATTEMPTS: i64 = 6;
 /// Polling interval for the background outbox worker.
@@ -54,7 +65,21 @@ const KEY_ENABLED: &str = "branta_enabled";
 const KEY_API_KEY_ENC: &str = "branta_api_key_enc";
 const KEY_PAY_PAGES: &str = "branta_pay_pages";
 const KEY_MONTHLY_CAP: &str = "branta_monthly_cap";
+const KEY_MIN_SATS_ENABLED: &str = "branta_min_sats_enabled";
+const KEY_MIN_SATS: &str = "branta_min_sats";
 const KEY_ERROR: &str = "branta_key_error";
+
+fn worker_notify() -> &'static Notify {
+    static NOTIFY: OnceLock<Notify> = OnceLock::new();
+    NOTIFY.get_or_init(Notify::new)
+}
+
+/// Wake the background Branta worker right away so newly queued destinations
+/// (especially lazy Ark registrations when a customer taps the Ark tab) are
+/// sent without waiting for the next polling tick.
+pub fn wake_worker() {
+    worker_notify().notify_one();
+}
 
 /// Branta environment for the server's mode: play-money (`test`) servers use
 /// the free staging sandbox; real-money (`live`) servers use production.
@@ -83,6 +108,8 @@ pub struct BrantaStatus {
     pub key_masked: Option<String>,
     pub pay_pages: bool,
     pub monthly_cap: i64,
+    pub min_sats_enabled: bool,
+    pub min_sats: i64,
     pub used_this_month: i64,
     pub key_error: Option<String>,
     pub pending_count: i64,
@@ -113,6 +140,22 @@ pub fn monthly_cap(conn: &Connection) -> Result<i64, AppError> {
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(DEFAULT_MONTHLY_CAP);
     Ok(parsed.clamp(MIN_MONTHLY_CAP, MAX_MONTHLY_CAP))
+}
+
+/// Whether the minimum invoice size filter is active. Defaults to `true` (on)
+/// when unset so tiny payments do not consume per-code Branta fees.
+pub fn min_sats_enabled(conn: &Connection) -> Result<bool, AppError> {
+    Ok(settings::get(conn, KEY_MIN_SATS_ENABLED)?.as_deref() != Some("0"))
+}
+
+/// Configured minimum invoice size in sats (defaults to `DEFAULT_MIN_SATS`).
+pub fn min_sats(conn: &Connection) -> Result<i64, AppError> {
+    let raw = settings::get(conn, KEY_MIN_SATS)?;
+    let parsed = raw
+        .as_deref()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(DEFAULT_MIN_SATS);
+    Ok(parsed.clamp(MIN_THRESHOLD_SATS, MAX_THRESHOLD_SATS))
 }
 
 pub fn key_error(conn: &Connection) -> Result<Option<String>, AppError> {
@@ -188,6 +231,18 @@ pub fn save_settings(
     Ok(())
 }
 
+/// Save the toggleable minimum invoice size filter for Branta registration.
+pub fn save_min_sats(
+    conn: &Connection,
+    enabled: bool,
+    threshold_sats: i64,
+) -> Result<(), AppError> {
+    let clamped = threshold_sats.clamp(MIN_THRESHOLD_SATS, MAX_THRESHOLD_SATS);
+    settings::set(conn, KEY_MIN_SATS_ENABLED, if enabled { "1" } else { "0" })?;
+    settings::set(conn, KEY_MIN_SATS, &clamped.to_string())?;
+    Ok(())
+}
+
 /// Turn Branta off. When `clear_key` is true, also deletes the saved API key.
 pub fn disable(conn: &Connection, clear_key: bool) -> Result<(), AppError> {
     settings::set(conn, KEY_ENABLED, "0")?;
@@ -239,6 +294,8 @@ pub fn status(conn: &Connection) -> Result<BrantaStatus, AppError> {
     let key_masked = key.as_ref().map(|k| mask_key(k.as_str()));
     let pay_pages = pay_pages_enabled(conn)?;
     let monthly_cap = monthly_cap(conn)?;
+    let min_sats_enabled = min_sats_enabled(conn)?;
+    let min_sats = min_sats(conn)?;
     let used_this_month = used_this_month(conn, now)?;
     let key_error = key_error(conn)?.or(decrypt_error);
     let pending_count: i64 = conn.query_row(
@@ -265,12 +322,24 @@ pub fn status(conn: &Connection) -> Result<BrantaStatus, AppError> {
         key_masked,
         pay_pages,
         monthly_cap,
+        min_sats_enabled,
+        min_sats,
         used_this_month,
         key_error,
         pending_count,
         sending_count,
         failed_count,
     })
+}
+
+/// Map an `invoices.source` database value (`"shop"`, `"manual"`, `"pay_link"`)
+/// to its Branta outbox source label (`"shop"`, `"invoice"`, `"pay_page"`).
+pub fn source_for_invoice_source(db_source: &str) -> &'static str {
+    match db_source {
+        "manual" => "invoice",
+        "pay_link" => "pay_page",
+        _ => "shop",
+    }
 }
 
 /// Returns true if `value` is a mainnet/testnet Ark address Branta accepts.
@@ -286,16 +355,37 @@ fn is_valid_bolt11(value: &str) -> bool {
         && lower.len() >= 20
 }
 
+/// Choose the initial destination(s) to register at invoice creation time:
+/// when a valid Lightning BOLT11 invoice is present, register only Lightning up
+/// front (1 billable code) because checkout opens on Lightning by default;
+/// Ark is registered lazily only if the customer actually opens the Ark rail
+/// (`GET /i/{id}/qr/ark.svg`). When Lightning is unavailable, register the Ark
+/// address immediately since checkout opens directly on Ark.
+pub fn initial_destinations<'a>(
+    ark_address: Option<&'a str>,
+    bolt11: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let ln = bolt11.map(str::trim).filter(|s| is_valid_bolt11(s));
+    if ln.is_some() {
+        (None, ln)
+    } else {
+        (ark_address.map(str::trim).filter(|s| is_valid_ark(s)), None)
+    }
+}
+
 /// Queue an invoice's Ark address and/or Lightning BOLT11 for background
 /// Branta registration.
 ///
 /// This is a pure SQLite insert (zero network I/O) and a strict no-op when
-/// Branta is disabled, has no saved key, or when `source == "pay_page"` and
-/// Pay Pages opt-in is off.
+/// Branta is disabled, has no saved key, when `source == "pay_page"` and
+/// Pay Pages opt-in is off, or when the minimum sats filter is on and
+/// `amount_sats` is below the configured minimum.
+#[allow(clippy::too_many_arguments)]
 pub fn enqueue_for_invoice(
     conn: &Connection,
     invoice_id: &str,
     source: &str,
+    amount_sats: i64,
     ark_address: Option<&str>,
     bolt11: Option<&str>,
     ttl_secs: i64,
@@ -305,6 +395,9 @@ pub fn enqueue_for_invoice(
         return Ok(false);
     }
     if source == "pay_page" && !pay_pages_enabled(conn)? {
+        return Ok(false);
+    }
+    if min_sats_enabled(conn)? && amount_sats < min_sats(conn)? {
         return Ok(false);
     }
     if key_error(conn)?.is_some() {
@@ -337,14 +430,21 @@ pub fn enqueue_for_invoice(
             now
         ],
     )?;
-    Ok(inserted > 0)
+    if inserted > 0 {
+        wake_worker();
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 /// Best-effort async helper for route handlers: never fails the caller.
+#[allow(clippy::too_many_arguments)]
 pub async fn enqueue_best_effort(
     db: &Db,
     invoice_id: String,
     source: &'static str,
+    amount_sats: i64,
     ark_address: Option<String>,
     bolt11: Option<String>,
     ttl_secs: i64,
@@ -356,6 +456,7 @@ pub async fn enqueue_best_effort(
                 conn,
                 &invoice_id,
                 source,
+                amount_sats,
                 ark_address.as_deref(),
                 bolt11.as_deref(),
                 ttl_secs,
@@ -366,6 +467,35 @@ pub async fn enqueue_best_effort(
     if let Err(err) = res {
         tracing::warn!(error = %err, "branta: failed to enqueue payment for verification");
     }
+}
+
+/// Best-effort async helper for invoice creation handlers: registers only
+/// Lightning up front when a BOLT11 invoice is present (leaving Ark to register
+/// lazily if the buyer opens Ark on checkout), or Ark immediately when
+/// Lightning is unavailable.
+#[allow(clippy::too_many_arguments)]
+pub async fn enqueue_initial_best_effort(
+    db: &Db,
+    invoice_id: String,
+    source: &'static str,
+    amount_sats: i64,
+    ark_address: Option<String>,
+    bolt11: Option<String>,
+    ttl_secs: i64,
+    expires_at: i64,
+) {
+    let (ark, ln) = initial_destinations(ark_address.as_deref(), bolt11.as_deref());
+    enqueue_best_effort(
+        db,
+        invoice_id,
+        source,
+        amount_sats,
+        ark.map(str::to_string),
+        ln.map(str::to_string),
+        ttl_secs,
+        expires_at,
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -483,7 +613,8 @@ pub async fn process_once(
                 return Ok(None);
             };
 
-            // Skip rows whose invoice already expired or is no longer pending.
+            // Skip rows whose invoice already expired or is no longer payable
+            // (keep `underpaid` open so a lazy Ark top-up address can register).
             conn.execute(
                 "UPDATE branta_outbox
                  SET status = 'skipped_expired', updated_at = ?1
@@ -496,7 +627,8 @@ pub async fn process_once(
                  WHERE status = 'pending'
                    AND EXISTS (
                        SELECT 1 FROM invoices i
-                       WHERE i.id = branta_outbox.invoice_id AND i.status != 'pending'
+                       WHERE i.id = branta_outbox.invoice_id
+                         AND i.status NOT IN ('pending', 'underpaid')
                    )",
                 params![now],
             )?;
@@ -588,7 +720,7 @@ pub async fn process_once(
                 if status != "pending" || expires_at <= now {
                     return Ok(RowGate::SkipRow);
                 }
-                if invoice_status.is_some_and(|s| s != "pending") {
+                if invoice_status.is_some_and(|s| s != "pending" && s != "underpaid") {
                     return Ok(RowGate::SkipRow);
                 }
                 if used >= cap {
@@ -865,6 +997,7 @@ pub async fn run(db: Db, environment: BrantaEnvironment) {
 
         tokio::select! {
             _ = tokio::time::sleep(POLL_INTERVAL) => {}
+            _ = worker_notify().notified() => {}
             _ = stopping.changed() => {
                 if *stopping.borrow() {
                     break;
@@ -894,6 +1027,26 @@ mod tests {
     }
 
     #[test]
+    fn initial_destinations_prefers_lightning_and_falls_back_to_ark() {
+        let ark = "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+        let ln = "lnbc100n1ptestinvoice0000000000";
+
+        assert_eq!(initial_destinations(Some(ark), Some(ln)), (None, Some(ln)));
+        assert_eq!(initial_destinations(Some(ark), None), (Some(ark), None));
+        assert_eq!(
+            initial_destinations(Some(ark), Some("not-a-bolt11")),
+            (Some(ark), None)
+        );
+        assert_eq!(initial_destinations(None, Some(ln)), (None, Some(ln)));
+        assert_eq!(initial_destinations(None, None), (None, None));
+
+        assert_eq!(source_for_invoice_source("shop"), "shop");
+        assert_eq!(source_for_invoice_source("manual"), "invoice");
+        assert_eq!(source_for_invoice_source("pay_link"), "pay_page");
+        assert_eq!(source_for_invoice_source("other"), "shop");
+    }
+
+    #[test]
     fn disabled_by_default_and_enqueues_nothing() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
@@ -904,6 +1057,7 @@ mod tests {
                         c,
                         "inv_1",
                         "shop",
+                        25_000,
                         Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq"),
                         Some("lnbc100n1ptestinvoice0000000000"),
                         900,
@@ -919,7 +1073,124 @@ mod tests {
             assert!(!st.has_key);
             assert!(!st.pay_pages);
             assert_eq!(st.monthly_cap, DEFAULT_MONTHLY_CAP);
+            assert!(st.min_sats_enabled, "minimum sats filter defaults to ON");
+            assert_eq!(st.min_sats, DEFAULT_MIN_SATS);
             assert_eq!(st.pending_count, 0);
+        });
+    }
+
+    #[test]
+    fn min_sats_threshold_defaults_on_at_10k_and_is_configurable_and_toggleable() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let db = test_db();
+            db.call(|c| save_settings(c, true, Some("branta_live_secret_9876"), false, 500))
+                .await
+                .unwrap();
+
+            // Default: ON at 10,000 sats — 9,999 is skipped, 10,000 is queued.
+            let below = db
+                .call(|c| {
+                    enqueue_for_invoice(
+                        c,
+                        "inv_9999",
+                        "shop",
+                        9_999,
+                        None,
+                        Some("lnbc100n1ptestinvoice9999999999"),
+                        900,
+                        now_unix() + 900,
+                    )
+                })
+                .await
+                .unwrap();
+            assert!(
+                !below,
+                "payments below default 10,000-sat minimum must skip"
+            );
+
+            let exact = db
+                .call(|c| {
+                    enqueue_for_invoice(
+                        c,
+                        "inv_10000",
+                        "shop",
+                        10_000,
+                        None,
+                        Some("lnbc100n1ptestinvoice1000000000"),
+                        900,
+                        now_unix() + 900,
+                    )
+                })
+                .await
+                .unwrap();
+            assert!(exact, "payments at exact 10,000-sat minimum must enqueue");
+
+            // Raising the threshold to 25,000 sats skips 24,999 and allows 25,000.
+            db.call(|c| save_min_sats(c, true, 25_000)).await.unwrap();
+            let st = db.call(|c| status(c)).await.unwrap();
+            assert!(st.min_sats_enabled);
+            assert_eq!(st.min_sats, 25_000);
+
+            let skipped_custom = db
+                .call(|c| {
+                    enqueue_for_invoice(
+                        c,
+                        "inv_24999",
+                        "shop",
+                        24_999,
+                        None,
+                        Some("lnbc100n1ptestinvoice2499999999"),
+                        900,
+                        now_unix() + 900,
+                    )
+                })
+                .await
+                .unwrap();
+            assert!(!skipped_custom);
+
+            let queued_custom = db
+                .call(|c| {
+                    enqueue_for_invoice(
+                        c,
+                        "inv_25000",
+                        "shop",
+                        25_000,
+                        None,
+                        Some("lnbc100n1ptestinvoice2500000000"),
+                        900,
+                        now_unix() + 900,
+                    )
+                })
+                .await
+                .unwrap();
+            assert!(queued_custom);
+
+            // Toggling minimum OFF allows tiny payments (while preserving threshold value).
+            db.call(|c| save_min_sats(c, false, 25_000)).await.unwrap();
+            let st = db.call(|c| status(c)).await.unwrap();
+            assert!(!st.min_sats_enabled);
+            assert_eq!(st.min_sats, 25_000);
+
+            let tiny_when_off = db
+                .call(|c| {
+                    enqueue_for_invoice(
+                        c,
+                        "inv_100",
+                        "shop",
+                        100,
+                        None,
+                        Some("lnbc100n1ptestinvoice0000000100"),
+                        900,
+                        now_unix() + 900,
+                    )
+                })
+                .await
+                .unwrap();
+            assert!(
+                tiny_when_off,
+                "tiny payments must enqueue once minimum sats filter is toggled off"
+            );
         });
     }
 
@@ -954,6 +1225,7 @@ mod tests {
                         c,
                         "inv_shop",
                         "shop",
+                        15_000,
                         Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq"),
                         Some("lnbc100n1ptestinvoice0000000000"),
                         900,
@@ -970,6 +1242,7 @@ mod tests {
                         c,
                         "inv_pp",
                         "pay_page",
+                        15_000,
                         Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq"),
                         None,
                         900,
@@ -990,6 +1263,7 @@ mod tests {
                         c,
                         "inv_pp",
                         "pay_page",
+                        15_000,
                         Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq"),
                         None,
                         900,
@@ -1076,6 +1350,7 @@ mod tests {
                     c,
                     "inv_no_key",
                     "shop",
+                    20_000,
                     Some("ark1qqqqqqqqqqqqqqqqqqqqqq"),
                     None,
                     600,
@@ -1089,6 +1364,7 @@ mod tests {
                     c,
                     "inv_disabled",
                     "shop",
+                    20_000,
                     Some("ark1qqqqqqqqqqqqqqqqqqqqqq"),
                     None,
                     600,

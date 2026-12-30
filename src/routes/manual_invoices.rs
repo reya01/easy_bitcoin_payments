@@ -559,10 +559,11 @@ pub async fn create(
         .await?
         .ok_or(AppError::NotFound)?;
 
-    crate::branta::enqueue_best_effort(
+    crate::branta::enqueue_initial_best_effort(
         &state.db,
         made.invoice.id.clone(),
         "invoice",
+        made.invoice.amount_sats,
         Some(made.invoice.ark_address.clone()),
         made.bolt11.clone(),
         (made.invoice.expires_at - now_unix()).max(60),
@@ -628,6 +629,7 @@ pub async fn fresh_lightning(
         &state.db,
         m.invoice.id.clone(),
         "invoice",
+        m.invoice.amount_sats,
         None,
         m.bolt11.clone(),
         (ln_exp - now_unix()).max(60),

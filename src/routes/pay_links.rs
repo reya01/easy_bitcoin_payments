@@ -1642,10 +1642,11 @@ pub async fn public_submit(
         })
         .await
     {
-        crate::branta::enqueue_best_effort(
+        crate::branta::enqueue_initial_best_effort(
             &state.db,
             invoice_id.clone(),
             "pay_page",
+            charge.amount_sats,
             Some(ark),
             bolt11,
             pay_links::OPEN_SECS,

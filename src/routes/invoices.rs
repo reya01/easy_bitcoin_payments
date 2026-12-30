@@ -978,10 +978,11 @@ pub async fn create(
         None
     };
 
-    crate::branta::enqueue_best_effort(
+    crate::branta::enqueue_initial_best_effort(
         &state.db,
         invoice.id.clone(),
         "shop",
+        invoice.amount_sats,
         Some(invoice.ark_address.clone()),
         lightning_invoice.clone(),
         expiry_minutes * 60,

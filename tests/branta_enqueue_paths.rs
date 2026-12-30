@@ -85,12 +85,13 @@ async fn fee_server() -> String {
     base
 }
 
-async fn serve() -> (String, AppState, String, String) {
+async fn serve_with_ln(lightning_receive_enabled: bool) -> (String, AppState, String, String) {
     let fee_url = fee_server().await;
     let config = Arc::new(Config {
         public_base_url: "http://localhost:8080".into(),
         barkd_url: fee_url,
         barkd_token: Some("test-token".into()),
+        lightning_receive_enabled,
         ..Config::default()
     });
     let db = Db::open(":memory:").unwrap();
@@ -123,6 +124,10 @@ async fn serve() -> (String, AppState, String, String) {
         let _ = axum::serve(listener, app).await;
     });
     (base, state, shop.id, api_key)
+}
+
+async fn serve() -> (String, AppState, String, String) {
+    serve_with_ln(true).await
 }
 
 async fn owner_session(base: &str, state: &AppState) -> (String, String) {
@@ -189,12 +194,42 @@ async fn branta_enqueues_every_invoice_creation_path() {
         .await
         .unwrap();
 
-    // 1. Shop/API invoice (POST /api/v1/invoices): Ark + BOLT11 are queued.
+    // 0. Default minimum (ON at 10,000 sats): a 5,000-sat shop invoice skips
+    // Branta both at creation AND when viewing the Ark QR.
+    let small_res = client
+        .post(format!("{base}/api/v1/invoices"))
+        .header("host", "localhost")
+        .bearer_auth(&api_key)
+        .json(&json!({"order_id": "branta-small", "sats": 5000}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(small_res.status(), 201);
+    let small_shop: Value = small_res.json().await.unwrap();
+    let small_id = small_shop["id"].as_str().unwrap();
+    assert!(
+        branta_rows(&state, small_id).await.is_empty(),
+        "invoice below default 10,000-sat minimum must not enqueue"
+    );
+    let qr_small = client
+        .get(format!("{base}/i/{small_id}/qr/ark.svg"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(qr_small.status(), 200);
+    assert!(
+        branta_rows(&state, small_id).await.is_empty(),
+        "lazy Ark QR must also respect the minimum sats threshold"
+    );
+
+    // 1. Shop/API invoice >= 10,000 sats: ONLY BOLT11 is queued up front;
+    // viewing ln.svg adds nothing; viewing ark.svg lazily queues Ark once.
     let res = client
         .post(format!("{base}/api/v1/invoices"))
         .header("host", "localhost")
         .bearer_auth(&api_key)
-        .json(&json!({"order_id": "branta-shop", "sats": 5000}))
+        .json(&json!({"order_id": "branta-shop", "sats": 15000}))
         .send()
         .await
         .unwrap();
@@ -202,13 +237,52 @@ async fn branta_enqueues_every_invoice_creation_path() {
     let shop: Value = res.json().await.unwrap();
     let shop_id = shop["id"].as_str().unwrap();
     let rows = branta_rows(&state, shop_id).await;
-    assert_eq!(rows.len(), 1, "shop invoice must enqueue one outbox row");
+    assert_eq!(rows.len(), 1, "shop invoice must enqueue one LN-only row");
     assert_eq!(rows[0].0, "shop");
-    assert_eq!(rows[0].1.as_deref(), shop["ark_address"].as_str());
+    assert_eq!(
+        rows[0].1, None,
+        "Ark must not be registered before buyer picks Ark"
+    );
     assert_eq!(rows[0].2.as_deref(), shop["lightning_invoice"].as_str());
     assert_eq!(rows[0].3, "pending");
 
-    // 2. Invoices tab invoice (POST /api/v1/admin/invoices): Ark + BOLT11.
+    let ln_qr = client
+        .get(format!("{base}/i/{shop_id}/qr/ln.svg"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ln_qr.status(), 200);
+    assert_eq!(
+        branta_rows(&state, shop_id).await.len(),
+        1,
+        "viewing ln.svg must not enqueue Ark"
+    );
+
+    let ark_qr = client
+        .get(format!("{base}/i/{shop_id}/qr/ark.svg"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ark_qr.status(), 200);
+    let rows = branta_rows(&state, shop_id).await;
+    assert_eq!(rows.len(), 2, "viewing ark.svg must lazily enqueue Ark");
+    assert_eq!(rows[1].0, "shop");
+    assert_eq!(rows[1].1.as_deref(), shop["ark_address"].as_str());
+    assert_eq!(rows[1].2, None);
+
+    // Repeating ark.svg must dedupe to the existing row.
+    let ark_qr_again = client
+        .get(format!("{base}/i/{shop_id}/qr/ark.svg"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ark_qr_again.status(), 200);
+    assert_eq!(branta_rows(&state, shop_id).await.len(), 2);
+
+    // 2. Invoices tab invoice >= 10,000 sats: LN-only at creation, Ark lazily on ark.svg.
     let enable = client
         .post(format!("{base}/api/v1/admin/invoices/enabled"))
         .header("host", "localhost")
@@ -224,7 +298,7 @@ async fn branta_enqueues_every_invoice_creation_path() {
         .header("host", "localhost")
         .header("cookie", &cookie)
         .header("x-ebp-csrf", &csrf)
-        .json(&json!({"sats": 2500}))
+        .json(&json!({"sats": 12000}))
         .send()
         .await
         .unwrap();
@@ -232,17 +306,43 @@ async fn branta_enqueues_every_invoice_creation_path() {
     let manual: Value = res.json().await.unwrap();
     let manual_id = manual["id"].as_str().unwrap().to_string();
     let rows = branta_rows(&state, &manual_id).await;
-    assert_eq!(rows.len(), 1, "manual invoice must enqueue one outbox row");
+    assert_eq!(
+        rows.len(),
+        1,
+        "manual invoice must enqueue LN-only row up front"
+    );
     assert_eq!(rows[0].0, "invoice");
-    assert_eq!(rows[0].1.as_deref(), manual["ark_address"].as_str());
+    assert_eq!(rows[0].1, None);
     assert_eq!(rows[0].2.as_deref(), manual["lightning_invoice"].as_str());
 
+    let manual_ark_qr = client
+        .get(format!("{base}/i/{manual_id}/qr/ark.svg"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(manual_ark_qr.status(), 200);
+    let rows = branta_rows(&state, &manual_id).await;
+    assert_eq!(
+        rows.len(),
+        2,
+        "manual invoice ark.svg must lazily enqueue Ark"
+    );
+    assert_eq!(rows[1].0, "invoice");
+    assert_eq!(rows[1].1.as_deref(), manual["ark_address"].as_str());
+    assert_eq!(rows[1].2, None);
+
     // 3. Fresh Lightning invoice for a manual invoice: only the new BOLT11 is
-    // queued (the Ark address was already registered at creation).
+    // queued (no Ark address). Delete the initial LN row first to simulate a
+    // brand-new BOLT11 distinct from the original one.
     let manual_for_update = manual_id.clone();
     state
         .db
         .call(move |c| {
+            c.execute(
+                "DELETE FROM branta_outbox WHERE invoice_id = ?1 AND bolt11 IS NOT NULL",
+                rusqlite::params![&manual_for_update],
+            )?;
             invoice::set_lightning_invoice(c, &manual_for_update, OLD_BOLT11, None)?;
             Ok(())
         })
@@ -262,12 +362,12 @@ async fn branta_enqueues_every_invoice_creation_path() {
     let fresh: Value = res.json().await.unwrap();
     assert_eq!(fresh["lightning_invoice"], FUTURE_BOLT11);
     let rows = branta_rows(&state, &manual_id).await;
-    assert_eq!(rows.len(), 2, "fresh Lightning adds a second outbox row");
+    assert_eq!(rows.len(), 2, "fresh Lightning adds an LN-only outbox row");
     assert_eq!(rows[1].0, "invoice");
     assert_eq!(rows[1].1, None, "no Ark address on the fresh-Lightning row");
     assert_eq!(rows[1].2.as_deref(), Some(FUTURE_BOLT11));
 
-    // 4. Pay Pages: off by default (no row), then on (queues Ark + BOLT11).
+    // 4. Pay Pages: off by default (no row even on ark.svg), then on (LN first, Ark lazily).
     let enable = client
         .post(format!("{base}/api/v1/admin/pay-links/enabled"))
         .header("host", "localhost")
@@ -287,7 +387,7 @@ async fn branta_enqueues_every_invoice_creation_path() {
             "slug": "branta-page",
             "title": "Branta Page",
             "currency": "SATS",
-            "fixed_amount": "5000",
+            "fixed_amount": "10000",
             "allow_custom": false,
             "allow_note": false
         }))
@@ -302,7 +402,7 @@ async fn branta_enqueues_every_invoice_creation_path() {
             .header("host", "localhost")
             .header("sec-fetch-site", "same-origin")
             .header("origin", "null")
-            .form(&[("amount", "5000")])
+            .form(&[("amount", "10000")])
             .send()
     };
     let res = submit().await.unwrap();
@@ -312,6 +412,17 @@ async fn branta_enqueues_every_invoice_creation_path() {
     assert!(
         branta_rows(&state, &page_id).await.is_empty(),
         "Pay Page invoices must not enqueue while the Pay Pages opt-in is off"
+    );
+    let pp_ark_off = client
+        .get(format!("{base}/i/{page_id}/qr/ark.svg"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pp_ark_off.status(), 200);
+    assert!(
+        branta_rows(&state, &page_id).await.is_empty(),
+        "Pay Page lazy Ark QR must also stay off while Pay Pages opt-in is off"
     );
 
     state
@@ -324,8 +435,125 @@ async fn branta_enqueues_every_invoice_creation_path() {
     let loc = res.headers()["location"].to_str().unwrap().to_string();
     let page_id = loc.trim_start_matches("/i/").to_string();
     let rows = branta_rows(&state, &page_id).await;
-    assert_eq!(rows.len(), 1, "opted-in Pay Page must enqueue one row");
+    assert_eq!(rows.len(), 1, "opted-in Pay Page must enqueue LN-only row");
     assert_eq!(rows[0].0, "pay_page");
-    assert!(rows[0].1.is_some());
+    assert_eq!(rows[0].1, None);
     assert!(rows[0].2.is_some());
+
+    let pp_ark_on = client
+        .get(format!("{base}/i/{page_id}/qr/ark.svg"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pp_ark_on.status(), 200);
+    let rows = branta_rows(&state, &page_id).await;
+    assert_eq!(
+        rows.len(),
+        2,
+        "opted-in Pay Page ark.svg must lazily enqueue Ark"
+    );
+    assert_eq!(rows[1].0, "pay_page");
+    assert!(rows[1].1.is_some());
+    assert_eq!(rows[1].2, None);
+
+    // 5. Admin API validates min_sats and lets owner toggle minimum sats filter off.
+    let bad_min = client
+        .post(format!("{base}/admin/branta/save"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&json!({
+            "enabled": true,
+            "pay_pages": true,
+            "monthly_cap": 500,
+            "min_sats_enabled": true,
+            "min_sats": 0,
+            "admin_password": "a good long password"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_min.status(), 400);
+
+    let toggle_off = client
+        .post(format!("{base}/admin/branta/save"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&json!({
+            "enabled": true,
+            "pay_pages": true,
+            "monthly_cap": 500,
+            "min_sats_enabled": false,
+            "min_sats": 25000,
+            "admin_password": "a good long password"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(toggle_off.status(), 200);
+    let saved: Value = toggle_off.json().await.unwrap();
+    assert_eq!(saved["min_sats_enabled"], false);
+    assert_eq!(saved["min_sats"], 25000);
+
+    let tiny_res = client
+        .post(format!("{base}/api/v1/invoices"))
+        .header("host", "localhost")
+        .bearer_auth(&api_key)
+        .json(&json!({"order_id": "branta-tiny-now-on", "sats": 2500}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tiny_res.status(), 201);
+    let tiny: Value = tiny_res.json().await.unwrap();
+    let tiny_id = tiny["id"].as_str().unwrap();
+    assert_eq!(
+        branta_rows(&state, tiny_id).await.len(),
+        1,
+        "small invoice must enqueue once minimum sats filter is toggled off"
+    );
+}
+
+#[tokio::test]
+async fn branta_enqueues_ark_up_front_when_lightning_is_off_and_dedupes_qr() {
+    let (base, state, _store_id, api_key) = serve_with_ln(false).await;
+    let client = reqwest::Client::new();
+    state
+        .db
+        .call(|c| br::save_settings(c, true, Some("branta_test_key"), false, 500))
+        .await
+        .unwrap();
+
+    let res = client
+        .post(format!("{base}/api/v1/invoices"))
+        .header("host", "localhost")
+        .bearer_auth(&api_key)
+        .json(&json!({"order_id": "branta-ark-only", "sats": 15000}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201);
+    let inv: Value = res.json().await.unwrap();
+    let inv_id = inv["id"].as_str().unwrap();
+
+    let rows = branta_rows(&state, inv_id).await;
+    assert_eq!(
+        rows.len(),
+        1,
+        "Ark-only invoice must enqueue Ark immediately"
+    );
+    assert_eq!(rows[0].0, "shop");
+    assert_eq!(rows[0].1.as_deref(), inv["ark_address"].as_str());
+    assert_eq!(rows[0].2, None);
+
+    // Viewing ark.svg later must dedupe to the same outbox row (never double-bill).
+    let ark_qr = client
+        .get(format!("{base}/i/{inv_id}/qr/ark.svg"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ark_qr.status(), 200);
+    assert_eq!(branta_rows(&state, inv_id).await.len(), 1);
 }

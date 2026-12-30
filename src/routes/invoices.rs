@@ -804,7 +804,9 @@ pub async fn create(
             "pay_link_slug",
             "pay_link_title",
             "pay_link_qty",
+            "pay_link_cart",
             "pay_link_track_order",
+            "pay_link_had_contact",
             "pay_link_custom_return",
             "customer_note",
         ] {

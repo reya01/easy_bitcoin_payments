@@ -369,3 +369,5 @@ button.linkish{background:none;border:none;box-shadow:none;padding:4px 0;color:v
 .pl-ord-contact{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;font-size:14px;color:var(--fg);overflow-wrap:anywhere}
 .pl-ord-contact button.small{min-height:38px;padding:6px 12px;font-size:13px}
 .pl-ord-note{margin-top:4px;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.pl-ord-items{margin:6px 0 2px;padding-left:18px;font-size:13.5px;color:var(--fg)}
+.pl-ord-items li{margin:2px 0;overflow-wrap:anywhere}

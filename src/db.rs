@@ -34,6 +34,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0025_pay_links_rich.sql"),
     include_str!("../migrations/0026_pay_link_contact.sql"),
     include_str!("../migrations/0027_pay_link_orders.sql"),
+    include_str!("../migrations/0028_pay_link_cart.sql"),
 ];
 
 /// The newest schema version this build understands (what `PRAGMA user_version`
@@ -614,6 +615,7 @@ mod tests {
                 "pay_link_images",
                 "invoice_contacts",
                 "pay_link_fulfillments",
+                "invoice_line_items",
             ] {
                 let exists: bool = c.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",

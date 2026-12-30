@@ -63,6 +63,10 @@ pub const CONTACT_RETENTION_DAYS: i64 = 90;
 pub const DEFAULT_MAX_QUANTITY: u32 = 10;
 /// Hard server ceiling on per-order quantity (cannot be exceeded by merchant or buyer).
 pub const MAX_QUANTITY_HARD_CAP: u32 = 50;
+/// Maximum distinct Pay Page items allowed in one multi-item cart checkout.
+pub const MAX_CART_ITEMS: usize = 20;
+/// Maximum total units summed across all items in one multi-item cart checkout.
+pub const MAX_CART_TOTAL_UNITS: u32 = 100;
 /// Maximum configurable stock cap on a single Pay Page.
 pub const MAX_STOCK_LIMIT: i64 = 1_000_000;
 /// Maximum accepted close timestamp (`2100-01-01T00:00:00Z`).
@@ -87,6 +91,7 @@ const RESERVED_SLUGS: &[&str] = &[
     "admin",
     "assets",
     "brand",
+    "cart",
     "checkout",
     "edit",
     "health",
@@ -179,6 +184,57 @@ pub struct PaidSaleOutcome {
     pub order_tracked: bool,
 }
 
+/// Immutable snapshot of one line item inside a multi-item cart invoice
+/// (stored in `invoice_line_items`, surfaced in owner orders, receipts, and webhooks).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct StoredLineItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pay_link_id: Option<String>,
+    pub slug: String,
+    pub title: String,
+    pub currency: String,
+    pub unit_amount: String,
+    pub unit_amount_minor: i64,
+    pub quantity: u32,
+    pub line_total_display: String,
+}
+
+/// Parsed `(slug, quantity)` item requested in a cart query or form submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CartItemInput {
+    pub slug: String,
+    pub quantity: u32,
+}
+
+/// Server-resolved charge for a multi-item cart checkout (all totals computed in Rust).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCartCharge {
+    pub amount_sats: i64,
+    pub currency: String,
+    pub fiat_currency: Option<String>,
+    pub fiat_amount: Option<String>,
+    pub total_display: String,
+    pub rate: Option<String>,
+    pub rate_source: Option<String>,
+    pub rate_locked_at: Option<i64>,
+    pub items: Vec<StoredLineItem>,
+    pub require_contact: bool,
+    pub allow_note: bool,
+    pub track_order: bool,
+    pub summary_label: String,
+}
+
+/// One validated item shown on the `/pay/cart` review & checkout page.
+#[derive(Debug, Clone)]
+pub struct CartReviewItem {
+    pub link: PayLink,
+    pub quantity: u32,
+    pub max_quantity: u32,
+    pub unit_display: String,
+    pub line_total_display: String,
+    pub unit_minor: i64,
+}
+
 /// Owner-only view of a settled Pay Page store order for the Get Paid fulfillment checklist.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PayLinkOrder {
@@ -189,6 +245,9 @@ pub struct PayLinkOrder {
     pub pay_link_slug: Option<String>,
     pub pay_link_title: String,
     pub quantity: u32,
+    /// Itemized line items for multi-item cart orders (omitted on legacy single-item orders).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<StoredLineItem>,
     /// Invoice payment status (`"paid"` or `"overpaid"`). Future multi-stage
     /// fulfillment workflows (`packed` / `shipped`) must add a separate
     /// `fulfillment_status` field rather than repurposing `status`.
@@ -1270,6 +1329,508 @@ pub fn clean_note(link: &PayLink, raw: Option<&str>) -> Option<String> {
     }
 }
 
+/// Sanitize an optional customer note for a multi-item cart (when any item allows notes).
+pub fn clean_cart_note(allow_note: bool, raw: Option<&str>) -> Option<String> {
+    if !allow_note {
+        return None;
+    }
+    let s = clean_text(raw.unwrap_or(""), MAX_NOTE_LEN);
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// True when a Pay Page can be added to a storefront cart right now: active,
+/// fixed-price, and currently available (not closed or sold out).
+pub fn is_cart_eligible(link: &PayLink, now: i64) -> bool {
+    link.active
+        && link.fixed_amount.is_some()
+        && matches!(availability(link, now), LinkAvailability::Available { .. })
+}
+
+/// Maximum quantity a buyer may place in a cart for `link` right now, honoring
+/// `allow_quantity`, `max_quantity`, remaining `stock_limit`, and for fixed-SATS
+/// items the server's `server_max_sats` cap.
+pub fn effective_cart_max_quantity(link: &PayLink, now: i64, server_max_sats: Option<i64>) -> u32 {
+    let remaining = match availability(link, now) {
+        LinkAvailability::Available { remaining } => remaining,
+        _ => return 0,
+    };
+    if !link.allow_quantity {
+        return if remaining == Some(0) { 0 } else { 1 };
+    }
+    effective_max_quantity_with_cap(link, remaining, server_max_sats).min(MAX_CART_TOTAL_UNITS)
+}
+
+/// Parse a validated amount string for `currency` into exact `i128` minor units
+/// (sats for `SATS`, whole yen for `JPY`, cents for 2-decimal fiat).
+pub fn amount_to_minor_units(currency: &str, clean_str: &str) -> Result<i128, AppError> {
+    let trimmed = clean_str.trim();
+    if currency.eq_ignore_ascii_case("SATS") {
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(AppError::BadRequest("Invalid sats amount.".into()));
+        }
+        let sats: i128 = trimmed
+            .parse()
+            .map_err(|_| AppError::BadRequest("Invalid sats amount.".into()))?;
+        if sats <= 0 || sats > i128::from(crate::invoice::MAX_INVOICE_SATS) {
+            return Err(AppError::BadRequest("Total amount is too large.".into()));
+        }
+        return Ok(sats);
+    }
+    if currency.eq_ignore_ascii_case("JPY") {
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(AppError::BadRequest("Enter a valid amount.".into()));
+        }
+        let yen: i128 = trimmed
+            .parse()
+            .map_err(|_| AppError::BadRequest("Enter a valid amount.".into()))?;
+        if !(1..=MAX_SCALED_FIAT_MINOR).contains(&yen) {
+            return Err(AppError::BadRequest("Total amount is too large.".into()));
+        }
+        return Ok(yen);
+    }
+    let mut parts = trimmed.split('.');
+    let whole_str = parts.next().unwrap_or("");
+    let frac_opt = parts.next();
+    if parts.next().is_some()
+        || whole_str.is_empty()
+        || !whole_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(AppError::BadRequest("Enter a valid amount.".into()));
+    }
+    let whole: i128 = whole_str
+        .parse()
+        .map_err(|_| AppError::BadRequest("Enter a valid amount.".into()))?;
+    let frac: i128 = match frac_opt {
+        None => 0,
+        Some(f) if f.len() == 1 && f.bytes().all(|b| b.is_ascii_digit()) => {
+            f.parse::<i128>()
+                .map_err(|_| AppError::BadRequest("Enter a valid amount.".into()))?
+                * 10
+        }
+        Some(f) if f.len() == 2 && f.bytes().all(|b| b.is_ascii_digit()) => f
+            .parse::<i128>()
+            .map_err(|_| AppError::BadRequest("Enter a valid amount.".into()))?,
+        Some(_) => return Err(AppError::BadRequest("Enter a valid amount.".into())),
+    };
+    whole
+        .checked_mul(100)
+        .and_then(|w| w.checked_add(frac))
+        .filter(|v| (1..=MAX_SCALED_FIAT_MINOR).contains(v))
+        .ok_or_else(|| AppError::BadRequest("Total amount is too large.".into()))
+}
+
+/// Format an exact `i128` minor-unit total as a display string (e.g. `"USD 55.00"`,
+/// `"JPY 1500"`, or `"15,000 sats"`).
+pub fn format_minor_display(currency: &str, minor: i128) -> String {
+    if currency.eq_ignore_ascii_case("SATS") {
+        format!("{} sats", format_sats(minor as i64))
+    } else if currency.eq_ignore_ascii_case("JPY") {
+        format!("JPY {minor}")
+    } else {
+        format!("{currency} {}.{:02}", minor / 100, (minor % 100).abs())
+    }
+}
+
+/// Format an exact `i128` minor-unit fiat total as a plain amount string (`"55.00"` or `"1500"`).
+pub fn format_minor_plain(currency: &str, minor: i128) -> String {
+    if currency.eq_ignore_ascii_case("SATS") || currency.eq_ignore_ascii_case("JPY") {
+        minor.to_string()
+    } else {
+        format!("{}.{:02}", minor / 100, (minor % 100).abs())
+    }
+}
+
+/// Parse a compact cart spec string (`"slug1:2,slug2:1"`) into deduplicated
+/// `(slug, quantity)` entries in first-seen order.
+///
+/// Enforces slug syntax, per-item hard cap (`MAX_QUANTITY_HARD_CAP`), distinct
+/// item cap (`MAX_CART_ITEMS`), and total unit cap (`MAX_CART_TOTAL_UNITS`).
+pub fn parse_cart_spec(raw: &str) -> Result<Vec<CartItemInput>, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.len() > 2048 {
+        return Err(AppError::BadRequest(
+            "Too many items in cart. Please remove a few items and try again.".into(),
+        ));
+    }
+    let mut out: Vec<CartItemInput> = Vec::new();
+    let mut idx_by_slug: HashMap<String, usize> = HashMap::new();
+    let mut total_units: u32 = 0;
+
+    for part in trimmed.split(',') {
+        let seg = part.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let (raw_slug, raw_qty) = match seg.split_once(':') {
+            Some((s, q)) => (s.trim(), q.trim()),
+            None => (seg, "1"),
+        };
+        let slug = validate_slug(raw_slug)?;
+        if raw_qty.is_empty() || !raw_qty.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(AppError::BadRequest(format!(
+                "Choose a quantity between 1 and {MAX_QUANTITY_HARD_CAP}."
+            )));
+        }
+        let qty: u32 = raw_qty
+            .parse()
+            .ok()
+            .filter(|q| (1..=MAX_QUANTITY_HARD_CAP).contains(q))
+            .ok_or_else(|| {
+                AppError::BadRequest(format!(
+                    "Choose a quantity between 1 and {MAX_QUANTITY_HARD_CAP}."
+                ))
+            })?;
+        total_units = total_units
+            .checked_add(qty)
+            .filter(|&u| u <= MAX_CART_TOTAL_UNITS)
+            .ok_or_else(|| {
+                AppError::BadRequest(format!(
+                    "Cart is limited to {MAX_CART_TOTAL_UNITS} total units per checkout."
+                ))
+            })?;
+
+        if let Some(&pos) = idx_by_slug.get(&slug) {
+            let merged = out[pos]
+                .quantity
+                .checked_add(qty)
+                .filter(|&q| q <= MAX_QUANTITY_HARD_CAP)
+                .ok_or_else(|| {
+                    AppError::BadRequest(format!(
+                        "Choose a quantity between 1 and {MAX_QUANTITY_HARD_CAP}."
+                    ))
+                })?;
+            out[pos].quantity = merged;
+        } else {
+            if out.len() >= MAX_CART_ITEMS {
+                return Err(AppError::BadRequest(format!(
+                    "Cart is limited to {MAX_CART_ITEMS} different items per checkout."
+                )));
+            }
+            idx_by_slug.insert(slug.clone(), out.len());
+            out.push(CartItemInput {
+                slug,
+                quantity: qty,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Encode `(slug, quantity)` entries back into a canonical cart query/form value.
+pub fn encode_cart_spec(items: &[(String, u32)]) -> String {
+    items
+        .iter()
+        .filter(|(_, q)| *q > 0)
+        .map(|(slug, qty)| format!("{slug}:{qty}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Short human-readable summary label for a cart's line items (e.g.
+/// `"Coffee Beans × 2, Bitcoin Mug"` or `"Item A × 2, Item B, Item C, +2 more"`).
+pub fn format_cart_summary(items: &[StoredLineItem]) -> String {
+    let fmt_one = |it: &StoredLineItem| {
+        if it.quantity > 1 {
+            format!("{} × {}", it.title, it.quantity)
+        } else {
+            it.title.clone()
+        }
+    };
+    if items.is_empty() {
+        return "Store order".to_string();
+    }
+    if items.len() <= 4 {
+        items.iter().map(fmt_one).collect::<Vec<_>>().join(", ")
+    } else {
+        let head = items
+            .iter()
+            .take(3)
+            .map(fmt_one)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{head}, +{} more", items.len() - 3)
+    }
+}
+
+/// Resolve the exact charge in sats for a multi-item cart checkout in Rust.
+///
+/// Security invariants:
+/// - Every item must be fixed-price (`fixed_amount.is_some()`); client prices are never trusted.
+/// - All items must share one currency (no ambiguous cross-currency mixing).
+/// - Exact `i128` minor-unit multiplication and summation before a single `fiat_to_sats`
+///   conversion (zero float rounding drift across line items).
+/// - Enforces per-item quantity rules (`allow_quantity` / `max_quantity`), cart caps,
+///   `MIN_AMOUNT_SATS`, and `server_max_sats`.
+pub fn resolve_cart_charge(
+    items: &[(&PayLink, u32)],
+    quote: Option<&RateQuote>,
+    server_max_sats: i64,
+) -> Result<ResolvedCartCharge, AppError> {
+    if items.is_empty() {
+        return Err(AppError::BadRequest("Your cart is empty.".into()));
+    }
+    if items.len() > MAX_CART_ITEMS {
+        return Err(AppError::BadRequest(format!(
+            "Cart is limited to {MAX_CART_ITEMS} different items per checkout."
+        )));
+    }
+
+    let currency = items[0].0.currency.clone();
+    let is_sats = currency == "SATS";
+    let mut seen_ids = std::collections::HashSet::with_capacity(items.len());
+    let mut total_units: u32 = 0;
+    let mut grand_minor: i128 = 0;
+    let mut min_floor: i64 = MIN_AMOUNT_SATS;
+    let mut require_contact = false;
+    let mut allow_note = false;
+    let mut any_store = items.len() > 1;
+    let mut stored_items: Vec<StoredLineItem> = Vec::with_capacity(items.len());
+
+    for (link, qty) in items {
+        if !seen_ids.insert(link.id.as_str()) {
+            return Err(AppError::BadRequest(
+                "Duplicate item in cart. Refresh the cart and try again.".into(),
+            ));
+        }
+        if !link.currency.eq_ignore_ascii_case(&currency) {
+            return Err(AppError::BadRequest(
+                "All items in a cart must use the same currency. Please pay for items in other currencies separately."
+                    .into(),
+            ));
+        }
+        let Some(ref fixed) = link.fixed_amount else {
+            return Err(AppError::BadRequest(format!(
+                "{} does not have a fixed price and must be paid on its own page.",
+                link.title
+            )));
+        };
+        let cap = if link.allow_quantity {
+            link.max_quantity.clamp(1, MAX_QUANTITY_HARD_CAP)
+        } else {
+            1
+        };
+        if *qty == 0 || *qty > cap {
+            return Err(AppError::BadRequest(if cap == 1 {
+                format!("{} is limited to 1 per order.", link.title)
+            } else {
+                format!("{} allows a quantity between 1 and {cap}.", link.title)
+            }));
+        }
+        total_units = total_units
+            .checked_add(*qty)
+            .filter(|&u| u <= MAX_CART_TOTAL_UNITS)
+            .ok_or_else(|| {
+                AppError::BadRequest(format!(
+                    "Cart is limited to {MAX_CART_TOTAL_UNITS} total units per checkout."
+                ))
+            })?;
+
+        let (clean_str, _) = validate_amount_for_currency(fixed, &link.currency)?;
+        let unit_minor = amount_to_minor_units(&link.currency, &clean_str)?;
+        let line_minor = unit_minor
+            .checked_mul(i128::from(*qty))
+            .ok_or_else(|| AppError::BadRequest("Total amount is too large.".into()))?;
+        let limit_minor = if is_sats {
+            i128::from(crate::invoice::MAX_INVOICE_SATS)
+        } else {
+            MAX_SCALED_FIAT_MINOR
+        };
+        grand_minor = grand_minor
+            .checked_add(line_minor)
+            .filter(|v| (1..=limit_minor).contains(v))
+            .ok_or_else(|| AppError::BadRequest("Total amount is too large.".into()))?;
+
+        min_floor = min_floor.max(link.min_sats);
+        require_contact |= link.require_contact;
+        allow_note |= link.allow_note;
+        any_store |= link.is_store_item();
+
+        stored_items.push(StoredLineItem {
+            pay_link_id: Some(link.id.clone()),
+            slug: link.slug.clone(),
+            title: link.title.clone(),
+            currency: link.currency.clone(),
+            unit_amount: clean_str,
+            unit_amount_minor: i64::try_from(unit_minor)
+                .map_err(|_| AppError::BadRequest("Total amount is too large.".into()))?,
+            quantity: *qty,
+            line_total_display: format_minor_display(&link.currency, line_minor),
+        });
+    }
+
+    let (amount_sats, fiat_currency, fiat_amount, rate, rate_source, rate_locked_at) = if is_sats {
+        let sats = i64::try_from(grand_minor)
+            .map_err(|_| AppError::BadRequest("Total amount is too large.".into()))?;
+        (sats, None, None, None, None, None)
+    } else {
+        let q = quote.ok_or_else(|| {
+            AppError::Unavailable(
+                "Bitcoin price is temporarily unavailable. Please try again in a minute.".into(),
+            )
+        })?;
+        if !q.currency.eq_ignore_ascii_case(&currency) {
+            return Err(AppError::Unavailable(
+                "Bitcoin price is temporarily unavailable. Please try again in a minute.".into(),
+            ));
+        }
+        let total_fiat_str = format_minor_plain(&currency, grand_minor);
+        let total_fiat_val = if currency.eq_ignore_ascii_case("JPY") {
+            grand_minor as f64
+        } else {
+            (grand_minor as f64) / 100.0
+        };
+        let sats = fiat_to_sats(total_fiat_val, q.fiat_per_btc)?;
+        (
+            sats,
+            Some(q.currency.clone()),
+            Some(total_fiat_str),
+            Some(format!("{:.2}", q.fiat_per_btc)),
+            Some(q.source.clone()),
+            Some(q.quoted_at),
+        )
+    };
+
+    if amount_sats < min_floor {
+        return Err(AppError::BadRequest(format!(
+            "Minimum payment for this cart is {} sats.",
+            format_sats(min_floor)
+        )));
+    }
+    let ceiling = server_max_sats.min(crate::invoice::MAX_INVOICE_SATS);
+    if amount_sats > ceiling {
+        return Err(AppError::BadRequest(format!(
+            "Maximum payment for this cart is {} sats.",
+            format_sats(ceiling)
+        )));
+    }
+
+    let total_display = format_minor_display(&currency, grand_minor);
+    let summary_label = format_cart_summary(&stored_items);
+
+    Ok(ResolvedCartCharge {
+        amount_sats,
+        currency,
+        fiat_currency,
+        fiat_amount,
+        total_display,
+        rate,
+        rate_source,
+        rate_locked_at,
+        items: stored_items,
+        require_contact,
+        allow_note,
+        track_order: any_store,
+        summary_label,
+    })
+}
+
+/// Persist immutable line-item snapshots for a cart invoice inside the invoice creation transaction.
+pub fn store_invoice_line_items(
+    conn: &Connection,
+    store_id: &str,
+    invoice_id: &str,
+    items: &[StoredLineItem],
+) -> Result<(), AppError> {
+    let mut stmt = conn.prepare(
+        "INSERT INTO invoice_line_items (
+            invoice_id, store_id, pay_link_id, pay_link_slug, title_snapshot,
+            currency, unit_amount_str, unit_amount_minor, quantity, position
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+    )?;
+    for (pos, item) in items.iter().enumerate() {
+        stmt.execute(params![
+            invoice_id,
+            store_id,
+            item.pay_link_id.as_deref(),
+            item.slug,
+            item.title,
+            item.currency,
+            item.unit_amount,
+            item.unit_amount_minor,
+            i64::from(item.quantity),
+            pos as i64,
+        ])?;
+    }
+    Ok(())
+}
+
+fn line_item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredLineItem> {
+    let pay_link_id: Option<String> = r.get(0)?;
+    let slug: String = r.get(1)?;
+    let title: String = r.get(2)?;
+    let currency: String = r.get(3)?;
+    let unit_amount: String = r.get(4)?;
+    let unit_amount_minor: i64 = r.get(5)?;
+    let raw_qty: i64 = r.get(6)?;
+    let quantity = u32::try_from(raw_qty)
+        .unwrap_or(1)
+        .clamp(1, MAX_QUANTITY_HARD_CAP);
+    let line_minor = i128::from(unit_amount_minor).saturating_mul(i128::from(quantity));
+    Ok(StoredLineItem {
+        pay_link_id,
+        slug,
+        title,
+        currency: currency.clone(),
+        unit_amount,
+        unit_amount_minor,
+        quantity,
+        line_total_display: format_minor_display(&currency, line_minor),
+    })
+}
+
+/// Load stored line items for one invoice (returns empty Vec for legacy single-item invoices).
+pub fn get_invoice_line_items(
+    conn: &Connection,
+    invoice_id: &str,
+) -> Result<Vec<StoredLineItem>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT pay_link_id, pay_link_slug, title_snapshot, currency,
+                unit_amount_str, unit_amount_minor, quantity
+         FROM invoice_line_items
+         WHERE invoice_id = ?1
+         ORDER BY position ASC, id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![invoice_id], line_item_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Batch-load stored line items keyed by `invoice_id` for a set of orders.
+pub fn get_invoice_line_items_for_invoices(
+    conn: &Connection,
+    store_id: &str,
+    invoice_ids: &[String],
+) -> Result<HashMap<String, Vec<StoredLineItem>>, AppError> {
+    let mut out: HashMap<String, Vec<StoredLineItem>> = HashMap::new();
+    if invoice_ids.is_empty() {
+        return Ok(out);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT pay_link_id, pay_link_slug, title_snapshot, currency,
+                unit_amount_str, unit_amount_minor, quantity
+         FROM invoice_line_items
+         WHERE store_id = ?1 AND invoice_id = ?2
+         ORDER BY position ASC, id ASC",
+    )?;
+    for inv_id in invoice_ids {
+        let items = stmt
+            .query_map(params![store_id, inv_id], line_item_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !items.is_empty() {
+            out.insert(inv_id.clone(), items);
+        }
+    }
+    Ok(out)
+}
+
 pub fn is_enabled(conn: &Connection) -> Result<bool, AppError> {
     Ok(settings::get(conn, ENABLED_KEY)?.as_deref() == Some("true"))
 }
@@ -1290,8 +1851,8 @@ pub fn count_open_invoices(conn: &Connection, now: i64) -> Result<i64, AppError>
     Ok(n)
 }
 
-/// Open invoices created from one payment link. The link id is stored in the
-/// invoice metadata (`pay_link_id`) when the invoice is created.
+/// Open invoices created from one payment link (including both direct single-item
+/// `/pay/{slug}` checkouts and multi-item `/pay/cart` checkouts that include it).
 pub fn count_open_invoices_for_link(
     conn: &Connection,
     link_id: &str,
@@ -1300,8 +1861,13 @@ pub fn count_open_invoices_for_link(
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM invoices
          WHERE source = 'pay_link' AND status IN ('pending', 'underpaid') AND expires_at > ?1
-           AND json_valid(metadata_json)
-           AND json_extract(metadata_json, '$.pay_link_id') = ?2",
+           AND (
+               (json_valid(metadata_json) AND json_extract(metadata_json, '$.pay_link_id') = ?2)
+               OR EXISTS(
+                   SELECT 1 FROM invoice_line_items li
+                   WHERE li.invoice_id = invoices.id AND li.pay_link_id = ?2
+               )
+           )",
         params![now, link_id],
         |r| r.get(0),
     )?;
@@ -2147,9 +2713,44 @@ pub fn record_paid_sale(
     Ok(stock_limit.is_some_and(|cap| sold_count > cap))
 }
 
+/// True when any Pay Page referenced by this invoice (either via multi-item
+/// `invoice_line_items` or legacy `metadata_json.pay_link_id`) currently has
+/// `sold_count > stock_limit`.
+pub fn is_invoice_oversold(
+    conn: &Connection,
+    store_id: &str,
+    invoice_id: &str,
+    metadata_json: &str,
+) -> Result<bool, AppError> {
+    let line_items = get_invoice_line_items(conn, invoice_id)?;
+    if !line_items.is_empty() {
+        for item in &line_items {
+            let Some(ref lid) = item.pay_link_id else {
+                continue;
+            };
+            if is_oversold_by_id(conn, store_id, lid)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    let meta =
+        serde_json::from_str::<serde_json::Value>(metadata_json).unwrap_or(serde_json::Value::Null);
+    let Some(link_id) = meta
+        .get("pay_link_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    is_oversold_by_id(conn, store_id, link_id)
+}
+
 /// Atomically credit a settled Pay Page invoice's units into `pay_links.sold_count`
-/// and insert an open fulfillment row into `pay_link_fulfillments` whenever the
-/// item is a Store item (or uses buyer contact / stock / quantity tracking).
+/// (across every item for multi-item cart invoices, or the single Pay Page for
+/// direct `/pay/{slug}` checkouts) and insert an open fulfillment row into
+/// `pay_link_fulfillments` whenever the order tracks fulfillment.
 pub fn record_paid_sale_and_order(
     conn: &Connection,
     store_id: &str,
@@ -2159,45 +2760,94 @@ pub fn record_paid_sale_and_order(
 ) -> Result<PaidSaleOutcome, AppError> {
     let meta =
         serde_json::from_str::<serde_json::Value>(metadata_json).unwrap_or(serde_json::Value::Null);
-    let link_id = meta
-        .get("pay_link_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
     let mut oversold = false;
     let mut is_store_link = meta
         .get("pay_link_track_order")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
 
-    if let Some(lid) = link_id {
-        let qty = i64::from(parse_quantity_from_meta(&meta));
-        let changed = conn.execute(
-            "UPDATE pay_links
-             SET sold_count = sold_count + ?1, updated_at = ?2
-             WHERE id = ?3 AND store_id = ?4",
-            params![qty, now, lid, store_id],
-        )?;
-        if changed > 0 {
-            let (stock_limit, sold_count, kind, req_contact, allow_qty): (
-                Option<i64>,
-                i64,
-                String,
-                i64,
-                i64,
-            ) = conn.query_row(
-                "SELECT stock_limit, sold_count, kind, require_contact, allow_quantity
-                 FROM pay_links WHERE id = ?1 AND store_id = ?2",
-                params![lid, store_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    let line_items = get_invoice_line_items(conn, invoice_id)?;
+    let fulfillment_link_id: Option<String>;
+
+    if !line_items.is_empty() {
+        if line_items.len() > 1 {
+            is_store_link = true;
+        }
+        fulfillment_link_id = if line_items.len() == 1 {
+            line_items[0].pay_link_id.clone()
+        } else {
+            None
+        };
+        for item in &line_items {
+            let Some(ref lid) = item.pay_link_id else {
+                continue;
+            };
+            let qty = i64::from(item.quantity);
+            let changed = conn.execute(
+                "UPDATE pay_links
+                 SET sold_count = sold_count + ?1, updated_at = ?2
+                 WHERE id = ?3 AND store_id = ?4",
+                params![qty, now, lid, store_id],
             )?;
-            oversold = stock_limit.is_some_and(|cap| sold_count > cap);
-            is_store_link = is_store_link
-                || kind == KIND_STORE
-                || req_contact != 0
-                || stock_limit.is_some()
-                || allow_qty != 0;
+            if changed > 0 {
+                let (stock_limit, sold_count, kind, req_contact, allow_qty): (
+                    Option<i64>,
+                    i64,
+                    String,
+                    i64,
+                    i64,
+                ) = conn.query_row(
+                    "SELECT stock_limit, sold_count, kind, require_contact, allow_quantity
+                     FROM pay_links WHERE id = ?1 AND store_id = ?2",
+                    params![lid, store_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?;
+                if stock_limit.is_some_and(|cap| sold_count > cap) {
+                    oversold = true;
+                }
+                is_store_link = is_store_link
+                    || kind == KIND_STORE
+                    || req_contact != 0
+                    || stock_limit.is_some()
+                    || allow_qty != 0;
+            }
+        }
+    } else {
+        let link_id = meta
+            .get("pay_link_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        fulfillment_link_id = link_id.map(str::to_string);
+
+        if let Some(lid) = link_id {
+            let qty = i64::from(parse_quantity_from_meta(&meta));
+            let changed = conn.execute(
+                "UPDATE pay_links
+                 SET sold_count = sold_count + ?1, updated_at = ?2
+                 WHERE id = ?3 AND store_id = ?4",
+                params![qty, now, lid, store_id],
+            )?;
+            if changed > 0 {
+                let (stock_limit, sold_count, kind, req_contact, allow_qty): (
+                    Option<i64>,
+                    i64,
+                    String,
+                    i64,
+                    i64,
+                ) = conn.query_row(
+                    "SELECT stock_limit, sold_count, kind, require_contact, allow_quantity
+                     FROM pay_links WHERE id = ?1 AND store_id = ?2",
+                    params![lid, store_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?;
+                oversold = stock_limit.is_some_and(|cap| sold_count > cap);
+                is_store_link = is_store_link
+                    || kind == KIND_STORE
+                    || req_contact != 0
+                    || stock_limit.is_some()
+                    || allow_qty != 0;
+            }
         }
     }
 
@@ -2214,7 +2864,7 @@ pub fn record_paid_sale_and_order(
             "INSERT INTO pay_link_fulfillments (invoice_id, store_id, pay_link_id, handled_at, created_at)
              VALUES (?1, ?2, ?3, NULL, ?4)
              ON CONFLICT(invoice_id) DO NOTHING",
-            params![invoice_id, store_id, link_id, now],
+            params![invoice_id, store_id, fulfillment_link_id.as_deref(), now],
         )?;
     }
     Ok(PaidSaleOutcome {
@@ -2252,7 +2902,8 @@ pub fn count_open_orders(conn: &Connection, store_id: &str) -> Result<i64, AppEr
 }
 
 /// List Store item orders (unprocessed first, then processed newest first) with
-/// decrypted buyer contacts and receipt references for the signed-in owner.
+/// decrypted buyer contacts, line items (for multi-item carts), and receipt
+/// references for the signed-in owner.
 pub fn list_orders(
     conn: &Connection,
     store_id: &str,
@@ -2315,6 +2966,7 @@ pub fn list_orders(
                 pay_link_slug,
                 pay_link_title,
                 quantity,
+                items: Vec::new(),
                 status,
                 amount_sats,
                 paid_sats,
@@ -2333,9 +2985,13 @@ pub fn list_orders(
     if !ids.is_empty() {
         let contacts = get_invoice_contacts_for_invoices(conn, store_id, &ids)?;
         let refs = crate::receipts::references_for_invoices(conn, &ids)?;
+        let line_items = get_invoice_line_items_for_invoices(conn, store_id, &ids)?;
         for row in &mut rows {
             row.buyer_contact = contacts.get(&row.invoice_id).cloned();
             row.receipt_ref = refs.get(&row.invoice_id).cloned();
+            if let Some(items) = line_items.get(&row.invoice_id) {
+                row.items = items.clone();
+            }
         }
     }
     Ok(rows)
@@ -2375,6 +3031,13 @@ pub fn export_orders_csv(
          ORDER BY (f.handled_at IS NOT NULL), f.created_at DESC, f.invoice_id
          LIMIT ?3",
     )?;
+    let mut item_stmt = conn.prepare(
+        "SELECT pay_link_id, pay_link_slug, title_snapshot, currency,
+                unit_amount_str, unit_amount_minor, quantity
+         FROM invoice_line_items
+         WHERE store_id = ?1 AND invoice_id = ?2
+         ORDER BY position ASC, id ASC",
+    )?;
     let mut out = String::from(
         "\u{feff}receipt_ref,fulfillment_status,paid_at,processed_at,item_title,item_slug,quantity,payment_status,paid_sats,expected_sats,fiat_currency,fiat_amount,buyer_email,buyer_contact_handle,note,invoice_id\r\n",
     );
@@ -2396,27 +3059,52 @@ pub fn export_orders_csv(
 
         let meta =
             serde_json::from_str::<serde_json::Value>(&meta_raw).unwrap_or(serde_json::Value::Null);
-        let pay_link_slug = meta
+        let meta_slug = meta
             .get("pay_link_slug")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .unwrap_or("");
-        let pay_link_title = meta
+        let meta_title = meta
             .get("pay_link_title")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("Pay Page order");
-        let quantity = parse_quantity_from_meta(&meta);
-        let default_label = if quantity > 1 {
-            format!("{pay_link_title} × {quantity}")
+        let meta_qty = parse_quantity_from_meta(&meta);
+        let default_label = if meta_qty > 1 {
+            format!("{meta_title} × {meta_qty}")
         } else {
-            pay_link_title.to_string()
+            meta_title.to_string()
         };
+
+        let line_items: Vec<StoredLineItem> = item_stmt
+            .query_map(params![store_id, &invoice_id], line_item_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let (csv_title, csv_slug, csv_qty): (String, String, u32) = if line_items.len() > 1 {
+            let full_title = line_items
+                .iter()
+                .map(|it| format!("{} × {}", it.title, it.quantity))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let slugs = line_items
+                .iter()
+                .map(|it| it.slug.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            let total_units = line_items
+                .iter()
+                .fold(0u32, |acc, it| acc.saturating_add(it.quantity));
+            (full_title, slugs, total_units)
+        } else if let Some(only) = line_items.first() {
+            (only.title.clone(), only.slug.clone(), only.quantity)
+        } else {
+            (meta_title.to_string(), meta_slug.to_string(), meta_qty)
+        };
+
         let note = raw_note
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != pay_link_title && *s != default_label)
+            .filter(|s| !s.is_empty() && *s != meta_title && *s != default_label)
             .unwrap_or("");
         let contact = contact_enc
             .as_deref()
@@ -2441,11 +3129,11 @@ pub fn export_orders_csv(
         out.push(',');
         push_csv_cell(&mut out, &processed_at_str);
         out.push(',');
-        push_csv_cell(&mut out, pay_link_title);
+        push_csv_cell(&mut out, &csv_title);
         out.push(',');
-        push_csv_cell(&mut out, pay_link_slug);
+        push_csv_cell(&mut out, &csv_slug);
         out.push(',');
-        let _ = write!(&mut out, "{quantity},");
+        let _ = write!(&mut out, "{csv_qty},");
         push_csv_cell(&mut out, &status);
         let _ = write!(&mut out, ",{paid_sats},{amount_sats},");
         push_csv_cell(&mut out, fiat_currency.as_deref().unwrap_or(""));
@@ -2922,6 +3610,21 @@ pub fn render_directory_html_with_opts(
     paused: bool,
     now: Option<i64>,
 ) -> String {
+    render_directory_html_full(store_name, logo_url, links, is_test_mode, paused, now, None)
+}
+
+/// Server-side rendered storefront catalog grid for `GET /pay` with full runtime
+/// options including `server_max_sats` for fixed-SATS cart quantity caps.
+/// Strict CSP-compliant: zero inline `<style>`, `<script>`, or `style=""`.
+pub fn render_directory_html_full(
+    store_name: &str,
+    logo_url: Option<&str>,
+    links: &[PayLink],
+    is_test_mode: bool,
+    paused: bool,
+    now: Option<i64>,
+    server_max_sats: Option<i64>,
+) -> String {
     let safe_store = escape_html(store_name);
     let logo = logo_markup(logo_url);
     let test_banner = if is_test_mode {
@@ -2939,11 +3642,27 @@ pub fn render_directory_html_with_opts(
     } else {
         "<main class=\"store-main\">"
     };
+    let clock = now.unwrap_or(0);
+    // Keep single-item stores and tip jars completely uncluttered: only show
+    // cart controls when at least 2 buyable fixed-price items exist and the
+    // server is not paused.
+    let cart_eligible_count = if paused {
+        0
+    } else {
+        links.iter().filter(|l| is_cart_eligible(l, clock)).count()
+    };
+    let cart_enabled = cart_eligible_count >= 2;
+
     let items_html = if links.is_empty() {
         "<p class=\"muted\">No payment pages are active right now.</p>".to_string()
     } else {
-        let mut buf = String::from("<div class=\"catalog-grid\">\n");
-        let clock = now.unwrap_or(0);
+        let mut buf = if cart_enabled {
+            format!(
+                "<div class=\"catalog-grid\" data-cart-catalog=\"1\" data-max-items=\"{MAX_CART_ITEMS}\" data-max-units=\"{MAX_CART_TOTAL_UNITS}\">\n"
+            )
+        } else {
+            String::from("<div class=\"catalog-grid\">\n")
+        };
         for l in links {
             let safe_slug = escape_html(&l.slug);
             let safe_title = escape_html(&l.title);
@@ -2994,12 +3713,44 @@ pub fn render_directory_html_with_opts(
                     None => price_pill,
                 },
             };
-            buf.push_str(&format!(
-                "<a class=\"catalog-card\" href=\"/pay/{safe_slug}\">{card_img}<div class=\"card-body\"><strong>{safe_title}</strong>{safe_desc}<div class=\"card-meta\">{meta_html}</div></div></a>\n"
-            ));
+            if cart_enabled {
+                let actions_html = if let Some(ref fixed) = l.fixed_amount {
+                    let max_qty = effective_cart_max_quantity(l, clock, server_max_sats);
+                    if is_cart_eligible(l, clock) && max_qty > 0 {
+                        let safe_unit = escape_html(fixed);
+                        let safe_cur = escape_html(&l.currency);
+                        format!(
+                            "<div class=\"card-actions hidden\" data-cart-item data-slug=\"{safe_slug}\" data-title=\"{safe_title}\" data-unit=\"{safe_unit}\" data-currency=\"{safe_cur}\" data-max-qty=\"{max_qty}\" data-href=\"/pay/{safe_slug}\"><button type=\"button\" class=\"btn cart-add-btn\">+ Add to cart</button></div>"
+                        )
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+                buf.push_str(&format!(
+                    "<article class=\"catalog-card catalog-card-rich\"><a class=\"card-link\" href=\"/pay/{safe_slug}\">{card_img}<div class=\"card-body\"><strong>{safe_title}</strong>{safe_desc}<div class=\"card-meta\">{meta_html}</div></div></a>{actions_html}</article>\n"
+                ));
+            } else {
+                buf.push_str(&format!(
+                    "<a class=\"catalog-card\" href=\"/pay/{safe_slug}\">{card_img}<div class=\"card-body\"><strong>{safe_title}</strong>{safe_desc}<div class=\"card-meta\">{meta_html}</div></div></a>\n"
+                ));
+            }
         }
         buf.push_str("</div>");
         buf
+    };
+
+    let cart_bar_and_script = if cart_enabled {
+        "<div id=\"cart-bar\" class=\"cart-bar hidden\" role=\"region\" aria-label=\"Shopping cart\">\n\
+<div class=\"cart-bar-inner\">\n\
+<div class=\"cart-bar-summary\"><strong id=\"cart-bar-count\">0 items</strong><span id=\"cart-bar-total\" class=\"cart-bar-total\"></span></div>\n\
+<div class=\"cart-bar-actions\"><button type=\"button\" id=\"cart-bar-clear\" class=\"cart-clear-link\">Clear</button><a id=\"cart-bar-go\" class=\"btn primary cart-go-btn\" href=\"/pay/cart\">Review &amp; pay →</a></div>\n\
+</div>\n\
+</div>\n\
+<script src=\"/assets/pay-cart.js\" defer></script>\n"
+    } else {
+        ""
     };
 
     format!(
@@ -3023,6 +3774,7 @@ pub fn render_directory_html_with_opts(
 <footer><span>Bitcoin payments cannot be reversed.</span><span>Powered by Easy Bitcoin Payments</span></footer>\n\
 </article>\n\
 </main>\n\
+{cart_bar_and_script}\
 </body>\n\
 </html>"
     )
@@ -3057,6 +3809,9 @@ pub struct RenderLinkOpts<'a> {
     /// back link on paused/closed/sold-out states and as a subtle breadcrumb
     /// when other public items exist.
     pub storefront_href: Option<&'a str>,
+    /// True when the storefront has at least one other buyable fixed-price item,
+    /// enabling progressive "Add to cart" + "Cart (N)" controls on this page.
+    pub cart_enabled: bool,
 }
 
 /// Server-side rendered HTML for `GET /pay/{slug}` (and validation errors on `POST`).
@@ -3146,10 +3901,21 @@ pub fn render_link_html_with_opts(
         ),
         None => String::new(),
     };
-    let avail = availability(link, opts.now.unwrap_or(0));
+    let clock = opts.now.unwrap_or(0);
+    let avail = availability(link, clock);
     let is_available = !opts.paused && matches!(avail, LinkAvailability::Available { .. });
+    let cart_max_qty = if opts.cart_enabled && is_available && link.fixed_amount.is_some() {
+        effective_cart_max_quantity(link, clock, opts.server_max_sats)
+    } else {
+        0
+    };
+    let show_item_cart = cart_max_qty > 0;
     let back_catalog_html = if is_available && link.show_in_directory {
         match safe_storefront {
+            Some(href) if show_item_cart => format!(
+                "<div class=\"back-catalog-wrap cart-top-row\"><a class=\"back-catalog\" href=\"{}\">← All items</a><a id=\"cart-header-pill\" class=\"cart-pill hidden\" href=\"/pay/cart\">Cart (0)</a></div>\n",
+                escape_html(href)
+            ),
             Some(href) => format!(
                 "<p class=\"back-catalog-wrap\"><a class=\"back-catalog\" href=\"{}\">← All items</a></p>\n",
                 escape_html(href)
@@ -3405,8 +4171,26 @@ pub fn render_link_html_with_opts(
         body
     };
 
+    let item_cart_html = if show_item_cart {
+        let safe_fixed = escape_html(link.fixed_amount.as_deref().unwrap_or(""));
+        let safe_currency = escape_html(&link.currency);
+        format!(
+            "<div id=\"item-cart-box\" class=\"item-cart-box hidden\" data-cart-single data-slug=\"{safe_slug}\" data-title=\"{safe_title}\" data-unit=\"{safe_fixed}\" data-currency=\"{safe_currency}\" data-max-qty=\"{cart_max_qty}\" data-max-items=\"{MAX_CART_ITEMS}\" data-max-units=\"{MAX_CART_TOTAL_UNITS}\">\n\
+<button type=\"button\" class=\"btn cart-secondary-btn\" id=\"item-add-cart-btn\">Add to cart</button>\n\
+<div id=\"item-cart-feedback\" class=\"cart-added-box hidden\" role=\"status\" aria-live=\"polite\"></div>\n\
+</div>\n"
+        )
+    } else {
+        String::new()
+    };
+
     let qty_script = if load_qty_script {
         "<script src=\"/assets/pay-qty.js\" defer></script>\n"
+    } else {
+        ""
+    };
+    let cart_script = if show_item_cart {
+        "<script src=\"/assets/pay-cart.js\" defer></script>\n"
     } else {
         ""
     };
@@ -3442,10 +4226,295 @@ pub fn render_link_html_with_opts(
 {desc_html}\
 {err_html}\
 {form_html}\n\
+{item_cart_html}\
 <footer><span>{footer_privacy}</span><span>Easy Bitcoin Payments</span></footer>\n\
 </article>\n\
 </main>\n\
 {qty_script}\
+{cart_script}\
+{pow_script}\
+</body>\n\
+</html>"
+    )
+}
+
+/// Display options for [`render_cart_html`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RenderCartOpts<'a> {
+    pub is_test_mode: bool,
+    pub paused: bool,
+    pub error_msg: Option<&'a str>,
+    pub pow: Option<&'a crate::pow::PowChallenge>,
+    pub contact_email: Option<&'a str>,
+    pub contact_handle: Option<&'a str>,
+    pub note: Option<&'a str>,
+    /// True when the request explicitly carried `?i=` or form `items=`, telling
+    /// `pay-cart.js` to sync `sessionStorage` to the server-cleaned items
+    /// (including clearing it when all items became unavailable) rather than
+    /// re-redirecting from stale `sessionStorage`.
+    pub had_query_items: bool,
+}
+
+/// Server-side rendered multi-item cart review and checkout page (`GET`/`POST /pay/cart`).
+/// Zero inline scripts or styles, 100% CSP-compliant, progressive enhancement.
+pub fn render_cart_html(
+    store_name: &str,
+    logo_url: Option<&str>,
+    items: &[CartReviewItem],
+    notices: &[String],
+    opts: RenderCartOpts<'_>,
+) -> String {
+    let safe_store = escape_html(store_name);
+    let logo = logo_markup(logo_url);
+    let test_banner = if opts.is_test_mode {
+        "<div class=\"banner\">TEST MODE: play money (signet). Nothing here is real.</div>\n"
+    } else {
+        ""
+    };
+    let paused_html = if opts.paused {
+        "<div class=\"err\" role=\"alert\">Payments are paused right now. Please try again later.</div>\n"
+    } else {
+        ""
+    };
+    let notices_html = if notices.is_empty() {
+        String::new()
+    } else {
+        let mut nb = String::from("<div class=\"cart-notice\" role=\"status\">\n");
+        for n in notices {
+            nb.push_str(&format!("<p>{}</p>\n", escape_html(n)));
+        }
+        nb.push_str("</div>\n");
+        nb
+    };
+    let err_html = match opts.error_msg {
+        Some(e) => format!(
+            "<div class=\"err\" role=\"alert\">{}</div>\n",
+            escape_html(e)
+        ),
+        None => String::new(),
+    };
+
+    let currency = items
+        .first()
+        .map(|it| it.link.currency.as_str())
+        .unwrap_or("");
+    let safe_currency = escape_html(currency);
+    let had_query_attr = if opts.had_query_items { "1" } else { "0" };
+
+    let require_contact = items.iter().any(|it| it.link.require_contact);
+    let allow_note = items.iter().any(|it| it.link.allow_note);
+    let total_units: u32 = items
+        .iter()
+        .fold(0u32, |acc, it| acc.saturating_add(it.quantity));
+    let grand_minor: i128 = items.iter().fold(0i128, |acc, it| {
+        acc.saturating_add(i128::from(it.unit_minor).saturating_mul(i128::from(it.quantity)))
+    });
+    let total_display = if items.is_empty() {
+        String::new()
+    } else {
+        format_minor_display(currency, grand_minor)
+    };
+    let safe_total_display = escape_html(&total_display);
+
+    let spec_pairs: Vec<(String, u32)> = items
+        .iter()
+        .map(|it| (it.link.slug.clone(), it.quantity))
+        .collect();
+    let encoded_spec = escape_html(&encode_cart_spec(&spec_pairs));
+
+    let form_html = if opts.paused || items.is_empty() {
+        String::new()
+    } else {
+        let pow_attr = match opts.pow {
+            Some(c) => format!(" data-pow-bits=\"{}\"", c.difficulty),
+            None => String::new(),
+        };
+        let pow_disabled = if opts.pow.is_some() { " disabled" } else { "" };
+        let mut body = format!(
+            "<form method=\"post\" action=\"/pay/cart\" id=\"cart-checkout-form\"{pow_attr}>\n\
+<input type=\"hidden\" name=\"items\" id=\"cart-items-input\" value=\"{encoded_spec}\">\n"
+        );
+        if let Some(c) = opts.pow {
+            body.push_str(&format!(
+                "<input type=\"hidden\" name=\"pow_challenge\" value=\"{}\" autocomplete=\"off\">\n\
+<input type=\"hidden\" name=\"pow_nonce\" id=\"pow-nonce\" value=\"\" autocomplete=\"off\">\n\
+<p class=\"muted\" id=\"pow-status\" role=\"status\" aria-live=\"polite\">Quick anti-spam check…</p>\n\
+<noscript><div class=\"err\" role=\"alert\">This checkout page needs JavaScript for a quick anti-spam check. Enable JavaScript and reload.</div></noscript>\n",
+                escape_html(&c.token)
+            ));
+        }
+
+        body.push_str("<div class=\"cart-list\" id=\"cart-list\">\n");
+        for it in items {
+            let safe_slug = escape_html(&it.link.slug);
+            let safe_title = escape_html(&it.link.title);
+            let safe_unit = escape_html(it.link.fixed_amount.as_deref().unwrap_or(""));
+            let safe_cur = escape_html(&it.link.currency);
+            let safe_unit_disp = escape_html(&it.unit_display);
+            let safe_line_disp = escape_html(&it.line_total_display);
+            let thumb_html = match safe_image_src(&it.link) {
+                Some(src) => format!("<img class=\"cart-thumb\" src=\"{src}\" alt=\"\">"),
+                None => String::new(),
+            };
+            let stock_suffix = match it.link.remaining_stock() {
+                Some(1) => " · Only 1 left".to_string(),
+                Some(rem) if rem > 1 => format!(" · {rem} left"),
+                _ => String::new(),
+            };
+            let req_attr = if it.link.require_contact { "1" } else { "0" };
+            let note_attr = if it.link.allow_note { "1" } else { "0" };
+            let dec_disabled = if it.quantity <= 1 { " disabled" } else { "" };
+            let inc_disabled = if it.quantity >= it.max_quantity {
+                " disabled"
+            } else {
+                ""
+            };
+            let step_html = if it.max_quantity > 1 {
+                format!(
+                    "<div class=\"cart-step hidden\" data-cart-step>\
+<button type=\"button\" class=\"cart-step-btn\" data-cart-dec aria-label=\"Decrease quantity of {safe_title}\"{dec_disabled}>−</button>\
+<span class=\"cart-step-qty\" data-cart-qty>{}</span>\
+<button type=\"button\" class=\"cart-step-btn\" data-cart-inc aria-label=\"Increase quantity of {safe_title}\"{inc_disabled}>+</button>\
+</div>",
+                    it.quantity
+                )
+            } else {
+                String::new()
+            };
+            body.push_str(&format!(
+                "<div class=\"cart-row\" data-cart-row data-slug=\"{safe_slug}\" data-unit=\"{safe_unit}\" data-currency=\"{safe_cur}\" data-qty=\"{}\" data-max-qty=\"{}\" data-require-contact=\"{req_attr}\" data-allow-note=\"{note_attr}\">\n\
+{thumb_html}\
+<div class=\"cart-row-info\">\
+<a class=\"cart-row-title\" href=\"/pay/{safe_slug}\">{safe_title}</a>\
+<div class=\"cart-row-meta\">{safe_unit_disp} each{stock_suffix}</div>\
+</div>\n\
+<div class=\"cart-row-ctrl\">\
+<span class=\"cart-static-qty\" data-cart-static-qty>Qty {}</span>\
+{step_html}\
+<div class=\"cart-row-total\" data-cart-line-total>{safe_line_disp}</div>\
+<button type=\"button\" class=\"cart-remove-btn hidden\" data-cart-remove aria-label=\"Remove {safe_title}\">Remove</button>\
+</div>\n\
+</div>\n",
+                it.quantity, it.max_quantity, it.quantity
+            ));
+        }
+        body.push_str("</div>\n");
+
+        let unit_word = if total_units == 1 { "item" } else { "items" };
+        body.push_str(&format!(
+            "<div class=\"amt-box cart-total-box\">\n\
+<div class=\"amt-lbl\">Total (<span id=\"cart-unit-count\">{total_units} {unit_word}</span>)</div>\n\
+<div class=\"amt\" id=\"cart-grand-total\">{safe_total_display}</div>\n\
+</div>\n"
+        ));
+
+        if require_contact {
+            let email_val = opts
+                .contact_email
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let cut: String = s.chars().take(MAX_CONTACT_EMAIL_LEN).collect();
+                    format!(" value=\"{}\"", escape_html(&cut))
+                })
+                .unwrap_or_default();
+            let handle_val = opts
+                .contact_handle
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let cut: String = s.chars().take(MAX_CONTACT_HANDLE_LEN).collect();
+                    format!(" value=\"{}\"", escape_html(&cut))
+                })
+                .unwrap_or_default();
+            body.push_str(&format!(
+                "<fieldset class=\"contact-box\" id=\"cart-contact-box\">\n\
+<legend class=\"contact-legend\">How should the seller reach you? (enter at least one)</legend>\n\
+<label class=\"lbl\" for=\"contact_email\">Email address</label>\n\
+<input id=\"contact_email\" name=\"contact_email\" type=\"email\" maxlength=\"{MAX_CONTACT_EMAIL_LEN}\" autocomplete=\"email\" autocapitalize=\"none\" autocorrect=\"off\" placeholder=\"you@example.com\"{email_val}>\n\
+<label class=\"lbl\" for=\"contact_handle\">Nostr npub (White Noise chat) or X @handle</label>\n\
+<input id=\"contact_handle\" name=\"contact_handle\" type=\"text\" maxlength=\"{MAX_CONTACT_HANDLE_LEN}\" autocomplete=\"off\" autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" placeholder=\"npub1… or @yourhandle\"{handle_val}>\n\
+<p class=\"contact-hint\">For Nostr, enter your npub1… that can be contacted via White Noise chat. For X, enter your @handle. Used only to fulfil your order and automatically deleted after {CONTACT_RETENTION_DAYS} days.</p>\n\
+</fieldset>\n"
+            ));
+        }
+
+        if allow_note {
+            let note_val = opts
+                .note
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let cut: String = s.chars().take(MAX_NOTE_LEN).collect();
+                    format!(" value=\"{}\"", escape_html(&cut))
+                })
+                .unwrap_or_default();
+            body.push_str(&format!(
+                "<div id=\"cart-note-wrap\">\n\
+<label class=\"lbl\" for=\"note\">Note (optional)</label>\n\
+<input id=\"note\" name=\"note\" type=\"text\" maxlength=\"{MAX_NOTE_LEN}\" autocomplete=\"off\" placeholder=\"For example, your order or message\"{note_val}>\n\
+</div>\n"
+            ));
+        }
+
+        body.push_str(&format!(
+            "<p class=\"muted cart-cap-note hidden\" id=\"cart-cap-note\" role=\"status\" aria-live=\"polite\"></p>\n\
+<button class=\"btn primary\" id=\"cart-submit-btn\" type=\"submit\"{pow_disabled}>Pay {safe_total_display} with Bitcoin</button>\n\
+</form>\n"
+        ));
+        body
+    };
+
+    let empty_class = if !opts.paused && items.is_empty() {
+        "cart-empty"
+    } else {
+        "cart-empty hidden"
+    };
+    let empty_html = format!(
+        "<div id=\"cart-empty-state\" class=\"{empty_class}\">\n\
+<p class=\"desc\">Your cart is empty. Pick items from the storefront to pay for them together in one Bitcoin payment.</p>\n\
+<p><a class=\"btn primary\" href=\"/pay\">Browse items</a></p>\n\
+</div>\n"
+    );
+
+    let pow_script = if !opts.paused && !items.is_empty() && opts.pow.is_some() {
+        "<script src=\"/assets/pay-pow.js\" defer></script>\n"
+    } else {
+        ""
+    };
+    let footer_privacy = if require_contact {
+        "Bitcoin payments cannot be reversed. Contact info is used only to fulfil your order."
+    } else {
+        "Bitcoin payments cannot be reversed. No account or tracking."
+    };
+
+    format!(
+        "<!doctype html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+<meta charset=\"utf-8\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n\
+<meta name=\"color-scheme\" content=\"light dark\">\n\
+<meta name=\"robots\" content=\"noindex, nofollow\">\n\
+<title>Your cart — {safe_store}</title>\n\
+<link rel=\"stylesheet\" href=\"/assets/pay.css\">\n\
+</head>\n\
+<body>\n\
+<main data-cart-page=\"1\" data-had-query=\"{had_query_attr}\" data-currency=\"{safe_currency}\" data-max-items=\"{MAX_CART_ITEMS}\" data-max-units=\"{MAX_CART_TOTAL_UNITS}\">\n\
+{test_banner}\
+<article class=\"sheet\">\n\
+<header><div class=\"brand\">{logo}<div><h1>{safe_store}</h1><div class=\"sub\">Your cart · Bitcoin checkout</div></div></div></header>\n\
+<p class=\"back-catalog-wrap\"><a class=\"back-catalog\" href=\"/pay\">← All items</a></p>\n\
+<h2 class=\"title\">Review your cart</h2>\n\
+{paused_html}\
+{notices_html}\
+{err_html}\
+{form_html}\
+{empty_html}\
+<footer><span>{footer_privacy}</span><span>Easy Bitcoin Payments</span></footer>\n\
+</article>\n\
+</main>\n\
+<script src=\"/assets/pay-cart.js\" defer></script>\n\
 {pow_script}\
 </body>\n\
 </html>"
@@ -6401,5 +7470,574 @@ mod tests {
         );
         assert!(dir_paused.contains("Payments are paused right now."));
         assert!(dir_paused.contains("No payment pages are active right now."));
+    }
+
+    #[test]
+    fn cart_slug_reserved_spec_parsing_and_formatting() {
+        assert!(validate_slug("cart").is_err());
+        assert!(validate_slug("CART").is_err());
+
+        assert_eq!(parse_cart_spec("").unwrap(), Vec::<CartItemInput>::new());
+        assert_eq!(parse_cart_spec("   ").unwrap(), Vec::<CartItemInput>::new());
+
+        // Duplicates merge in first-seen order; missing `:qty` defaults to 1.
+        let parsed = parse_cart_spec("coffee:2, mug, coffee:3").unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                CartItemInput {
+                    slug: "coffee".into(),
+                    quantity: 5
+                },
+                CartItemInput {
+                    slug: "mug".into(),
+                    quantity: 1
+                },
+            ]
+        );
+        assert_eq!(
+            encode_cart_spec(&[("coffee".into(), 5), ("zero".into(), 0), ("mug".into(), 1)]),
+            "coffee:5,mug:1"
+        );
+
+        // Reject invalid quantities, reserved slugs, >20 items, >100 units, >2048 bytes.
+        assert!(parse_cart_spec("coffee:0").is_err());
+        assert!(parse_cart_spec("coffee:51").is_err());
+        assert!(parse_cart_spec("coffee:abc").is_err());
+        assert!(parse_cart_spec("cart:1").is_err());
+        assert!(parse_cart_spec("bad slug:1").is_err());
+        assert!(parse_cart_spec("coffee:30,coffee:25").is_err()); // merged 55 > 50
+        assert!(parse_cart_spec("a:50,b:50,c:1").is_err()); // 101 > 100 total units
+        let too_many_distinct = (1..=21)
+            .map(|i| format!("item-{i}:1"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_cart_spec(&too_many_distinct).is_err());
+        let too_long = "a:1,".repeat(600);
+        assert!(parse_cart_spec(&too_long).is_err());
+
+        // Boundary caps succeed: exactly 20 items & 100 units.
+        let exact_20 = (1..=20)
+            .map(|i| format!("item-{i}:5"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let ok_20 = parse_cart_spec(&exact_20).unwrap();
+        assert_eq!(ok_20.len(), 20);
+        assert_eq!(ok_20.iter().map(|i| i.quantity).sum::<u32>(), 100);
+
+        // Summary labels for 0, 2, 4, and 5 items.
+        assert_eq!(format_cart_summary(&[]), "Store order");
+        let mk_item = |title: &str, quantity: u32| StoredLineItem {
+            pay_link_id: None,
+            slug: title.to_lowercase(),
+            title: title.into(),
+            currency: "USD".into(),
+            unit_amount: "10.00".into(),
+            unit_amount_minor: 1000,
+            quantity,
+            line_total_display: "USD 10.00".into(),
+        };
+        assert_eq!(
+            format_cart_summary(&[mk_item("Coffee", 2), mk_item("Mug", 1)]),
+            "Coffee × 2, Mug"
+        );
+        assert_eq!(
+            format_cart_summary(&[
+                mk_item("A", 1),
+                mk_item("B", 2),
+                mk_item("C", 1),
+                mk_item("D", 1),
+                mk_item("E", 3),
+            ]),
+            "A, B × 2, C, +2 more"
+        );
+
+        assert_eq!(clean_cart_note(false, Some("hello")), None);
+        assert_eq!(clean_cart_note(true, Some("  ")), None);
+        assert_eq!(
+            clean_cart_note(true, Some("  Leave on porch  ")),
+            Some("Leave on porch".into())
+        );
+    }
+
+    #[test]
+    fn resolve_cart_charge_exact_minor_units_and_guards() {
+        let mut coffee = sample_link();
+        coffee.id = "pl_coffee".into();
+        coffee.slug = "coffee".into();
+        coffee.title = "Coffee Beans".into();
+        coffee.currency = "USD".into();
+        coffee.fixed_amount = Some("19.99".into());
+        coffee.allow_quantity = true;
+        coffee.max_quantity = 10;
+        coffee.require_contact = true;
+        coffee.allow_note = false;
+        coffee.kind = KIND_STORE.into();
+
+        let mut sticker = sample_link();
+        sticker.id = "pl_sticker".into();
+        sticker.slug = "sticker".into();
+        sticker.title = "Sticker".into();
+        sticker.currency = "USD".into();
+        sticker.fixed_amount = Some("5.01".into());
+        sticker.allow_quantity = true;
+        sticker.max_quantity = 10;
+        sticker.require_contact = false;
+        sticker.allow_note = true;
+        sticker.kind = KIND_SIMPLE.into();
+
+        // Exact integer minor-unit math: 2 * 19.99 + 3 * 5.01 = 39.98 + 15.03 = USD 55.01.
+        // At 100,000 USD/BTC, $55.01 = 55,010 sats (exact).
+        let q = usd_quote();
+        let res =
+            resolve_cart_charge(&[(&coffee, 2), (&sticker, 3)], Some(&q), 10_000_000).unwrap();
+        assert_eq!(res.amount_sats, 55_010);
+        assert_eq!(res.currency, "USD");
+        assert_eq!(res.fiat_currency.as_deref(), Some("USD"));
+        assert_eq!(res.fiat_amount.as_deref(), Some("55.01"));
+        assert_eq!(res.total_display, "USD 55.01");
+        assert!(res.require_contact);
+        assert!(res.allow_note);
+        assert!(res.track_order);
+        assert_eq!(res.summary_label, "Coffee Beans × 2, Sticker × 3");
+        assert_eq!(res.items.len(), 2);
+        assert_eq!(res.items[0].line_total_display, "USD 39.98");
+        assert_eq!(res.items[1].line_total_display, "USD 15.03");
+
+        // Zero-decimal JPY cart.
+        let mut tea = coffee.clone();
+        tea.id = "pl_tea".into();
+        tea.slug = "tea".into();
+        tea.currency = "JPY".into();
+        tea.fixed_amount = Some("1500".into());
+        let jpy_q = RateQuote {
+            currency: "JPY".into(),
+            fiat_per_btc: 15_000_000.0,
+            source: "test".into(),
+            quoted_at: 1_700_000_000,
+        };
+        let jpy_res = resolve_cart_charge(&[(&tea, 2)], Some(&jpy_q), 10_000_000).unwrap();
+        assert_eq!(jpy_res.fiat_amount.as_deref(), Some("3000"));
+        assert_eq!(jpy_res.total_display, "JPY 3000");
+        assert_eq!(jpy_res.amount_sats, 20_000);
+
+        // SATS cart requires no fiat quote.
+        let mut sats_a = coffee.clone();
+        sats_a.id = "pl_sa".into();
+        sats_a.currency = "SATS".into();
+        sats_a.fixed_amount = Some("1200".into());
+        let mut sats_b = sticker.clone();
+        sats_b.id = "pl_sb".into();
+        sats_b.currency = "SATS".into();
+        sats_b.fixed_amount = Some("3000".into());
+        let sats_res = resolve_cart_charge(&[(&sats_a, 2), (&sats_b, 1)], None, 100_000).unwrap();
+        assert_eq!(sats_res.amount_sats, 5_400);
+        assert_eq!(sats_res.fiat_currency, None);
+        assert_eq!(sats_res.total_display, "5,400 sats");
+
+        // Guard rails: empty, duplicate, mixed currency, non-fixed, qty cap, min/max sats, missing quote.
+        assert!(resolve_cart_charge(&[], Some(&q), 10_000_000).is_err());
+        assert!(resolve_cart_charge(&[(&coffee, 1), (&coffee, 1)], Some(&q), 10_000_000).is_err());
+        assert!(resolve_cart_charge(&[(&coffee, 1), (&tea, 1)], Some(&q), 10_000_000).is_err());
+        let mut var_tip = sticker.clone();
+        var_tip.fixed_amount = None;
+        assert!(resolve_cart_charge(&[(&coffee, 1), (&var_tip, 1)], Some(&q), 10_000_000).is_err());
+        let mut single_only = sticker.clone();
+        single_only.allow_quantity = false;
+        assert!(resolve_cart_charge(&[(&single_only, 2)], Some(&q), 10_000_000).is_err());
+        assert!(resolve_cart_charge(&[(&single_only, 1)], Some(&q), 10_000_000).is_ok());
+        assert!(resolve_cart_charge(&[(&coffee, 11)], Some(&q), 10_000_000).is_err());
+        assert!(resolve_cart_charge(&[(&coffee, 1)], None, 10_000_000).is_err());
+        assert!(resolve_cart_charge(&[(&coffee, 1)], Some(&jpy_q), 10_000_000).is_err());
+        assert!(resolve_cart_charge(&[(&sats_a, 2)], None, 2_000).is_err()); // > server_max_sats
+        sats_a.min_sats = 5_000;
+        assert!(resolve_cart_charge(&[(&sats_a, 1)], None, 100_000).is_err()); // < min_sats
+
+        // effective_cart_max_quantity respects stock, allow_quantity, server_max_sats, and closed/sold-out.
+        let mut capped = sats_a.clone();
+        capped.fixed_amount = Some("1000".into());
+        capped.allow_quantity = true;
+        capped.max_quantity = 20;
+        capped.stock_limit = Some(5);
+        capped.sold_count = 2;
+        assert_eq!(effective_cart_max_quantity(&capped, 100, Some(2_500)), 2);
+        assert_eq!(effective_cart_max_quantity(&capped, 100, Some(10_000)), 3);
+        capped.allow_quantity = false;
+        assert_eq!(effective_cart_max_quantity(&capped, 100, Some(10_000)), 1);
+        capped.sold_count = 5;
+        assert_eq!(effective_cart_max_quantity(&capped, 100, Some(10_000)), 0);
+        assert!(!is_cart_eligible(&capped, 100));
+    }
+
+    #[tokio::test]
+    async fn cart_line_items_db_settlement_oversell_orders_and_csv() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Cart Roastery", None)?;
+            let now = 1_764_000_000;
+
+            let coffee = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "coffee".into(),
+                    title: "Coffee Beans".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("20.00".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(10),
+                    stock_limit: Some(5),
+                    require_contact: true,
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            let mug = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "mug".into(),
+                    title: "Bitcoin Mug".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("15.00".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(10),
+                    stock_limit: Some(2),
+                    require_contact: false,
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+
+            let meta_cart = serde_json::json!({
+                "pay_link_cart": true,
+                "pay_link_title": "Coffee Beans × 2, Bitcoin Mug × 3",
+                "pay_link_qty": 1,
+                "pay_link_track_order": true,
+            })
+            .to_string();
+            crate::invoice::insert(
+                conn,
+                &crate::invoice::NewInvoice {
+                    id: "inv_cart_1".into(),
+                    store_id: s.id.clone(),
+                    order_id: None,
+                    amount_sats: 85_000,
+                    fiat_currency: Some("USD".into()),
+                    fiat_amount: Some("85.00".into()),
+                    rate: Some("100000.00".into()),
+                    rate_source: Some("test".into()),
+                    rate_locked_at: Some(now),
+                    ark_address: "tark1carttest1".into(),
+                    expires_at: now + 900,
+                    confs_required: 1,
+                    metadata_json: meta_cart.clone(),
+                },
+            )?;
+            finish_new_invoice(conn, &s.id, "inv_cart_1", Some("Gift wrap please"))?;
+            store_invoice_line_items(
+                conn,
+                &s.id,
+                "inv_cart_1",
+                &[
+                    StoredLineItem {
+                        pay_link_id: Some(coffee.id.clone()),
+                        slug: "coffee".into(),
+                        title: "Coffee Beans".into(),
+                        currency: "USD".into(),
+                        unit_amount: "20.00".into(),
+                        unit_amount_minor: 2000,
+                        quantity: 2,
+                        line_total_display: "USD 40.00".into(),
+                    },
+                    StoredLineItem {
+                        pay_link_id: Some(mug.id.clone()),
+                        slug: "mug".into(),
+                        title: "Bitcoin Mug".into(),
+                        currency: "USD".into(),
+                        unit_amount: "15.00".into(),
+                        unit_amount_minor: 1500,
+                        quantity: 3,
+                        line_total_display: "USD 45.00".into(),
+                    },
+                ],
+            )?;
+            store_invoice_contact(
+                conn,
+                &s.id,
+                "inv_cart_1",
+                &BuyerContact {
+                    email: Some("buyer@example.com".into()),
+                    handle: Some("@cartfan".into()),
+                },
+                now,
+            )?;
+
+            // Open invoice cap tracks BOTH items in the cart.
+            assert_eq!(count_open_invoices_for_link(conn, &coffee.id, now)?, 1);
+            assert_eq!(count_open_invoices_for_link(conn, &mug.id, now)?, 1);
+
+            // Settle: coffee sold_count = 2 (ok), mug sold_count = 3 > 2 (oversold!).
+            conn.execute(
+                "UPDATE invoices SET status = 'paid', paid_sats = 85000, paid_at = ?1 WHERE id = 'inv_cart_1'",
+                params![now],
+            )?;
+            let outcome = record_paid_sale_and_order(conn, &s.id, "inv_cart_1", &meta_cart, now)?;
+            assert!(outcome.oversold);
+            assert!(outcome.order_tracked);
+            assert!(is_invoice_oversold(conn, &s.id, "inv_cart_1", &meta_cart)?);
+            assert_eq!(get_by_id(conn, &s.id, &coffee.id)?.unwrap().sold_count, 2);
+            assert_eq!(get_by_id(conn, &s.id, &mug.id)?.unwrap().sold_count, 3);
+
+            // list_orders hydrates itemized line items & contact.
+            let orders = list_orders(conn, &s.id, 50)?;
+            assert_eq!(orders.len(), 1);
+            assert_eq!(orders[0].pay_link_id, None);
+            assert_eq!(orders[0].items.len(), 2);
+            assert_eq!(orders[0].items[0].title, "Coffee Beans");
+            assert_eq!(orders[0].items[0].quantity, 2);
+            assert_eq!(orders[0].items[0].line_total_display, "USD 40.00");
+            assert_eq!(orders[0].items[1].title, "Bitcoin Mug");
+            assert_eq!(orders[0].items[1].quantity, 3);
+            assert_eq!(orders[0].items[1].line_total_display, "USD 45.00");
+            assert_eq!(orders[0].note.as_deref(), Some("Gift wrap please"));
+
+            // Orders CSV formats multi-item titles/slugs/summed qty across exact 16 columns.
+            let csv = export_orders_csv(conn, &s.id, true)?;
+            assert!(csv.contains("Coffee Beans × 2; Bitcoin Mug × 3"), "{csv}");
+            assert!(csv.contains("\"coffee,mug\""), "{csv}");
+            assert!(csv.contains(",5,paid,85000,85000,USD,85.00,buyer@example.com,"), "{csv}");
+
+            // Single-item cart increments sold_count exactly ONCE and links pay_link_id.
+            let meta_one = serde_json::json!({
+                "pay_link_cart": true,
+                "pay_link_id": coffee.id,
+                "pay_link_slug": "coffee",
+                "pay_link_title": "Coffee Beans",
+                "pay_link_qty": 1,
+                "pay_link_track_order": true,
+            })
+            .to_string();
+            crate::invoice::insert(
+                conn,
+                &crate::invoice::NewInvoice {
+                    id: "inv_cart_one".into(),
+                    store_id: s.id.clone(),
+                    order_id: None,
+                    amount_sats: 20_000,
+                    fiat_currency: Some("USD".into()),
+                    fiat_amount: Some("20.00".into()),
+                    rate: Some("100000.00".into()),
+                    rate_source: Some("test".into()),
+                    rate_locked_at: Some(now),
+                    ark_address: "tark1carttest2".into(),
+                    expires_at: now + 900,
+                    confs_required: 1,
+                    metadata_json: meta_one.clone(),
+                },
+            )?;
+            finish_new_invoice(conn, &s.id, "inv_cart_one", None)?;
+            store_invoice_line_items(
+                conn,
+                &s.id,
+                "inv_cart_one",
+                &[StoredLineItem {
+                    pay_link_id: Some(coffee.id.clone()),
+                    slug: "coffee".into(),
+                    title: "Coffee Beans".into(),
+                    currency: "USD".into(),
+                    unit_amount: "20.00".into(),
+                    unit_amount_minor: 2000,
+                    quantity: 1,
+                    line_total_display: "USD 20.00".into(),
+                }],
+            )?;
+            conn.execute(
+                "UPDATE invoices SET status = 'paid', paid_sats = 20000, paid_at = ?1 WHERE id = 'inv_cart_one'",
+                params![now + 10],
+            )?;
+            let out_one = record_paid_sale_and_order(conn, &s.id, "inv_cart_one", &meta_one, now + 10)?;
+            assert!(!out_one.oversold);
+            assert!(out_one.order_tracked);
+            assert_eq!(get_by_id(conn, &s.id, &coffee.id)?.unwrap().sold_count, 3);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn cart_html_renderers_are_progressive_and_strict_csp() {
+        let mut a = sample_link();
+        a.id = "pl_a".into();
+        a.slug = "coffee".into();
+        a.title = "Coffee <Roast>".into();
+        a.currency = "USD".into();
+        a.fixed_amount = Some("20.00".into());
+        a.allow_quantity = true;
+        a.max_quantity = 5;
+        a.require_contact = true;
+        a.allow_note = true;
+
+        let mut tip = sample_link();
+        tip.id = "pl_tip".into();
+        tip.slug = "tip".into();
+        tip.title = "Tip Jar".into();
+        tip.fixed_amount = None;
+        tip.allow_custom = true;
+
+        // 1 fixed item + 1 tip jar => NO cart chrome on /pay.
+        let dir_one = render_directory_html_full(
+            "Shop",
+            None,
+            &[a.clone(), tip.clone()],
+            false,
+            false,
+            Some(1_700_000_000),
+            Some(1_000_000),
+        );
+        assert!(!dir_one.contains("data-cart-catalog"));
+        assert!(!dir_one.contains("pay-cart.js"));
+        assert!(!dir_one.contains("id=\"cart-bar\""));
+
+        // 2 fixed items => progressive cart controls + sticky cart bar + pay-cart.js.
+        let mut b = a.clone();
+        b.id = "pl_b".into();
+        b.slug = "mug".into();
+        b.title = "Bitcoin Mug".into();
+        b.fixed_amount = Some("15.00".into());
+        b.allow_quantity = false;
+        b.require_contact = false;
+        b.allow_note = false;
+
+        let dir_two = render_directory_html_full(
+            "Shop",
+            None,
+            &[a.clone(), b.clone(), tip.clone()],
+            false,
+            false,
+            Some(1_700_000_000),
+            Some(1_000_000),
+        );
+        assert!(dir_two.contains("data-cart-catalog=\"1\""));
+        assert!(dir_two.contains("class=\"card-actions hidden\""));
+        assert!(dir_two.contains("data-slug=\"coffee\""));
+        assert!(dir_two.contains("data-slug=\"mug\""));
+        assert!(!dir_two.contains("data-slug=\"tip\""));
+        assert!(dir_two.contains("id=\"cart-bar\""));
+        assert!(dir_two.contains("<script src=\"/assets/pay-cart.js\" defer></script>"));
+        assert!(!dir_two.contains("style=\""));
+
+        // Paused storefront suppresses cart chrome even with 2 fixed items.
+        let dir_paused = render_directory_html_full(
+            "Shop",
+            None,
+            &[a.clone(), b.clone()],
+            false,
+            true,
+            Some(1_700_000_000),
+            Some(1_000_000),
+        );
+        assert!(!dir_paused.contains("data-cart-catalog"));
+        assert!(!dir_paused.contains("pay-cart.js"));
+
+        // Single-item page shows Add to cart + Cart pill only when cart_enabled=true.
+        let page_off = render_link_html_with_opts(
+            "Shop",
+            None,
+            &a,
+            RenderLinkOpts {
+                storefront_href: Some("/pay"),
+                cart_enabled: false,
+                ..Default::default()
+            },
+        );
+        assert!(!page_off.contains("item-cart-box"));
+        assert!(!page_off.contains("pay-cart.js"));
+
+        let page_on = render_link_html_with_opts(
+            "Shop",
+            None,
+            &a,
+            RenderLinkOpts {
+                storefront_href: Some("/pay"),
+                cart_enabled: true,
+                ..Default::default()
+            },
+        );
+        assert!(page_on.contains("id=\"cart-header-pill\""));
+        assert!(page_on.contains("id=\"item-cart-box\""));
+        assert!(page_on.contains("id=\"item-add-cart-btn\""));
+        assert!(page_on.contains("<script src=\"/assets/pay-cart.js\" defer></script>"));
+
+        // Cart review page renders escaped items, hidden spec, notices, PoW, contact, note, zero inline style.
+        let pow = crate::pow::issue("cart", 1_700_000_000);
+        let review_items = vec![
+            CartReviewItem {
+                link: a,
+                quantity: 2,
+                max_quantity: 5,
+                unit_display: "USD 20.00".into(),
+                line_total_display: "USD 40.00".into(),
+                unit_minor: 2000,
+            },
+            CartReviewItem {
+                link: b,
+                quantity: 1,
+                max_quantity: 1,
+                unit_display: "USD 15.00".into(),
+                line_total_display: "USD 15.00".into(),
+                unit_minor: 1500,
+            },
+        ];
+        let cart_html = render_cart_html(
+            "Roast & Co",
+            Some("/brand/logo?v=1"),
+            &review_items,
+            &["Sticker is sold out and was removed.".into()],
+            RenderCartOpts {
+                is_test_mode: true,
+                paused: false,
+                error_msg: Some("Check email"),
+                pow: Some(&pow),
+                contact_email: Some("buyer@example.com"),
+                contact_handle: Some("@satoshi"),
+                note: Some("Leave at door"),
+                had_query_items: true,
+            },
+        );
+        assert!(cart_html.contains("Coffee &lt;Roast&gt;"));
+        assert!(cart_html.contains("value=\"coffee:2,mug:1\""));
+        assert!(cart_html.contains("USD 55.00"));
+        assert!(cart_html.contains("Pay USD 55.00 with Bitcoin"));
+        assert!(cart_html.contains("Sticker is sold out and was removed."));
+        assert!(cart_html.contains("id=\"cart-contact-box\""));
+        assert!(cart_html.contains("value=\"buyer@example.com\""));
+        assert!(cart_html.contains("value=\"Leave at door\""));
+        assert!(cart_html.contains("name=\"pow_challenge\""));
+        assert!(cart_html.contains("<script src=\"/assets/pay-cart.js\" defer></script>"));
+        assert!(cart_html.contains("<script src=\"/assets/pay-pow.js\" defer></script>"));
+        assert!(!cart_html.contains("style=\""));
+        assert!(!cart_html.contains("<style>"));
+
+        // Empty cart page exposes visible empty state and Browse items CTA.
+        let empty_html = render_cart_html(
+            "Roast & Co",
+            None,
+            &[],
+            &[],
+            RenderCartOpts {
+                had_query_items: false,
+                ..Default::default()
+            },
+        );
+        assert!(empty_html.contains("data-had-query=\"0\""));
+        assert!(empty_html.contains("class=\"cart-empty\""));
+        assert!(empty_html.contains("href=\"/pay\">Browse items</a>"));
+        assert!(!empty_html.contains("id=\"cart-checkout-form\""));
     }
 }

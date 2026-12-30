@@ -205,6 +205,40 @@ h2 {
   overflow-wrap: anywhere;
 }
 
+.rcpt-items {
+  padding: 12px 2px;
+  border-bottom: 1.5px solid var(--soft);
+}
+
+.rcpt-items-hd {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 8px;
+}
+
+.rcpt-item-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 16px;
+  padding: 4px 0;
+  font-size: 14.5px;
+}
+
+.rcpt-item-row span {
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.rcpt-item-row strong {
+  flex: none;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 .box {
   margin-top: 22px;
   padding: 16px 18px;

@@ -246,7 +246,9 @@ function applyBackForState(status) {
   var isPaid = status === "paid" || status === "overpaid";
   var isDead = status === "expired" || status === "cancelled";
   var allowAuto = d.auto_return !== false && !!ret;
-  var href = isPaid ? (allowAuto ? ret : (retry || ret)) : (retry || ret);
+  var href = isPaid
+    ? (allowAuto ? ret : (retry === "/pay/cart" ? (ret || "/pay") : (retry || ret)))
+    : (retry || ret);
   if (!href) {
     s.back = "";
     els.back.classList.add("hidden");
@@ -272,7 +274,12 @@ function applyBackForState(status) {
     goBackLabel(s.backText || "Back to " + shop);
   }
 }
+function clearPayCartIfCartOrder() {
+  if (!s.data || s.data.retry_url !== "/pay/cart") return;
+  try { if (window.sessionStorage) window.sessionStorage.removeItem("ebp_pay_cart_v1"); } catch (e) {}
+}
 function setPaidStatus(status) {
+  clearPayCartIfCartOrder();
   var msg = "Paid. Thank you! " + (status === "overpaid"
     ? "You sent a little extra, so please contact the store about the difference."
     : "Your payment is complete.");
@@ -450,7 +457,10 @@ function loadInvoice() {
         $("pay-card").classList.remove("hidden");
       } else if (!open) {
         closeCard();
-        if (d.status === "paid" || d.status === "overpaid") showReceipt(d.receipt_url);
+        if (d.status === "paid" || d.status === "overpaid") {
+          clearPayCartIfCartOrder();
+          showReceipt(d.receipt_url);
+        }
       }
     })
     .catch(function () {

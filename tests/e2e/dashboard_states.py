@@ -3072,13 +3072,20 @@ def main():
                     "invoice_id": f"inv_open_{i}",
                     "pay_link_id": "pl_s1",
                     "pay_link_slug": "sticker-1",
-                    "pay_link_title": f"Sticker #{i + 1}",
+                    "pay_link_title": "Coffee Beans × 2, Bitcoin Mug" if i == 0 else f"Sticker #{i + 1}",
                     "quantity": 1,
+                    "items": (
+                        [
+                            {"slug": "coffee", "title": "Coffee Beans", "currency": "USD", "unit_amount": "19.99", "unit_amount_minor": 1999, "quantity": 2, "line_total_display": "USD 39.98"},
+                            {"slug": "mug", "title": "Bitcoin Mug", "currency": "USD", "unit_amount": "15.01", "unit_amount_minor": 1501, "quantity": 1, "line_total_display": "USD 15.01"},
+                        ]
+                        if i == 0 else []
+                    ),
                     "status": "paid",
                     "amount_sats": 50000,
                     "paid_sats": 50000,
                     "fiat_currency": "USD",
-                    "fiat_amount": "25.00",
+                    "fiat_amount": "54.99" if i == 0 else "25.00",
                     "note": f"Order note {i + 1}",
                     "receipt_ref": f"RCPT-OPEN000{i + 1}",
                     "buyer_contact": {"email": f"buyer{i + 1}@example.com"},
@@ -3128,6 +3135,12 @@ def main():
             want(pr, "Orders to fulfill count", p.inner_text("#pl-orders-wrap"), "Orders to fulfill (7)")
             if p.locator("#pl-open-orders .pl-ord-card").count() != 5:
                 pr.append(f"Open orders page 1 must render 5 cards, got {p.locator('#pl-open-orders .pl-ord-card').count()}")
+            cart_lines = p.locator("#pl-open-orders .pl-ord-items li")
+            if cart_lines.count() != 2:
+                pr.append(f"Multi-item cart order must render 2 .pl-ord-items lines, got {cart_lines.count()}")
+            else:
+                want(pr, "cart line 1 rendered", cart_lines.nth(0).inner_text(), "Coffee Beans × 2 · USD 39.98")
+                want(pr, "cart line 2 rendered", cart_lines.nth(1).inner_text(), "Bitcoin Mug × 1 · USD 15.01")
             want(pr, "open pager says Page 1 of 2", p.inner_text("#pl-open-orders"), "Page 1 of 2")
             if not p.is_disabled('#pl-open-orders button:text-is("← Newer")'):
                 pr.append("Open orders Page 1 must disable ← Newer")

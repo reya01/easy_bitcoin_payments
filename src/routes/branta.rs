@@ -79,7 +79,13 @@ pub async fn save(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(|s| zeroize::Zeroizing::new(s.to_string()));
+
+    if let Some(ref key) = new_key {
+        if key.len() > br::MAX_API_KEY_LEN {
+            return Err(AppError::BadRequest("Branta API key is too long.".into()));
+        }
+    }
 
     if let Some(cap) = req.monthly_cap {
         if !(br::MIN_MONTHLY_CAP..=br::MAX_MONTHLY_CAP).contains(&cap) {
@@ -103,7 +109,7 @@ pub async fn save(
     // caught right away instead of failing silently in the background.
     if let Some(ref key) = new_key {
         let environment = br::environment_for_mode(&state.config.mode);
-        match br::check_api_key(environment, key).await {
+        match br::check_api_key(environment, key.as_str()).await {
             br::KeyCheck::Valid => {}
             br::KeyCheck::Invalid => {
                 return Err(AppError::BadRequest(
@@ -131,7 +137,14 @@ pub async fn save(
                 Some(c) => c,
                 None => br::monthly_cap(&tx)?,
             };
-            br::save_settings(&tx, enabled, new_key.as_deref(), pay_pages, cap)?;
+            let key_changed = new_key.is_some();
+            br::save_settings(
+                &tx,
+                enabled,
+                new_key.as_ref().map(|k| k.as_str()),
+                pay_pages,
+                cap,
+            )?;
             if min_sats_enabled_opt.is_some() || min_sats_opt.is_some() {
                 let next_min_enabled = match min_sats_enabled_opt {
                     Some(v) => v,
@@ -142,6 +155,12 @@ pub async fn save(
                     None => br::min_sats(&tx)?,
                 };
                 br::save_min_sats(&tx, next_min_enabled, next_min_sats)?;
+            }
+            if let Ok(Some(store)) = crate::store::first(&tx) {
+                let detail = format!(
+                    "enabled={enabled} pay_pages={pay_pages} monthly_cap={cap} key_updated={key_changed}"
+                );
+                let _ = crate::audit::record(&tx, &store.id, "branta.updated", Some(&detail));
             }
             tx.commit()?;
             Ok(())
@@ -173,7 +192,16 @@ pub async fn disable(
     let clear_key = req.clear_key;
     state
         .db
-        .call(move |conn| br::disable(conn, clear_key))
+        .call(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            br::disable(&tx, clear_key)?;
+            if let Ok(Some(store)) = crate::store::first(&tx) {
+                let detail = format!("clear_key={clear_key}");
+                let _ = crate::audit::record(&tx, &store.id, "branta.disabled", Some(&detail));
+            }
+            tx.commit()?;
+            Ok(())
+        })
         .await?;
     view(&state).await
 }

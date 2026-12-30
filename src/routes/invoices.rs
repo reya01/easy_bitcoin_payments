@@ -1102,7 +1102,10 @@ pub async fn list(
 /// Append one CSV cell directly to `out`, matching [`csv_cell`] byte-for-byte
 /// without allocating a temporary `String`.
 pub(crate) fn push_csv_cell(out: &mut String, raw: &str) {
-    let formula = raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']);
+    let formula = raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
+        || raw
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            .starts_with(['=', '+', '-', '@', '\t', '\r', '\n']);
     let needs_quote = raw.contains([',', '"', '\n', '\r']);
     if needs_quote {
         out.push('"');
@@ -1752,5 +1755,16 @@ mod lightning_timeout_tests {
             let (status, _) = call(&format!("ok-{i}"), ok).await.unwrap();
             assert_eq!(status, StatusCode::CREATED, "expiry_minutes={ok}");
         }
+    }
+
+    #[test]
+    fn csv_cell_defuses_leading_bom_and_whitespace_formulas() {
+        assert_eq!(
+            csv_cell("\u{feff}=HYPERLINK(\"https://evil\")"),
+            "\"'\u{feff}=HYPERLINK(\"\"https://evil\"\")\""
+        );
+        assert_eq!(csv_cell(" =1+1"), "' =1+1");
+        assert_eq!(csv_cell("\u{feff} +SUM(A1)"), "'\u{feff} +SUM(A1)");
+        assert_eq!(csv_cell("normal text"), "normal text");
     }
 }

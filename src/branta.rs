@@ -48,6 +48,15 @@ pub const DEFAULT_MONTHLY_CAP: i64 = 500;
 pub const MIN_MONTHLY_CAP: i64 = 1;
 /// Maximum allowed monthly cap.
 pub const MAX_MONTHLY_CAP: i64 = 100_000;
+/// Default hourly velocity safety cap on billable Branta registrations so an
+/// automated flood cannot burn a full monthly budget in minutes.
+pub const DEFAULT_HOURLY_CAP: i64 = 60;
+/// Ceiling for auto-scaled hourly velocity caps even when `monthly_cap` is large.
+pub const MAX_HOURLY_CAP: i64 = 500;
+/// Ceiling for hourly registrations coming from public opt-in Pay Pages.
+pub const MAX_PAY_PAGE_HOURLY_CAP: i64 = 20;
+/// Maximum accepted length of a Branta API key.
+pub const MAX_API_KEY_LEN: usize = 512;
 /// Default minimum invoice size in sats for Branta registration (enabled by default).
 pub const DEFAULT_MIN_SATS: i64 = 10_000;
 /// Lowest configurable minimum invoice threshold in sats.
@@ -58,6 +67,19 @@ pub const MAX_THRESHOLD_SATS: i64 = crate::invoice::MAX_INVOICE_SATS;
 const MAX_ATTEMPTS: i64 = 6;
 /// Polling interval for the background outbox worker.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Wall-clock timeout around `BrantaService::add_payment` so a stalled upstream
+/// connection can never freeze the outbox worker indefinitely.
+const ADD_PAYMENT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Wall-clock timeout around `BrantaService::is_api_key_valid` in Settings.
+const CHECK_KEY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Worker cooldown after HTTP 429 (ignores incoming invoice wakes during cooldown).
+const COOLDOWN_429_SECS: u64 = 30;
+/// Worker cooldown after an ambiguous 5xx or timeout.
+const COOLDOWN_5XX_SECS: u64 = 15;
+/// Retention window (24 h) for `skipped_*` outbox rows (not needed for monthly counts).
+const SKIPPED_RETENTION_SECS: i64 = 86_400;
+/// Maximum rows deleted per chunk in `prune_old` to keep SQLite lock holds short.
+const PRUNE_CHUNK_LIMIT: i64 = 500;
 /// AAD binding for the encrypted API key stored in `settings`.
 const API_KEY_AAD: &str = "branta:api_key";
 
@@ -68,6 +90,7 @@ const KEY_MONTHLY_CAP: &str = "branta_monthly_cap";
 const KEY_MIN_SATS_ENABLED: &str = "branta_min_sats_enabled";
 const KEY_MIN_SATS: &str = "branta_min_sats";
 const KEY_ERROR: &str = "branta_key_error";
+const KEY_HOURLY_ALERT_AT: &str = "branta_hourly_alert_at";
 
 fn worker_notify() -> &'static Notify {
     static NOTIFY: OnceLock<Notify> = OnceLock::new();
@@ -108,9 +131,11 @@ pub struct BrantaStatus {
     pub key_masked: Option<String>,
     pub pay_pages: bool,
     pub monthly_cap: i64,
+    pub hourly_cap: i64,
     pub min_sats_enabled: bool,
     pub min_sats: i64,
     pub used_this_month: i64,
+    pub used_last_hour: i64,
     pub key_error: Option<String>,
     pub pending_count: i64,
     pub sending_count: i64,
@@ -123,6 +148,54 @@ pub enum KeyCheck {
     Valid,
     Invalid,
     Unreachable(String),
+}
+
+/// Effective hourly velocity cap derived from the configured `monthly_cap`.
+/// For the default 500/mo cap this is 60/hr (~$1.20/hr max burn), giving the
+/// owner hours to react to an automated spike; higher monthly caps scale to
+/// `monthly_cap / 10` capped at `MAX_HOURLY_CAP` (500/hr).
+pub fn hourly_cap_for_monthly(monthly_cap: i64) -> i64 {
+    let m = monthly_cap.max(1);
+    if m <= DEFAULT_HOURLY_CAP {
+        m
+    } else {
+        (m / 10).clamp(DEFAULT_HOURLY_CAP, MAX_HOURLY_CAP)
+    }
+}
+
+/// Maximum monthly Branta codes public opt-in Pay Pages may consume (20% of
+/// `monthly_cap`, floor 10, never above `monthly_cap`) so public pages cannot
+/// exhaust the shop/manual invoice budget.
+pub fn pay_page_monthly_subcap(monthly_cap: i64) -> i64 {
+    let m = monthly_cap.max(1);
+    ((m.saturating_mul(20)) / 100).max(10).min(m)
+}
+
+/// Maximum hourly Branta codes public opt-in Pay Pages may consume.
+pub fn pay_page_hourly_subcap(monthly_cap: i64) -> i64 {
+    pay_page_monthly_subcap(monthly_cap)
+        .min(MAX_PAY_PAGE_HOURLY_CAP)
+        .min(hourly_cap_for_monthly(monthly_cap))
+}
+
+/// Lightweight 5-state summary for the Home dashboard status poll: avoids
+/// decrypting the stored API key and running 4 outbox aggregate queries on
+/// every 30-second Home refresh.
+pub fn home_summary(conn: &Connection, mode: &str) -> &'static str {
+    let enabled = is_enabled(conn).unwrap_or(false);
+    if enabled {
+        if key_error(conn).ok().flatten().is_some() {
+            "on_problem"
+        } else if mode == "live" {
+            "on_production"
+        } else {
+            "on_staging"
+        }
+    } else if has_api_key(conn).unwrap_or(false) {
+        "off_key_saved"
+    } else {
+        "off"
+    }
 }
 
 pub fn is_enabled(conn: &Connection) -> Result<bool, AppError> {
@@ -213,6 +286,9 @@ pub fn save_settings(
         if trimmed.is_empty() {
             return Err(AppError::BadRequest("API key cannot be empty".into()));
         }
+        if trimmed.len() > MAX_API_KEY_LEN {
+            return Err(AppError::BadRequest("API key is too long.".into()));
+        }
         let enc = crate::secrets::get().encrypt(trimmed, API_KEY_AAD)?;
         settings::set(conn, KEY_API_KEY_ENC, &enc)?;
         settings::delete(conn, KEY_ERROR)?;
@@ -264,20 +340,61 @@ pub fn month_start_unix(now: i64) -> i64 {
 
 /// Count billable Branta destination registrations in the current UTC month.
 /// A single outbox row can hold two destinations (Ark + BOLT11), and Branta
-/// prices per destination, so count destinations — not rows. `sending` rows
-/// are counted conservatively too: the request may have been accepted even if
-/// the local update failed (there is no idempotency key to check).
+/// prices per destination, so count destinations — not rows. `sending` and
+/// `failed_ambiguous` (5xx / timeout) rows are counted conservatively too: the
+/// request may have been billed even though confirmation failed.
 pub fn used_this_month(conn: &Connection, now: i64) -> Result<i64, AppError> {
     let start = month_start_unix(now);
     let count: i64 = conn.query_row(
         "SELECT COALESCE(SUM((ark_address IS NOT NULL) + (bolt11 IS NOT NULL)), 0)
          FROM branta_outbox
          WHERE (status = 'registered' AND registered_at >= ?1)
-            OR (status = 'sending' AND updated_at >= ?1)",
+            OR (status IN ('sending', 'failed_ambiguous') AND updated_at >= ?1)",
         params![start],
         |r| r.get(0),
     )?;
     Ok(count)
+}
+
+/// Count billable Branta destination registrations in the rolling last hour.
+pub fn used_last_hour(conn: &Connection, now: i64) -> Result<i64, AppError> {
+    let cutoff = now.saturating_sub(3_600);
+    let count: i64 = conn.query_row(
+        "SELECT COALESCE(SUM((ark_address IS NOT NULL) + (bolt11 IS NOT NULL)), 0)
+         FROM branta_outbox
+         WHERE (status = 'registered' AND registered_at >= ?1)
+            OR (status IN ('sending', 'failed_ambiguous') AND updated_at >= ?1)",
+        params![cutoff],
+        |r| r.get(0),
+    )?;
+    Ok(count)
+}
+
+fn used_since_for_source(conn: &Connection, source: &str, cutoff: i64) -> Result<i64, AppError> {
+    let count: i64 = conn.query_row(
+        "SELECT COALESCE(SUM((ark_address IS NOT NULL) + (bolt11 IS NOT NULL)), 0)
+         FROM branta_outbox
+         WHERE source = ?2
+           AND ((status = 'registered' AND registered_at >= ?1)
+             OR (status IN ('sending', 'failed_ambiguous') AND updated_at >= ?1))",
+        params![cutoff, source],
+        |r| r.get(0),
+    )?;
+    Ok(count)
+}
+
+/// Queue at most one `branta_hourly_cap` phone alert per hour when the hourly
+/// velocity cap trips during a flood.
+fn maybe_queue_hourly_cap_alert(conn: &Connection, now: i64) {
+    let last = settings::get(conn, KEY_HOURLY_ALERT_AT)
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    if now.saturating_sub(last) >= 3_600 {
+        let _ = settings::set(conn, KEY_HOURLY_ALERT_AT, &now.to_string());
+        let _ = crate::alerts::queue_notice(conn, "branta_hourly_cap");
+    }
 }
 
 pub fn status(conn: &Connection) -> Result<BrantaStatus, AppError> {
@@ -294,9 +411,11 @@ pub fn status(conn: &Connection) -> Result<BrantaStatus, AppError> {
     let key_masked = key.as_ref().map(|k| mask_key(k.as_str()));
     let pay_pages = pay_pages_enabled(conn)?;
     let monthly_cap = monthly_cap(conn)?;
+    let hourly_cap = hourly_cap_for_monthly(monthly_cap);
     let min_sats_enabled = min_sats_enabled(conn)?;
     let min_sats = min_sats(conn)?;
     let used_this_month = used_this_month(conn, now)?;
+    let used_last_hour = used_last_hour(conn, now)?;
     let key_error = key_error(conn)?.or(decrypt_error);
     let pending_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM branta_outbox WHERE status = 'pending' AND expires_at > ?1",
@@ -312,7 +431,7 @@ pub fn status(conn: &Connection) -> Result<BrantaStatus, AppError> {
         |r| r.get(0),
     )?;
     let failed_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM branta_outbox WHERE status IN ('failed', 'failed_auth') AND updated_at >= ?1",
+        "SELECT COUNT(*) FROM branta_outbox WHERE status IN ('failed', 'failed_ambiguous', 'failed_auth') AND updated_at >= ?1",
         params![now - 86_400],
         |r| r.get(0),
     )?;
@@ -322,9 +441,11 @@ pub fn status(conn: &Connection) -> Result<BrantaStatus, AppError> {
         key_masked,
         pay_pages,
         monthly_cap,
+        hourly_cap,
         min_sats_enabled,
         min_sats,
         used_this_month,
+        used_last_hour,
         key_error,
         pending_count,
         sending_count,
@@ -378,8 +499,9 @@ pub fn initial_destinations<'a>(
 ///
 /// This is a pure SQLite insert (zero network I/O) and a strict no-op when
 /// Branta is disabled, has no saved key, when `source == "pay_page"` and
-/// Pay Pages opt-in is off, or when the minimum sats filter is on and
-/// `amount_sats` is below the configured minimum.
+/// Pay Pages opt-in is off, when the minimum sats filter is on and
+/// `amount_sats` is below the configured minimum, or when the monthly cap,
+/// hourly velocity cap, or Pay Page sub-cap is already exhausted.
 #[allow(clippy::too_many_arguments)]
 pub fn enqueue_for_invoice(
     conn: &Connection,
@@ -404,6 +526,26 @@ pub fn enqueue_for_invoice(
         return Ok(false);
     }
 
+    let now = now_unix();
+    let cap = monthly_cap(conn)?;
+    // Short-circuit BEFORE inserting into `branta_outbox` once any cap is full
+    // so an attacker flood cannot bloat `branta_outbox` or wake the worker.
+    if used_this_month(conn, now)? >= cap {
+        return Ok(false);
+    }
+    if used_last_hour(conn, now)? >= hourly_cap_for_monthly(cap) {
+        maybe_queue_hourly_cap_alert(conn, now);
+        return Ok(false);
+    }
+    if source == "pay_page"
+        && (used_since_for_source(conn, "pay_page", month_start_unix(now))?
+            >= pay_page_monthly_subcap(cap)
+            || used_since_for_source(conn, "pay_page", now.saturating_sub(3_600))?
+                >= pay_page_hourly_subcap(cap))
+    {
+        return Ok(false);
+    }
+
     let ark = ark_address.map(str::trim).filter(|s| is_valid_ark(s));
     let ln = bolt11.map(str::trim).filter(|s| is_valid_bolt11(s));
     if ark.is_none() && ln.is_none() {
@@ -424,7 +566,6 @@ pub fn enqueue_for_invoice(
         }
     }
 
-    let now = now_unix();
     let dedup_key = format!("{}:{}:{}", invoice_id, ark.unwrap_or(""), ln.unwrap_or(""));
     let clamped_ttl = ttl_secs.clamp(60, 86_400);
     let inserted = conn.execute(
@@ -557,7 +698,11 @@ fn build_payment(
 /// Check an API key through the official SDK's `is_api_key_valid` call.
 pub async fn check_api_key(environment: BrantaEnvironment, api_key: &str) -> KeyCheck {
     let service = sdk_service(environment, api_key, None);
-    match service.is_api_key_valid(None).await {
+    let Ok(res) = tokio::time::timeout(CHECK_KEY_TIMEOUT, service.is_api_key_valid(None)).await
+    else {
+        return KeyCheck::Unreachable("Branta did not respond in time".into());
+    };
+    match res {
         Ok(true) => KeyCheck::Valid,
         Ok(false) | Err(BrantaError::Unauthorized) => KeyCheck::Invalid,
         Err(BrantaError::Transport(err)) => {
@@ -567,9 +712,9 @@ pub async fn check_api_key(environment: BrantaEnvironment, api_key: &str) -> Key
     }
 }
 
-/// Ensure the `(invoice_id, ark_address, bolt11)` covering index exists on
-/// `branta_outbox` so lazy `/qr/ark.svg` dedup checks and the worker's lazy-Ark
-/// priority ordering never full-scan up to 40 days of outbox rows on a 1 GB VPS.
+/// Ensure covering indexes exist on `branta_outbox` so lazy `/qr/ark.svg` dedup
+/// checks, worker priority ordering, and `prune_old` cleanup never full-scan up
+/// to 40 days of outbox rows on a 1 GB VPS.
 pub fn ensure_outbox_index(conn: &Connection) -> Result<(), rusqlite::Error> {
     let has_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'branta_outbox')",
@@ -579,7 +724,9 @@ pub fn ensure_outbox_index(conn: &Connection) -> Result<(), rusqlite::Error> {
     if has_table {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_branta_outbox_invoice_dest
-             ON branta_outbox (invoice_id, ark_address, bolt11);",
+             ON branta_outbox (invoice_id, ark_address, bolt11);
+             CREATE INDEX IF NOT EXISTS idx_branta_outbox_updated_at
+             ON branta_outbox (updated_at);",
         )?;
     }
     Ok(())
@@ -592,6 +739,15 @@ struct OutboxRow {
     bolt11: Option<String>,
     ttl_secs: i64,
     attempts: i64,
+}
+
+enum BatchGate {
+    Disabled,
+    PausedAtCap,
+    Ready {
+        api_key: zeroize::Zeroizing<String>,
+        rows: Vec<OutboxRow>,
+    },
 }
 
 enum RowGate {
@@ -610,12 +766,12 @@ fn backoff_secs(attempts: i64) -> i64 {
     }
 }
 
-fn mark_skipped_cap(conn: &Connection, id: i64, ts: i64) -> Result<(), AppError> {
+fn mark_skipped_cap(conn: &Connection, id: i64, reason: &str, ts: i64) -> Result<(), AppError> {
     conn.execute(
         "UPDATE branta_outbox
-         SET status = 'skipped_cap', last_error = 'Monthly safety cap reached', updated_at = ?2
+         SET status = 'skipped_cap', last_error = ?2, updated_at = ?3
          WHERE id = ?1 AND status = 'pending'",
-        params![id, ts],
+        params![id, reason, ts],
     )?;
     Ok(())
 }
@@ -634,16 +790,17 @@ struct CachedService {
 ///
 /// Retry policy: the Branta API exposes no idempotency key, so only failures
 /// where the request was definitely not accepted are retried (HTTP 429, or a
-/// connection error before sending). Timeouts, 5xx responses, and malformed
-/// success responses mark the row failed instead of risking a duplicate
-/// registration and duplicate charge.
+/// connection error before sending). Timeouts, 5xx responses, and ambiguous
+/// post-send transport errors mark the row `failed_ambiguous` (never retried,
+/// counted conservatively toward safety caps to prevent duplicate billing or
+/// cap overshoot).
 pub async fn process_once(
     db: &Db,
     environment: BrantaEnvironment,
     hmac_secret: Option<&str>,
 ) -> Result<usize, AppError> {
     let mut cached = None;
-    let (registered, _has_more) =
+    let (registered, _has_more, _cooldown) =
         process_once_with_cache(db, environment, hmac_secret, &mut cached).await?;
     Ok(registered)
 }
@@ -653,17 +810,17 @@ async fn process_once_with_cache(
     environment: BrantaEnvironment,
     hmac_secret: Option<&str>,
     cached: &mut Option<CachedService>,
-) -> Result<(usize, bool), AppError> {
+) -> Result<(usize, bool, u64), AppError> {
     let now = now_unix();
 
     // Gate 1: check config + prune expired/closed rows inside a short DB call.
-    let batch: Option<(zeroize::Zeroizing<String>, i64, i64, Vec<OutboxRow>)> = db
+    let batch: BatchGate = db
         .call(move |conn| {
             if !is_enabled(conn)? || key_error(conn)?.is_some() {
-                return Ok(None);
+                return Ok(BatchGate::Disabled);
             }
             let Some(api_key) = load_api_key(conn)? else {
-                return Ok(None);
+                return Ok(BatchGate::Disabled);
             };
 
             // If the owner turned off Pay Page Branta verification, immediately
@@ -722,7 +879,19 @@ async fn process_once_with_cache(
                      WHERE status = 'pending' AND next_attempt_at <= ?1",
                     params![now],
                 )?;
-                return Ok(None);
+                return Ok(BatchGate::PausedAtCap);
+            }
+            let hour_cap = hourly_cap_for_monthly(cap);
+            let used_hour = used_last_hour(conn, now)?;
+            if used_hour >= hour_cap {
+                maybe_queue_hourly_cap_alert(conn, now);
+                conn.execute(
+                    "UPDATE branta_outbox
+                     SET status = 'skipped_cap', last_error = 'Hourly safety cap reached', updated_at = ?1
+                     WHERE status = 'pending' AND next_attempt_at <= ?1",
+                    params![now],
+                )?;
+                return Ok(BatchGate::PausedAtCap);
             }
 
             // Prioritize interactive lazy Ark-only rows (where the buyer just
@@ -756,16 +925,23 @@ async fn process_once_with_cache(
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(Some((api_key, cap, used, rows)))
+            Ok(BatchGate::Ready { api_key, rows })
         })
         .await?;
 
-    let Some((api_key, _initial_cap, mut used, rows)) = batch else {
-        *cached = None;
-        return Ok((0, false));
+    let (api_key, rows) = match batch {
+        BatchGate::Disabled => {
+            *cached = None;
+            return Ok((0, false, 0));
+        }
+        BatchGate::PausedAtCap => {
+            // Keep the cached HTTP/TLS client warm while paused at cap.
+            return Ok((0, false, 0));
+        }
+        BatchGate::Ready { api_key, rows } => (api_key, rows),
     };
     if rows.is_empty() {
-        return Ok((0, false));
+        return Ok((0, false, 0));
     }
     let hit_batch_limit = rows.len() >= OUTBOX_BATCH_LIMIT;
 
@@ -788,10 +964,11 @@ async fn process_once_with_cache(
     let service = &cached.as_ref().expect("cached service initialized").service;
     let mut registered = 0usize;
     let mut halted = false;
+    let mut cooldown_secs = 0u64;
 
     for row in rows {
         // Build the payload before claiming the row so rows skipped for the
-        // monthly cap or invalid destinations never transition through `sending`.
+        // monthly/hourly cap or invalid destinations never transition through `sending`.
         let payment = build_payment(
             row.ark_address.as_deref(),
             row.bolt11.as_deref(),
@@ -800,8 +977,9 @@ async fn process_once_with_cache(
         let destination_count = payment.as_ref().map(|p| p.destinations.len() as i64);
 
         // Re-check before every send so turning Branta off, turning Pay Pages
-        // Branta off, clearing/rotating the key, lowering the monthly cap, or
-        // closing the invoice stops the rest of a batch loaded moments ago.
+        // Branta off, clearing/rotating the key, lowering the monthly cap,
+        // tripping the hourly/Pay Page cap, or closing the invoice stops the
+        // rest of a batch loaded moments ago.
         let id = row.id;
         let row_source = row.source.clone();
         let row_has_bolt11 = row.bolt11.is_some();
@@ -860,10 +1038,6 @@ async fn process_once_with_cache(
                     )?;
                     return Ok(RowGate::SkipRow);
                 }
-                if used >= cap {
-                    mark_skipped_cap(conn, id, now)?;
-                    return Ok(RowGate::SkipRow);
-                }
                 let Some(dest_count) = destination_count else {
                     conn.execute(
                         "UPDATE branta_outbox
@@ -873,9 +1047,30 @@ async fn process_once_with_cache(
                     )?;
                     return Ok(RowGate::SkipRow);
                 };
+                // Re-read authoritative usage from SQLite inside Gate 2 so
+                // concurrent ticks or ambiguous failures can never overshoot caps.
+                let used = used_this_month(conn, now)?;
                 if used + dest_count > cap {
-                    mark_skipped_cap(conn, id, now)?;
+                    mark_skipped_cap(conn, id, "Monthly safety cap reached", now)?;
                     return Ok(RowGate::SkipRow);
+                }
+                let hour_cap = hourly_cap_for_monthly(cap);
+                let used_hour = used_last_hour(conn, now)?;
+                if used_hour + dest_count > hour_cap {
+                    maybe_queue_hourly_cap_alert(conn, now);
+                    mark_skipped_cap(conn, id, "Hourly safety cap reached", now)?;
+                    return Ok(RowGate::SkipRow);
+                }
+                if row_source == "pay_page" {
+                    let pp_month = used_since_for_source(conn, "pay_page", month_start_unix(now))?;
+                    let pp_hour =
+                        used_since_for_source(conn, "pay_page", now.saturating_sub(3_600))?;
+                    if pp_month + dest_count > pay_page_monthly_subcap(cap)
+                        || pp_hour + dest_count > pay_page_hourly_subcap(cap)
+                    {
+                        mark_skipped_cap(conn, id, "Pay Page safety cap reached", now)?;
+                        return Ok(RowGate::SkipRow);
+                    }
                 }
                 // Claim the row BEFORE the HTTP POST. Branta has no
                 // idempotency key, so a crash, timeout or failed local DB
@@ -905,16 +1100,15 @@ async fn process_once_with_cache(
         let Some(payment) = payment else {
             continue;
         };
-        let destination_count = payment.destinations.len() as i64;
 
-        let outcome = service.add_payment(&payment, None).await;
+        let timed_outcome =
+            tokio::time::timeout(ADD_PAYMENT_TIMEOUT, service.add_payment(&payment, None)).await;
         let ts = now_unix();
         let id = row.id;
 
-        match outcome {
-            Ok(_) => {
+        match timed_outcome {
+            Ok(Ok(_)) => {
                 registered += 1;
-                used += destination_count;
                 // Retry a transient DB update error a few times. If it still
                 // fails, the row is already `sending` and is never re-POSTed
                 // automatically (Branta has no idempotency key); stop the tick
@@ -948,7 +1142,42 @@ async fn process_once_with_cache(
                     }));
                 }
             }
-            Err(err) => {
+            Err(_elapsed) => {
+                let msg = "Branta timed out before confirming; not retried to avoid a duplicate registration".to_string();
+                tracing::warn!(row_id = id, "branta: add_payment timed out (not retried)");
+                let mut saved = false;
+                let mut last_err = None;
+                for _ in 0..3 {
+                    let msg_try = msg.clone();
+                    let res = db
+                        .call(move |conn| {
+                            conn.execute(
+                                "UPDATE branta_outbox
+                                 SET status = 'failed_ambiguous', attempts = attempts + 1, last_error = ?2, updated_at = ?3
+                                 WHERE id = ?1",
+                                params![id, msg_try, ts],
+                            )?;
+                            Ok(())
+                        })
+                        .await;
+                    match res {
+                        Ok(()) => {
+                            saved = true;
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if !saved {
+                    return Err(last_err.unwrap_or_else(|| {
+                        AppError::Internal("branta timeout failure update failed".into())
+                    }));
+                }
+                halted = true;
+                cooldown_secs = cooldown_secs.max(COOLDOWN_5XX_SECS);
+                break;
+            }
+            Ok(Err(err)) => {
                 if let BrantaError::RequestFailed { status } = &err {
                     if *status == 401 || *status == 403 {
                         let code = *status;
@@ -1006,6 +1235,7 @@ async fn process_once_with_cache(
 
                 // Only retry when Branta clearly did not accept the publish:
                 // HTTP 429, or a connection error before the request was sent.
+                let is_rate_limited = matches!(&err, BrantaError::RequestFailed { status: 429 });
                 let retryable = match &err {
                     BrantaError::RequestFailed { status } => *status == 429,
                     BrantaError::Transport(e) => e.is_connect(),
@@ -1060,7 +1290,23 @@ async fn process_once_with_cache(
                             AppError::Internal("branta retryable failure update failed".into())
                         }));
                     }
+                    if is_rate_limited {
+                        // Stop hammering the rest of the batch and cool down.
+                        halted = true;
+                        cooldown_secs = cooldown_secs.max(COOLDOWN_429_SECS);
+                        break;
+                    }
                 } else {
+                    let ambiguous = match &err {
+                        BrantaError::RequestFailed { status } => *status >= 500,
+                        BrantaError::Transport(_) => true,
+                        _ => false,
+                    };
+                    let final_status = if ambiguous {
+                        "failed_ambiguous"
+                    } else {
+                        "failed"
+                    };
                     let msg = match &err {
                         BrantaError::RequestFailed { status } if *status >= 500 => format!(
                             "Branta returned HTTP {status}; not retried to avoid a duplicate registration"
@@ -1079,9 +1325,9 @@ async fn process_once_with_cache(
                             .call(move |conn| {
                                 conn.execute(
                                     "UPDATE branta_outbox
-                                     SET status = 'failed', attempts = attempts + 1, last_error = ?2, updated_at = ?3
+                                     SET status = ?2, attempts = attempts + 1, last_error = ?3, updated_at = ?4
                                      WHERE id = ?1",
-                                    params![id, msg_try, ts],
+                                    params![id, final_status, msg_try, ts],
                                 )?;
                                 Ok(())
                             })
@@ -1099,12 +1345,21 @@ async fn process_once_with_cache(
                             AppError::Internal("branta permanent failure update failed".into())
                         }));
                     }
+                    if ambiguous {
+                        halted = true;
+                        cooldown_secs = cooldown_secs.max(COOLDOWN_5XX_SECS);
+                        break;
+                    }
                 }
             }
         }
     }
 
-    Ok((registered, has_more_batch_work(hit_batch_limit, halted)))
+    Ok((
+        registered,
+        has_more_batch_work(hit_batch_limit, halted),
+        cooldown_secs,
+    ))
 }
 
 fn cached_credentials_match(
@@ -1129,22 +1384,51 @@ fn should_continue_immediately(has_more: bool, registered: usize, stopping: bool
     has_more && registered > 0 && !stopping
 }
 
-/// Remove outbox rows older than 40 days so the table stays small while
-/// preserving the full current-month usage count.
+/// Remove `skipped_*` outbox rows older than 24 hours (never needed for monthly
+/// usage counts) and all other rows older than 40 days, in bounded chunks so
+/// cleanup never holds the SQLite mutex for long on a 1 GB VPS.
 pub fn prune_old(conn: &Connection, now: i64) -> Result<usize, AppError> {
-    let cutoff = now - 40 * 86_400;
-    let deleted = conn.execute(
-        "DELETE FROM branta_outbox WHERE updated_at < ?1",
-        params![cutoff],
-    )?;
+    let skipped_cutoff = now - SKIPPED_RETENTION_SECS;
+    let old_cutoff = now - 40 * 86_400;
+    let mut deleted = 0usize;
+    for _ in 0..20 {
+        let n = conn.execute(
+            "DELETE FROM branta_outbox
+             WHERE id IN (
+                 SELECT id FROM branta_outbox
+                 WHERE status LIKE 'skipped_%' AND updated_at < ?1
+                 LIMIT ?2
+             )",
+            params![skipped_cutoff, PRUNE_CHUNK_LIMIT],
+        )?;
+        deleted += n;
+        if (n as i64) < PRUNE_CHUNK_LIMIT {
+            break;
+        }
+    }
+    for _ in 0..20 {
+        let n = conn.execute(
+            "DELETE FROM branta_outbox
+             WHERE id IN (
+                 SELECT id FROM branta_outbox
+                 WHERE updated_at < ?1
+                 LIMIT ?2
+             )",
+            params![old_cutoff, PRUNE_CHUNK_LIMIT],
+        )?;
+        deleted += n;
+        if (n as i64) < PRUNE_CHUNK_LIMIT {
+            break;
+        }
+    }
     Ok(deleted)
 }
 
 /// Background worker loop spawned in `main.rs`. Completely idle when Branta is
 /// disabled. Reuses the HTTP/TLS client across ticks while credentials stay
-/// unchanged, and continues without sleeping when a full batch finishes with
-/// progress so interactive lazy Ark registrations are never delayed behind a
-/// backlog.
+/// unchanged, respects HTTP 429 / 5xx cooldowns even when new invoices arrive,
+/// and continues without sleeping when a full batch finishes with progress so
+/// interactive lazy Ark registrations are never delayed behind a backlog.
 pub async fn run(db: Db, environment: BrantaEnvironment) {
     let mut stopping = crate::wake::shutdown();
     let mut last_prune = now_unix();
@@ -1153,10 +1437,14 @@ pub async fn run(db: Db, environment: BrantaEnvironment) {
     loop {
         let hmac = hmac_secret();
         let mut continue_immediately = false;
+        let mut cooldown_secs = 0u64;
         match process_once_with_cache(&db, environment, hmac.as_deref(), &mut cached_service).await
         {
-            Ok((registered, has_more)) => {
-                if should_continue_immediately(has_more, registered, *stopping.borrow()) {
+            Ok((registered, has_more, cooldown)) => {
+                cooldown_secs = cooldown;
+                if cooldown == 0
+                    && should_continue_immediately(has_more, registered, *stopping.borrow())
+                {
                     continue_immediately = true;
                 }
             }
@@ -1172,6 +1460,20 @@ pub async fn run(db: Db, environment: BrantaEnvironment) {
         }
 
         if continue_immediately {
+            continue;
+        }
+
+        if cooldown_secs > 0 {
+            // During a 429 / 5xx cooldown, do NOT let incoming invoice wakes
+            // bypass the backoff; only shutdown interrupts the sleep.
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(cooldown_secs)) => {}
+                _ = stopping.changed() => {
+                    if *stopping.borrow() {
+                        break;
+                    }
+                }
+            }
             continue;
         }
 
@@ -1721,5 +2023,106 @@ mod tests {
         assert!(!should_continue_immediately(true, 0, false));
         assert!(!should_continue_immediately(false, 1, false));
         assert!(!should_continue_immediately(true, 1, true));
+    }
+
+    #[test]
+    fn branta_velocity_caps_short_circuit_ambiguous_accounting_and_prune() {
+        assert_eq!(hourly_cap_for_monthly(10), 10);
+        assert_eq!(hourly_cap_for_monthly(500), DEFAULT_HOURLY_CAP);
+        assert_eq!(hourly_cap_for_monthly(10_000), MAX_HOURLY_CAP);
+        assert_eq!(pay_page_monthly_subcap(500), 100);
+        assert_eq!(pay_page_hourly_subcap(500), MAX_PAY_PAGE_HOURLY_CAP);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let db = test_db();
+            let now = now_unix();
+            db.call(move |c| {
+                assert_eq!(home_summary(c, "live"), "off");
+                save_settings(c, false, Some("branta_key_test_1234"), true, 500)?;
+                assert_eq!(home_summary(c, "live"), "off_key_saved");
+                save_settings(c, true, None, true, 500)?;
+                assert_eq!(home_summary(c, "live"), "on_production");
+                assert_eq!(home_summary(c, "test"), "on_staging");
+
+                // 1. `failed_ambiguous` counts toward used_this_month and used_last_hour,
+                //    preventing 5xx/timeout cap overshoot; plain `failed` does not.
+                c.execute(
+                    "INSERT INTO branta_outbox (
+                        invoice_id, source, ark_address, bolt11, dedup_key,
+                        ttl_secs, expires_at, status, attempts, next_attempt_at,
+                        created_at, updated_at
+                    ) VALUES
+                        ('amb1', 'shop', 'ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq0001', NULL, 'amb1:a:', 900, ?2, 'failed_ambiguous', 1, ?1, ?1, ?1),
+                        ('def1', 'shop', 'ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq0002', NULL, 'def1:a:', 900, ?2, 'failed', 1, ?1, ?1, ?1)",
+                    params![now, now + 900],
+                )?;
+                assert_eq!(used_this_month(c, now)?, 1);
+                assert_eq!(used_last_hour(c, now)?, 1);
+                assert_eq!(status(c)?.failed_count, 2);
+
+                // 2. Pay Page hourly sub-cap (20) short-circuits enqueue_for_invoice
+                //    while shop invoices still enqueue cleanly.
+                for i in 0..MAX_PAY_PAGE_HOURLY_CAP {
+                    c.execute(
+                        "INSERT INTO branta_outbox (
+                            invoice_id, source, ark_address, bolt11, dedup_key,
+                            ttl_secs, expires_at, status, attempts, next_attempt_at,
+                            registered_at, created_at, updated_at
+                        ) VALUES (?1, 'pay_page', ?2, NULL, ?3, 900, ?4, 'registered', 1, ?5, ?5, ?5, ?5)",
+                        params![
+                            format!("pp_{i}"),
+                            format!("ark1qqqqqqqqqqqqqqqqqqqqqqqqpp{i:06}"),
+                            format!("pp_{i}:a:"),
+                            now + 900,
+                            now
+                        ],
+                    )?;
+                }
+                assert!(
+                    !enqueue_for_invoice(
+                        c,
+                        "pp_over_subcap",
+                        "pay_page",
+                        25_000,
+                        Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq9991"),
+                        None,
+                        900,
+                        now + 900
+                    )?,
+                    "pay_page enqueue must short-circuit once pay_page hourly sub-cap is full"
+                );
+                assert!(
+                    enqueue_for_invoice(
+                        c,
+                        "shop_still_ok",
+                        "shop",
+                        25_000,
+                        Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq9992"),
+                        None,
+                        900,
+                        now + 900
+                    )?,
+                    "shop invoices must remain unaffected by pay_page sub-cap"
+                );
+
+                // 3. `prune_old` removes `skipped_*` rows after 24h while keeping recent
+                //    and registered rows within 40 days.
+                let old_skip = now - SKIPPED_RETENTION_SECS - 10;
+                c.execute(
+                    "INSERT INTO branta_outbox (
+                        invoice_id, source, ark_address, bolt11, dedup_key,
+                        ttl_secs, expires_at, status, attempts, next_attempt_at,
+                        created_at, updated_at
+                    ) VALUES ('skip_old', 'shop', 'ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq8888', NULL, 'skip_old:a:', 900, ?1, 'skipped_cap', 0, ?1, ?1, ?1)",
+                    params![old_skip],
+                )?;
+                let pruned = prune_old(c, now)?;
+                assert_eq!(pruned, 1);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        });
     }
 }

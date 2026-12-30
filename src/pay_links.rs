@@ -798,10 +798,20 @@ pub struct ResolvedCharge {
     pub rate_locked_at: Option<i64>,
 }
 
-/// Strip ASCII control characters, trim whitespace, and cap length at `max_chars`.
+/// Strip ASCII control characters, UTF-8 BOM, and zero-width/bidi format chars,
+/// trim whitespace, and cap length at `max_chars`.
 pub fn clean_text(raw: &str, max_chars: usize) -> String {
     let cleaned: String = raw
         .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{feff}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+            )
+        })
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let trimmed = cleaned.trim();
@@ -1298,7 +1308,7 @@ pub fn effective_max_quantity_with_cap(
                     .filter(|&n| n > 0)
                     .unwrap_or(0);
                 if unit > 0 && max_sats > 0 {
-                    let units_budget = max_sats.saturating_sub(ship_sats);
+                    let units_budget = max_sats.saturating_sub(ship_sats).max(0);
                     let by_sats = u32::try_from(units_budget / unit)
                         .unwrap_or(u32::MAX)
                         .max(1);
@@ -3630,7 +3640,13 @@ pub fn load_orders_csv_rows(
     let cart_indices: Vec<usize> = rows
         .iter()
         .enumerate()
-        .filter_map(|(idx, row)| row.meta_raw.contains("\"pay_link_cart\"").then_some(idx))
+        .filter_map(|(idx, row)| {
+            let is_cart = serde_json::from_str::<serde_json::Value>(&row.meta_raw)
+                .ok()
+                .and_then(|v| v.get("pay_link_cart").and_then(|b| b.as_bool()))
+                == Some(true);
+            is_cart.then_some(idx)
+        })
         .collect();
     if !cart_indices.is_empty() {
         let has_line_items: bool = conn.query_row(

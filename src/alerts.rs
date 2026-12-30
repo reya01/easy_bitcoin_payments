@@ -268,6 +268,10 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
             "New Pay Page order to fulfill",
             "A customer paid on your one-page store. Open your dashboard, Get Paid, to see their details and mark it processed.",
         )),
+        "branta_hourly_cap" => Some((
+            "Branta paused for this hour (unusual spike)",
+            "Many payment requests arrived in the last hour and reached the hourly Branta safety cap. Normal payments still work. Open your dashboard, Settings, Safety, to check usage or pause public checkouts if needed.",
+        )),
         _ => None,
     }
 }

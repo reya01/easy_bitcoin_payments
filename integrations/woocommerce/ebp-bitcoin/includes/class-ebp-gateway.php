@@ -196,6 +196,57 @@ class EBP_Gateway extends WC_Payment_Gateway {
 		}
 	}
 
+	/**
+	 * Lightweight per-IP rate limit for new unpaid Bitcoin checkouts (5 per 10 min)
+	 * so an unauthenticated guest-checkout bot cannot flood the payment server or
+	 * burn Branta verification codes. Existing order retries and shop admins are exempt.
+	 */
+	private function check_checkout_rate_limit() {
+		if ( function_exists( 'current_user_can' ) && current_user_can( 'manage_woocommerce' ) ) {
+			return true;
+		}
+		if ( ! function_exists( 'get_transient' ) || ! function_exists( 'set_transient' ) ) {
+			return true;
+		}
+		$ip = '';
+		if ( class_exists( 'WC_Geolocation' ) ) {
+			$ip = (string) WC_Geolocation::get_ip_address();
+		} elseif ( ! empty( $_SERVER['REMOTE_ADDR'] ) ) {
+			$ip = sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) );
+		}
+		$ip = trim( $ip );
+		if ( '' === $ip ) {
+			return true;
+		}
+		$key    = 'ebp_chk_' . substr( hash( 'sha256', $ip ), 0, 24 );
+		$window = 10 * MINUTE_IN_SECONDS;
+		$limit  = (int) apply_filters( 'ebp_checkout_ip_limit_per_10min', 5 );
+		if ( $limit <= 0 ) {
+			return true;
+		}
+		$now   = time();
+		$state = get_transient( $key );
+		if ( ! is_array( $state ) || empty( $state['start'] ) || ( $now - (int) $state['start'] ) >= $window ) {
+			set_transient(
+				$key,
+				array(
+					'start' => $now,
+					'count' => 1,
+				),
+				$window
+			);
+			return true;
+		}
+		$count = (int) ( $state['count'] ?? 0 );
+		if ( $count >= $limit ) {
+			return false;
+		}
+		$state['count'] = $count + 1;
+		$remaining      = max( 1, $window - ( $now - (int) $state['start'] ) );
+		set_transient( $key, $state, $remaining );
+		return true;
+	}
+
 	public function process_payment( $order_id ) {
 		$order = wc_get_order( $order_id );
 		if ( ! $order ) {
@@ -209,6 +260,10 @@ class EBP_Gateway extends WC_Payment_Gateway {
 		}
 
 		$existing = $order->get_meta( '_ebp_checkout_url' );
+		if ( ! $existing && ! $this->check_checkout_rate_limit() ) {
+			wc_add_notice( __( 'Too many Bitcoin checkout attempts in a short time. Please wait a few minutes and try again.', 'ebp-bitcoin' ), 'error' );
+			return array( 'result' => 'failure' );
+		}
 		$body     = EBP_Core::invoice_request(
 			$order->get_id(),
 			$order->get_currency(),

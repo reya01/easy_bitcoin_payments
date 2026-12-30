@@ -794,6 +794,7 @@ fn qr_content_version(payload: &str) -> String {
 /// Only serves QR codes while the invoice is actively payable, and refuses
 /// Lightning QRs during a part-paid top-up (where paying BOLT11 would overpay).
 pub async fn qr_svg(
+    method: axum::http::Method,
     Path((id, rail)): Path<(String, String)>,
     State(app): State<AppState>,
     headers: HeaderMap,
@@ -801,6 +802,13 @@ pub async fn qr_svg(
     use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG};
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
+
+    let allow_lazy_branta = method != axum::http::Method::HEAD
+        && headers
+            .get("sec-fetch-dest")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .is_none_or(|d| d.eq_ignore_ascii_case("image") || d.eq_ignore_ascii_case("empty"));
 
     let lookup_id = id.clone();
     let rail_for_db = rail.clone();
@@ -829,9 +837,10 @@ pub async fn qr_svg(
             // Lazy per-rail Branta registration: invoices with Lightning only
             // register BOLT11 at creation, so viewing the Ark QR registers the
             // Ark address on demand (deduped in `branta_outbox`, pure SQLite,
-            // zero network I/O, never fails QR rendering). Skip the extra source
-            // lookup completely when Branta is off (the default).
-            if payable
+            // zero network I/O, never fails QR rendering). Skip on `HEAD` probes
+            // and skip the extra source lookup completely when Branta is off.
+            if allow_lazy_branta
+                && payable
                 && rail_for_db == "ark.svg"
                 && !inv.ark_address.is_empty()
                 && crate::branta::is_enabled(c).unwrap_or(false)

@@ -503,13 +503,7 @@ fn read_status_snapshot(
         crate::alerts::State::Off => "off",
         crate::alerts::State::Undecided => "not_set_up",
     };
-    let branta = match crate::branta::status(conn) {
-        Ok(st) if st.enabled && st.key_error.is_some() => "on_problem",
-        Ok(st) if st.enabled && mode == "live" => "on_production",
-        Ok(st) if st.enabled => "on_staging",
-        Ok(st) if st.has_key => "off_key_saved",
-        _ => "off",
-    };
+    let branta = crate::branta::home_summary(conn, mode);
     Ok(StatusSnapshot {
         counters,
         recent_settlements,

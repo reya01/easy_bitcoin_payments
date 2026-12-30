@@ -915,6 +915,12 @@ pub async fn public_link(
 /// `Origin: null` is accepted **only** when `Sec-Fetch-Site: same-origin` is
 /// explicitly present; otherwise `Origin: null` is still rejected.
 fn is_cross_site_post(headers: &axum::http::HeaderMap, public_base_url: &str) -> bool {
+    if headers.get_all("sec-fetch-site").iter().count() > 1
+        || headers.get_all(axum::http::header::ORIGIN).iter().count() > 1
+        || headers.get_all(axum::http::header::HOST).iter().count() > 1
+    {
+        return true;
+    }
     let mut sfs_same_origin = false;
     if let Some(raw_sfs) = headers.get("sec-fetch-site") {
         let Some(sfs) = raw_sfs.to_str().ok() else {
@@ -955,7 +961,14 @@ fn is_cross_site_post(headers: &axum::http::HeaderMap, public_base_url: &str) ->
             .get(axum::http::header::HOST)
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|h| !h.is_empty() && !h.contains('/') && !h.contains('@') && !h.contains('\\'))
+            .filter(|h| {
+                !h.is_empty()
+                    && !h.contains('/')
+                    && !h.contains('@')
+                    && !h.contains('\\')
+                    && !h.contains('?')
+                    && !h.contains('#')
+            })
             .and_then(|h| reqwest::Url::parse(&format!("{}://{h}", origin_url.scheme())).ok())
             .is_some_and(|req_url| {
                 let host_ok = req_url

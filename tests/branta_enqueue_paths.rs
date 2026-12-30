@@ -822,12 +822,23 @@ async fn head_ark_qr_skips_lazy_branta_and_admin_mutations_record_audit() {
         .db
         .call(move |c| {
             br::save_settings(c, true, Some("branta_test_key"), false, 500)?;
-            c.execute(
-                "INSERT INTO invoices (
-                    id, store_id, status, amount_sats, paid_sats, ark_address,
-                    onchain_address, created_at, expires_at, source, metadata_json
-                ) VALUES ('inv_qr_head', ?1, 'pending', 25000, 0, 'ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq7701', NULL, ?2, ?3, 'shop', '{}')",
-                rusqlite::params![store_id, now, now + 900],
+            invoice::insert(
+                c,
+                &invoice::NewInvoice {
+                    id: "inv_qr_head".into(),
+                    store_id,
+                    order_id: None,
+                    amount_sats: 25_000,
+                    fiat_currency: None,
+                    fiat_amount: None,
+                    rate: None,
+                    rate_source: None,
+                    rate_locked_at: None,
+                    ark_address: "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq7701".into(),
+                    expires_at: now + 900,
+                    confs_required: 1,
+                    metadata_json: "{}".into(),
+                },
             )?;
             Ok(())
         })

@@ -1436,6 +1436,17 @@ mod csv_tests {
         assert_eq!(lines[1], expected_row);
         assert_eq!(lines[2], "");
     }
+
+    #[test]
+    fn csv_cell_defuses_leading_bom_and_whitespace_formulas() {
+        assert_eq!(
+            csv_cell("\u{feff}=HYPERLINK(\"https://evil\")"),
+            "\"'\u{feff}=HYPERLINK(\"\"https://evil\"\")\""
+        );
+        assert_eq!(csv_cell(" =1+1"), "' =1+1");
+        assert_eq!(csv_cell("\u{feff} +SUM(A1)"), "'\u{feff} +SUM(A1)");
+        assert_eq!(csv_cell("normal text"), "normal text");
+    }
 }
 
 #[cfg(test)]
@@ -1755,16 +1766,5 @@ mod lightning_timeout_tests {
             let (status, _) = call(&format!("ok-{i}"), ok).await.unwrap();
             assert_eq!(status, StatusCode::CREATED, "expiry_minutes={ok}");
         }
-    }
-
-    #[test]
-    fn csv_cell_defuses_leading_bom_and_whitespace_formulas() {
-        assert_eq!(
-            csv_cell("\u{feff}=HYPERLINK(\"https://evil\")"),
-            "\"'\u{feff}=HYPERLINK(\"\"https://evil\"\")\""
-        );
-        assert_eq!(csv_cell(" =1+1"), "' =1+1");
-        assert_eq!(csv_cell("\u{feff} +SUM(A1)"), "'\u{feff} +SUM(A1)");
-        assert_eq!(csv_cell("normal text"), "normal text");
     }
 }

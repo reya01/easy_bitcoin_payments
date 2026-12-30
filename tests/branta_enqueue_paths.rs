@@ -282,7 +282,9 @@ async fn branta_enqueues_every_invoice_creation_path() {
     assert_eq!(ark_qr_again.status(), 200);
     assert_eq!(branta_rows(&state, shop_id).await.len(), 2);
 
-    // 2. Invoices tab invoice >= 10,000 sats: LN-only at creation, Ark lazily on ark.svg.
+    // 2. Invoices tab invoice >= 10,000 sats: manual invoices expose both rails
+    // immediately (text/PNG/PDF, no /i/{id} checkout page), so BOTH Ark and
+    // BOLT11 register up front, and ark.svg dedupes against the combined row.
     let enable = client
         .post(format!("{base}/api/v1/admin/invoices/enabled"))
         .header("host", "localhost")
@@ -309,10 +311,10 @@ async fn branta_enqueues_every_invoice_creation_path() {
     assert_eq!(
         rows.len(),
         1,
-        "manual invoice must enqueue LN-only row up front"
+        "manual invoice must enqueue one combined Ark+LN row up front"
     );
     assert_eq!(rows[0].0, "invoice");
-    assert_eq!(rows[0].1, None);
+    assert_eq!(rows[0].1.as_deref(), manual["ark_address"].as_str());
     assert_eq!(rows[0].2.as_deref(), manual["lightning_invoice"].as_str());
 
     let manual_ark_qr = client
@@ -322,18 +324,14 @@ async fn branta_enqueues_every_invoice_creation_path() {
         .await
         .unwrap();
     assert_eq!(manual_ark_qr.status(), 200);
-    let rows = branta_rows(&state, &manual_id).await;
     assert_eq!(
-        rows.len(),
-        2,
-        "manual invoice ark.svg must lazily enqueue Ark"
+        branta_rows(&state, &manual_id).await.len(),
+        1,
+        "ark.svg must dedupe against manual invoice's combined row (no double-bill)"
     );
-    assert_eq!(rows[1].0, "invoice");
-    assert_eq!(rows[1].1.as_deref(), manual["ark_address"].as_str());
-    assert_eq!(rows[1].2, None);
 
     // 3. Fresh Lightning invoice for a manual invoice: only the new BOLT11 is
-    // queued (no Ark address). Delete the initial LN row first to simulate a
+    // queued (no Ark address). Delete the initial row first to simulate a
     // brand-new BOLT11 distinct from the original one.
     let manual_for_update = manual_id.clone();
     state
@@ -362,10 +360,10 @@ async fn branta_enqueues_every_invoice_creation_path() {
     let fresh: Value = res.json().await.unwrap();
     assert_eq!(fresh["lightning_invoice"], FUTURE_BOLT11);
     let rows = branta_rows(&state, &manual_id).await;
-    assert_eq!(rows.len(), 2, "fresh Lightning adds an LN-only outbox row");
-    assert_eq!(rows[1].0, "invoice");
-    assert_eq!(rows[1].1, None, "no Ark address on the fresh-Lightning row");
-    assert_eq!(rows[1].2.as_deref(), Some(FUTURE_BOLT11));
+    assert_eq!(rows.len(), 1, "fresh Lightning adds an LN-only outbox row");
+    assert_eq!(rows[0].0, "invoice");
+    assert_eq!(rows[0].1, None, "no Ark address on the fresh-Lightning row");
+    assert_eq!(rows[0].2.as_deref(), Some(FUTURE_BOLT11));
 
     // 4. Pay Pages: off by default (no row even on ark.svg), then on (LN first, Ark lazily).
     let enable = client
@@ -457,7 +455,71 @@ async fn branta_enqueues_every_invoice_creation_path() {
     assert!(rows[1].1.is_some());
     assert_eq!(rows[1].2, None);
 
-    // 5. Admin API validates min_sats and lets owner toggle minimum sats filter off.
+    // 4b. Multi-item cart checkout follows the same Pay Page opt-in + lazy Ark flow.
+    let created2 = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&json!({
+            "slug": "branta-page-two",
+            "title": "Branta Page Two",
+            "currency": "SATS",
+            "fixed_amount": "5000",
+            "allow_custom": false,
+            "allow_note": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created2.status(), 201);
+    let cart_res = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .header("origin", "null")
+        .form(&[("items", "branta-page:1,branta-page-two:1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cart_res.status(), 303);
+    let cart_loc = cart_res.headers()["location"].to_str().unwrap().to_string();
+    let cart_id = cart_loc.trim_start_matches("/i/").to_string();
+    let cart_rows = branta_rows(&state, &cart_id).await;
+    assert_eq!(cart_rows.len(), 1, "cart must enqueue LN-only row up front");
+    assert_eq!(cart_rows[0].0, "pay_page");
+    assert_eq!(cart_rows[0].1, None);
+    assert!(cart_rows[0].2.is_some());
+    let cart_ark = client
+        .get(format!("{base}/i/{cart_id}/qr/ark.svg"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cart_ark.status(), 200);
+    let cart_rows = branta_rows(&state, &cart_id).await;
+    assert_eq!(cart_rows.len(), 2, "cart ark.svg must lazily enqueue Ark");
+    assert_eq!(cart_rows[1].0, "pay_page");
+    assert!(cart_rows[1].1.is_some());
+    assert_eq!(cart_rows[1].2, None);
+
+    // 5. Admin API validates monthly_cap and min_sats and lets owner toggle minimum sats filter off.
+    let bad_cap = client
+        .post(format!("{base}/admin/branta/save"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&json!({
+            "enabled": true,
+            "pay_pages": true,
+            "monthly_cap": 0,
+            "admin_password": "a good long password"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_cap.status(), 400);
+
     let bad_min = client
         .post(format!("{base}/admin/branta/save"))
         .header("host", "localhost")

@@ -824,8 +824,13 @@ pub async fn qr_svg(
             // Lazy per-rail Branta registration: invoices with Lightning only
             // register BOLT11 at creation, so viewing the Ark QR registers the
             // Ark address on demand (deduped in `branta_outbox`, pure SQLite,
-            // zero network I/O, never fails QR rendering).
-            if payable && rail_for_db == "ark.svg" && !inv.ark_address.is_empty() {
+            // zero network I/O, never fails QR rendering). Skip the extra source
+            // lookup completely when Branta is off (the default).
+            if payable
+                && rail_for_db == "ark.svg"
+                && !inv.ark_address.is_empty()
+                && crate::branta::is_enabled(c).unwrap_or(false)
+            {
                 let raw_source: Option<String> = c
                     .query_row(
                         "SELECT source FROM invoices WHERE id = ?1",

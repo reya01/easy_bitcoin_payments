@@ -81,10 +81,18 @@ pub async fn save(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    if let Some(cap) = req.monthly_cap {
+        if !(br::MIN_MONTHLY_CAP..=br::MAX_MONTHLY_CAP).contains(&cap) {
+            return Err(AppError::BadRequest(
+                "Monthly safety cap must be between 1 and 100,000.".into(),
+            ));
+        }
+    }
+
     if let Some(min_sats) = req.min_sats {
         if !(br::MIN_THRESHOLD_SATS..=br::MAX_THRESHOLD_SATS).contains(&min_sats) {
             return Err(AppError::BadRequest(
-                "Minimum payment amount must be at least 1 sat.".into(),
+                "Minimum payment amount must be between 1 and 2,100,000,000,000,000 sats.".into(),
             ));
         }
     }

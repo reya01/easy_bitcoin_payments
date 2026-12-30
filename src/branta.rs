@@ -410,6 +410,20 @@ pub fn enqueue_for_invoice(
         return Ok(false);
     }
 
+    // When lazily registering Ark alone (e.g. via `GET /i/{id}/qr/ark.svg`),
+    // skip if this invoice's Ark address was already queued or registered in
+    // either an Ark-only row or a pre-upgrade combined `(ark, bolt11)` row.
+    if let (Some(ark_addr), None) = (ark, ln) {
+        let already_has_ark: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM branta_outbox WHERE invoice_id = ?1 AND ark_address = ?2)",
+            params![invoice_id, ark_addr],
+            |r| Ok(r.get::<_, i64>(0)? != 0),
+        )?;
+        if already_has_ark {
+            return Ok(false);
+        }
+    }
+
     let now = now_unix();
     let dedup_key = format!("{}:{}:{}", invoice_id, ark.unwrap_or(""), ln.unwrap_or(""));
     let clamped_ttl = ttl_secs.clamp(60, 86_400);
@@ -587,6 +601,14 @@ fn mark_skipped_cap(conn: &Connection, id: i64, ts: i64) -> Result<(), AppError>
     Ok(())
 }
 
+const OUTBOX_BATCH_LIMIT: usize = 10;
+
+struct CachedService {
+    api_key: zeroize::Zeroizing<String>,
+    hmac_secret: Option<zeroize::Zeroizing<String>>,
+    service: BrantaService,
+}
+
 /// Process due outbox rows once. Returns the number of rows registered with
 /// Branta in this pass (one row can register one or two billable destinations).
 /// Exposed publicly so tests can drive the worker deterministically.
@@ -601,6 +623,18 @@ pub async fn process_once(
     environment: BrantaEnvironment,
     hmac_secret: Option<&str>,
 ) -> Result<usize, AppError> {
+    let mut cached = None;
+    let (registered, _has_more) =
+        process_once_with_cache(db, environment, hmac_secret, &mut cached).await?;
+    Ok(registered)
+}
+
+async fn process_once_with_cache(
+    db: &Db,
+    environment: BrantaEnvironment,
+    hmac_secret: Option<&str>,
+    cached: &mut Option<CachedService>,
+) -> Result<(usize, bool), AppError> {
     let now = now_unix();
 
     // Gate 1: check config + prune expired/closed rows inside a short DB call.
@@ -613,8 +647,10 @@ pub async fn process_once(
                 return Ok(None);
             };
 
-            // Skip rows whose invoice already expired or is no longer payable
-            // (keep `underpaid` open so a lazy Ark top-up address can register).
+            // Skip rows whose invoice already expired or is no longer payable.
+            // Keep Ark-only rows (`bolt11 IS NULL`) open on `underpaid` invoices
+            // so lazy Ark top-up addresses can register, while skipping pending
+            // BOLT11 rows (Lightning is hidden during a top-up to prevent overpay).
             conn.execute(
                 "UPDATE branta_outbox
                  SET status = 'skipped_expired', updated_at = ?1
@@ -628,7 +664,10 @@ pub async fn process_once(
                    AND EXISTS (
                        SELECT 1 FROM invoices i
                        WHERE i.id = branta_outbox.invoice_id
-                         AND i.status NOT IN ('pending', 'underpaid')
+                         AND (
+                             i.status NOT IN ('pending', 'underpaid')
+                             OR (i.status = 'underpaid' AND branta_outbox.bolt11 IS NOT NULL)
+                         )
                    )",
                 params![now],
             )?;
@@ -645,15 +684,27 @@ pub async fn process_once(
                 return Ok(None);
             }
 
+            // Prioritize interactive lazy Ark-only rows (where the buyer just
+            // tapped the Ark tab on a Lightning-first checkout, so a BOLT11 row
+            // already exists for this invoice) ahead of background rows so the
+            // Ark registration lands before the buyer scans.
             let mut stmt = conn.prepare(
                 "SELECT id, ark_address, bolt11, ttl_secs, attempts
                  FROM branta_outbox
                  WHERE status = 'pending' AND next_attempt_at <= ?1
-                 ORDER BY id ASC
-                 LIMIT 10",
+                 ORDER BY (
+                     ark_address IS NOT NULL
+                     AND bolt11 IS NULL
+                     AND EXISTS (
+                         SELECT 1 FROM branta_outbox b2
+                         WHERE b2.invoice_id = branta_outbox.invoice_id
+                           AND b2.bolt11 IS NOT NULL
+                     )
+                 ) DESC, id ASC
+                 LIMIT ?2",
             )?;
             let rows = stmt
-                .query_map(params![now], |r| {
+                .query_map(params![now, OUTBOX_BATCH_LIMIT as i64], |r| {
                     Ok(OutboxRow {
                         id: r.get(0)?,
                         ark_address: r.get(1)?,
@@ -668,14 +719,33 @@ pub async fn process_once(
         .await?;
 
     let Some((api_key, _initial_cap, mut used, rows)) = batch else {
-        return Ok(0);
+        *cached = None;
+        return Ok((0, false));
     };
     if rows.is_empty() {
-        return Ok(0);
+        return Ok((0, false));
     }
+    let hit_batch_limit = rows.len() >= OUTBOX_BATCH_LIMIT;
 
-    let service = sdk_service(environment, api_key.as_str(), hmac_secret);
+    let hmac_trimmed = hmac_secret.map(str::trim).filter(|s| !s.is_empty());
+    let reuse = cached.as_ref().is_some_and(|c| {
+        crate::auth::ct_eq(c.api_key.as_str(), api_key.as_str())
+            && match (c.hmac_secret.as_ref().map(|s| s.as_str()), hmac_trimmed) {
+                (Some(a), Some(b)) => crate::auth::ct_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    });
+    if !reuse {
+        *cached = Some(CachedService {
+            api_key: api_key.clone(),
+            hmac_secret: hmac_trimmed.map(|s| zeroize::Zeroizing::new(s.to_string())),
+            service: sdk_service(environment, api_key.as_str(), hmac_trimmed),
+        });
+    }
+    let service = &cached.as_ref().expect("cached service initialized").service;
     let mut registered = 0usize;
+    let mut halted = false;
 
     for row in rows {
         // Build the payload before claiming the row so rows skipped for the
@@ -691,6 +761,7 @@ pub async fn process_once(
         // the key, lowering the monthly cap, or closing the invoice stops the
         // rest of a batch loaded moments ago.
         let id = row.id;
+        let row_has_bolt11 = row.bolt11.is_some();
         let expected_key = api_key.clone();
         let gate = db
             .call(move |conn| -> Result<RowGate, AppError> {
@@ -720,7 +791,15 @@ pub async fn process_once(
                 if status != "pending" || expires_at <= now {
                     return Ok(RowGate::SkipRow);
                 }
-                if invoice_status.is_some_and(|s| s != "pending" && s != "underpaid") {
+                if invoice_status.is_some_and(|s| {
+                    (s != "pending" && s != "underpaid") || (s == "underpaid" && row_has_bolt11)
+                }) {
+                    conn.execute(
+                        "UPDATE branta_outbox
+                         SET status = 'skipped_closed', updated_at = ?2
+                         WHERE id = ?1 AND status = 'pending'",
+                        params![id, now],
+                    )?;
                     return Ok(RowGate::SkipRow);
                 }
                 if used >= cap {
@@ -758,7 +837,10 @@ pub async fn process_once(
             })
             .await?;
         match gate {
-            RowGate::StopBatch => break,
+            RowGate::StopBatch => {
+                halted = true;
+                break;
+            }
             RowGate::SkipRow => continue,
             RowGate::Send => {}
         }
@@ -859,6 +941,7 @@ pub async fn process_once(
                                 AppError::Internal("branta auth failure update failed".into())
                             }));
                         }
+                        halted = true;
                         break;
                     }
                 }
@@ -963,7 +1046,7 @@ pub async fn process_once(
         }
     }
 
-    Ok(registered)
+    Ok((registered, hit_batch_limit && !halted))
 }
 
 /// Remove outbox rows older than 40 days so the table stays small while
@@ -978,21 +1061,38 @@ pub fn prune_old(conn: &Connection, now: i64) -> Result<usize, AppError> {
 }
 
 /// Background worker loop spawned in `main.rs`. Completely idle when Branta is
-/// disabled.
+/// disabled. Reuses the HTTP/TLS client across ticks while credentials stay
+/// unchanged, and continues without sleeping when a full batch finishes with
+/// progress so interactive lazy Ark registrations are never delayed behind a
+/// backlog.
 pub async fn run(db: Db, environment: BrantaEnvironment) {
     let mut stopping = crate::wake::shutdown();
     let mut last_prune = now_unix();
+    let mut cached_service: Option<CachedService> = None;
 
     loop {
         let hmac = hmac_secret();
-        if let Err(err) = process_once(&db, environment, hmac.as_deref()).await {
-            tracing::warn!(error = %err, "branta worker tick failed");
+        let mut continue_immediately = false;
+        match process_once_with_cache(&db, environment, hmac.as_deref(), &mut cached_service).await
+        {
+            Ok((registered, has_more)) => {
+                if has_more && registered > 0 && !*stopping.borrow() {
+                    continue_immediately = true;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "branta worker tick failed");
+            }
         }
 
         let now = now_unix();
         if now - last_prune >= 3600 {
             last_prune = now;
             let _ = db.call(move |conn| prune_old(conn, now)).await;
+        }
+
+        if continue_immediately {
+            continue;
         }
 
         tokio::select! {
@@ -1396,5 +1496,71 @@ mod tests {
             Some(v) => std::env::set_var(key, v),
             None => std::env::remove_var(key),
         }
+    }
+
+    #[test]
+    fn ark_only_enqueue_dedupes_against_combined_row() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let db = test_db();
+            let ark = "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq9999";
+            let ln = "lnbc100n1ptestinvoice9999999999999999";
+            let exp = now_unix() + 900;
+            db.call(move |c| {
+                save_settings(c, true, Some("branta_test_key_9999"), false, 500)?;
+                // Combined row (manual invoice or pre-upgrade v0.4.0-rc1 row).
+                assert!(enqueue_for_invoice(
+                    c,
+                    "inv_combo",
+                    "shop",
+                    25_000,
+                    Some(ark),
+                    Some(ln),
+                    900,
+                    exp,
+                )?);
+                // Lazy Ark-only enqueue for the same invoice + ark_address must no-op.
+                assert!(
+                    !enqueue_for_invoice(
+                        c,
+                        "inv_combo",
+                        "shop",
+                        25_000,
+                        Some(ark),
+                        None,
+                        900,
+                        exp
+                    )?,
+                    "Ark-only enqueue must dedupe against existing combined row"
+                );
+                // An invoice with only an LN row MUST still allow lazy Ark enqueue.
+                assert!(enqueue_for_invoice(
+                    c,
+                    "inv_ln_first",
+                    "shop",
+                    25_000,
+                    None,
+                    Some(ln),
+                    900,
+                    exp,
+                )?);
+                assert!(
+                    enqueue_for_invoice(
+                        c,
+                        "inv_ln_first",
+                        "shop",
+                        25_000,
+                        Some(ark),
+                        None,
+                        900,
+                        exp
+                    )?,
+                    "lazy Ark enqueue must succeed when only BOLT11 was queued"
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        });
     }
 }

@@ -559,7 +559,10 @@ pub async fn create(
         .await?
         .ok_or(AppError::NotFound)?;
 
-    crate::branta::enqueue_initial_best_effort(
+    // Manual invoices are shared directly as text, browser-drawn PNG, or PDF
+    // with both Lightning and Ark codes visible immediately (they never open
+    // `/i/{id}` or request `/qr/ark.svg`), so register both rails up front.
+    crate::branta::enqueue_best_effort(
         &state.db,
         made.invoice.id.clone(),
         "invoice",

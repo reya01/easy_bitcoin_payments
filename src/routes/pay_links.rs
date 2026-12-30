@@ -695,6 +695,7 @@ pub async fn public_link(
 ) -> Result<Response, AppError> {
     let is_test = state.config.mode == "test";
     let now = now_unix();
+    let max_sats = state.config.max_invoice_sats;
     let (
         enabled,
         store_opt,
@@ -752,7 +753,14 @@ pub async fn public_link(
                                 )
                         });
                         let other_cart_eligible = pub_links.iter().any(|other| {
-                            other.id != l.id && pay_links::is_cart_eligible(other, now)
+                            other.id != l.id
+                                && other.currency.eq_ignore_ascii_case(&l.currency)
+                                && pay_links::is_cart_eligible(other, now)
+                                && pay_links::effective_cart_max_quantity(
+                                    other,
+                                    now,
+                                    Some(max_sats),
+                                ) > 0
                         });
                         let has_other = if !l.active
                             || !matches!(
@@ -765,6 +773,7 @@ pub async fn public_link(
                         };
                         let cart_on = l.show_in_directory
                             && pay_links::is_cart_eligible(l, now)
+                            && pay_links::effective_cart_max_quantity(l, now, Some(max_sats)) > 0
                             && other_cart_eligible;
                         (has_other, cart_on)
                     }
@@ -1020,6 +1029,7 @@ pub async fn public_submit(
         return Ok(cross_site_forbidden_response(&path, is_test));
     }
     let now = now_unix();
+    let max_sats = state.config.max_invoice_sats;
     let (
         enabled,
         store_opt,
@@ -1077,7 +1087,14 @@ pub async fn public_submit(
                                 )
                         });
                         let other_cart_eligible = pub_links.iter().any(|other| {
-                            other.id != l.id && pay_links::is_cart_eligible(other, now)
+                            other.id != l.id
+                                && other.currency.eq_ignore_ascii_case(&l.currency)
+                                && pay_links::is_cart_eligible(other, now)
+                                && pay_links::effective_cart_max_quantity(
+                                    other,
+                                    now,
+                                    Some(max_sats),
+                                ) > 0
                         });
                         let has_other = if !l.active
                             || !matches!(
@@ -1090,6 +1107,7 @@ pub async fn public_submit(
                         };
                         let cart_on = l.show_in_directory
                             && pay_links::is_cart_eligible(l, now)
+                            && pay_links::effective_cart_max_quantity(l, now, Some(max_sats)) > 0
                             && other_cart_eligible;
                         (has_other, cart_on)
                     }
@@ -1374,15 +1392,17 @@ pub async fn public_submit(
         GlobalPaused,
         Deleted(bool),
         Paused(String, bool),
+        PriceChanged(Box<PayLink>),
         ContactRequired(Box<PayLink>),
         QuantityPolicyChanged(Box<PayLink>),
         Unavailable(Box<PayLink>, pay_links::AvailabilityError),
     }
 
     // Fetch a fresh address and atomically re-check global toggles, link
-    // state, contact requirement, quantity policy, availability, open caps,
-    // address uniqueness, insert, and source tagging inside one SQLite
-    // transaction. Retry once if an address collides concurrently.
+    // state, price/currency, contact requirement, quantity policy,
+    // availability, open caps, address uniqueness, insert, and source tagging
+    // inside one SQLite transaction. Retry once if an address collides
+    // concurrently.
     let mut created_label: Option<String> = None;
     let public_base_trimmed = state
         .config
@@ -1418,6 +1438,8 @@ pub async fn public_submit(
         let store_id = s.id.clone();
         let raw_note_for_tx = form.note.clone();
         let link_id_for_cap = link.id.clone();
+        let expected_fixed_for_tx = link.fixed_amount.clone();
+        let expected_currency_for_tx = link.currency.clone();
         let qty_for_tx = charge.quantity;
         let contact_for_tx = buyer_contact.clone();
         let est_price_for_tx = est_price_meta.clone();
@@ -1440,6 +1462,13 @@ pub async fn public_submit(
                 if !fresh.active {
                     let other = pay_links::has_any_available_public(&tx, &store_id, tx_now)?;
                     return Ok(InsertOutcome::Paused(fresh.title, other));
+                }
+                if fresh.fixed_amount != expected_fixed_for_tx
+                    || !fresh
+                        .currency
+                        .eq_ignore_ascii_case(&expected_currency_for_tx)
+                {
+                    return Ok(InsertOutcome::PriceChanged(Box::new(fresh)));
                 }
                 if fresh.require_contact && contact_for_tx.is_none() {
                     return Ok(InsertOutcome::ContactRequired(Box::new(fresh)));
@@ -1635,6 +1664,15 @@ pub async fn public_submit(
                     ),
                 ));
             }
+            Ok(InsertOutcome::PriceChanged(fresh)) => {
+                return Ok(render_err_for(
+                    &fresh,
+                    StatusCode::CONFLICT,
+                    Some(
+                        "The price updated while you were checking out — please review the new amount below.",
+                    ),
+                ));
+            }
             Ok(InsertOutcome::ContactRequired(fresh)) => {
                 return Ok(render_err_for(
                     &fresh,
@@ -1686,11 +1724,12 @@ pub async fn public_submit(
         ));
     };
 
+    let bolt11_desc = pay_links::bolt11_description_for_label(&default_label);
     let _ = issue_lightning(
         &state,
         &invoice_id,
         charge.amount_sats,
-        &default_label,
+        &bolt11_desc,
         pay_links::OPEN_SECS,
     )
     .await;
@@ -1791,7 +1830,7 @@ struct EvaluatedCart {
     review_items: Vec<pay_links::CartReviewItem>,
     notices: Vec<String>,
     strict_error: Option<(StatusCode, String)>,
-    max_open_for_link: i64,
+    open_scope_count: i64,
 }
 
 fn evaluate_cart_inputs(
@@ -1806,7 +1845,6 @@ fn evaluate_cart_inputs(
     let mut strict_error: Option<(StatusCode, String)> = None;
     let mut cart_currency: Option<String> = None;
     let mut running_units: u32 = 0;
-    let mut max_open_for_link: i64 = 0;
 
     for inp in inputs {
         let Some(link) =
@@ -1939,10 +1977,11 @@ fn evaluate_cart_inputs(
                 let eff_cap = max_qty.min(budget);
                 let final_qty = inp.quantity.clamp(1, eff_cap);
                 if final_qty < inp.quantity {
-                    let stock_clamped = remaining.is_some_and(|r| i64::from(inp.quantity) > r);
+                    let stock_clamped = remaining
+                        .is_some_and(|r| i64::from(inp.quantity) > r && i64::from(final_qty) == r);
                     if stock_clamped {
                         let rem = remaining.unwrap_or(i64::from(final_qty));
-                        notices.push(if final_qty == 1 {
+                        notices.push(if rem == 1 {
                             format!(
                                 "Quantity for {} was adjusted to 1 (only 1 left).",
                                 link.title
@@ -1973,6 +2012,21 @@ fn evaluate_cart_inputs(
                                 format!("{} is limited to 1 per order.", link.title),
                             )
                         });
+                    } else if budget < max_qty {
+                        notices.push(format!(
+                            "Quantity for {} was adjusted to {final_qty} (cart is limited to {} total units).",
+                            link.title,
+                            pay_links::MAX_CART_TOTAL_UNITS
+                        ));
+                        strict_error.get_or_insert_with(|| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                format!(
+                                    "Cart is limited to {} total units per checkout.",
+                                    pay_links::MAX_CART_TOTAL_UNITS
+                                ),
+                            )
+                        });
                     } else {
                         notices.push(format!(
                             "Quantity for {} was adjusted to {final_qty}.",
@@ -1996,8 +2050,6 @@ fn evaluate_cart_inputs(
                 let unit_display = pay_links::format_minor_display(&link.currency, unit_minor);
                 let line_total_display =
                     pay_links::format_minor_display(&link.currency, line_minor);
-                let open_for_this = pay_links::count_open_invoices_for_link(conn, &link.id, now)?;
-                max_open_for_link = max_open_for_link.max(open_for_this);
                 cart_currency.get_or_insert_with(|| link.currency.clone());
                 running_units = running_units.saturating_add(final_qty);
                 review_items.push(pay_links::CartReviewItem {
@@ -2012,11 +2064,19 @@ fn evaluate_cart_inputs(
         }
     }
 
+    let open_scope_count = if review_items.len() == 1 {
+        pay_links::count_open_invoices_for_link(conn, &review_items[0].link.id, now)?
+    } else if review_items.len() > 1 {
+        pay_links::count_open_cart_invoices(conn, now)?
+    } else {
+        0
+    };
+
     Ok(EvaluatedCart {
         review_items,
         notices,
         strict_error,
-        max_open_for_link,
+        open_scope_count,
     })
 }
 
@@ -2050,7 +2110,7 @@ pub async fn public_cart_get(
                         review_items: Vec::new(),
                         notices: Vec::new(),
                         strict_error: None,
-                        max_open_for_link: 0,
+                        open_scope_count: 0,
                     },
                 ));
             }
@@ -2065,7 +2125,7 @@ pub async fn public_cart_get(
                         review_items: Vec::new(),
                         notices: Vec::new(),
                         strict_error: None,
-                        max_open_for_link: 0,
+                        open_scope_count: 0,
                     },
                 ));
             };
@@ -2117,7 +2177,7 @@ pub async fn public_cart_get(
         && !is_plain_http_lan(&state.config, &headers, &ip)
         && state
             .pow
-            .needs_challenge_for_link(&ip, open_count, eval.max_open_for_link, now)
+            .needs_challenge_for_link(&ip, open_count, eval.open_scope_count, now)
     {
         Some(crate::pow::issue("cart", now))
     } else {
@@ -2179,7 +2239,7 @@ pub async fn public_cart_submit(
                         review_items: Vec::new(),
                         notices: Vec::new(),
                         strict_error: None,
-                        max_open_for_link: 0,
+                        open_scope_count: 0,
                     },
                 ));
             }
@@ -2194,7 +2254,7 @@ pub async fn public_cart_submit(
                         review_items: Vec::new(),
                         notices: Vec::new(),
                         strict_error: None,
-                        max_open_for_link: 0,
+                        open_scope_count: 0,
                     },
                 ));
             };
@@ -2240,7 +2300,7 @@ pub async fn public_cart_submit(
         && !plain_lan
         && state
             .pow
-            .needs_challenge_for_link(&ip, open_count, eval.max_open_for_link, now);
+            .needs_challenge_for_link(&ip, open_count, eval.open_scope_count, now);
 
     let render_cart_err = |items: &[pay_links::CartReviewItem],
                            notices: &[String],
@@ -2252,12 +2312,9 @@ pub async fn public_cart_submit(
         let next_pow_required = !eff_paused
             && !items.is_empty()
             && !plain_lan
-            && state.pow.needs_challenge_for_link(
-                &ip,
-                open_count,
-                eval.max_open_for_link,
-                eval_now,
-            );
+            && state
+                .pow
+                .needs_challenge_for_link(&ip, open_count, eval.open_scope_count, eval_now);
         let challenge = next_pow_required.then(|| crate::pow::issue("cart", eval_now));
         let html = pay_links::render_cart_html(
             &s.name,
@@ -2344,12 +2401,22 @@ pub async fn public_cart_submit(
             false,
         ));
     }
-    if eval.max_open_for_link >= pay_links::MAX_OPEN_INVOICES_PER_LINK {
+    if eval.review_items.len() > 1 {
+        if eval.open_scope_count >= pay_links::MAX_OPEN_CART_INVOICES {
+            return Ok(render_cart_err(
+                &eval.review_items,
+                &eval.notices,
+                StatusCode::TOO_MANY_REQUESTS,
+                Some("Too many open cart checkouts right now. Please try again in a few minutes."),
+                false,
+            ));
+        }
+    } else if eval.open_scope_count >= pay_links::MAX_OPEN_INVOICES_PER_LINK {
         return Ok(render_cart_err(
             &eval.review_items,
             &eval.notices,
             StatusCode::TOO_MANY_REQUESTS,
-            Some("One of these items has too many open payments right now. Please try again in a few minutes."),
+            Some("This payment page has too many open payments right now. Please try again in a few minutes."),
             false,
         ));
     }
@@ -2633,14 +2700,6 @@ pub async fn public_cart_submit(
                             updated.notices,
                         ));
                     }
-                    if pay_links::count_open_invoices_for_link(&tx, &fresh.id, tx_now)?
-                        >= pay_links::MAX_OPEN_INVOICES_PER_LINK
-                    {
-                        return Err(AppError::TooManyRequests(
-                            "One of these items has too many open payments right now. Please try again in a few minutes."
-                                .into(),
-                        ));
-                    }
                     any_fresh_contact |= fresh.require_contact;
                     any_fresh_note |= fresh.allow_note;
                     any_fresh_store |= fresh.is_store_item();
@@ -2659,6 +2718,25 @@ pub async fn public_cart_submit(
                         "Too many open payments right now. Please try again in a few minutes."
                             .into(),
                     ));
+                }
+                if fresh_links.len() > 1 {
+                    if pay_links::count_open_cart_invoices(&tx, tx_now)?
+                        >= pay_links::MAX_OPEN_CART_INVOICES
+                    {
+                        return Err(AppError::TooManyRequests(
+                            "Too many open cart checkouts right now. Please try again in a few minutes."
+                                .into(),
+                        ));
+                    }
+                } else if let Some((only, _)) = fresh_links.first() {
+                    if pay_links::count_open_invoices_for_link(&tx, &only.id, tx_now)?
+                        >= pay_links::MAX_OPEN_INVOICES_PER_LINK
+                    {
+                        return Err(AppError::TooManyRequests(
+                            "This payment page has too many open payments right now. Please try again in a few minutes."
+                                .into(),
+                        ));
+                    }
                 }
                 if invoice::ark_address_in_use(&tx, &new_invoice.ark_address)? {
                     return Ok(CartInsertOutcome::AddressInUse);
@@ -2892,11 +2970,12 @@ pub async fn public_cart_submit(
         ));
     };
 
+    let bolt11_desc = pay_links::bolt11_description_for_label(&default_label);
     let _ = issue_lightning(
         &state,
         &invoice_id,
         charge.amount_sats,
-        &default_label,
+        &bolt11_desc,
         pay_links::OPEN_SECS,
     )
     .await;
@@ -3098,19 +3177,25 @@ pub async fn admin_export_orders_csv(
     };
 
     let store_id = auth.store.id.clone();
-    let csv = state
+    let rows = state
         .db
         .call(move |conn| {
-            let csv = pay_links::export_orders_csv(conn, &store_id, open_only)?;
+            let rows = pay_links::load_orders_csv_rows(conn, &store_id, open_only)?;
             crate::audit::record(
                 conn,
                 &store_id,
                 "pay_link.orders_csv_exported",
                 Some(scope_label),
             )?;
-            Ok(csv)
+            Ok(rows)
         })
         .await?;
+    let store_id_for_render = auth.store.id.clone();
+    let csv = tokio::task::spawn_blocking(move || {
+        pay_links::render_orders_csv(&store_id_for_render, &rows)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("orders CSV export task failed: {e}")))?;
 
     Ok((
         [

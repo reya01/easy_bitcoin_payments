@@ -277,6 +277,10 @@ async fn pay_link_cart_end_to_end_checkout_settlement_receipt_orders_csv_and_web
         .await
         .unwrap();
     assert!(dir_html.contains("data-cart-catalog=\"1\""), "{dir_html}");
+    assert!(dir_html.contains("data-slug=\"coffee\""), "{dir_html}");
+    assert!(dir_html.contains("data-slug=\"mug\""), "{dir_html}");
+    assert!(!dir_html.contains("data-slug=\"tea\""), "{dir_html}");
+    assert!(!dir_html.contains("data-slug=\"tips\""), "{dir_html}");
     assert!(dir_html.contains("id=\"cart-bar\""), "{dir_html}");
     assert!(dir_html.contains("/assets/pay-cart.js"), "{dir_html}");
 
@@ -297,6 +301,17 @@ async fn pay_link_cart_end_to_end_checkout_settlement_receipt_orders_csv_and_web
         coffee_html.contains("id=\"cart-header-pill\""),
         "{coffee_html}"
     );
+
+    let tea_html = client
+        .get(format!("{base}/pay/tea"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!tea_html.contains("id=\"item-cart-box\""), "{tea_html}");
 
     let tip_html = client
         .get(format!("{base}/pay/tips"))
@@ -720,4 +735,309 @@ async fn pay_link_cart_stock_conflict_oversell_and_backup_restore() {
     assert_eq!(restored_items[0].quantity, 1);
     assert_eq!(restored_items[1].slug, "mug");
     assert_eq!(restored_items[1].quantity, 1);
+}
+
+#[tokio::test]
+async fn pay_link_cart_guardrails_max_sats_stock_wording_and_cap_isolation() {
+    let (base, state, store_id) = serve_with_rates(
+        Config::default(),
+        RateService::seeded_for_tests(&[("USD", 100_000.0)]),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let sid = store_id.clone();
+    state
+        .db
+        .call(move |c| {
+            let now = now_unix();
+            pay_links::set_enabled(c, true)?;
+            pay_links::create(
+                c,
+                &sid,
+                CreatePayLink {
+                    slug: "coffee".into(),
+                    title: "Coffee Beans".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("20.00".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(5),
+                    max_sats: Some(25_000),
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            pay_links::create(
+                c,
+                &sid,
+                CreatePayLink {
+                    slug: "mug".into(),
+                    title: "Bitcoin Mug".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("10.00".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(5),
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            pay_links::create(
+                c,
+                &sid,
+                CreatePayLink {
+                    slug: "single".into(),
+                    title: "Single Edition".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("15.00".into()),
+                    allow_custom: false,
+                    allow_quantity: false,
+                    stock_limit: Some(3),
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 1. Per-link max_sats (25,000 sats) rejects 2 x $20.00 = 40,000 sats in cart checkout.
+    let capped_post = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("items", "coffee:2")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(capped_post.status(), 400);
+    let capped_html = capped_post.text().await.unwrap();
+    assert!(
+        capped_html.contains("Maximum payment for Coffee Beans is 25,000 sats."),
+        "{capped_html}"
+    );
+
+    // 2. allow_quantity=false with stock_limit=3 requesting qty=4 says "limited to 1 per order", NOT "only 1 left".
+    let single_post = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("items", "single:4")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(single_post.status(), 400);
+    let single_html = single_post.text().await.unwrap();
+    assert!(
+        single_html.contains("limited to 1 per order"),
+        "{single_html}"
+    );
+    assert!(!single_html.contains("only 1 left"), "{single_html}");
+
+    // 3. Filling MAX_OPEN_CART_INVOICES multi-item carts blocks further multi-item carts (429)
+    //    and enables PoW on GET /pay/cart, WITHOUT starving direct `/pay/coffee`.
+    let sid_flood = store_id.clone();
+    state
+        .db
+        .call(move |c| {
+            let now = now_unix();
+            let meta = serde_json::json!({
+                "pay_link_cart": true,
+                "pay_link_title": "Coffee Beans, Bitcoin Mug",
+                "pay_link_qty": 1,
+                "pay_link_track_order": true,
+            })
+            .to_string();
+            for i in 0..pay_links::MAX_OPEN_CART_INVOICES {
+                let id = format!("inv_cart_flood_{i}");
+                invoice::insert(
+                    c,
+                    &invoice::NewInvoice {
+                        id: id.clone(),
+                        store_id: sid_flood.clone(),
+                        order_id: None,
+                        amount_sats: 30_000,
+                        fiat_currency: Some("USD".into()),
+                        fiat_amount: Some("30.00".into()),
+                        rate: Some("100000.00".into()),
+                        rate_source: Some("test".into()),
+                        rate_locked_at: Some(now),
+                        ark_address: format!("tark1cartflood{i:02}"),
+                        expires_at: now + 900,
+                        confs_required: 1,
+                        metadata_json: meta.clone(),
+                    },
+                )?;
+                pay_links::finish_new_invoice(c, &sid_flood, &id, None)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let cart_get_pow = client
+        .get(format!("{base}/pay/cart?i=coffee:1,mug:1"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        cart_get_pow.contains("name=\"pow_challenge\""),
+        "{cart_get_pow}"
+    );
+
+    let cart_429 = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("items", "coffee:1,mug:1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cart_429.status(), 429);
+
+    let direct_ok = client
+        .post(format!("{base}/pay/coffee"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("quantity", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct_ok.status(), 303);
+}
+
+struct PriceMutatingWallet {
+    db: Db,
+    link_id: String,
+    new_price: String,
+}
+
+impl WalletAdapter for PriceMutatingWallet {
+    fn receive_addresses(&self, _invoice_id: &str) -> Result<ReceiveAddresses, WalletError> {
+        let link_id = self.link_id.clone();
+        let new_price = self.new_price.clone();
+        tokio::runtime::Handle::current()
+            .block_on(self.db.call(move |c| {
+                c.execute(
+                    "UPDATE pay_links SET fixed_amount = ?1 WHERE id = ?2",
+                    rusqlite::params![new_price, link_id],
+                )?;
+                Ok(())
+            }))
+            .map_err(|e| WalletError::Rpc(e.to_string()))?;
+        Ok(ReceiveAddresses {
+            ark_address: "tark1pricemutated1".into(),
+        })
+    }
+    fn balance_sats(&self) -> Result<i64, WalletError> {
+        Ok(0)
+    }
+    fn poll_payments(&self, _since: i64) -> Result<Vec<WalletPayment>, WalletError> {
+        Ok(Vec::new())
+    }
+    fn health(&self) -> WalletHealth {
+        WalletHealth {
+            reachable: true,
+            balance_sats: Some(0),
+            asp: AspStatus::Ok,
+            detail: "test".into(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn public_pay_link_rejects_concurrent_price_edit_with_conflict() {
+    let config = Arc::new(Config::default());
+    let db = Db::open(":memory:").unwrap();
+    let (shop, _, _) = db
+        .call(|conn| store::create(conn, "Roast & Press", None))
+        .await
+        .unwrap();
+    let sid = shop.id.clone();
+    let link_id = db
+        .call(move |conn| {
+            easy_bitcoin_payments::settings::set(conn, "setup_wallet_created", "true")?;
+            easy_bitcoin_payments::settings::set(conn, "setup_backup_confirmed", "true")?;
+            easy_bitcoin_payments::settings::set(conn, "setup_token_verified", "true")?;
+            easy_bitcoin_payments::settings::set(conn, "setup_complete", "true")?;
+            pay_links::set_enabled(conn, true)?;
+            let link = pay_links::create(
+                conn,
+                &sid,
+                CreatePayLink {
+                    slug: "coffee".into(),
+                    title: "Coffee Beans".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("20.00".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(5),
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now_unix(),
+            )?;
+            Ok(link.id)
+        })
+        .await
+        .unwrap();
+
+    let state = AppState {
+        db: db.clone(),
+        config,
+        rates: Arc::new(RateService::seeded_for_tests(&[("USD", 100_000.0)])),
+        wallet: Arc::new(PriceMutatingWallet {
+            db: db.clone(),
+            link_id,
+            new_price: "30.00".into(),
+        }),
+        webhooks: Arc::new(WebhookEmitter::new(5)),
+        pow: easy_bitcoin_payments::pow::PowTracker::new(),
+        logo_cache: easy_bitcoin_payments::routes::brand::LogoCache::new(),
+        pay_link_image_cache: easy_bitcoin_payments::routes::pay_links::PayLinkImageCache::new(),
+    };
+    let app = router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let resp = client
+        .post(format!("{base}/pay/coffee"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("quantity", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 409);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("The price updated while you were checking out"),
+        "{body}"
+    );
+    assert!(body.contains("USD 30.00"), "{body}");
+
+    let open = db
+        .call(|c| pay_links::count_open_invoices(c, now_unix()))
+        .await
+        .unwrap();
+    assert_eq!(open, 0);
 }

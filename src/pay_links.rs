@@ -45,6 +45,10 @@ pub const CREATE_GLOBAL_PER_MINUTE: u32 = 30;
 /// One payment link may hold at most this many open invoices at once; it keeps
 /// a single link from consuming the shared open-invoice pool.
 pub const MAX_OPEN_INVOICES_PER_LINK: i64 = 20;
+/// Multi-item cart checkouts share their own open-invoice ceiling so a single
+/// flood of 20-item carts cannot lock out individual `/pay/{slug}` checkouts
+/// across the entire catalog.
+pub const MAX_OPEN_CART_INVOICES: i64 = 20;
 
 const MAX_SLUG_LEN: usize = 48;
 const MAX_TITLE_LEN: usize = 80;
@@ -1559,6 +1563,35 @@ pub fn format_cart_summary(items: &[StoredLineItem]) -> String {
     }
 }
 
+/// Maximum UTF-8 byte length sent as a Lightning BOLT11 description (`d` tag).
+/// BOLT11 caps descriptions at 639 bytes; staying at <= 160 bytes ensures
+/// Lightning invoice creation never fails on multi-byte Unicode / emoji cart
+/// titles and keeps Lightning QR codes easy to scan.
+pub const MAX_BOLT11_DESC_BYTES: usize = 160;
+
+/// Cap a Pay Page or cart label to a valid UTF-8 BOLT11 description within
+/// [`MAX_BOLT11_DESC_BYTES`] bytes (truncating cleanly on a character boundary
+/// with an ellipsis when longer).
+pub fn bolt11_description_for_label(label: &str) -> String {
+    let trimmed = label.trim();
+    if trimmed.len() <= MAX_BOLT11_DESC_BYTES {
+        return trimmed.to_string();
+    }
+    let ellipsis = "…";
+    let budget = MAX_BOLT11_DESC_BYTES.saturating_sub(ellipsis.len());
+    let mut end = 0;
+    for (idx, ch) in trimmed.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > budget {
+            break;
+        }
+        end = next;
+    }
+    let mut out = trimmed[..end].trim_end().to_string();
+    out.push_str(ellipsis);
+    out
+}
+
 /// Resolve the exact charge in sats for a multi-item cart checkout in Rust.
 ///
 /// Security invariants:
@@ -1566,8 +1599,8 @@ pub fn format_cart_summary(items: &[StoredLineItem]) -> String {
 /// - All items must share one currency (no ambiguous cross-currency mixing).
 /// - Exact `i128` minor-unit multiplication and summation before a single `fiat_to_sats`
 ///   conversion (zero float rounding drift across line items).
-/// - Enforces per-item quantity rules (`allow_quantity` / `max_quantity`), cart caps,
-///   `MIN_AMOUNT_SATS`, and `server_max_sats`.
+/// - Enforces per-item quantity rules (`allow_quantity` / `max_quantity`), per-link
+///   `max_sats` caps, cart caps, `MIN_AMOUNT_SATS`, and `server_max_sats`.
 pub fn resolve_cart_charge(
     items: &[(&PayLink, u32)],
     quote: Option<&RateQuote>,
@@ -1592,6 +1625,7 @@ pub fn resolve_cart_charge(
     let mut allow_note = false;
     let mut any_store = items.len() > 1;
     let mut stored_items: Vec<StoredLineItem> = Vec::with_capacity(items.len());
+    let mut line_caps: Vec<(&PayLink, i128)> = Vec::with_capacity(items.len());
 
     for (link, qty) in items {
         if !seen_ids.insert(link.id.as_str()) {
@@ -1651,6 +1685,9 @@ pub fn resolve_cart_charge(
         require_contact |= link.require_contact;
         allow_note |= link.allow_note;
         any_store |= link.is_store_item();
+        if link.max_sats.is_some() {
+            line_caps.push((link, line_minor));
+        }
 
         stored_items.push(StoredLineItem {
             pay_link_id: Some(link.id.clone()),
@@ -1665,10 +1702,18 @@ pub fn resolve_cart_charge(
         });
     }
 
-    let (amount_sats, fiat_currency, fiat_amount, rate, rate_source, rate_locked_at) = if is_sats {
+    let (
+        amount_sats,
+        fiat_currency,
+        fiat_amount,
+        rate,
+        rate_source,
+        rate_locked_at,
+        fiat_per_btc_opt,
+    ) = if is_sats {
         let sats = i64::try_from(grand_minor)
             .map_err(|_| AppError::BadRequest("Total amount is too large.".into()))?;
-        (sats, None, None, None, None, None)
+        (sats, None, None, None, None, None, None)
     } else {
         let q = quote.ok_or_else(|| {
             AppError::Unavailable(
@@ -1694,8 +1739,40 @@ pub fn resolve_cart_charge(
             Some(format!("{:.2}", q.fiat_per_btc)),
             Some(q.source.clone()),
             Some(q.quoted_at),
+            Some(q.fiat_per_btc),
         )
     };
+
+    let ceiling = server_max_sats.min(crate::invoice::MAX_INVOICE_SATS);
+    for (link, line_minor) in &line_caps {
+        if let Some(link_max) = link.max_sats {
+            let item_cap = link_max.min(ceiling);
+            let line_sats = if is_sats {
+                i64::try_from(*line_minor)
+                    .map_err(|_| AppError::BadRequest("Total amount is too large.".into()))?
+            } else {
+                let line_fiat_val = if currency.eq_ignore_ascii_case("JPY") {
+                    *line_minor as f64
+                } else {
+                    (*line_minor as f64) / 100.0
+                };
+                let rate_f64 = fiat_per_btc_opt.ok_or_else(|| {
+                    AppError::Unavailable(
+                        "Bitcoin price is temporarily unavailable. Please try again in a minute."
+                            .into(),
+                    )
+                })?;
+                fiat_to_sats(line_fiat_val, rate_f64)?
+            };
+            if line_sats > item_cap {
+                return Err(AppError::BadRequest(format!(
+                    "Maximum payment for {} is {} sats.",
+                    link.title,
+                    format_sats(item_cap)
+                )));
+            }
+        }
+    }
 
     if amount_sats < min_floor {
         return Err(AppError::BadRequest(format!(
@@ -1703,7 +1780,6 @@ pub fn resolve_cart_charge(
             format_sats(min_floor)
         )));
     }
-    let ceiling = server_max_sats.min(crate::invoice::MAX_INVOICE_SATS);
     if amount_sats > ceiling {
         return Err(AppError::BadRequest(format!(
             "Maximum payment for this cart is {} sats.",
@@ -1851,8 +1927,13 @@ pub fn count_open_invoices(conn: &Connection, now: i64) -> Result<i64, AppError>
     Ok(n)
 }
 
-/// Open invoices created from one payment link (including both direct single-item
-/// `/pay/{slug}` checkouts and multi-item `/pay/cart` checkouts that include it).
+/// Open invoices directly targeting one payment link (direct `/pay/{slug}`
+/// checkouts and single-item `/pay/cart` checkouts for that link).
+///
+/// Multi-item carts (2+ distinct items) are governed separately by
+/// [`count_open_cart_invoices`] / [`MAX_OPEN_CART_INVOICES`] and the global
+/// [`MAX_OPEN_INVOICES`] pool so a burst of 20-item carts cannot lock out
+/// direct single-item `/pay/{slug}` checkouts across the entire catalog.
 pub fn count_open_invoices_for_link(
     conn: &Connection,
     link_id: &str,
@@ -1861,14 +1942,25 @@ pub fn count_open_invoices_for_link(
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM invoices
          WHERE source = 'pay_link' AND status IN ('pending', 'underpaid') AND expires_at > ?1
-           AND (
-               (json_valid(metadata_json) AND json_extract(metadata_json, '$.pay_link_id') = ?2)
-               OR EXISTS(
-                   SELECT 1 FROM invoice_line_items li
-                   WHERE li.invoice_id = invoices.id AND li.pay_link_id = ?2
-               )
-           )",
+           AND json_valid(metadata_json)
+           AND json_extract(metadata_json, '$.pay_link_id') = ?2",
         params![now, link_id],
+        |r| r.get(0),
+    )?;
+    Ok(n)
+}
+
+/// Count currently open (`pending` or `underpaid`, unexpired) multi-item cart
+/// invoices (`pay_link_cart = true` with 2+ distinct items, i.e. no single
+/// `pay_link_id`).
+pub fn count_open_cart_invoices(conn: &Connection, now: i64) -> Result<i64, AppError> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM invoices
+         WHERE source = 'pay_link' AND status IN ('pending', 'underpaid') AND expires_at > ?1
+           AND json_valid(metadata_json)
+           AND json_extract(metadata_json, '$.pay_link_cart') = 1
+           AND json_extract(metadata_json, '$.pay_link_id') IS NULL",
+        params![now],
         |r| r.get(0),
     )?;
     Ok(n)
@@ -3001,22 +3093,37 @@ pub fn list_orders(
 /// on 1 GB RAM VPSs even for high-volume stores).
 pub const MAX_ORDERS_CSV_ROWS: i64 = 10_000;
 
-/// Render One-page store fulfillment orders as a UTF-8 CSV (with BOM for Excel)
-/// containing receipt references, fulfillment status, item details, amounts,
-/// decrypted buyer email/handle, and optional notes.
+/// Raw order row loaded from SQLite for [`render_orders_csv`] so ChaCha20-Poly1305
+/// buyer contact decryption, JSON parsing, and CSV formatting run outside the
+/// single SQLite connection mutex (preventing stalls on 1 vCPU / 1 GB VPSs).
+pub struct OrdersCsvRow {
+    pub invoice_id: String,
+    pub handled_at: Option<i64>,
+    pub status: String,
+    pub amount_sats: i64,
+    pub paid_sats: i64,
+    pub fiat_currency: Option<String>,
+    pub fiat_amount: Option<String>,
+    pub paid_at_ts: i64,
+    pub meta_raw: String,
+    pub raw_note: Option<String>,
+    pub contact_enc: Option<String>,
+    pub receipt_id: Option<String>,
+    pub line_items: Vec<StoredLineItem>,
+}
+
+/// Load raw One-page store fulfillment rows from SQLite (pure DB reads, zero
+/// decryption or CSV formatting) for [`render_orders_csv`].
 ///
-/// When `open_only` is true, only unprocessed orders (`handled_at IS NULL`) are
-/// exported so owners can send a clean fulfillment batch straight to shipping or
-/// delivery tools without filtering out already-processed orders.
-pub fn export_orders_csv(
+/// Uses a dedicated `WHERE f.store_id = ?1 AND f.handled_at IS NULL` query when
+/// `open_only` is true so SQLite seeks `idx_pay_link_fulfillments_store_open`
+/// directly instead of scanning processed history.
+pub fn load_orders_csv_rows(
     conn: &Connection,
     store_id: &str,
     open_only: bool,
-) -> Result<String, AppError> {
-    use crate::routes::invoices::push_csv_cell;
-    use std::fmt::Write as _;
-
-    let mut stmt = conn.prepare(
+) -> Result<Vec<OrdersCsvRow>, AppError> {
+    let sql = if open_only {
         "SELECT f.invoice_id, f.handled_at, f.created_at,
                 i.status, i.amount_sats, i.paid_sats, i.fiat_currency, i.fiat_amount,
                 i.paid_at, i.metadata_json, i.note,
@@ -3027,38 +3134,83 @@ pub fn export_orders_csv(
          LEFT JOIN invoice_contacts ic ON ic.invoice_id = f.invoice_id AND ic.store_id = f.store_id
          LEFT JOIN buyer_receipts r ON r.invoice_id = f.invoice_id AND r.revoked_at IS NULL
          WHERE f.store_id = ?1
-           AND (?2 = 0 OR f.handled_at IS NULL)
+           AND f.handled_at IS NULL
+         ORDER BY f.created_at DESC, f.invoice_id
+         LIMIT ?2"
+    } else {
+        "SELECT f.invoice_id, f.handled_at, f.created_at,
+                i.status, i.amount_sats, i.paid_sats, i.fiat_currency, i.fiat_amount,
+                i.paid_at, i.metadata_json, i.note,
+                ic.contact_enc,
+                r.id
+         FROM pay_link_fulfillments f
+         INNER JOIN invoices i ON i.id = f.invoice_id AND i.store_id = f.store_id
+         LEFT JOIN invoice_contacts ic ON ic.invoice_id = f.invoice_id AND ic.store_id = f.store_id
+         LEFT JOIN buyer_receipts r ON r.invoice_id = f.invoice_id AND r.revoked_at IS NULL
+         WHERE f.store_id = ?1
          ORDER BY (f.handled_at IS NOT NULL), f.created_at DESC, f.invoice_id
-         LIMIT ?3",
-    )?;
-    let mut item_stmt = conn.prepare(
-        "SELECT pay_link_id, pay_link_slug, title_snapshot, currency,
-                unit_amount_str, unit_amount_minor, quantity
-         FROM invoice_line_items
-         WHERE store_id = ?1 AND invoice_id = ?2
-         ORDER BY position ASC, id ASC",
-    )?;
+         LIMIT ?2"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt
+        .query_map(params![store_id, MAX_ORDERS_CSV_ROWS], |r| {
+            let created_at: i64 = r.get(2)?;
+            let paid_at_ts: i64 = r.get::<_, Option<i64>>(8)?.unwrap_or(created_at);
+            Ok(OrdersCsvRow {
+                invoice_id: r.get(0)?,
+                handled_at: r.get(1)?,
+                status: r.get(3)?,
+                amount_sats: r.get(4)?,
+                paid_sats: r.get(5)?,
+                fiat_currency: r.get(6)?,
+                fiat_amount: r.get(7)?,
+                paid_at_ts,
+                meta_raw: r.get(9)?,
+                raw_note: r.get(10)?,
+                contact_enc: r.get(11)?,
+                receipt_id: r.get(12)?,
+                line_items: Vec::new(),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if !rows.is_empty() {
+        let has_line_items: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM invoice_line_items WHERE store_id = ?1)",
+            params![store_id],
+            |r| Ok(r.get::<_, i64>(0)? != 0),
+        )?;
+        if has_line_items {
+            let mut item_stmt = conn.prepare(
+                "SELECT pay_link_id, pay_link_slug, title_snapshot, currency,
+                        unit_amount_str, unit_amount_minor, quantity
+                 FROM invoice_line_items
+                 WHERE store_id = ?1 AND invoice_id = ?2
+                 ORDER BY position ASC, id ASC",
+            )?;
+            for row in &mut rows {
+                row.line_items = item_stmt
+                    .query_map(params![store_id, &row.invoice_id], line_item_from_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// Pure-CPU renderer for [`OrdersCsvRow`]s (decrypts buyer contacts, parses
+/// metadata, and formats UTF-8 CSV with Excel BOM and formula neutralization).
+/// Safe to execute on `spawn_blocking` outside the SQLite connection mutex.
+pub fn render_orders_csv(store_id: &str, rows: &[OrdersCsvRow]) -> String {
+    use crate::routes::invoices::push_csv_cell;
+    use std::fmt::Write as _;
+
     let mut out = String::from(
         "\u{feff}receipt_ref,fulfillment_status,paid_at,processed_at,item_title,item_slug,quantity,payment_status,paid_sats,expected_sats,fiat_currency,fiat_amount,buyer_email,buyer_contact_handle,note,invoice_id\r\n",
     );
-    let mut rows = stmt.query(params![store_id, i64::from(open_only), MAX_ORDERS_CSV_ROWS])?;
-    while let Some(r) = rows.next()? {
-        let invoice_id: String = r.get(0)?;
-        let handled_at: Option<i64> = r.get(1)?;
-        let created_at: i64 = r.get(2)?;
-        let status: String = r.get(3)?;
-        let amount_sats: i64 = r.get(4)?;
-        let paid_sats: i64 = r.get(5)?;
-        let fiat_currency: Option<String> = r.get(6)?;
-        let fiat_amount: Option<String> = r.get(7)?;
-        let paid_at_ts: i64 = r.get::<_, Option<i64>>(8)?.unwrap_or(created_at);
-        let meta_raw: String = r.get(9)?;
-        let raw_note: Option<String> = r.get(10)?;
-        let contact_enc: Option<String> = r.get(11)?;
-        let receipt_id: Option<String> = r.get(12)?;
-
-        let meta =
-            serde_json::from_str::<serde_json::Value>(&meta_raw).unwrap_or(serde_json::Value::Null);
+    for row in rows {
+        let meta = serde_json::from_str::<serde_json::Value>(&row.meta_raw)
+            .unwrap_or(serde_json::Value::Null);
         let meta_slug = meta
             .get("pay_link_slug")
             .and_then(|v| v.as_str())
@@ -3077,45 +3229,51 @@ pub fn export_orders_csv(
             meta_title.to_string()
         };
 
-        let line_items: Vec<StoredLineItem> = item_stmt
-            .query_map(params![store_id, &invoice_id], line_item_from_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        let (csv_title, csv_slug, csv_qty): (String, String, u32) = if line_items.len() > 1 {
-            let full_title = line_items
+        let (csv_title, csv_slug, csv_qty): (String, String, u32) = if row.line_items.len() > 1 {
+            let full_title = row
+                .line_items
                 .iter()
                 .map(|it| format!("{} × {}", it.title, it.quantity))
                 .collect::<Vec<_>>()
                 .join("; ");
-            let slugs = line_items
+            let slugs = row
+                .line_items
                 .iter()
                 .map(|it| it.slug.as_str())
                 .collect::<Vec<_>>()
                 .join(",");
-            let total_units = line_items
+            let total_units = row
+                .line_items
                 .iter()
                 .fold(0u32, |acc, it| acc.saturating_add(it.quantity));
             (full_title, slugs, total_units)
-        } else if let Some(only) = line_items.first() {
+        } else if let Some(only) = row.line_items.first() {
             (only.title.clone(), only.slug.clone(), only.quantity)
         } else {
             (meta_title.to_string(), meta_slug.to_string(), meta_qty)
         };
 
-        let note = raw_note
+        let note = row
+            .raw_note
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != meta_title && *s != default_label)
             .unwrap_or("");
-        let contact = contact_enc
+        let contact = row
+            .contact_enc
             .as_deref()
-            .and_then(|enc| decrypt_contact(store_id, &invoice_id, enc));
-        let receipt_ref = receipt_id
+            .and_then(|enc| decrypt_contact(store_id, &row.invoice_id, enc));
+        let receipt_ref = row
+            .receipt_id
             .as_deref()
             .map(crate::receipts::format_reference)
             .unwrap_or_default();
-        let paid_at_str = crate::util::to_rfc3339(paid_at_ts);
-        let processed_at_str = handled_at.map(crate::util::to_rfc3339).unwrap_or_default();
-        let fulfillment_status = if handled_at.is_some() {
+        let paid_at_str = crate::util::to_rfc3339(row.paid_at_ts);
+        let processed_at_str = row
+            .handled_at
+            .map(crate::util::to_rfc3339)
+            .unwrap_or_default();
+        let fulfillment_status = if row.handled_at.is_some() {
             "processed"
         } else {
             "open"
@@ -3134,11 +3292,11 @@ pub fn export_orders_csv(
         push_csv_cell(&mut out, &csv_slug);
         out.push(',');
         let _ = write!(&mut out, "{csv_qty},");
-        push_csv_cell(&mut out, &status);
-        let _ = write!(&mut out, ",{paid_sats},{amount_sats},");
-        push_csv_cell(&mut out, fiat_currency.as_deref().unwrap_or(""));
+        push_csv_cell(&mut out, &row.status);
+        let _ = write!(&mut out, ",{},{},", row.paid_sats, row.amount_sats);
+        push_csv_cell(&mut out, row.fiat_currency.as_deref().unwrap_or(""));
         out.push(',');
-        push_csv_cell(&mut out, fiat_amount.as_deref().unwrap_or(""));
+        push_csv_cell(&mut out, row.fiat_amount.as_deref().unwrap_or(""));
         out.push(',');
         push_csv_cell(
             &mut out,
@@ -3158,10 +3316,26 @@ pub fn export_orders_csv(
         out.push(',');
         push_csv_cell(&mut out, note);
         out.push(',');
-        push_csv_cell(&mut out, &invoice_id);
+        push_csv_cell(&mut out, &row.invoice_id);
         out.push_str("\r\n");
     }
-    Ok(out)
+    out
+}
+
+/// Render One-page store fulfillment orders as a UTF-8 CSV (with BOM for Excel)
+/// containing receipt references, fulfillment status, item details, amounts,
+/// decrypted buyer email/handle, and optional notes.
+///
+/// When `open_only` is true, only unprocessed orders (`handled_at IS NULL`) are
+/// exported so owners can send a clean fulfillment batch straight to shipping or
+/// delivery tools without filtering out already-processed orders.
+pub fn export_orders_csv(
+    conn: &Connection,
+    store_id: &str,
+    open_only: bool,
+) -> Result<String, AppError> {
+    let rows = load_orders_csv_rows(conn, store_id, open_only)?;
+    Ok(render_orders_csv(store_id, &rows))
 }
 
 /// Mark a Store item order processed (`handled = true`) or reopen it (`handled = false`).
@@ -3643,15 +3817,23 @@ pub fn render_directory_html_full(
         "<main class=\"store-main\">"
     };
     let clock = now.unwrap_or(0);
-    // Keep single-item stores and tip jars completely uncluttered: only show
-    // cart controls when at least 2 buyable fixed-price items exist and the
-    // server is not paused.
-    let cart_eligible_count = if paused {
-        0
-    } else {
-        links.iter().filter(|l| is_cart_eligible(l, clock)).count()
-    };
-    let cart_enabled = cart_eligible_count >= 2;
+    // Keep single-item stores, tip jars, and mixed single-currency items
+    // uncluttered: only enable cart controls when at least 2 buyable
+    // fixed-price items share the same currency and the server is not paused.
+    let mut eligible_by_currency: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    if !paused {
+        for l in links {
+            if is_cart_eligible(l, clock)
+                && effective_cart_max_quantity(l, clock, server_max_sats) > 0
+            {
+                *eligible_by_currency
+                    .entry(l.currency.to_ascii_uppercase())
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+    let cart_enabled = eligible_by_currency.values().any(|&n| n >= 2);
 
     let items_html = if links.is_empty() {
         "<p class=\"muted\">No payment pages are active right now.</p>".to_string()
@@ -3714,14 +3896,23 @@ pub fn render_directory_html_full(
                 },
             };
             if cart_enabled {
-                let actions_html = if let Some(ref fixed) = l.fixed_amount {
-                    let max_qty = effective_cart_max_quantity(l, clock, server_max_sats);
-                    if is_cart_eligible(l, clock) && max_qty > 0 {
-                        let safe_unit = escape_html(fixed);
-                        let safe_cur = escape_html(&l.currency);
-                        format!(
-                            "<div class=\"card-actions hidden\" data-cart-item data-slug=\"{safe_slug}\" data-title=\"{safe_title}\" data-unit=\"{safe_unit}\" data-currency=\"{safe_cur}\" data-max-qty=\"{max_qty}\" data-href=\"/pay/{safe_slug}\"><button type=\"button\" class=\"btn cart-add-btn\">+ Add to cart</button></div>"
-                        )
+                let currency_has_pair = eligible_by_currency
+                    .get(&l.currency.to_ascii_uppercase())
+                    .copied()
+                    .unwrap_or(0)
+                    >= 2;
+                let actions_html = if currency_has_pair {
+                    if let Some(ref fixed) = l.fixed_amount {
+                        let max_qty = effective_cart_max_quantity(l, clock, server_max_sats);
+                        if is_cart_eligible(l, clock) && max_qty > 0 {
+                            let safe_unit = escape_html(fixed);
+                            let safe_cur = escape_html(&l.currency);
+                            format!(
+                                "<div class=\"card-actions hidden\" data-cart-item data-slug=\"{safe_slug}\" data-title=\"{safe_title}\" data-unit=\"{safe_unit}\" data-currency=\"{safe_cur}\" data-max-qty=\"{max_qty}\" data-href=\"/pay/{safe_slug}\"><button type=\"button\" class=\"btn cart-add-btn\">+ Add to cart</button></div>"
+                            )
+                        } else {
+                            String::new()
+                        }
                     } else {
                         String::new()
                     }
@@ -3744,7 +3935,7 @@ pub fn render_directory_html_full(
     let cart_bar_and_script = if cart_enabled {
         "<div id=\"cart-bar\" class=\"cart-bar hidden\" role=\"region\" aria-label=\"Shopping cart\">\n\
 <div class=\"cart-bar-inner\">\n\
-<div class=\"cart-bar-summary\"><strong id=\"cart-bar-count\">0 items</strong><span id=\"cart-bar-total\" class=\"cart-bar-total\"></span></div>\n\
+<div class=\"cart-bar-summary\" aria-live=\"polite\" aria-atomic=\"true\"><strong id=\"cart-bar-count\">0 items</strong><span id=\"cart-bar-total\" class=\"cart-bar-total\"></span></div>\n\
 <div class=\"cart-bar-actions\"><button type=\"button\" id=\"cart-bar-clear\" class=\"cart-clear-link\">Clear</button><a id=\"cart-bar-go\" class=\"btn primary cart-go-btn\" href=\"/pay/cart\">Review &amp; pay →</a></div>\n\
 </div>\n\
 </div>\n\
@@ -4300,6 +4491,7 @@ pub fn render_cart_html(
         .unwrap_or("");
     let safe_currency = escape_html(currency);
     let had_query_attr = if opts.had_query_items { "1" } else { "0" };
+    let paused_attr = if opts.paused { "1" } else { "0" };
 
     let require_contact = items.iter().any(|it| it.link.require_contact);
     let allow_note = items.iter().any(|it| it.link.allow_note);
@@ -4402,7 +4594,7 @@ pub fn render_cart_html(
 
         let unit_word = if total_units == 1 { "item" } else { "items" };
         body.push_str(&format!(
-            "<div class=\"amt-box cart-total-box\">\n\
+            "<div class=\"amt-box cart-total-box\" aria-live=\"polite\" aria-atomic=\"true\">\n\
 <div class=\"amt-lbl\">Total (<span id=\"cart-unit-count\">{total_units} {unit_word}</span>)</div>\n\
 <div class=\"amt\" id=\"cart-grand-total\">{safe_total_display}</div>\n\
 </div>\n"
@@ -4500,7 +4692,7 @@ pub fn render_cart_html(
 <link rel=\"stylesheet\" href=\"/assets/pay.css\">\n\
 </head>\n\
 <body>\n\
-<main data-cart-page=\"1\" data-had-query=\"{had_query_attr}\" data-currency=\"{safe_currency}\" data-max-items=\"{MAX_CART_ITEMS}\" data-max-units=\"{MAX_CART_TOTAL_UNITS}\">\n\
+<main data-cart-page=\"1\" data-had-query=\"{had_query_attr}\" data-paused=\"{paused_attr}\" data-currency=\"{safe_currency}\" data-max-items=\"{MAX_CART_ITEMS}\" data-max-units=\"{MAX_CART_TOTAL_UNITS}\">\n\
 {test_banner}\
 <article class=\"sheet\">\n\
 <header><div class=\"brand\">{logo}<div><h1>{safe_store}</h1><div class=\"sub\">Your cart · Bitcoin checkout</div></div></div></header>\n\
@@ -7650,6 +7842,15 @@ mod tests {
         assert!(resolve_cart_charge(&[(&coffee, 1)], None, 10_000_000).is_err());
         assert!(resolve_cart_charge(&[(&coffee, 1)], Some(&jpy_q), 10_000_000).is_err());
         assert!(resolve_cart_charge(&[(&sats_a, 2)], None, 2_000).is_err()); // > server_max_sats
+                                                                             // Per-link max_sats enforced on both SATS and fiat lines.
+        let mut sats_capped = sats_a.clone();
+        sats_capped.max_sats = Some(2_000);
+        assert!(resolve_cart_charge(&[(&sats_capped, 2)], None, 100_000).is_err()); // 2,400 > 2,000
+        assert!(resolve_cart_charge(&[(&sats_capped, 1)], None, 100_000).is_ok()); // 1,200 <= 2,000
+        let mut fiat_capped = coffee.clone();
+        fiat_capped.max_sats = Some(25_000);
+        assert!(resolve_cart_charge(&[(&fiat_capped, 2)], Some(&q), 10_000_000).is_err()); // 39,980 > 25,000
+        assert!(resolve_cart_charge(&[(&fiat_capped, 1)], Some(&q), 10_000_000).is_ok()); // 19,990 <= 25,000
         sats_a.min_sats = 5_000;
         assert!(resolve_cart_charge(&[(&sats_a, 1)], None, 100_000).is_err()); // < min_sats
 
@@ -7777,9 +7978,11 @@ mod tests {
                 now,
             )?;
 
-            // Open invoice cap tracks BOTH items in the cart.
-            assert_eq!(count_open_invoices_for_link(conn, &coffee.id, now)?, 1);
-            assert_eq!(count_open_invoices_for_link(conn, &mug.id, now)?, 1);
+            // Multi-item cart counts toward the shared multi-item cart pool,
+            // leaving per-link open caps isolated so direct `/pay/{slug}` cannot be starved.
+            assert_eq!(count_open_cart_invoices(conn, now)?, 1);
+            assert_eq!(count_open_invoices_for_link(conn, &coffee.id, now)?, 0);
+            assert_eq!(count_open_invoices_for_link(conn, &mug.id, now)?, 0);
 
             // Settle: coffee sold_count = 2 (ok), mug sold_count = 3 > 2 (oversold!).
             conn.execute(
@@ -7856,6 +8059,9 @@ mod tests {
                     line_total_display: "USD 20.00".into(),
                 }],
             )?;
+            // Single-item cart counts toward the link's own per-link open cap.
+            assert_eq!(count_open_invoices_for_link(conn, &coffee.id, now)?, 1);
+            assert_eq!(count_open_cart_invoices(conn, now)?, 0);
             conn.execute(
                 "UPDATE invoices SET status = 'paid', paid_sats = 20000, paid_at = ?1 WHERE id = 'inv_cart_one'",
                 params![now + 10],
@@ -7904,7 +8110,26 @@ mod tests {
         assert!(!dir_one.contains("pay-cart.js"));
         assert!(!dir_one.contains("id=\"cart-bar\""));
 
-        // 2 fixed items => progressive cart controls + sticky cart bar + pay-cart.js.
+        // 1 USD + 1 EUR fixed item => NO cart chrome (currencies cannot be combined).
+        let mut eur_tea = a.clone();
+        eur_tea.id = "pl_tea".into();
+        eur_tea.slug = "tea".into();
+        eur_tea.title = "Euro Tea".into();
+        eur_tea.currency = "EUR".into();
+        eur_tea.fixed_amount = Some("10.00".into());
+        let dir_mixed_one = render_directory_html_full(
+            "Shop",
+            None,
+            &[a.clone(), eur_tea.clone()],
+            false,
+            false,
+            Some(1_700_000_000),
+            Some(1_000_000),
+        );
+        assert!(!dir_mixed_one.contains("data-cart-catalog"));
+        assert!(!dir_mixed_one.contains("pay-cart.js"));
+
+        // 2 USD fixed items + 1 lone EUR item + tip jar => cart controls on USD items only.
         let mut b = a.clone();
         b.id = "pl_b".into();
         b.slug = "mug".into();
@@ -7917,7 +8142,7 @@ mod tests {
         let dir_two = render_directory_html_full(
             "Shop",
             None,
-            &[a.clone(), b.clone(), tip.clone()],
+            &[a.clone(), b.clone(), eur_tea, tip.clone()],
             false,
             false,
             Some(1_700_000_000),
@@ -7927,8 +8152,10 @@ mod tests {
         assert!(dir_two.contains("class=\"card-actions hidden\""));
         assert!(dir_two.contains("data-slug=\"coffee\""));
         assert!(dir_two.contains("data-slug=\"mug\""));
+        assert!(!dir_two.contains("data-slug=\"tea\""));
         assert!(!dir_two.contains("data-slug=\"tip\""));
         assert!(dir_two.contains("id=\"cart-bar\""));
+        assert!(dir_two.contains("class=\"cart-bar-summary\" aria-live=\"polite\""));
         assert!(dir_two.contains("<script src=\"/assets/pay-cart.js\" defer></script>"));
         assert!(!dir_two.contains("style=\""));
 
@@ -8010,6 +8237,8 @@ mod tests {
                 had_query_items: true,
             },
         );
+        assert!(cart_html.contains("data-paused=\"0\""));
+        assert!(cart_html.contains("class=\"amt-box cart-total-box\" aria-live=\"polite\""));
         assert!(cart_html.contains("Coffee &lt;Roast&gt;"));
         assert!(cart_html.contains("value=\"coffee:2,mug:1\""));
         assert!(cart_html.contains("USD 55.00"));
@@ -8024,6 +8253,22 @@ mod tests {
         assert!(!cart_html.contains("style=\""));
         assert!(!cart_html.contains("<style>"));
 
+        // Paused cart page signals data-paused="1" so client JS preserves sessionStorage.
+        let paused_cart_html = render_cart_html(
+            "Roast & Co",
+            None,
+            &review_items,
+            &[],
+            RenderCartOpts {
+                paused: true,
+                had_query_items: true,
+                ..Default::default()
+            },
+        );
+        assert!(paused_cart_html.contains("data-paused=\"1\""));
+        assert!(paused_cart_html.contains("Payments are paused right now."));
+        assert!(!paused_cart_html.contains("id=\"cart-checkout-form\""));
+
         // Empty cart page exposes visible empty state and Browse items CTA.
         let empty_html = render_cart_html(
             "Roast & Co",
@@ -8036,8 +8281,32 @@ mod tests {
             },
         );
         assert!(empty_html.contains("data-had-query=\"0\""));
+        assert!(empty_html.contains("data-paused=\"0\""));
         assert!(empty_html.contains("class=\"cart-empty\""));
         assert!(empty_html.contains("href=\"/pay\">Browse items</a>"));
         assert!(!empty_html.contains("id=\"cart-checkout-form\""));
+    }
+
+    #[test]
+    fn bolt11_description_for_label_caps_utf8_bytes() {
+        assert_eq!(
+            bolt11_description_for_label("  Coffee Beans  "),
+            "Coffee Beans"
+        );
+        let long_ascii = "A".repeat(300);
+        let trunc_ascii = bolt11_description_for_label(&long_ascii);
+        assert!(trunc_ascii.len() <= MAX_BOLT11_DESC_BYTES);
+        assert!(trunc_ascii.ends_with('…'));
+
+        // Multi-byte CJK (3 bytes/char) and emoji (4 bytes/char) stay valid UTF-8 <= cap.
+        let long_cjk = "珈琲".repeat(80);
+        let trunc_cjk = bolt11_description_for_label(&long_cjk);
+        assert!(trunc_cjk.len() <= MAX_BOLT11_DESC_BYTES);
+        assert!(trunc_cjk.ends_with('…'));
+
+        let long_emoji = "☕".repeat(80);
+        let trunc_emoji = bolt11_description_for_label(&long_emoji);
+        assert!(trunc_emoji.len() <= MAX_BOLT11_DESC_BYTES);
+        assert!(trunc_emoji.ends_with('…'));
     }
 }

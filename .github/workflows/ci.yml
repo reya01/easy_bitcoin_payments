@@ -394,10 +394,18 @@ jobs:
 
       - name: The banner has the address and a setup code
         run: |
-          sudo grep -q "https://localhost/setup" /tmp/ebp-info.txt
-          sudo grep -Eq "[A-Z0-9]{4}(-[A-Z0-9]{4})+" /tmp/ebp-info.txt
-          grep -q "https://localhost/setup" /tmp/issue
-          grep -q "https://localhost/setup" /tmp/motd
+          check_banner() {
+            sudo grep -q "https://localhost/setup" /tmp/ebp-info.txt \
+              && sudo grep -Eq "[A-Z0-9]{4}(-[A-Z0-9]{4})+" /tmp/ebp-info.txt \
+              && grep -q "https://localhost/setup" /tmp/issue \
+              && grep -q "https://localhost/setup" /tmp/motd
+          }
+          if ! check_banner; then
+            info="$(sudo tr '\n' ' ' < /tmp/ebp-info.txt 2>/dev/null | cut -c1-300 || true)"
+            tail_log="$(sudo tail -n 15 /tmp/ebp-start.log 2>/dev/null | tr '\n' '|' | cut -c1-500 || true)"
+            echo "::error::vps-rehearsal banner check failed | info=${info} | start_log_tail=${tail_log}"
+            exit 1
+          fi
 
       - name: Padlock side works end to end (Caddy to EBP)
         run: |

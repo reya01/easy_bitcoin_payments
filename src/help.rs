@@ -1414,6 +1414,7 @@ pub const WARNINGS: &[WarningHelp] = &[
     map_warning("exit_leftover_sent", "phone_notice", "emergency-withdrawal", None),
     map_warning("pay_link_oversold", "phone_notice", "rich-pay-pages", Some("On your payment server: Get Paid → Pay Pages → Edit / Restock.")),
     map_warning("pay_link_order_paid", "phone_notice", "rich-pay-pages", Some("On your payment server: Get Paid → Pay Pages → Orders to fulfill.")),
+    map_warning("branta_hourly_cap", "phone_notice", "branta-checkmark", Some("On your payment server: Settings → Safety → Wallet checkmark (Branta).")),
 ];
 
 /// Every answer book article, in curated order.

@@ -580,6 +580,32 @@ pub async fn create(
     ))
 }
 
+static FRESH_LN_IN_FLIGHT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+struct RefreshInFlight(String);
+
+impl RefreshInFlight {
+    fn try_acquire(invoice_id: &str) -> Option<Self> {
+        let mut set = FRESH_LN_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if set.insert(invoice_id.to_string()) {
+            Some(Self(invoice_id.to_string()))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for RefreshInFlight {
+    fn drop(&mut self) {
+        FRESH_LN_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
 /// `POST /api/v1/admin/invoices/{id}/lightning` — a fresh Lightning invoice
 /// once the old one has run out (the Ark address stays the same).
 pub async fn fresh_lightning(
@@ -588,6 +614,11 @@ pub async fn fresh_lightning(
     Path(id): Path<String>,
 ) -> Result<Json<ManualInvoiceResponse>, AppError> {
     require_enabled(&state).await?;
+    let Some(_refresh_guard) = RefreshInFlight::try_acquire(&id) else {
+        return Err(AppError::Conflict(
+            "A fresh Lightning invoice is already being created for this invoice. Please wait a moment.".into(),
+        ));
+    };
     let store_id = auth.store.id.clone();
     let lookup = id.clone();
     let m = state

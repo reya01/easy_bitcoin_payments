@@ -811,3 +811,106 @@ async fn branta_lazy_ark_qr_underpaid_topup_window_and_ttl() {
         );
     }
 }
+
+#[tokio::test]
+async fn head_ark_qr_skips_lazy_branta_and_admin_mutations_record_audit() {
+    let (base, state, store_id, _api_key) = serve().await;
+    let client = reqwest::Client::new();
+    let now = easy_bitcoin_payments::util::now_unix();
+
+    state
+        .db
+        .call(move |c| {
+            br::save_settings(c, true, Some("branta_test_key"), false, 500)?;
+            invoice::insert(
+                c,
+                &invoice::NewInvoice {
+                    id: "inv_qr_head".into(),
+                    store_id,
+                    order_id: None,
+                    amount_sats: 25_000,
+                    fiat_currency: None,
+                    fiat_amount: None,
+                    rate: None,
+                    rate_source: None,
+                    rate_locked_at: None,
+                    ark_address: "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq7701".into(),
+                    expires_at: now + 900,
+                    confs_required: 1,
+                    metadata_json: "{}".into(),
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // HEAD /i/{id}/qr/ark.svg (e.g. link-preview probes) must NOT trigger lazy Branta
+    // registration, while a normal GET with Sec-Fetch-Dest: image DOES.
+    let head_resp = client
+        .head(format!("{base}/i/inv_qr_head/qr/ark.svg"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head_resp.status(), 200);
+    assert!(
+        branta_rows(&state, "inv_qr_head").await.is_empty(),
+        "HEAD /qr/ark.svg must not enqueue paid lazy Branta registration"
+    );
+
+    let doc_dest_resp = client
+        .get(format!("{base}/i/inv_qr_head/qr/ark.svg"))
+        .header("host", "localhost")
+        .header("sec-fetch-dest", "document")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(doc_dest_resp.status(), 200);
+    assert!(
+        branta_rows(&state, "inv_qr_head").await.is_empty(),
+        "non-image Sec-Fetch-Dest must not enqueue paid lazy Branta registration"
+    );
+
+    let img_resp = client
+        .get(format!("{base}/i/inv_qr_head/qr/ark.svg"))
+        .header("host", "localhost")
+        .header("sec-fetch-dest", "image")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(img_resp.status(), 200);
+    assert_eq!(
+        branta_rows(&state, "inv_qr_head").await.len(),
+        1,
+        "GET /qr/ark.svg with Sec-Fetch-Dest: image must enqueue lazy Ark Branta row"
+    );
+
+    // Disabling Branta via admin API records a branta.disabled audit log entry.
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let dis = client
+        .post(format!("{base}/admin/branta/disable"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&json!({
+            "clear_key": false,
+            "admin_password": "a good long password"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dis.status(), 200);
+    let audited: i64 = state
+        .db
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'branta.disabled'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(audited, 1, "branta.disabled must be recorded in audit_log");
+}

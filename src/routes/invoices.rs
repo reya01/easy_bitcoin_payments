@@ -1102,7 +1102,10 @@ pub async fn list(
 /// Append one CSV cell directly to `out`, matching [`csv_cell`] byte-for-byte
 /// without allocating a temporary `String`.
 pub(crate) fn push_csv_cell(out: &mut String, raw: &str) {
-    let formula = raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']);
+    let formula = raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
+        || raw
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            .starts_with(['=', '+', '-', '@', '\t', '\r', '\n']);
     let needs_quote = raw.contains([',', '"', '\n', '\r']);
     if needs_quote {
         out.push('"');
@@ -1358,6 +1361,7 @@ mod csv_tests {
                 _ => {
                     let alphabet = [
                         '=', '+', '-', '@', '\'', '\t', '\r', '\n', ',', '"', 'a', '0', ' ', 'é',
+                        '\u{feff}',
                     ];
                     (0..rng.below(24))
                         .map(|_| alphabet[rng.below(alphabet.len() as u64) as usize])
@@ -1365,7 +1369,11 @@ mod csv_tests {
                 }
             };
             let out = csv_cell(&raw);
-            let expected = if raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) {
+            let is_formula = raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
+                || raw
+                    .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                    .starts_with(['=', '+', '-', '@', '\t', '\r', '\n']);
+            let expected = if is_formula {
                 format!("'{raw}")
             } else {
                 raw.clone()
@@ -1432,6 +1440,17 @@ mod csv_tests {
         );
         assert_eq!(lines[1], expected_row);
         assert_eq!(lines[2], "");
+    }
+
+    #[test]
+    fn csv_cell_defuses_leading_bom_and_whitespace_formulas() {
+        assert_eq!(
+            csv_cell("\u{feff}=HYPERLINK(\"https://evil\")"),
+            "\"'\u{feff}=HYPERLINK(\"\"https://evil\"\")\""
+        );
+        assert_eq!(csv_cell(" =1+1"), "' =1+1");
+        assert_eq!(csv_cell("\u{feff} +SUM(A1)"), "'\u{feff} +SUM(A1)");
+        assert_eq!(csv_cell("normal text"), "normal text");
     }
 }
 

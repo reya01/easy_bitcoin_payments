@@ -648,7 +648,7 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO settings (key, value) VALUES ('branta_enabled', '1')",
+            "INSERT INTO settings (key, value, updated_at) VALUES ('branta_enabled', '1', 1700000000)",
             [],
         )
         .unwrap();
@@ -715,7 +715,7 @@ mod tests {
         }
         conn_v28
             .execute(
-                "INSERT INTO settings (key, value) VALUES ('branta_enabled', '1'), ('branta_min_sats_enabled', '1')",
+                "INSERT INTO settings (key, value, updated_at) VALUES ('branta_enabled', '1', 1700000000), ('branta_min_sats_enabled', '1', 1700000000)",
                 [],
             )
             .unwrap();

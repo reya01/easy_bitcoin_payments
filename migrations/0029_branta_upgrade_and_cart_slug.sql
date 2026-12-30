@@ -9,8 +9,8 @@
 --    before 'cart' was reserved for /pay/cart) so it stays reachable instead of
 --    being shadowed by the storefront cart route.
 
-INSERT OR IGNORE INTO settings (key, value)
-SELECT 'branta_min_sats_enabled', '0'
+INSERT OR IGNORE INTO settings (key, value, updated_at)
+SELECT 'branta_min_sats_enabled', '0', CAST(strftime('%s','now') AS INTEGER)
 FROM settings
 WHERE key = 'branta_enabled' AND value = '1';
 

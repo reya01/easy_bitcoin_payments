@@ -2223,7 +2223,8 @@ pub fn filter_still_open_invoice_ids(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let json_ids = serde_json::to_string(ids)?;
+    let json_ids = serde_json::to_string(ids)
+        .map_err(|e| AppError::Internal(format!("json encode failed: {e}")))?;
     let mut stmt = conn.prepare(
         "SELECT id FROM invoices
          WHERE id IN (SELECT value FROM json_each(?1))
@@ -2710,7 +2711,8 @@ pub fn get_by_slugs(
     if clean.is_empty() {
         return Ok(HashMap::new());
     }
-    let json_slugs = serde_json::to_string(&clean)?;
+    let json_slugs = serde_json::to_string(&clean)
+        .map_err(|e| AppError::Internal(format!("json encode failed: {e}")))?;
     let mut stmt = conn.prepare(
         "SELECT p.id, p.store_id, p.slug, p.title, p.description, p.currency, p.fixed_amount,
                 p.presets_json, p.allow_custom, p.min_sats, p.max_sats, p.allow_note,

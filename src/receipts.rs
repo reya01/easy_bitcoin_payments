@@ -149,6 +149,11 @@ pub struct BuyerReceiptView {
     /// True for Pay Page Store orders (tracks fulfillment / buyer contact) so
     /// the receipt confirms the seller was notified to fulfill the order.
     pub is_store_order: bool,
+    /// True when buyer contact info was collected on this invoice (boolean only —
+    /// never exposes PII on shareable receipts).
+    pub has_contact: bool,
+    /// True when this invoice came from a public Pay Page / One-page store.
+    pub is_pay_link: bool,
     /// Itemized line items for multi-item cart receipts (empty on single-item
     /// or non-cart invoices). Contains only merchant-authored item titles and prices.
     pub line_items: Vec<crate::pay_links::StoredLineItem>,
@@ -224,7 +229,8 @@ pub fn lookup_by_token(
                     i.fiat_currency, i.fiat_amount, i.paid_at, i.created_at,
                     i.source, i.note, i.metadata_json,
                     (EXISTS(SELECT 1 FROM pay_link_fulfillments WHERE invoice_id = i.id)
-                     OR EXISTS(SELECT 1 FROM invoice_contacts WHERE invoice_id = i.id))
+                     OR EXISTS(SELECT 1 FROM invoice_contacts WHERE invoice_id = i.id)),
+                    EXISTS(SELECT 1 FROM invoice_contacts WHERE invoice_id = i.id)
              FROM buyer_receipts r
              JOIN invoices i ON i.id = r.invoice_id
              JOIN stores s ON s.id = i.store_id
@@ -250,6 +256,7 @@ pub fn lookup_by_token(
                     r.get::<_, Option<String>>(12)?,
                     r.get::<_, String>(13)?,
                     r.get::<_, i64>(14)? != 0,
+                    r.get::<_, i64>(15)? != 0,
                 ))
             },
         )
@@ -271,6 +278,7 @@ pub fn lookup_by_token(
         note,
         metadata_json,
         has_store_order_rows,
+        db_has_contact,
     )) = row
     else {
         return Ok(None);
@@ -295,7 +303,13 @@ pub fn lookup_by_token(
         .as_ref()
         .and_then(|m| m.get("pay_link_track_order").and_then(|v| v.as_bool()))
         .unwrap_or(false);
-    let is_store_order = source == "pay_link" && (pay_link_track_order || has_store_order_rows);
+    let pay_link_had_contact = parsed_meta
+        .as_ref()
+        .and_then(|m| m.get("pay_link_had_contact").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    let is_pay_link = source == "pay_link";
+    let is_store_order = is_pay_link && (pay_link_track_order || has_store_order_rows);
+    let has_contact = db_has_contact || pay_link_had_contact;
     let pay_link_qty = crate::pay_links::parse_metadata_quantity(&metadata_json);
     let clean_note = note
         .as_deref()
@@ -331,12 +345,12 @@ pub fn lookup_by_token(
         _ => format_reference(&receipt_id),
     };
 
-    let line_items = if source == "pay_link" {
+    let line_items = if is_pay_link {
         crate::pay_links::get_invoice_line_items(conn, &invoice_id)?
     } else {
         Vec::new()
     };
-    let shipping_display = if source == "pay_link" {
+    let shipping_display = if is_pay_link {
         parsed_meta
             .as_ref()
             .and_then(crate::pay_links::format_metadata_shipping)
@@ -357,6 +371,8 @@ pub fn lookup_by_token(
         created_at,
         item_label,
         is_store_order,
+        has_contact,
+        is_pay_link,
         line_items,
         shipping_display,
     }))
@@ -464,17 +480,27 @@ pub fn render_receipt_html(
     } else {
         "Amount paid"
     };
+    let contact_note = if v.is_store_order && v.has_contact {
+        " They'll reach out using the contact info you provided."
+    } else {
+        ""
+    };
     let ok_msg = match (v.status, v.is_store_order) {
-        (InvoiceStatus::Overpaid, true) => {
-            "<strong>Order received (overpaid).</strong> The seller has been notified to fulfill your order. Keep your reference above — and please contact the store about the extra amount you sent."
-        }
+        (InvoiceStatus::Overpaid, true) => format!(
+            "<strong>Order received (overpaid).</strong> The seller has been notified to fulfill your order.{contact_note} Keep your reference above — and please contact the store about the extra amount you sent."
+        ),
         (InvoiceStatus::Overpaid, false) => {
-            "<strong>Payment complete (overpaid).</strong> If you sent extra by mistake, please contact the store with your reference above."
+            "<strong>Payment complete (overpaid).</strong> If you sent extra by mistake, please contact the store with your reference above.".to_string()
         }
-        (_, true) => {
-            "<strong>Order received.</strong> The seller has been notified to fulfill your order. Save this receipt and keep your reference above in case you need to contact the store."
-        }
-        (_, false) => "<strong>Payment complete.</strong> Thank you!",
+        (_, true) => format!(
+            "<strong>Order received.</strong> The seller has been notified to fulfill your order.{contact_note} Save this receipt and keep your reference above in case you need to contact the store."
+        ),
+        (_, false) => "<strong>Payment complete.</strong> Thank you!".to_string(),
+    };
+    let noprint_back = if v.is_pay_link {
+        "<br><a class=\"noprint-back\" href=\"/pay\">← Back to store</a>"
+    } else {
+        ""
     };
     let overpaid_row = if v.status == InvoiceStatus::Overpaid {
         format!(
@@ -497,7 +523,7 @@ pub fn render_receipt_html(
 </head>\n\
 <body>\n\
 <main>\n\
-<div class=\"noprint\">Save or bookmark this page, or use your browser's <strong>Print</strong> menu (Ctrl+P / Cmd+P, or Share → Print on a phone) to <strong>Save as PDF</strong>.</div>\n\
+<div class=\"noprint\">Save, screenshot, or bookmark this page, or use your browser's <strong>Print</strong> menu (Ctrl+P / Cmd+P, or Share → Print on a phone) to <strong>Save as PDF</strong>.{noprint_back}</div>\n\
 {test_html}\n\
 <article class=\"sheet\">\n\
 <header><div class=\"brand\">{logo_html}<div><h1>{safe_store}</h1><div class=\"sub\">Payment receipt</div></div></div><span class=\"pill ok\">{status_text}</span></header>\n\
@@ -721,6 +747,8 @@ mod tests {
                 created_at: 1_700_000_000,
                 item_label,
                 is_store_order: rng.below(2) == 0,
+                has_contact: rng.below(2) == 0,
+                is_pay_link: rng.below(2) == 0,
                 line_items: Vec::new(),
                 shipping_display: None,
             };
@@ -762,6 +790,8 @@ mod tests {
             created_at: 1_764_000_000,
             item_label: Some("Matcha".to_string()),
             is_store_order: false,
+            has_contact: false,
+            is_pay_link: false,
             line_items: Vec::new(),
             shipping_display: None,
         };

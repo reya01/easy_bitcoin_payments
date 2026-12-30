@@ -2250,6 +2250,31 @@ pub fn filter_still_open_invoice_ids(
     Ok(out)
 }
 
+/// Return the earliest `expires_at` Unix timestamp among the still-open Pay Page
+/// invoices in `ids` so the per-IP open-invoice cap error can tell the buyer
+/// approximately how many minutes remain until the oldest open payment expires.
+pub fn oldest_open_invoice_expires_at(
+    conn: &Connection,
+    ids: &[String],
+    now: i64,
+) -> Result<Option<i64>, AppError> {
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let json_ids = serde_json::to_string(ids)
+        .map_err(|e| AppError::Internal(format!("json encode failed: {e}")))?;
+    let earliest: Option<i64> = conn.query_row(
+        "SELECT MIN(expires_at) FROM invoices
+         WHERE id IN (SELECT value FROM json_each(?1))
+           AND source = 'pay_link'
+           AND status IN ('pending', 'underpaid')
+           AND expires_at > ?2",
+        params![json_ids, now],
+        |r| r.get(0),
+    )?;
+    Ok(earliest)
+}
+
 /// Mark a newly inserted invoice as originating from a public payment link.
 pub fn finish_new_invoice(
     conn: &Connection,
@@ -4516,6 +4541,12 @@ pub struct RenderLinkOpts<'a> {
     /// True when the storefront has at least one other buyable fixed-price item,
     /// enabling progressive "Add to cart" + "Cart (N)" controls on this page.
     pub cart_enabled: bool,
+    /// True when the storefront as a whole has multi-item cart enabled, so the
+    /// "Cart (N)" header pill stays visible even while viewing a non-cart item.
+    pub storefront_cart_enabled: bool,
+    /// True when the rendered error banner is the per-IP open-invoice cap, so
+    /// client JS can offer a link back to the buyer's last open checkout.
+    pub open_limit_hit: bool,
 }
 
 /// Server-side rendered HTML for `GET /pay/{slug}` (and validation errors on `POST`).
@@ -4599,6 +4630,10 @@ pub fn render_link_html_with_opts(
         format!("<p class=\"desc\">{}</p>\n", escape_html(&link.description))
     };
     let err_html = match opts.error_msg {
+        Some(e) if opts.open_limit_hit => format!(
+            "<div class=\"err\" id=\"pay-open-limit-err\" data-open-limit=\"1\" role=\"alert\">{}</div>\n",
+            escape_html(e)
+        ),
         Some(e) => format!(
             "<div class=\"err\" role=\"alert\">{}</div>\n",
             escape_html(e)
@@ -4614,9 +4649,11 @@ pub fn render_link_html_with_opts(
         0
     };
     let show_item_cart = cart_max_qty > 0;
+    let show_cart_pill =
+        is_available && link.show_in_directory && (show_item_cart || opts.storefront_cart_enabled);
     let back_catalog_html = if is_available && link.show_in_directory {
         match safe_storefront {
-            Some(href) if show_item_cart => format!(
+            Some(href) if show_cart_pill => format!(
                 "<div class=\"back-catalog-wrap cart-top-row\"><a class=\"back-catalog\" href=\"{}\">← All items</a><a id=\"cart-header-pill\" class=\"cart-pill hidden\" href=\"/pay/cart\">Cart (0)</a></div>\n",
                 escape_html(href)
             ),
@@ -4635,6 +4672,20 @@ pub fn render_link_html_with_opts(
             escape_html(href)
         ),
         None => String::new(),
+    };
+
+    let item_cart_html = if show_item_cart {
+        let safe_fixed = escape_html(link.fixed_amount.as_deref().unwrap_or(""));
+        let safe_currency = escape_html(&link.currency);
+        format!(
+            "<div id=\"item-cart-box\" class=\"item-cart-box hidden\" data-cart-single data-slug=\"{safe_slug}\" data-title=\"{safe_title}\" data-unit=\"{safe_fixed}\" data-currency=\"{safe_currency}\" data-max-qty=\"{cart_max_qty}\" data-max-items=\"{MAX_CART_ITEMS}\" data-max-units=\"{MAX_CART_TOTAL_UNITS}\">\n\
+<button type=\"button\" class=\"btn cart-secondary-btn\" id=\"item-add-cart-btn\">Add to cart</button>\n\
+<div id=\"item-cart-feedback\" class=\"cart-added-box hidden\" role=\"status\" aria-live=\"polite\"></div>\n\
+</div>\n\
+<div id=\"item-solo-divider\" class=\"contact-or hidden\" aria-hidden=\"true\"><span>or buy just this item now</span></div>\n"
+        )
+    } else {
+        String::new()
     };
 
     let mut load_qty_script = false;
@@ -4668,12 +4719,16 @@ pub fn render_link_html_with_opts(
         // tap on a slow mobile connection (or with JS off) cannot submit an
         // empty nonce and burn rate-limit budget before pay-pow.js runs.
         let pow_disabled = if opts.pow.is_some() { " disabled" } else { "" };
+        let pow_status_html = if opts.pow.is_some() {
+            "<p class=\"muted\" id=\"pow-status\" role=\"status\" aria-live=\"polite\">Quick anti-spam check…</p>\n"
+        } else {
+            ""
+        };
         let mut body = format!("<form method=\"post\" action=\"/pay/{safe_slug}\"{pow_attr}>\n");
         if let Some(c) = opts.pow {
             body.push_str(&format!(
                 "<input type=\"hidden\" name=\"pow_challenge\" value=\"{}\" autocomplete=\"off\">\n\
 <input type=\"hidden\" name=\"pow_nonce\" id=\"pow-nonce\" value=\"\" autocomplete=\"off\">\n\
-<p class=\"muted\" id=\"pow-status\" role=\"status\" aria-live=\"polite\">Quick anti-spam check…</p>\n\
 <noscript><div class=\"err\" role=\"alert\">This payment page needs JavaScript for a quick anti-spam check. Enable JavaScript and reload.</div></noscript>\n",
                 escape_html(&c.token)
             ));
@@ -4729,9 +4784,10 @@ pub fn render_link_html_with_opts(
 <legend class=\"contact-legend\">How should the seller reach you? (enter at least one)</legend>\n\
 <label class=\"lbl\" for=\"contact_email\">Email address</label>\n\
 <input id=\"contact_email\" name=\"contact_email\" type=\"email\" maxlength=\"{MAX_CONTACT_EMAIL_LEN}\" autocomplete=\"email\" autocapitalize=\"none\" autocorrect=\"off\" placeholder=\"you@example.com\"{email_val}>\n\
-<label class=\"lbl\" for=\"contact_handle\">Nostr npub (White Noise chat) or X @handle</label>\n\
-<input id=\"contact_handle\" name=\"contact_handle\" type=\"text\" maxlength=\"{MAX_CONTACT_HANDLE_LEN}\" autocomplete=\"off\" autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" placeholder=\"npub1… or @yourhandle\"{handle_val}>\n\
-<p class=\"contact-hint\">For Nostr, enter your npub1… that can be contacted via White Noise chat. For X, enter your @handle. {contact_purpose}</p>\n\
+<div class=\"contact-or\" aria-hidden=\"true\"><span>or</span></div>\n\
+<label class=\"lbl\" for=\"contact_handle\">Or X @handle / Nostr npub for White Noise chat (optional if email entered)</label>\n\
+<input id=\"contact_handle\" name=\"contact_handle\" type=\"text\" maxlength=\"{MAX_CONTACT_HANDLE_LEN}\" autocomplete=\"off\" autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" placeholder=\"@yourhandle or npub1…\"{handle_val}>\n\
+<p class=\"contact-hint\">For X, enter your @handle. For Nostr, enter your npub1… that can be contacted via White Noise chat. {contact_purpose}</p>\n\
 </fieldset>\n"
                 ));
             }
@@ -4745,18 +4801,24 @@ pub fn render_link_html_with_opts(
                         format!(" value=\"{}\"", escape_html(&cut))
                     })
                     .unwrap_or_default();
+                let ship_note_hint = if has_shipping {
+                    "<p class=\"note-hint\" id=\"note-ship-hint\">No need to put your shipping address here — the seller will ask you directly after payment.</p>\n"
+                } else {
+                    ""
+                };
                 fields.push_str(&format!(
                     "<label class=\"lbl\" for=\"note\">Note (optional)</label>\n\
-<input id=\"note\" name=\"note\" type=\"text\" maxlength=\"{MAX_NOTE_LEN}\" autocomplete=\"off\" placeholder=\"For example, your order or message\"{note_val}>\n"
+<input id=\"note\" name=\"note\" type=\"text\" maxlength=\"{MAX_NOTE_LEN}\" autocomplete=\"off\" placeholder=\"For example, your order or message\"{note_val}>\n\
+{ship_note_hint}"
                 ));
             }
             fields
         };
 
         if let Some(fixed) = &link.fixed_amount {
-            // Fixed-price Store items show Price, Shipping, Stock, and Quantity
-            // BEFORE Contact & Note so mobile buyers immediately see what it
-            // costs, followed by the primary Pay button at the bottom.
+            // Fixed-price Store items show Price, Shipping, Stock, Quantity, and
+            // (when enabled) Add to cart BEFORE Contact & Note so mobile buyers
+            // can add to cart without scrolling past the direct-buy form.
             let amt_label = escape_html(&format_display_amount(&link.currency, fixed));
             let ship_opt = link
                 .shipping_amount
@@ -4807,7 +4869,9 @@ pub fn render_link_html_with_opts(
                     body.push_str(&format!("<option value=\"{q}\"{sel}>{q}</option>\n"));
                 }
                 body.push_str("</select>\n");
+                body.push_str(&item_cart_html);
                 body.push_str(&build_contact_and_note());
+                body.push_str(pow_status_html);
                 // Neutral SSR label avoids showing a stale 1-unit total when JS is disabled;
                 // pay-qty.js upgrades it to "Pay <total> with Bitcoin" immediately on load.
                 body.push_str(&format!(
@@ -4826,17 +4890,21 @@ pub fn render_link_html_with_opts(
                 body.push_str(&format!(
                     "<div class=\"amt-box\"><div class=\"amt-lbl\">Price</div><div class=\"amt\">{amt_label}</div>{ship_html}{ship_reqs_html}<div class=\"amt-total\">Total: {total_1_label}</div>{stock_html}</div>\n"
                 ));
+                body.push_str(&item_cart_html);
                 body.push_str(&build_contact_and_note());
+                body.push_str(pow_status_html);
                 body.push_str(&format!(
-                    "<button class=\"btn primary\" type=\"submit\"{pow_disabled}>Pay {total_1_label} with Bitcoin</button>\n"
+                    "<button class=\"btn primary\" id=\"pay-submit-btn\" type=\"submit\"{pow_disabled}>Pay {total_1_label} with Bitcoin</button>\n"
                 ));
             } else {
                 body.push_str(&format!(
                     "<div class=\"amt-box\"><div class=\"amt-lbl\">Amount</div><div class=\"amt\">{amt_label}</div>{ship_reqs_html}{stock_html}</div>\n"
                 ));
+                body.push_str(&item_cart_html);
                 body.push_str(&build_contact_and_note());
+                body.push_str(pow_status_html);
                 body.push_str(&format!(
-                    "<button class=\"btn primary\" type=\"submit\"{pow_disabled}>Pay {amt_label} with Bitcoin</button>\n"
+                    "<button class=\"btn primary\" id=\"pay-submit-btn\" type=\"submit\"{pow_disabled}>Pay {amt_label} with Bitcoin</button>\n"
                 ));
             }
         } else if presets_only_with_inputs {
@@ -4863,6 +4931,7 @@ pub fn render_link_html_with_opts(
             }
             body.push_str("</div>\n</fieldset>\n");
             body.push_str(&build_contact_and_note());
+            body.push_str(pow_status_html);
             body.push_str(&format!(
                 "<button class=\"btn primary\" type=\"submit\"{pow_disabled}>Continue to Bitcoin checkout</button>\n"
             ));
@@ -4872,6 +4941,7 @@ pub fn render_link_html_with_opts(
                 body.push('\n');
             }
             body.push_str(&build_contact_and_note());
+            body.push_str(pow_status_html);
             if !link.presets.is_empty() {
                 body.push_str("<div class=\"lbl\">Pick an amount</div>\n<div class=\"presets\">\n");
                 for p in &link.presets {
@@ -4928,25 +4998,12 @@ pub fn render_link_html_with_opts(
         body
     };
 
-    let item_cart_html = if show_item_cart {
-        let safe_fixed = escape_html(link.fixed_amount.as_deref().unwrap_or(""));
-        let safe_currency = escape_html(&link.currency);
-        format!(
-            "<div id=\"item-cart-box\" class=\"item-cart-box hidden\" data-cart-single data-slug=\"{safe_slug}\" data-title=\"{safe_title}\" data-unit=\"{safe_fixed}\" data-currency=\"{safe_currency}\" data-max-qty=\"{cart_max_qty}\" data-max-items=\"{MAX_CART_ITEMS}\" data-max-units=\"{MAX_CART_TOTAL_UNITS}\">\n\
-<button type=\"button\" class=\"btn cart-secondary-btn\" id=\"item-add-cart-btn\">Add to cart</button>\n\
-<div id=\"item-cart-feedback\" class=\"cart-added-box hidden\" role=\"status\" aria-live=\"polite\"></div>\n\
-</div>\n"
-        )
-    } else {
-        String::new()
-    };
-
     let qty_script = if load_qty_script {
         "<script src=\"/assets/pay-qty.js\" defer></script>\n"
     } else {
         ""
     };
-    let cart_script = if show_item_cart {
+    let cart_script = if show_item_cart || show_cart_pill || opts.open_limit_hit {
         "<script src=\"/assets/pay-cart.js\" defer></script>\n"
     } else {
         ""
@@ -4983,7 +5040,6 @@ pub fn render_link_html_with_opts(
 {desc_html}\
 {err_html}\
 {form_html}\n\
-{item_cart_html}\
 <footer><span>{footer_privacy}</span><span>Easy Bitcoin Payments</span></footer>\n\
 </article>\n\
 </main>\n\
@@ -5010,6 +5066,9 @@ pub struct RenderCartOpts<'a> {
     /// (including clearing it when all items became unavailable) rather than
     /// re-redirecting from stale `sessionStorage`.
     pub had_query_items: bool,
+    /// True when the rendered error banner is the per-IP open-invoice cap, so
+    /// client JS can offer a link back to the buyer's last open checkout.
+    pub open_limit_hit: bool,
 }
 
 /// Collect unique non-empty shipping requirements notes across cart `items`,
@@ -5076,6 +5135,10 @@ pub fn render_cart_html(
         nb
     };
     let err_html = match opts.error_msg {
+        Some(e) if opts.open_limit_hit => format!(
+            "<div class=\"err\" id=\"pay-open-limit-err\" data-open-limit=\"1\" role=\"alert\">{}</div>\n",
+            escape_html(e)
+        ),
         Some(e) => format!(
             "<div class=\"err\" role=\"alert\">{}</div>\n",
             escape_html(e)
@@ -5139,6 +5202,11 @@ pub fn render_cart_html(
             None => String::new(),
         };
         let pow_disabled = if opts.pow.is_some() { " disabled" } else { "" };
+        let pow_status_html = if opts.pow.is_some() {
+            "<p class=\"muted\" id=\"pow-status\" role=\"status\" aria-live=\"polite\">Quick anti-spam check…</p>\n"
+        } else {
+            ""
+        };
         let mut body = format!(
             "<form method=\"post\" action=\"/pay/cart\" id=\"cart-checkout-form\"{pow_attr}>\n\
 <input type=\"hidden\" name=\"items\" id=\"cart-items-input\" value=\"{encoded_spec}\">\n"
@@ -5147,7 +5215,6 @@ pub fn render_cart_html(
             body.push_str(&format!(
                 "<input type=\"hidden\" name=\"pow_challenge\" value=\"{}\" autocomplete=\"off\">\n\
 <input type=\"hidden\" name=\"pow_nonce\" id=\"pow-nonce\" value=\"\" autocomplete=\"off\">\n\
-<p class=\"muted\" id=\"pow-status\" role=\"status\" aria-live=\"polite\">Quick anti-spam check…</p>\n\
 <noscript><div class=\"err\" role=\"alert\">This checkout page needs JavaScript for a quick anti-spam check. Enable JavaScript and reload.</div></noscript>\n",
                 escape_html(&c.token)
             ));
@@ -5256,6 +5323,7 @@ pub fn render_cart_html(
 </div>\n"
         ));
 
+        let has_shipping = max_shipping_minor > 0 || !shipping_notes.is_empty();
         if require_contact {
             let email_val = opts
                 .contact_email
@@ -5275,7 +5343,7 @@ pub fn render_cart_html(
                     format!(" value=\"{}\"", escape_html(&cut))
                 })
                 .unwrap_or_default();
-            let contact_purpose = if max_shipping_minor > 0 || !shipping_notes.is_empty() {
+            let contact_purpose = if has_shipping {
                 format!(
                     "The seller will use this to coordinate shipping and fulfil your order; automatically deleted after {CONTACT_RETENTION_DAYS} days."
                 )
@@ -5289,9 +5357,10 @@ pub fn render_cart_html(
 <legend class=\"contact-legend\">How should the seller reach you? (enter at least one)</legend>\n\
 <label class=\"lbl\" for=\"contact_email\">Email address</label>\n\
 <input id=\"contact_email\" name=\"contact_email\" type=\"email\" maxlength=\"{MAX_CONTACT_EMAIL_LEN}\" autocomplete=\"email\" autocapitalize=\"none\" autocorrect=\"off\" placeholder=\"you@example.com\"{email_val}>\n\
-<label class=\"lbl\" for=\"contact_handle\">Nostr npub (White Noise chat) or X @handle</label>\n\
-<input id=\"contact_handle\" name=\"contact_handle\" type=\"text\" maxlength=\"{MAX_CONTACT_HANDLE_LEN}\" autocomplete=\"off\" autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" placeholder=\"npub1… or @yourhandle\"{handle_val}>\n\
-<p class=\"contact-hint\">For Nostr, enter your npub1… that can be contacted via White Noise chat. For X, enter your @handle. {contact_purpose}</p>\n\
+<div class=\"contact-or\" aria-hidden=\"true\"><span>or</span></div>\n\
+<label class=\"lbl\" for=\"contact_handle\">Or X @handle / Nostr npub for White Noise chat (optional if email entered)</label>\n\
+<input id=\"contact_handle\" name=\"contact_handle\" type=\"text\" maxlength=\"{MAX_CONTACT_HANDLE_LEN}\" autocomplete=\"off\" autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" placeholder=\"@yourhandle or npub1…\"{handle_val}>\n\
+<p class=\"contact-hint\">For X, enter your @handle. For Nostr, enter your npub1… that can be contacted via White Noise chat. {contact_purpose}</p>\n\
 </fieldset>\n"
             ));
         }
@@ -5306,16 +5375,23 @@ pub fn render_cart_html(
                     format!(" value=\"{}\"", escape_html(&cut))
                 })
                 .unwrap_or_default();
+            let ship_hint_cls = if has_shipping {
+                "note-hint"
+            } else {
+                "note-hint hidden"
+            };
             body.push_str(&format!(
                 "<div id=\"cart-note-wrap\">\n\
 <label class=\"lbl\" for=\"note\">Note (optional)</label>\n\
 <input id=\"note\" name=\"note\" type=\"text\" maxlength=\"{MAX_NOTE_LEN}\" autocomplete=\"off\" placeholder=\"For example, your order or message\"{note_val}>\n\
+<p class=\"{ship_hint_cls}\" id=\"note-ship-hint\">No need to put your shipping address here — the seller will ask you directly after payment.</p>\n\
 </div>\n"
             ));
         }
 
         body.push_str(&format!(
             "<p class=\"muted cart-cap-note hidden\" id=\"cart-cap-note\" role=\"status\" aria-live=\"polite\"></p>\n\
+{pow_status_html}\
 <button class=\"btn primary\" id=\"cart-submit-btn\" type=\"submit\"{pow_disabled}>Pay {safe_total_display} with Bitcoin</button>\n\
 </form>\n"
         ));
@@ -8908,6 +8984,7 @@ mod tests {
                 contact_handle: Some("@satoshi"),
                 note: Some("Leave at door"),
                 had_query_items: true,
+                ..Default::default()
             },
         );
         assert!(cart_html.contains("data-paused=\"0\""));

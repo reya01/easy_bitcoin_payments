@@ -81,7 +81,7 @@
     <p class="msg hidden" id="tp-msg"></p>
     <p class="hidden" id="tp-link-box"><a id="tp-link" target="_blank" rel="noopener">Open the checkout page</a></p>
   </div>
-  <h2>Recent payments</h2>
+  <h2 id="orders-heading">Recent payments</h2>
   <div class="card" id="orders"></div>
   <div class="btns btns-gap"><button id="csv-go" type="button">Download all payments (CSV)</button></div>
   <p class="muted">Every payment, oldest first, for Excel, Numbers or Google Sheets.</p>
@@ -161,7 +161,7 @@
   <h2>Connect</h2>
   <p class="muted">Link your WooCommerce shop, set up custom payment notifications for your own tools, or inspect recent notifications.</p>
   <details class="fold" id="fold-woo-shop">
-    <summary><span class="fx"><span class="ft">Connect your WooCommerce shop</span><span class="fs">Server address, API key, shop notifications, and a test button.</span></span></summary>
+    <summary><span class="fx"><span class="ft">Connect your WooCommerce shop</span><span class="fs" id="woo-fold-sub">Server address, API key, shop notifications, and a test button.</span></span></summary>
     <p class="muted">Your WooCommerce plugin asks for these three things. Do the steps in order; each one has a copy button.</p>
     <div class="card">
       <strong>1. Server address</strong>
@@ -212,7 +212,7 @@
     </div>
   </details>
   <details class="fold" id="fold-custom-hooks">
-    <summary><span class="fx"><span class="ft">Paid notifications for your own tools (Pay Pages &amp; custom webhooks)</span><span class="fs">Send signed paid notices to Zapier, n8n, Make, or your own script.</span></span></summary>
+    <summary><span class="fx"><span class="ft">Paid notifications for your own tools (Pay Pages &amp; custom webhooks)</span><span class="fs" id="custom-hooks-fold-sub">Send signed paid notices to Zapier, n8n, Make, or your own script.</span></span></summary>
     <div class="card">
       <p class="muted">Send a signed "paid" notice (<code>X-EBP-Signature</code>) to an <code>https://</code> address when a Pay Page or invoice is paid — for Zapier, n8n, Make, or your own script. Sends payment amounts, Pay Page title/slug, quantity, oversold status, any optional buyer note, and any collected buyer contact (omitted on resend once cleared). Separate from your WooCommerce shop above.</p>
       <label for="wh-label">Name (for your own list)</label>

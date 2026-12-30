@@ -61,6 +61,8 @@ fuzz_target!(|data: &[u8]| {
         created_at: 1_764_000_000,
         item_label: Some(s.to_string()),
         is_store_order: false,
+        has_contact: false,
+        is_pay_link: false,
         line_items: Vec::new(),
         shipping_display: None,
     };

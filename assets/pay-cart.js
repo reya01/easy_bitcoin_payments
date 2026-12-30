@@ -289,6 +289,7 @@
           sep.href = item.href;
           sep.setAttribute("data-cart-act", "sep");
           item.el.appendChild(sep);
+          item.el.appendChild(mk("span", "cart-cap-hint", "Different currency \u2014 check out separately"));
           continue;
         }
 
@@ -318,7 +319,9 @@
           inc.type = "button";
           inc.setAttribute("data-cart-act", "inc");
           inc.setAttribute("aria-label", "Increase quantity of " + item.title);
-          if (qty >= item.maxQty || totalUnits >= maxUnits) inc.disabled = true;
+          var hitItemCap = qty >= item.maxQty;
+          var hitCartCap = totalUnits >= maxUnits;
+          if (hitItemCap || hitCartCap) inc.disabled = true;
           (function (it, q) {
             dec.addEventListener("click", function () { setItemQty(it, q - 1); });
             inc.addEventListener("click", function () { setItemQty(it, q + 1); });
@@ -327,6 +330,11 @@
           step.appendChild(num);
           step.appendChild(inc);
           item.el.appendChild(step);
+          if (hitItemCap) {
+            item.el.appendChild(mk("span", "cart-cap-hint", "Max " + String(item.maxQty) + " per order"));
+          } else if (hitCartCap) {
+            item.el.appendChild(mk("span", "cart-cap-hint", "Cart full (max " + String(maxUnits) + " items)"));
+          }
         } else {
           var addBtn = mk("button", "btn cart-add-btn", "+ Add to cart");
           addBtn.type = "button";
@@ -334,12 +342,20 @@
           if (cart.items.length >= maxItems || totalUnits >= maxUnits) {
             addBtn.disabled = true;
             addBtn.textContent = "Cart full";
+            item.el.appendChild(addBtn);
+            item.el.appendChild(mk(
+              "span",
+              "cart-cap-hint",
+              cart.items.length >= maxItems
+                ? ("Max " + String(maxItems) + " different items")
+                : ("Max " + String(maxUnits) + " total items")
+            ));
           } else {
             (function (it) {
               addBtn.addEventListener("click", function () { setItemQty(it, 1); });
             })(item);
+            item.el.appendChild(addBtn);
           }
-          item.el.appendChild(addBtn);
         }
       }
 
@@ -428,9 +444,22 @@
     var feedback = document.getElementById("item-cart-feedback");
     var pill = document.getElementById("cart-header-pill");
     var qtySelect = document.getElementById("quantity");
+    var paySubmitBtn = document.getElementById("pay-submit-btn");
+    var soloDivider = document.getElementById("item-solo-divider");
     if (!addBtn) return;
 
     box.classList.remove("hidden");
+
+    function updateSoloEmphasis(hasPrimaryCartCta) {
+      if (paySubmitBtn) {
+        if (hasPrimaryCartCta) paySubmitBtn.classList.remove("primary");
+        else paySubmitBtn.classList.add("primary");
+      }
+      if (soloDivider) {
+        if (hasPrimaryCartCta) soloDivider.classList.remove("hidden");
+        else soloDivider.classList.add("hidden");
+      }
+    }
 
     function updatePill(cart) {
       if (!pill) return;
@@ -461,6 +490,7 @@
       feedback.appendChild(msg);
       feedback.appendChild(links);
       feedback.classList.remove("hidden");
+      updateSoloEmphasis(total > 0);
     }
 
     function showMismatchFeedback(cart) {
@@ -469,7 +499,7 @@
       var msg = mk(
         "div",
         "cart-added-msg",
-        "Your cart has " + cart.currency + " items. Pay for this " + currency + " item above, or clear your cart to start a new " + currency + " cart."
+        "Your cart has " + cart.currency + " items. Pay for this " + currency + " item below, or clear your cart to start a new " + currency + " cart."
       );
       var links = mk("div", "cart-added-links");
       var resetBtn = mk("button", "btn cart-secondary-btn", "Clear cart & add this");
@@ -489,6 +519,7 @@
       feedback.appendChild(msg);
       feedback.appendChild(links);
       feedback.classList.remove("hidden");
+      updateSoloEmphasis(false);
     }
 
     function syncView(justAdded, noteText) {
@@ -543,6 +574,7 @@
         } else if (!justAdded && feedback) {
           clearNode(feedback);
           feedback.classList.add("hidden");
+          updateSoloEmphasis(false);
         }
       }
     }
@@ -824,6 +856,11 @@
         if (noteInput) noteInput.disabled = !anyNote;
         if (anyNote) noteWrap.classList.remove("hidden");
         else noteWrap.classList.add("hidden");
+        var noteShipHint = document.getElementById("note-ship-hint");
+        if (noteShipHint) {
+          if (maxShipMinor > 0 || shipNoteGroups.length > 0) noteShipHint.classList.remove("hidden");
+          else noteShipHint.classList.add("hidden");
+        }
       }
       if (capNote) {
         if (totalUnits >= maxUnits) {
@@ -840,6 +877,45 @@
     syncCartDom();
   }
 
+  function initHeaderPillOnly() {
+    var pill = document.getElementById("cart-header-pill");
+    if (!pill || !storageAvailable()) return;
+    function syncPill() {
+      var cart = loadCart(DEFAULT_MAX_ITEMS, DEFAULT_MAX_UNITS);
+      var total = totalCartUnits(cart);
+      if (total > 0) {
+        pill.textContent = "Cart (" + String(total) + ")";
+        pill.href = cartHref(cart.items);
+        pill.classList.remove("hidden");
+      } else {
+        pill.classList.add("hidden");
+      }
+    }
+    window.addEventListener("pageshow", syncPill);
+    syncPill();
+  }
+
+  function initOpenLimitLink() {
+    var errEl = document.getElementById("pay-open-limit-err");
+    if (!errEl || errEl.getAttribute("data-open-limit") !== "1" || !storageAvailable()) return;
+    try {
+      var raw = window.sessionStorage.getItem("ebp_last_open_invoice_v1");
+      if (!raw) return;
+      var info = JSON.parse(raw);
+      if (!info || typeof info.url !== "string" || !/^\/i\/[a-z0-9_-]+$/i.test(info.url)) return;
+      var nowSec = Math.floor(Date.now() / 1000);
+      if (info.exp && Number(info.exp) > 0 && nowSec >= Number(info.exp)) {
+        window.sessionStorage.removeItem("ebp_last_open_invoice_v1");
+        return;
+      }
+      var wrap = mk("p", "open-limit-action");
+      var link = mk("a", "btn primary", "Return to your open payment \u2192");
+      link.href = info.url;
+      wrap.appendChild(link);
+      errEl.appendChild(wrap);
+    } catch (e) {}
+  }
+
   var catalogGrid = document.querySelector('[data-cart-catalog="1"]');
   if (catalogGrid) initCatalog(catalogGrid);
 
@@ -848,4 +924,7 @@
 
   var cartMain = document.querySelector('[data-cart-page="1"]');
   if (cartMain) initCartPage(cartMain);
+
+  if (!catalogGrid && !singleBox && !cartMain) initHeaderPillOnly();
+  initOpenLimitLink();
 })();

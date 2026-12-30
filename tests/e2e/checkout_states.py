@@ -40,7 +40,7 @@ def run_case(b, name, json_resp, statuses, checks, width=360, json_delay_ms=0, i
     errs = []
     p.on("pageerror", lambda e: errs.append(str(e)))
     watch_csp(p, errs)
-    seen = {"n": 0}
+    seen = {"n": 0, "json_n": 0}
 
     def handler(route):
         path = route.request.url[len(ORIGIN):].split("?")[0]
@@ -64,11 +64,19 @@ def run_case(b, name, json_resp, statuses, checks, width=360, json_delay_ms=0, i
                 body='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1"/></svg>',
             )
         if path.endswith("/json"):
-            if json_resp == "abort":
+            jr = json_resp
+            if isinstance(jr, list):
+                idx_j = min(seen["json_n"], len(jr) - 1)
+                seen["json_n"] += 1
+                jr = jr[idx_j]
+            if jr == "abort":
                 return route.abort()
-            if json_resp == 404:
+            if jr == 404:
                 return route.fulfill(status=404, content_type="application/json", body='{"error":{"message":"not found"}}')
-            return route.fulfill(status=200, content_type="application/json", body=json.dumps(json_resp))
+            if isinstance(jr, int):
+                hdrs = {"Retry-After": "1"} if jr in (429, 503) else {}
+                return route.fulfill(status=jr, content_type="text/plain", body="busy", headers=hdrs)
+            return route.fulfill(status=200, content_type="application/json", body=json.dumps(jr))
         if path.endswith("/status"):
             i = min(seen["n"], len(statuses) - 1)
             seen["n"] += 1
@@ -76,7 +84,8 @@ def run_case(b, name, json_resp, statuses, checks, width=360, json_delay_ms=0, i
             if r == "abort":
                 return route.abort()
             if isinstance(r, int):
-                return route.fulfill(status=r, content_type="text/plain", body="oops")
+                hdrs = {"Retry-After": "1"} if r in (429, 503) else {}
+                return route.fulfill(status=r, content_type="text/plain", body="oops", headers=hdrs)
             return route.fulfill(status=200, content_type="application/json", body=json.dumps(r))
         return route.fulfill(status=200, content_type="text/html", body=HTML, headers=HEADERS)
 
@@ -641,6 +650,96 @@ def main():
             invoice(status="underpaid", payable=False, amount_sats=1500),
             [{"status": "underpaid", "amount_sats": 1500, "received_sats": 600, "remaining_sats": 900, "topup_window_open": False}],
             c_closed_underpaid_payable_false,
+        )
+
+        def c_429_load_recovers(a, pr):
+            pg = a["page"]
+            pg.wait_for_timeout(1500)
+            has(a, pr, "recovers from initial 429 to pending", "Waiting for your payment")
+            if not a["card"]():
+                pr.append("payment card must show after 429 retry recovers")
+        ok &= run_case(
+            pw,
+            "initial /json 429: retries automatically instead of saying Payment not found",
+            [429, invoice()],
+            [{"status": "pending"}],
+            c_429_load_recovers,
+        )
+
+        def c_429_poll_busy_msg(a, pr):
+            pg = a["page"]
+            pg.wait_for_timeout(1500)
+            has(a, pr, "poll 429 says server is busy", "Server is busy")
+            if "lost connection" in a["status"]().lower():
+                pr.append("poll 429 must not blame customer internet connection")
+        ok &= run_case(
+            pw,
+            "status poll 429: shows calm Server is busy message instead of Lost connection",
+            invoice(),
+            [429, 429, 429],
+            c_429_poll_busy_msg,
+        )
+
+        def c_mobile_ark_primary_copy(a, pr):
+            pg = a["page"]; pg.wait_for_timeout(300)
+            if pg.is_visible("#open-wallet"):
+                pr.append("Ark-only view must hide Lightning-only Open in wallet button")
+            copy_cls = pg.get_attribute("#copy-btn", "class") or ""
+            if "primary" not in copy_cls.split():
+                pr.append(f"Ark-only mobile view must promote #copy-btn to primary, saw {copy_cls!r}")
+            if "Copy address" not in pg.inner_text("#copy-btn"):
+                pr.append(f"expected Copy address label, saw {pg.inner_text('#copy-btn')!r}")
+        ok &= run_case(
+            pw,
+            "mobile Ark-only checkout: promotes Copy address button to primary",
+            invoice(lightning=None),
+            [{"status": "pending"}],
+            c_mobile_ark_primary_copy,
+            width=360,
+        )
+
+        def c_cart_expired_retry(a, pr):
+            wait_back_link(a)
+            pg = a["page"]
+            if pg.get_attribute("#back-link", "href") != "/pay/cart?i=coffee:2,mug:1":
+                pr.append(f"cart expired retry href mismatch: {pg.get_attribute('#back-link', 'href')!r}")
+            if "done" not in (pg.get_attribute("#back-link", "class") or "").split():
+                pr.append("expired cart back-link must be promoted with .done class")
+            if "Back to your cart to try again" not in a["back"]():
+                pr.append(f"expected cart retry CTA label, saw {a['back']()!r}")
+        ok &= run_case(
+            pw,
+            "cart expired checkout: promotes Back to your cart to try again linking to /pay/cart?i=...",
+            invoice(
+                return_url="https://ebp.test/pay",
+                retry_url="/pay/cart?i=coffee:2,mug:1",
+                auto_return=False,
+                item_label="Coffee × 2, Mug × 1",
+                is_store_order=True,
+                has_contact=True,
+            ),
+            [{"status": "expired"}],
+            c_cart_expired_retry,
+        )
+
+        def c_store_paid_contact_and_primary_receipt(a, pr):
+            pg = a["page"]; pg.wait_for_timeout(300)
+            has(a, pr, "contact follow-up reassurance", "They'll reach out using the contact info you provided.")
+            r_cls = pg.get_attribute("#receipt-link", "class") or ""
+            if "primary" not in r_cls.split():
+                pr.append(f"paid checkout without auto-return must promote #receipt-link to primary, saw {r_cls!r}")
+        ok &= run_case(
+            pw,
+            "paid store order with contact (no auto-return): reassures seller will reach out and promotes receipt CTA",
+            invoice(
+                return_url="https://ebp.test/pay/zine",
+                retry_url="/pay/zine",
+                auto_return=False,
+                is_store_order=True,
+                has_contact=True,
+            ),
+            [{"status": "paid", "receipt_url": VALID_RCPT}],
+            c_store_paid_contact_and_primary_receipt,
         )
     print(f"SHARD_SUMMARY shard={_SHARD['k']}/{_SHARD['n']} ran={_SHARD['ran']} total={_SHARD['i']}")
     sys.exit(0 if ok else 1)

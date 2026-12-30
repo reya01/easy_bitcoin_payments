@@ -224,6 +224,16 @@ async fn admission(
     use axum::response::IntoResponse;
 
     let Ok(slot) = REQUEST_SLOTS.clone().try_acquire_owned() else {
+        if crate::ratelimit::prefers_html(request.headers()) {
+            return crate::ratelimit::html_wait_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                2,
+                "The store is busy right now",
+                "Please wait a couple of seconds and try again.",
+                request.uri().path(),
+                "Try again",
+            );
+        }
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "1")],

@@ -218,7 +218,7 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
         )),
         "invoice_paid" => Some((
             "An invoice was paid",
-            "One of the invoices you made on the Invoices tab has been paid. Open your dashboard, Invoices, to see which one.",
+            "One of the invoices you made under Get Paid has been paid. Open your dashboard, Get Paid → Invoices, to see which one.",
         )),
         "own_address_problem" => Some((
             "Your own address is not working",
@@ -270,7 +270,7 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
         )),
         "branta_hourly_cap" => Some((
             "Branta paused for this hour (unusual spike)",
-            "Many payment requests arrived in the last hour and reached the hourly Branta safety cap. Normal payments still work. Open your dashboard, Settings, Safety, to check usage or pause public checkouts if needed.",
+            "Many payment requests arrived in the last hour and reached the hourly Branta safety cap. Normal payments still work, and Branta resumes automatically as the hour clears. Open your dashboard, Settings → Safety → Wallet checkmark (Branta), to check usage — or Settings → Safety → Pause new payments if you need to pause checkouts.",
         )),
         _ => None,
     }

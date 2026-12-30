@@ -10,11 +10,12 @@ var els = { method: $("method"), store: $("store-name"), item: $("item-label"), 
 // payment and no combined "one code" link.
 var s = { tab: "ark", data: null, ln: null, deadline: 0, poll: null, delay: 1000, t0: Date.now(),
   // part-paid top-up, connection and expiry guards
-  part: null, topupDeadline: 0, copyValue: "", fails: 0, lastOk: Date.now(), lost: false, offExp: false,
+  part: null, topupDeadline: 0, copyValue: "", fails: 0, lastOk: Date.now(), lost: false, busy: false, busyDelay: 0, offExp: false, loadRetryTimer: null,
   // the server holds a status request until the invoice changes (wait=25): the last answer,
   // the request in flight, how long the last one took, and whether the page is finished
   last: null, inflight: null, inflightAt: 0, took: 0, quick: false, done: false };
 var WAITING = "Waiting for your payment. This page updates by itself.";
+var LAST_OPEN_KEY = "ebp_last_open_invoice_v1";
 var methodName = { ln: "Lightning", ark: "Ark" };
 var helpText = {
   ln: "Lightning is fast and usually costs a tiny fee. Your wallet must support Lightning.",
@@ -22,8 +23,18 @@ var helpText = {
 };
 var leadText = {
   ln: "Scan this code with your wallet app, or tap the button below if you are on your phone.",
-  ark: "Scan this code with your wallet app. It needs to support Ark."
+  ark: "Scan this code with your Ark wallet, or copy the address and amount below on your phone."
 };
+function parseRetryAfterMs(r, fallbackMs) {
+  try {
+    var raw = r && r.headers && r.headers.get ? r.headers.get("retry-after") : null;
+    if (raw) {
+      var secs = parseInt(raw, 10);
+      if (isFinite(secs) && secs > 0) return Math.min(60000, Math.max(2000, secs * 1000));
+    }
+  } catch (e) {}
+  return fallbackMs;
+}
 function setStatus(t, k) { els.st.textContent = t; els.st.className = "status" + (k ? " " + k : ""); }
 // A headline, a sentence and an optional note, built from text nodes only.
 function setStatusRich(head, body, note, k) {
@@ -81,7 +92,7 @@ function drawQr(text, serverSvg, rail) {
               }
             } catch (e) {}
           }
-          box.textContent = "Use the button below to pay."; box.classList.remove("on");
+          box.textContent = "Use the copy button below to pay."; box.classList.remove("on");
         };
       };
       var existing = box.querySelector("img");
@@ -104,7 +115,7 @@ function drawQr(text, serverSvg, rail) {
     fimg.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
     box.replaceChildren(fimg); box.classList.add("on");
   } catch (e) {
-    box.textContent = "Use the button below to pay."; box.classList.remove("on");
+    box.textContent = "Use the copy button below to pay."; box.classList.remove("on");
   }
 }
 // A link that opens the customer's wallet app, for the chosen way to pay.
@@ -148,6 +159,9 @@ function render() {
     els.lead.appendChild(lb); els.lead.appendChild(document.createTextNode(leadText[s.tab]));
   }
   if (link) { els.open.href = link; els.open.classList.remove("hidden"); } else { els.open.classList.add("hidden"); }
+  // When "Open in my wallet app" is absent (Ark or underpaid Ark top-up), promote Copy address
+  // to the primary action so mobile buyers always have one clear button.
+  els.copy.classList.toggle("primary", !link);
   // Ark: the code has no amount in it, so the payer must type it. Make that the loudest thing on the card.
   var arkDue = s.part ? s.part.remaining : (s.data ? Number(s.data.amount_sats) : 0);
   var showArk = !!shown && s.tab === "ark" && arkDue > 0;
@@ -235,7 +249,32 @@ function safeReturnUrl(u) {
   return typeof u === "string" && /^https?:\/\//i.test(u) ? u : "";
 }
 function safeRetryUrl(u) {
-  return typeof u === "string" && /^\/pay(?:\/[a-z0-9-]+)?$/i.test(u) ? u : "";
+  if (typeof u !== "string" || u.length > 512) return "";
+  return /^\/pay(?:\/cart(?:\?i=[a-z0-9_-]+:[0-9]+(?:,[a-z0-9_-]+:[0-9]+)*)?|\/[a-z0-9-]+)?$/i.test(u) ? u : "";
+}
+function isCartRetryUrl(u) {
+  return u === "/pay/cart" || (typeof u === "string" && u.indexOf("/pay/cart?") === 0);
+}
+function saveLastOpenInvoice(expUnix) {
+  if (!id || !s.data || !safeRetryUrl(s.data.retry_url)) return;
+  try {
+    if (window.sessionStorage) {
+      window.sessionStorage.setItem(LAST_OPEN_KEY, JSON.stringify({
+        url: "/i/" + encodeURIComponent(id),
+        exp: Number(expUnix) || 0
+      }));
+    }
+  } catch (e) {}
+}
+function clearLastOpenInvoice() {
+  try {
+    if (window.sessionStorage) {
+      var raw = window.sessionStorage.getItem(LAST_OPEN_KEY);
+      if (raw && raw.indexOf("/i/" + encodeURIComponent(id)) >= 0) {
+        window.sessionStorage.removeItem(LAST_OPEN_KEY);
+      }
+    }
+  } catch (e) {}
 }
 function applyBackForState(status) {
   var d = s.data;
@@ -243,11 +282,12 @@ function applyBackForState(status) {
   var shop = d.store_name || "the shop";
   var ret = safeReturnUrl(d.return_url);
   var retry = safeRetryUrl(d.retry_url);
+  var isCart = isCartRetryUrl(retry);
   var isPaid = status === "paid" || status === "overpaid";
   var isDead = status === "expired" || status === "cancelled";
   var allowAuto = d.auto_return !== false && !!ret;
   var href = isPaid
-    ? (allowAuto ? ret : (retry === "/pay/cart" ? (ret || "/pay") : (retry || ret)))
+    ? (allowAuto ? ret : (isCart ? (ret || "/pay") : (retry || ret)))
     : (retry || ret);
   if (!href) {
     s.back = "";
@@ -267,33 +307,44 @@ function applyBackForState(status) {
       goBackLabel("Back to " + shop);
     }
   } else if (isDead) {
-    els.backLink.classList.remove("done");
-    goBackLabel("Back to " + shop + " to try again");
+    els.backLink.classList.add("done");
+    goBackLabel(isCart ? "Back to your cart to try again" : ("Back to " + shop + " to try again"));
   } else {
     els.backLink.classList.remove("done");
-    goBackLabel(s.backText || "Back to " + shop);
+    goBackLabel(s.backText || (isCart ? "Back to your cart" : ("Back to " + shop)));
   }
 }
 function clearPayCartIfCartOrder() {
-  if (!s.data || s.data.retry_url !== "/pay/cart") return;
+  if (!s.data || !isCartRetryUrl(s.data.retry_url)) return;
   try { if (window.sessionStorage) window.sessionStorage.removeItem("ebp_pay_cart_v1"); } catch (e) {}
 }
 function setPaidStatus(status) {
   clearPayCartIfCartOrder();
+  clearLastOpenInvoice();
   var msg = "Paid. Thank you! " + (status === "overpaid"
     ? "You sent a little extra, so please contact the store about the difference."
     : "Your payment is complete.");
   if (s.data && s.data.is_store_order) {
     msg += " The seller has been notified to fulfil your order \u2014 save your receipt below for your records.";
+    if (s.data.has_contact) {
+      msg += " They'll reach out using the contact info you provided.";
+    }
   }
   setStatus(msg, "ok");
 }
 // Permanent unguessable buyer receipt link (/r/rcpt_<64 hex>), shown only once paid.
+function syncReceiptEmphasis() {
+  var link = $("receipt-link");
+  if (!link || !s.data) return;
+  var allowAuto = s.data.auto_return !== false && !!safeReturnUrl(s.data.return_url);
+  link.classList.toggle("primary", !allowAuto);
+}
 function showReceipt(url) {
   if (typeof url !== "string" || !/^\/r\/rcpt_[0-9a-f]{64}$/.test(url)) return;
   var wrap = $("receipt-wrap"), link = $("receipt-link");
   if (!wrap || !link) return;
   link.href = url;
+  syncReceiptEmphasis();
   wrap.classList.remove("hidden");
 }
 // Cancel any auto-return countdown if the customer clicks the receipt link,
@@ -396,11 +447,20 @@ function applyBrand(b) {
   } catch (e) { /* the standard look stays */ }
 }
 function loadInvoice() {
+  if (s.loadRetryTimer) { clearTimeout(s.loadRetryTimer); s.loadRetryTimer = null; }
   fetch("/i/" + encodeURIComponent(id) + "/json?qr=0", { headers: { "accept": "application/json" } })
-    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (r) {
+      if (r.ok) return r.json();
+      if (r.status === 404) return null;
+      var err = new Error("http " + r.status);
+      err.busy = r.status === 429 || r.status === 503;
+      err.retryAfterMs = parseRetryAfterMs(r, 5000);
+      throw err;
+    })
     .then(function (d) {
       if (!d) {
         closeCard(); stop();
+        clearLastOpenInvoice();
         els.store.textContent = "Payment not found";
         els.amount.textContent = ""; els.sats.textContent = "";
         setStatus("We could not find this payment. Please go back to the shop and try again.", "err");
@@ -410,6 +470,9 @@ function loadInvoice() {
       var open = d.payable !== undefined ? !!d.payable : (d.status === "pending" || d.status === "underpaid");
       if (!s.done && open) {
         s.deadline = d.expires_at_unix || 0;
+        saveLastOpenInvoice(s.deadline);
+      } else if (!open) {
+        clearLastOpenInvoice();
       }
       if (d.lightning && d.lightning.bolt11) s.ln = d.lightning;
       // Lightning first when there is an invoice for it; otherwise Ark is the only way to pay.
@@ -439,6 +502,7 @@ function loadInvoice() {
       var effectiveStatus = (s.last && s.last.status) || d.status;
       var lastReceived = Number(s.last && s.last.received_sats) || 0;
       applyBackForState(effectiveStatus === "expired" && lastReceived > 0 ? "underpaid" : effectiveStatus);
+      syncReceiptEmphasis();
       if (s.done && s.last) {
         if (s.last.status === "paid" || s.last.status === "overpaid") {
           setPaidStatus(s.last.status);
@@ -455,6 +519,11 @@ function loadInvoice() {
       if (!s.done && open) {
         render();
         $("pay-card").classList.remove("hidden");
+        if (s.loadBusy) {
+          s.loadBusy = false;
+          if (!s.pollBusy) setStatus(WAITING, "");
+        }
+        if (s.pollBusy) showBusy();
       } else if (!open) {
         closeCard();
         if (d.status === "paid" || d.status === "overpaid") {
@@ -463,11 +532,43 @@ function loadInvoice() {
         }
       }
     })
-    .catch(function () {
+    .catch(function (err) {
+      var isBusy = !!(err && err.busy);
+      var retryMs = (err && err.retryAfterMs) || 5000;
+      var hasSsrCard = !$("pay-card").classList.contains("hidden") && !!$("qr").querySelector("img");
+      if (isBusy) {
+        s.loadBusy = true;
+        if (!hasSsrCard) {
+          closeCard(); stop();
+          els.store.textContent = "Server is busy";
+          els.amount.textContent = ""; els.sats.textContent = "";
+        }
+        setStatus("The store's server is busy right now \u2014 retrying automatically in a few seconds\u2026", "warn");
+        var retryNow = document.createElement("button");
+        retryNow.type = "button";
+        retryNow.className = "btn small";
+        retryNow.textContent = "Try again";
+        retryNow.addEventListener("click", function () {
+          retryNow.disabled = true;
+          if (s.loadRetryTimer) { clearTimeout(s.loadRetryTimer); s.loadRetryTimer = null; }
+          if (!hasSsrCard) { s.done = false; poll(); }
+          loadInvoice();
+        });
+        els.st.appendChild(retryNow);
+        s.loadRetryTimer = setTimeout(function () {
+          s.loadRetryTimer = null;
+          if (!hasSsrCard) { s.done = false; poll(); }
+          loadInvoice();
+        }, retryMs);
+        return;
+      }
       closeCard(); stop();
       els.store.textContent = "Could not load payment";
       els.amount.textContent = ""; els.sats.textContent = "";
-      setStatus("We could not load this payment. Please check your connection, or go back to the shop and try again.", "err");
+      setStatus(
+        "We could not load this payment. Please check your connection, or go back to the shop and try again.",
+        "err"
+      );
       var retry = document.createElement("button");
       retry.type = "button";
       retry.className = "btn small";
@@ -485,7 +586,9 @@ function loadInvoice() {
 loadInvoice();
 var EXPIRED_TEXT = "This payment request expired. Don't send money to it: anything sent now won't pay this order. The store can make a new one if you still want your items.";
 var EXPIRED_PAY_PAGE_TEXT = "This payment request expired. Don't send money to it: anything sent now won't pay this order. Go back to the payment page to start a new one.";
+var EXPIRED_CART_TEXT = "This payment request expired. Don't send money to it: anything sent now won't pay this order. Go back to your cart to start a new one.";
 function setExpiredStatus(receivedSats) {
+  clearLastOpenInvoice();
   var got = Number(receivedSats) || 0;
   if (got > 0) {
     var total = s.data ? " of " + fmtSats(s.data.amount_sats) : "";
@@ -497,22 +600,28 @@ function setExpiredStatus(receivedSats) {
     );
     return;
   }
-  var selfServe = !!(s.data && safeRetryUrl(s.data.retry_url));
-  setStatus((selfServe ? EXPIRED_PAY_PAGE_TEXT : EXPIRED_TEXT) + " If you already paid, contact the store.", "err");
+  var retry = s.data ? safeRetryUrl(s.data.retry_url) : "";
+  var baseMsg = isCartRetryUrl(retry) ? EXPIRED_CART_TEXT : (retry ? EXPIRED_PAY_PAGE_TEXT : EXPIRED_TEXT);
+  setStatus(baseMsg + " If you already paid, contact the store.", "err");
 }
 function setCancelledStatus() {
-  var selfServe = !!(s.data && safeRetryUrl(s.data.retry_url));
-  var tail = selfServe
-    ? "Go back to the payment page and start a new payment."
-    : "Go back to the shop and start a new payment.";
+  clearLastOpenInvoice();
+  var retry = s.data ? safeRetryUrl(s.data.retry_url) : "";
+  var tail = isCartRetryUrl(retry)
+    ? "Go back to your cart and start a new payment."
+    : (retry ? "Go back to the payment page and start a new payment." : "Go back to the shop and start a new payment.");
   setStatus("This payment request was cancelled, so please do not send money to it. " + tail + " If you already paid, contact the store.", "err");
 }
 function expiredOffline() {
   s.offExp = true;
+  clearLastOpenInvoice();
   $("pay-card").classList.add("hidden"); els.cd.textContent = "";
-  var tail = (s.data && safeRetryUrl(s.data.retry_url))
-    ? " Don't send money to it: anything sent now won't pay this order. Go back to the payment page to start a new one."
-    : " Don't send money to it: anything sent now won't pay this order. The store can make a new one if you still want your items.";
+  var retry = s.data ? safeRetryUrl(s.data.retry_url) : "";
+  var tail = isCartRetryUrl(retry)
+    ? " Don't send money to it: anything sent now won't pay this order. Go back to your cart to start a new one."
+    : (retry
+      ? " Don't send money to it: anything sent now won't pay this order. Go back to the payment page to start a new one."
+      : " Don't send money to it: anything sent now won't pay this order. The store can make a new one if you still want your items.");
   setStatusRich("This payment request expired.", tail, "", "err");
   applyBackForState("expired");
 }
@@ -538,7 +647,7 @@ function again() {
   if (s.done) return;
   if (Date.now() - s.t0 > 300000) s.delay = Math.min(s.delay * 2, 30000);
   // Right away after a held answer, or after the first plain one (the next one asks to wait),
-  // unless the server returned a poll_after_ms backoff hint because long-poll waiters are full.
+  // unless the server returned a poll_after_ms backoff hint or 429/503 Retry-After.
   var waitMs = s.hintMs
     ? Math.max(0, Math.max(s.hintMs, s.delay) - s.took)
     : (s.took >= 900 || s.quick ? 0 : Math.max(0, s.delay - s.took));
@@ -556,6 +665,7 @@ document.addEventListener("visibilitychange", wake);
 window.addEventListener("focus", wake);
 window.addEventListener("pagehide", function () {
   if (s.autoRetTimer) { clearInterval(s.autoRetTimer); s.autoRetTimer = null; }
+  if (s.loadRetryTimer) { clearTimeout(s.loadRetryTimer); s.loadRetryTimer = null; }
 });
 window.addEventListener("pageshow", function (e) {
   if (e && e.persisted) {
@@ -568,9 +678,22 @@ function showLost() {
   s.lost = true;
   setStatusRich("Can't reach the store's server. Reconnecting\u2026", " Check your internet connection before sending anything.", "", "warn");
 }
+function showBusy() {
+  if (s.busyShown || s.offExp) return;
+  s.busyShown = true;
+  setStatus("Server is busy \u2014 checking again in a few seconds\u2026", "warn");
+}
 function failed(e) {
   if (e && e.name === "AbortError") return; // we stopped it ourselves (back on the page)
   s.inflight = null; s.took = 0; s.quick = false;
+  if (e && e.busy) {
+    s.pollBusy = true;
+    s.busyDelay = s.busyDelay ? Math.min(s.busyDelay * 2, 30000) : 4000;
+    s.hintMs = Math.max(s.busyDelay, e.retryAfterMs || 0);
+    if (s.data) showBusy();
+    again();
+    return;
+  }
   s.fails++; if (s.fails >= 2 && s.data) showLost(); again();
 }
 // A part payment: how much is missing, and whether the top-up window is still open.
@@ -579,6 +702,7 @@ function showPart(b) {
   if (b.topup_window_open === false) {
     // The window has closed: nothing sent now would count, so say so and stop asking for money.
     s.part = null; setTotals(); closeCard();
+    clearLastOpenInvoice();
     setStatusRich("Part of your payment arrived, but the rest didn't come in time.", " Contact the store and quote reference " + id + ". They can refund what you sent or take it off your order.", "", "warn");
     return;
   }
@@ -589,7 +713,7 @@ function showPart(b) {
   s.part = { remaining: remaining, received: received };
   s.topupDeadline = Number(b.topup_closes_at_unix) || 0;
   setTotals(); render();
-  setStatusRich("Part paid: " + fmtSats(remaining) + " to go.", " Send exactly the rest to this same payment before the timer runs out, and it completes on its own.", "Already sent some? Don't send the full amount again. That would overpay.", "warn");
+  setStatusRich("Part paid: " + fmtSats(remaining) + " to go.", " Send exactly the rest with Ark to this same payment before the timer runs out, and it completes on its own.", "Already sent some? Don't send the full amount again. That would overpay.", "warn");
 }
 // Success picture: one of ten mascots, picked from the payment id (a refresh shows the same one).
 // The art is part of the server program (/assets/mascot/*, read-only, fixed list); this code only
@@ -650,18 +774,29 @@ function poll() {
   var q = s.last ? "?wait=25&seen=" + encodeURIComponent(s.last.status) + "&got=" + encodeURIComponent(Number(s.last.received_sats) || 0) : "";
   s.inflight = ctl || {}; s.inflightAt = started;
   fetch("/i/" + encodeURIComponent(id) + "/status" + q, { headers: { "accept": "application/json" }, signal: ctl ? ctl.signal : undefined, cache: "no-store" })
-    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (r) {
+      if (r.ok) return r.json();
+      if (r.status === 429 || r.status === 503) {
+        var err = new Error("busy " + r.status);
+        err.busy = true;
+        err.retryAfterMs = parseRetryAfterMs(r, 0);
+        throw err;
+      }
+      return null;
+    })
     .then(function (b) {
       if (s.inflight !== (ctl || s.inflight)) return; // replaced by a newer request
       s.inflight = null; s.took = Date.now() - started; s.quick = q === "";
       if (!b) throw 0;
       s.last = b;
       s.hintMs = Number(b.poll_after_ms) > 0 ? Math.min(30000, Number(b.poll_after_ms)) : 0;
-      s.fails = 0; s.lastOk = Date.now();
-      if (s.lost || s.offExp) {
+      s.fails = 0; s.busyDelay = 0; s.lastOk = Date.now();
+      if (s.lost || s.pollBusy || s.busyShown || s.offExp) {
         // The server answered, so it decides (this also covers a wrong clock on the phone).
-        s.lost = false; s.offExp = false;
-        $("pay-card").classList.remove("hidden"); setStatus(WAITING, "");
+        s.lost = false; s.pollBusy = false; s.busyShown = false; s.offExp = false;
+        if (!s.loadBusy) {
+          $("pay-card").classList.remove("hidden"); setStatus(WAITING, "");
+        }
       }
       if (b.status === "paid" || b.status === "overpaid") {
         s.part = null; setTotals();

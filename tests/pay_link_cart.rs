@@ -312,6 +312,10 @@ async fn pay_link_cart_end_to_end_checkout_settlement_receipt_orders_csv_and_web
         .await
         .unwrap();
     assert!(!tea_html.contains("id=\"item-cart-box\""), "{tea_html}");
+    assert!(
+        tea_html.contains("id=\"cart-header-pill\""),
+        "non-cart item on a cart-enabled storefront should keep the Cart header pill: {tea_html}"
+    );
 
     let tip_html = client
         .get(format!("{base}/pay/tips"))
@@ -323,6 +327,10 @@ async fn pay_link_cart_end_to_end_checkout_settlement_receipt_orders_csv_and_web
         .await
         .unwrap();
     assert!(!tip_html.contains("id=\"item-cart-box\""), "{tip_html}");
+    assert!(
+        tip_html.contains("id=\"cart-header-pill\""),
+        "tip jar on a cart-enabled storefront should keep the Cart header pill: {tip_html}"
+    );
 
     // 4. Cross-site POST to `/pay/cart` is rejected with styled 403 HTML.
     let xsite = client
@@ -416,7 +424,7 @@ async fn pay_link_cart_end_to_end_checkout_settlement_receipt_orders_csv_and_web
     assert_eq!(j["amount_sats"], 54_990);
     assert_eq!(j["fiat_currency"], "USD");
     assert_eq!(j["fiat_amount"], "54.99");
-    assert_eq!(j["retry_url"], "/pay/cart");
+    assert_eq!(j["retry_url"], "/pay/cart?i=coffee:2,mug:1");
     assert_eq!(j["auto_return"], false);
     assert_eq!(j["is_store_order"], true);
     assert_eq!(j["has_contact"], true);

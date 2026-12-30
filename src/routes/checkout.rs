@@ -796,25 +796,59 @@ pub async fn qr_svg(
                 return Ok(None);
             };
             let inv = invoice::with_display_expiry(inv, now);
-            let topup_open = if inv.status == crate::models::InvoiceStatus::Underpaid {
-                invoice::topup_closes_at(c, &inv)?.is_some_and(|t| now <= t)
+            let is_underpaid = inv.status == crate::models::InvoiceStatus::Underpaid;
+            let topup_closes = if is_underpaid {
+                invoice::topup_closes_at(c, &inv)?
             } else {
-                false
+                None
             };
-            let bolt11 = if rail_for_db == "ln.svg" {
+            let topup_open = topup_closes.is_some_and(|t| now <= t);
+            let payable = inv.status == crate::models::InvoiceStatus::Pending
+                || (is_underpaid && topup_open && inv.amount_sats > inv.paid_sats);
+            let bolt11 = if payable && rail_for_db == "ln.svg" {
                 ln_bolt11(c, &inv.id)?
             } else {
                 None
             };
-            Ok(Some((inv, topup_open, bolt11)))
+            // Lazy per-rail Branta registration: invoices with Lightning only
+            // register BOLT11 at creation, so viewing the Ark QR registers the
+            // Ark address on demand (deduped in `branta_outbox`, pure SQLite,
+            // zero network I/O, never fails QR rendering).
+            if payable && rail_for_db == "ark.svg" && !inv.ark_address.is_empty() {
+                let raw_source: Option<String> = c
+                    .query_row(
+                        "SELECT source FROM invoices WHERE id = ?1",
+                        rusqlite::params![&inv.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let branta_source = crate::branta::source_for_invoice_source(
+                    raw_source.as_deref().unwrap_or("shop"),
+                );
+                let ark_exp = if is_underpaid {
+                    topup_closes.unwrap_or(inv.expires_at).min(inv.expires_at)
+                } else {
+                    inv.expires_at
+                };
+                if let Err(err) = crate::branta::enqueue_for_invoice(
+                    c,
+                    &inv.id,
+                    branta_source,
+                    inv.amount_sats,
+                    Some(&inv.ark_address),
+                    None,
+                    (ark_exp - now).max(60),
+                    ark_exp,
+                ) {
+                    tracing::warn!(error = %err, "branta: failed lazy Ark enqueue");
+                }
+            }
+            Ok(Some((inv, payable, is_underpaid, bolt11)))
         })
         .await?
         .ok_or(AppError::NotFound)?;
 
-    let (inv, topup_open, bolt11) = found;
-    let is_underpaid = inv.status == crate::models::InvoiceStatus::Underpaid;
-    let payable = inv.status == crate::models::InvoiceStatus::Pending
-        || (is_underpaid && topup_open && inv.amount_sats > inv.paid_sats);
+    let (inv, payable, is_underpaid, bolt11) = found;
     if !payable {
         return Err(AppError::NotFound);
     }

@@ -6969,6 +6969,9 @@ function renderBranta(d) {
   var box = $("branta-card"); if (!box) return;
   box.textContent = "";
 
+  var minSatsOn = d.min_sats_enabled !== false;
+  var minSatsVal = (typeof d.min_sats === "number" && d.min_sats >= 1) ? d.min_sats : 10000;
+
   var sub = $("branta-sub");
   if (sub) {
     if (d.key_error) {
@@ -6982,7 +6985,7 @@ function renderBranta(d) {
 
   box.appendChild(el(
     "p",
-    "When turned on, this server quietly registers each new Ark and Lightning payment address with Branta so compatible Bitcoin wallets can show your customer a verified checkmark before they pay. Your checkout page stays unchanged.",
+    "When turned on, this server quietly registers each new payment's Lightning code with Branta so compatible Bitcoin wallets can show your customer a verified checkmark before they pay. Ark is only registered if the customer switches to Ark (or if Lightning is off), which keeps Branta fees lower. Your checkout page stays unchanged.",
     "muted"
   ));
   var brantaStaging = typeof d.test_mode === "boolean" ? d.test_mode : (EBP_MODE === "test");
@@ -7004,6 +7007,7 @@ function renderBranta(d) {
     st.appendChild(el("strong", used >= cap ? "Monthly safety cap reached" : "Connected to Branta"));
     var detail = used + " of " + cap + " codes registered this month";
     if (d.key_masked) detail += " · Saved key: " + d.key_masked;
+    detail += minSatsOn ? (" · Minimum: " + fmtSats(minSatsVal)) : " · Minimum: off (all amounts)";
     if (used >= cap) detail += ". New payments will skip Branta until next month (or until you raise the cap).";
     st.appendChild(el("p", detail));
     if (d.failed_count > 0) st.appendChild(el("p", d.failed_count + " registration" + (d.failed_count === 1 ? "" : "s") + " failed in the last 24 hours. Check the server log if this keeps happening.", "muted"));
@@ -7059,6 +7063,31 @@ function renderBranta(d) {
     "muted"
   ));
 
+  var minRow = el("label", "", "chk");
+  minRow.style.display = "flex"; minRow.style.alignItems = "center"; minRow.style.gap = "8px"; minRow.style.marginTop = "12px";
+  var minChk = document.createElement("input");
+  minChk.type = "checkbox"; minChk.id = "branta-min-sats-on"; minChk.checked = minSatsOn;
+  minRow.appendChild(minChk);
+  minRow.appendChild(document.createTextNode("Only check payments at or above a minimum amount"));
+  box.appendChild(minRow);
+
+  var minLbl = el("label", "Minimum payment amount (sats)"); minLbl.htmlFor = "branta-min-sats";
+  var minInp = document.createElement("input");
+  minInp.type = "number"; minInp.id = "branta-min-sats";
+  minInp.min = "1"; minInp.max = "2100000000000000"; minInp.step = "1";
+  minInp.value = String(minSatsVal);
+  minInp.disabled = !minSatsOn;
+  minChk.addEventListener("change", function () {
+    minInp.disabled = !minChk.checked;
+  });
+  box.appendChild(minLbl);
+  box.appendChild(minInp);
+  box.appendChild(el(
+    "p",
+    "On by default at 10,000 sats so tiny payments do not run up per-code Branta fees. Uncheck to verify every payment regardless of size.",
+    "muted"
+  ));
+
   var capLbl = el("label", "Monthly safety cap"); capLbl.htmlFor = "branta-cap";
   var capInp = document.createElement("input");
   capInp.type = "number"; capInp.id = "branta-cap";
@@ -7068,7 +7097,7 @@ function renderBranta(d) {
   box.appendChild(capInp);
   box.appendChild(el(
     "p",
-    "Stops registering new payment codes once this many succeed in a calendar month so you never get a surprise bill. Ark and Lightning each count as one code.",
+    "Stops registering new payment codes once this many succeed in a calendar month so you never get a surprise bill. Most payments use 1 code (Lightning only, or Ark only if Lightning is off); switching to Ark uses 1 extra code.",
     "muted"
   ));
 
@@ -7153,6 +7182,19 @@ function renderBranta(d) {
       say("branta-msg", "Monthly safety cap must be between 1 and 100,000.", true);
       return;
     }
+    var nextMinOn = !!minChk.checked;
+    var rawMin = (minInp.value || "").trim();
+    var parsedMin = parseInt(rawMin, 10);
+    var validMin = !(minInp.validity && minInp.validity.badInput)
+      && /^\d+$/.test(rawMin)
+      && Number.isSafeInteger(parsedMin)
+      && parsedMin >= 1
+      && parsedMin <= 2100000000000000;
+    if (nextMinOn && !validMin) {
+      say("branta-msg", "Minimum payment amount must be a whole number of at least 1 sat.", true);
+      return;
+    }
+    var nextMinVal = validMin ? parsedMin : minSatsVal;
     if (brantaNeedsPw()) return;
     saveBtn.disabled = true;
     say("branta-msg", rawKey ? "Checking key with Branta…" : "Saving…");
@@ -7160,13 +7202,15 @@ function renderBranta(d) {
       enabled: true,
       pay_pages: !!ppChk.checked,
       monthly_cap: capVal,
+      min_sats_enabled: nextMinOn,
+      min_sats: nextMinVal,
       admin_password: pwInp.value,
       code: ci.value
     };
     if (rawKey) payload.api_key = rawKey;
     api("POST", "/admin/branta/save", payload).then(function (r) {
       renderBranta(r);
-      say("branta-msg", "Saved. New shop and invoice payments will be registered with Branta.");
+      say("branta-msg", "Saved. New eligible payments will be registered with Branta.");
     }).catch(function (e) {
       saveBtn.disabled = false;
       say("branta-msg", e.message, true);

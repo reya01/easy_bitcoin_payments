@@ -29,6 +29,8 @@ def base_branta():
         "key_masked": None,
         "pay_pages": False,
         "monthly_cap": 500,
+        "min_sats_enabled": True,
+        "min_sats": 10000,
         "used_this_month": 0,
         "key_error": None,
         "pending_count": 0,
@@ -72,6 +74,10 @@ def open_settings(browser, initial_branta):
                 box["branta"]["key_masked"] = "••••••••" + k[-4:]
             box["branta"]["pay_pages"] = bool(body.get("pay_pages", False))
             box["branta"]["monthly_cap"] = int(body.get("monthly_cap", 500))
+            if "min_sats_enabled" in body:
+                box["branta"]["min_sats_enabled"] = bool(body["min_sats_enabled"])
+            if "min_sats" in body and body["min_sats"] is not None:
+                box["branta"]["min_sats"] = int(body["min_sats"])
             box["branta"]["used_this_month"] = 12
             box["branta"]["key_error"] = None
             return j(box["branta"])
@@ -109,12 +115,15 @@ def main():
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
 
-        # Case 1: Off by default -> Save and turn on -> Turn off -> Remove saved key
+        # Case 1: Off by default -> Save and turn on -> Toggle min sats off -> Turn off -> Remove saved key
         ctx, p, errs, posts = open_settings(browser, base_branta())
         card_text = p.locator("#branta-card").inner_text()
         assert "separate paid service" in card_text, card_text
         assert "Currently off. Nothing is sent to Branta." in card_text, card_text
         assert not p.locator("#branta-pay-pages").is_checked()
+        assert p.locator("#branta-min-sats-on").is_checked(), "min sats must default ON"
+        assert not p.locator("#branta-min-sats").is_disabled()
+        assert p.locator("#branta-min-sats").input_value() == "10000"
         assert p.locator("#branta-cap").input_value() == "500"
         overflow = p.evaluate("document.documentElement.scrollWidth > window.innerWidth")
         assert not overflow, "horizontal overflow on phone width"
@@ -122,6 +131,7 @@ def main():
 
         p.locator("#branta-key").fill("branta_live_demo_9876")
         p.locator("#branta-pay-pages").check()
+        p.locator("#branta-min-sats").fill("25000")
         p.locator("#branta-cap").fill("250")
         p.locator("#branta-pw").fill("correct horse battery")
         p.locator("#branta-save").click()
@@ -130,14 +140,32 @@ def main():
         assert posts[-1][0] == "save"
         assert posts[-1][1]["api_key"] == "branta_live_demo_9876"
         assert posts[-1][1]["pay_pages"] is True
+        assert posts[-1][1]["min_sats_enabled"] is True
+        assert posts[-1][1]["min_sats"] == 25000
         assert posts[-1][1]["monthly_cap"] == 250
         assert posts[-1][1]["admin_password"] == "correct horse battery"
         card_text = p.locator("#branta-card").inner_text()
         assert "Connected to Branta" in card_text, card_text
         assert "12 of 250 codes registered this month" in card_text, card_text
+        assert "Minimum: 25,000 sats" in card_text, card_text
         assert "••••••••9876" in card_text, card_text
         assert "branta_live_demo_9876" not in card_text
         print("PASS branta_save_and_connected")
+
+        # Toggle minimum sats filter off and save.
+        p.locator("#branta-min-sats-on").uncheck()
+        assert p.locator("#branta-min-sats").is_disabled()
+        p.locator("#branta-pw").fill("correct horse battery")
+        p.locator("#branta-save").click()
+        p.wait_for_function(
+            "() => document.querySelector('#branta-card').innerText.includes('Minimum: off (all amounts)')"
+        )
+        assert posts[-1][0] == "save"
+        assert posts[-1][1]["min_sats_enabled"] is False
+        assert posts[-1][1]["min_sats"] == 25000
+        assert not p.locator("#branta-min-sats-on").is_checked()
+        assert p.locator("#branta-min-sats").is_disabled()
+        print("PASS branta_toggle_min_sats_off")
 
         p.locator("#branta-pw").fill("correct horse battery")
         p.locator("#branta-off").click()

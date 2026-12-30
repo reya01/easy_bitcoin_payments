@@ -141,6 +141,7 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
             c,
             "inv_cap",
             "shop",
+            25_000,
             Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq0000"),
             Some("lnbc100n1ptestinvoice0000000000000000"),
             900,
@@ -181,6 +182,7 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
             c,
             "inv_1",
             "shop",
+            25_000,
             Some(ark1),
             Some(ln1),
             900,
@@ -190,6 +192,7 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
             c,
             "inv_2",
             "shop",
+            25_000,
             Some(ark2),
             None,
             900,
@@ -250,6 +253,75 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
         .unwrap();
     assert_eq!(second, "skipped_cap");
 
+    // 4b. Open underpaid invoice allows lazy Ark registration; paid invoice is skipped_closed.
+    db.call(|c| br::save_settings(c, true, None, false, 10))
+        .await
+        .unwrap();
+    mock.requests.lock().unwrap().clear();
+    let now = now_unix();
+    db.call(move |c| {
+        let (shop, _, _) = easy_bitcoin_payments::store::create(c, "Underpaid Shop", None)?;
+        c.execute(
+            "INSERT INTO invoices (
+                id, store_id, status, amount_sats, paid_sats, ark_address,
+                onchain_address, created_at, expires_at, source, metadata_json
+            ) VALUES ('inv_underpaid', ?1, 'underpaid', 20000, 10000,
+                      'ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq7777', '', ?2, ?3, 'shop', '{}')",
+            rusqlite::params![shop.id, now, exp],
+        )?;
+        c.execute(
+            "INSERT INTO invoices (
+                id, store_id, status, amount_sats, paid_sats, ark_address,
+                onchain_address, created_at, expires_at, source, metadata_json
+            ) VALUES ('inv_paid', ?1, 'paid', 20000, 20000,
+                      'ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq8888', '', ?2, ?3, 'shop', '{}')",
+            rusqlite::params![shop.id, now, exp],
+        )?;
+        assert!(br::enqueue_for_invoice(
+            c,
+            "inv_underpaid",
+            "shop",
+            20_000,
+            Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq7777"),
+            None,
+            900,
+            exp
+        )?);
+        assert!(br::enqueue_for_invoice(
+            c,
+            "inv_paid",
+            "shop",
+            20_000,
+            Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq8888"),
+            None,
+            900,
+            exp
+        )?);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let sent = br::process_once(&db, env, None).await.unwrap();
+    assert_eq!(sent, 1, "underpaid invoice Ark top-up must register");
+    let (up_st, paid_st): (String, String) = db
+        .call(|c| {
+            let u: String = c.query_row(
+                "SELECT status FROM branta_outbox WHERE invoice_id = 'inv_underpaid'",
+                [],
+                |r| r.get(0),
+            )?;
+            let p: String = c.query_row(
+                "SELECT status FROM branta_outbox WHERE invoice_id = 'inv_paid'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((u, p))
+        })
+        .await
+        .unwrap();
+    assert_eq!(up_st, "registered");
+    assert_eq!(paid_st, "skipped_closed");
+
     // 5. An ambiguous server error is not retried: one POST, row failed,
     // running the worker again sends nothing.
     db.call(|c| br::save_settings(c, true, None, false, 10))
@@ -262,6 +334,7 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
             c,
             "inv_500",
             "shop",
+            25_000,
             Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq5555"),
             None,
             900,
@@ -293,6 +366,7 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
             c,
             "inv_3",
             "invoice",
+            25_000,
             Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq3333"),
             None,
             900,
@@ -302,6 +376,7 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
             c,
             "inv_4",
             "invoice",
+            25_000,
             Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq4444"),
             None,
             900,
@@ -345,6 +420,7 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
             c,
             "inv_db_failure",
             "shop",
+            25_000,
             Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq6666"),
             None,
             900,

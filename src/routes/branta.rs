@@ -49,6 +49,14 @@ pub struct SaveRequest {
     /// (1..=100_000, default 500).
     #[serde(default)]
     pub monthly_cap: Option<i64>,
+    /// Whether the minimum invoice amount filter is active (default true).
+    /// Omitted keeps the saved/default value.
+    #[serde(default)]
+    pub min_sats_enabled: Option<bool>,
+    /// Minimum invoice size in sats to register with Branta (default 10_000).
+    /// Omitted keeps the saved/default value.
+    #[serde(default)]
+    pub min_sats: Option<i64>,
     /// Admin password (or omitted when approving with a passkey-only ticket).
     #[serde(default)]
     pub admin_password: String,
@@ -72,6 +80,14 @@ pub async fn save(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+
+    if let Some(min_sats) = req.min_sats {
+        if !(br::MIN_THRESHOLD_SATS..=br::MAX_THRESHOLD_SATS).contains(&min_sats) {
+            return Err(AppError::BadRequest(
+                "Minimum payment amount must be at least 1 sat.".into(),
+            ));
+        }
+    }
 
     require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
 
@@ -97,14 +113,30 @@ pub async fn save(
     let cap_opt = req.monthly_cap;
     let enabled = req.enabled;
     let pay_pages = req.pay_pages;
+    let min_sats_enabled_opt = req.min_sats_enabled;
+    let min_sats_opt = req.min_sats;
     state
         .db
         .call(move |conn| {
+            let tx = conn.unchecked_transaction()?;
             let cap = match cap_opt {
                 Some(c) => c,
-                None => br::monthly_cap(conn)?,
+                None => br::monthly_cap(&tx)?,
             };
-            br::save_settings(conn, enabled, new_key.as_deref(), pay_pages, cap)
+            br::save_settings(&tx, enabled, new_key.as_deref(), pay_pages, cap)?;
+            if min_sats_enabled_opt.is_some() || min_sats_opt.is_some() {
+                let next_min_enabled = match min_sats_enabled_opt {
+                    Some(v) => v,
+                    None => br::min_sats_enabled(&tx)?,
+                };
+                let next_min_sats = match min_sats_opt {
+                    Some(v) => v,
+                    None => br::min_sats(&tx)?,
+                };
+                br::save_min_sats(&tx, next_min_enabled, next_min_sats)?;
+            }
+            tx.commit()?;
+            Ok(())
         })
         .await?;
 

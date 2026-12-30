@@ -44,15 +44,25 @@ pub async fn session(
                 Some(t) => aa::lookup_session(c, &t)?,
                 None => None,
             };
-            Ok((
-                aa::password_is_set(c)?,
-                csrf,
-                crate::totp::is_enabled(c)?,
-                crate::totp::is_declined(c)?,
-                crate::shopkey::is_paused(c)?,
-                crate::passkey::any(c)?,
-                crate::passkey::is_passkey_first(c)?,
-            ))
+            let set = aa::password_is_set(c)?;
+            if csrf.is_some() {
+                Ok((
+                    set,
+                    csrf,
+                    crate::totp::is_enabled(c)?,
+                    crate::totp::is_declined(c)?,
+                    crate::shopkey::is_paused(c)?,
+                    crate::passkey::any(c)?,
+                    crate::passkey::is_passkey_first(c)?,
+                ))
+            } else {
+                let passkey_first = if rp_ok {
+                    crate::passkey::is_passkey_first(c)?
+                } else {
+                    false
+                };
+                Ok((set, None, false, false, false, false, passkey_first))
+            }
         })
         .await?;
     // The 2FA flags are only for signed-in pages (the sign-in screen asks for
@@ -392,6 +402,7 @@ pub async fn login_passkey(
 pub async fn login_passkey_begin(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let rp = crate::routes::passkeys::rp_for_request(&state, &headers)?;
     let (ids, passkey_domain_moved) = state
@@ -416,9 +427,11 @@ pub async fn login_passkey_begin(
         })
         .await?;
     let rp = crate::routes::passkeys::rp_for_request(&state, &headers)?;
-    let challenge = crate::passkey::challenges().issue(
+    let ip = crate::ratelimit::client_ip(&headers, &extensions, state.config.trust_proxy_headers);
+    let challenge = crate::passkey::challenges().issue_for_client(
         crate::passkey::Purpose::PasswordlessSignIn,
         crate::routes::passkeys::LOGIN_BINDING,
+        Some(&ip),
         crate::util::now_unix(),
     );
     Ok(Json(json!({
@@ -541,10 +554,11 @@ pub async fn change_password(
         ));
     }
     check_second_step(&state, &headers, req.code).await?;
+    let new_hash = aa::hash_password_slow(new, iters).await?;
     state
         .db
         .call(move |c| {
-            aa::set_password(c, &new, iters)?;
+            aa::store_password_hash(c, &new_hash)?;
             audit(c, "admin.password_changed", "password changed");
             Ok(())
         })

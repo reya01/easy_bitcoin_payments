@@ -457,10 +457,10 @@ fn a_challenge_expires_and_a_flood_is_capped() {
         )
         .is_none());
     let first = c.issue(Purpose::StepUp, "s", 5000);
-    for _ in 0..(MAX_PENDING + 5) {
+    for _ in 0..(MAX_PENDING_PER_PURPOSE + 5) {
         c.issue(Purpose::StepUp, "s", 5000);
     }
-    assert!(c.pending.lock().unwrap().len() <= MAX_PENDING);
+    assert!(c.pending.lock().unwrap().len() <= MAX_PENDING_PER_PURPOSE);
     assert!(
         c.take(&b64url_encode(&first), Purpose::StepUp, "s", 5001)
             .is_none(),

@@ -15,9 +15,14 @@ use rand::RngCore;
 use ring::hmac;
 use sha2::{Digest, Sha256};
 
-/// Leading zero bits required from the browser solver (~16k SHA-256 hashes on
-/// average, ~300–400 ms in batched browser WebCrypto on a phone).
+/// Leading zero bits required from the browser solver under normal load (~16k
+/// SHA-256 hashes on average, ~300–400 ms in batched browser WebCrypto on a phone).
 pub const DIFFICULTY_BITS: u32 = 14;
+/// Escalated difficulty under moderate pool pressure (~65k hashes, ~1–1.5 s on a phone).
+pub const MEDIUM_PRESSURE_DIFFICULTY_BITS: u32 = 16;
+/// Escalated difficulty under heavy pool pressure (~262k hashes, ~4–6 s on a phone):
+/// raises automated bot cost 16x without locking out real buyers on phones.
+pub const HIGH_PRESSURE_DIFFICULTY_BITS: u32 = 18;
 /// Give real buyers plenty of time (10 min) to read an item description, copy a
 /// Nostr npub from White Noise, and write a note before submitting.
 const CHALLENGE_LIFETIME_SECS: i64 = 600;
@@ -27,12 +32,21 @@ const MAX_USED_CHALLENGES: usize = 10_000;
 /// Start asking for PoW once this many public Pay Page invoices are open
 /// (30% of `pay_links::MAX_OPEN_INVOICES`).
 pub const OPEN_INVOICE_THRESHOLD: i64 = 30;
+/// Escalate to [`MEDIUM_PRESSURE_DIFFICULTY_BITS`] at 50% global open pool.
+pub const OPEN_INVOICE_MEDIUM_THRESHOLD: i64 = 50;
+/// Escalate to [`HIGH_PRESSURE_DIFFICULTY_BITS`] at 75% global open pool.
+pub const OPEN_INVOICE_HIGH_THRESHOLD: i64 = 75;
 /// Also start asking for PoW on a single link once this many invoices are open
 /// on that link (30% of `pay_links::MAX_OPEN_INVOICES_PER_LINK`), so a targeted
 /// flood on one link cannot fill its cap before global PoW activates.
 pub const PER_LINK_OPEN_THRESHOLD: i64 = 6;
+/// Escalate per-link difficulty at 50% / 75% of the per-link open pool.
+pub const PER_LINK_MEDIUM_THRESHOLD: i64 = 10;
+pub const PER_LINK_HIGH_THRESHOLD: i64 = 15;
 /// One IP gets this many free creation attempts per window before PoW is shown.
 pub const IP_ATTEMPTS_BEFORE_POW: u32 = 3;
+const IP_ATTEMPTS_MEDIUM_POW: u32 = 6;
+const IP_ATTEMPTS_HIGH_POW: u32 = 9;
 const ATTEMPT_WINDOW_SECS: i64 = 900;
 const MAX_TRACKED_CLIENTS: usize = 10_000;
 /// Minimum seconds between full-map expiration sweeps so a flood of unique IPs
@@ -89,9 +103,19 @@ fn issue_at(slug: &str, now: i64, difficulty: u32) -> PowChallenge {
     }
 }
 
-/// Issue a fresh signed challenge for this payment link.
+/// Issue a fresh signed challenge for this payment link at the base difficulty.
 pub fn issue(slug: &str, now: i64) -> PowChallenge {
     issue_at(slug, now, DIFFICULTY_BITS)
+}
+
+/// Issue a fresh signed challenge for this payment link at an adaptive
+/// difficulty (clamped to `[DIFFICULTY_BITS, HIGH_PRESSURE_DIFFICULTY_BITS]`).
+pub fn issue_with_difficulty(slug: &str, now: i64, difficulty: u32) -> PowChallenge {
+    issue_at(
+        slug,
+        now,
+        difficulty.clamp(DIFFICULTY_BITS, HIGH_PRESSURE_DIFFICULTY_BITS),
+    )
 }
 
 #[derive(Default)]
@@ -204,11 +228,20 @@ struct AttemptState {
     last_prune: Option<i64>,
 }
 
-/// Per-server attempt counter for the progressive Pay Page PoW policy.
+#[derive(Default)]
+struct OpenByIpState {
+    map: HashMap<String, Vec<(String, i64)>>,
+    last_prune: Option<i64>,
+}
+
+/// Per-server attempt counter, post-PoW global create limiter, and per-IP
+/// open-invoice tracker for public Pay Pages.
 #[derive(Clone)]
 pub struct PowTracker {
     hash_state: Arc<RandomState>,
     attempts: Arc<Mutex<AttemptState>>,
+    global_create: Arc<crate::ratelimit::SmoothLimiter>,
+    open_by_ip: Arc<Mutex<OpenByIpState>>,
 }
 
 impl Default for PowTracker {
@@ -216,6 +249,10 @@ impl Default for PowTracker {
         Self {
             hash_state: Arc::new(RandomState::new()),
             attempts: Arc::new(Mutex::new(AttemptState::default())),
+            global_create: Arc::new(crate::ratelimit::SmoothLimiter::new_global(
+                crate::pay_links::CREATE_GLOBAL_PER_MINUTE,
+            )),
+            open_by_ip: Arc::new(Mutex::new(OpenByIpState::default())),
         }
     }
 }
@@ -223,6 +260,91 @@ impl Default for PowTracker {
 impl PowTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Global Pay Page invoice-creation quota (`CREATE_GLOBAL_PER_MINUTE`),
+    /// enforced inside `POST /pay/{slug}` and `POST /pay/cart` ONLY after valid
+    /// active slug/cart resolution and PoW verification so unauthenticated junk
+    /// or failed-PoW probes cannot starve legitimate buyers.
+    pub fn allow_global_create(&self) -> bool {
+        self.global_create.allow("global")
+    }
+
+    fn open_bucket_key(&self, map: &HashMap<String, Vec<(String, i64)>>, ip: &str) -> String {
+        if map.contains_key(ip) || map.len() < MAX_TRACKED_CLIENTS {
+            ip.to_string()
+        } else {
+            overflow_shard_key(&self.hash_state, ip)
+        }
+    }
+
+    /// Candidate unexpired Pay Page invoice IDs tracked for `ip` in memory.
+    pub fn candidate_open_invoice_ids(&self, ip: &str, now: i64) -> Vec<String> {
+        let mut state = self.open_by_ip.lock().unwrap_or_else(|e| e.into_inner());
+        let key = if state.map.contains_key(ip) {
+            ip.to_string()
+        } else if state.map.len() >= MAX_TRACKED_CLIENTS {
+            overflow_shard_key(&self.hash_state, ip)
+        } else {
+            return Vec::new();
+        };
+        if let Some(entries) = state.map.get_mut(&key) {
+            entries.retain(|(_, exp)| *exp > now);
+            let out: Vec<String> = entries.iter().map(|(id, _)| id.clone()).collect();
+            if entries.is_empty() {
+                state.map.remove(&key);
+            }
+            out
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Reconcile `ip`'s tracked open invoice IDs with the subset SQLite confirmed
+    /// are still `pending`/`underpaid` and unexpired (freeing slots immediately
+    /// when a customer pays or cancels an order).
+    pub fn retain_open_invoice_ids(&self, ip: &str, still_open: &[String], now: i64) {
+        let mut state = self.open_by_ip.lock().unwrap_or_else(|e| e.into_inner());
+        let key = if state.map.contains_key(ip) {
+            ip.to_string()
+        } else if state.map.len() >= MAX_TRACKED_CLIENTS {
+            overflow_shard_key(&self.hash_state, ip)
+        } else {
+            return;
+        };
+        if let Some(entries) = state.map.get_mut(&key) {
+            entries.retain(|(id, exp)| *exp > now && still_open.iter().any(|s| s == id));
+            if entries.is_empty() {
+                state.map.remove(&key);
+            }
+        }
+    }
+
+    /// Record a newly created open Pay Page invoice for `ip`.
+    pub fn record_open_invoice(&self, ip: &str, invoice_id: String, expires_at: i64, now: i64) {
+        let mut state = self.open_by_ip.lock().unwrap_or_else(|e| e.into_inner());
+        if state.map.len() >= MAX_TRACKED_CLIENTS
+            && state
+                .last_prune
+                .is_none_or(|prev| now < prev || now.saturating_sub(prev) >= PRUNE_INTERVAL_SECS)
+        {
+            state.last_prune = Some(now);
+            state.map.retain(|_, entries| {
+                entries.retain(|(_, exp)| *exp > now);
+                !entries.is_empty()
+            });
+        }
+        let key = self.open_bucket_key(&state.map, ip);
+        let entries = state.map.entry(key).or_default();
+        entries.retain(|(_, exp)| *exp > now);
+        if !entries.iter().any(|(id, _)| id == &invoice_id) {
+            // Keep vector strictly bounded even in an overflow shard.
+            let cap = crate::pay_links::MAX_OPEN_INVOICES_PER_IP.saturating_mul(2);
+            if entries.len() >= cap {
+                entries.remove(0);
+            }
+            entries.push((invoice_id, expires_at));
+        }
     }
 
     fn recent_attempts(&self, ip: &str, now: i64) -> u32 {
@@ -293,9 +415,38 @@ impl PowTracker {
         open_for_link: i64,
         now: i64,
     ) -> bool {
-        open_invoices >= OPEN_INVOICE_THRESHOLD
+        self.difficulty_for_link(ip, open_invoices, open_for_link, now)
+            .is_some()
+    }
+
+    /// Adaptive PoW difficulty (`None` = no PoW needed; `Some(14 | 16 | 18)`
+    /// escalating with global pool, per-link pool, or per-IP attempt pressure).
+    pub fn difficulty_for_link(
+        &self,
+        ip: &str,
+        open_invoices: i64,
+        open_for_link: i64,
+        now: i64,
+    ) -> Option<u32> {
+        let attempts = self.recent_attempts(ip, now);
+        if open_invoices >= OPEN_INVOICE_HIGH_THRESHOLD
+            || open_for_link >= PER_LINK_HIGH_THRESHOLD
+            || attempts >= IP_ATTEMPTS_HIGH_POW
+        {
+            Some(HIGH_PRESSURE_DIFFICULTY_BITS)
+        } else if open_invoices >= OPEN_INVOICE_MEDIUM_THRESHOLD
+            || open_for_link >= PER_LINK_MEDIUM_THRESHOLD
+            || attempts >= IP_ATTEMPTS_MEDIUM_POW
+        {
+            Some(MEDIUM_PRESSURE_DIFFICULTY_BITS)
+        } else if open_invoices >= OPEN_INVOICE_THRESHOLD
             || open_for_link >= PER_LINK_OPEN_THRESHOLD
-            || self.recent_attempts(ip, now) >= IP_ATTEMPTS_BEFORE_POW
+            || attempts >= IP_ATTEMPTS_BEFORE_POW
+        {
+            Some(DIFFICULTY_BITS)
+        } else {
+            None
+        }
     }
 }
 
@@ -565,5 +716,50 @@ mod tests {
             verify_outcome("coffee", &ch_out.token, &nonce_out, now + 1),
             VerifyOutcome::Valid
         );
+    }
+
+    #[test]
+    fn adaptive_difficulty_and_per_ip_open_tracking() {
+        let now = 50_000;
+        let tracker = PowTracker::new();
+        assert_eq!(tracker.difficulty_for_link("ip1", 0, 0, now), None);
+        assert_eq!(
+            tracker.difficulty_for_link("ip1", OPEN_INVOICE_THRESHOLD, 0, now),
+            Some(DIFFICULTY_BITS)
+        );
+        assert_eq!(
+            tracker.difficulty_for_link("ip1", OPEN_INVOICE_MEDIUM_THRESHOLD, 0, now),
+            Some(MEDIUM_PRESSURE_DIFFICULTY_BITS)
+        );
+        assert_eq!(
+            tracker.difficulty_for_link("ip1", OPEN_INVOICE_HIGH_THRESHOLD, 0, now),
+            Some(HIGH_PRESSURE_DIFFICULTY_BITS)
+        );
+        assert_eq!(
+            tracker.difficulty_for_link("ip1", 0, PER_LINK_MEDIUM_THRESHOLD, now),
+            Some(MEDIUM_PRESSURE_DIFFICULTY_BITS)
+        );
+        assert_eq!(
+            tracker.difficulty_for_link("ip1", 0, PER_LINK_HIGH_THRESHOLD, now),
+            Some(HIGH_PRESSURE_DIFFICULTY_BITS)
+        );
+
+        let clamped = issue_with_difficulty("coffee", now, 30);
+        assert_eq!(clamped.difficulty, HIGH_PRESSURE_DIFFICULTY_BITS);
+
+        tracker.record_open_invoice("ip1", "inv_1".into(), now + 900, now);
+        tracker.record_open_invoice("ip1", "inv_2".into(), now + 900, now);
+        assert_eq!(
+            tracker.candidate_open_invoice_ids("ip1", now),
+            vec!["inv_1", "inv_2"]
+        );
+        tracker.retain_open_invoice_ids("ip1", &["inv_2".into()], now);
+        assert_eq!(
+            tracker.candidate_open_invoice_ids("ip1", now),
+            vec!["inv_2"]
+        );
+        assert!(tracker
+            .candidate_open_invoice_ids("ip1", now + 901)
+            .is_empty());
     }
 }

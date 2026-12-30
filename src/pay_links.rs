@@ -49,6 +49,11 @@ pub const MAX_OPEN_INVOICES_PER_LINK: i64 = 20;
 /// flood of 20-item carts cannot lock out individual `/pay/{slug}` checkouts
 /// across the entire catalog.
 pub const MAX_OPEN_CART_INVOICES: i64 = 20;
+/// Maximum concurrent unpaid (`pending`/`underpaid`, unexpired) Pay Page
+/// invoices one client IP may hold open at once. Paying an order frees the
+/// slot immediately, so legitimate repeat buyers are unaffected while a few
+/// IPs cannot starve the 20-slot per-link or 100-slot global pools.
+pub const MAX_OPEN_INVOICES_PER_IP: usize = 3;
 
 const MAX_SLUG_LEN: usize = 48;
 const MAX_TITLE_LEN: usize = 80;
@@ -2206,6 +2211,35 @@ pub fn count_open_cart_invoices(conn: &Connection, now: i64) -> Result<i64, AppE
     Ok(n)
 }
 
+/// Given candidate Pay Page invoice IDs tracked in memory for one client IP,
+/// return only the subset that are still unpaid (`pending`/`underpaid`) and
+/// unexpired in SQLite. Paid, cancelled, or expired invoices drop out
+/// immediately so repeat paying customers never hit [`MAX_OPEN_INVOICES_PER_IP`].
+pub fn filter_still_open_invoice_ids(
+    conn: &Connection,
+    ids: &[String],
+    now: i64,
+) -> Result<Vec<String>, AppError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let json_ids = serde_json::to_string(ids)
+        .map_err(|e| AppError::Internal(format!("json encode failed: {e}")))?;
+    let mut stmt = conn.prepare(
+        "SELECT id FROM invoices
+         WHERE id IN (SELECT value FROM json_each(?1))
+           AND source = 'pay_link'
+           AND status IN ('pending', 'underpaid')
+           AND expires_at > ?2",
+    )?;
+    let rows = stmt.query_map(params![json_ids, now], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
 /// Mark a newly inserted invoice as originating from a public payment link.
 pub fn finish_new_invoice(
     conn: &Connection,
@@ -2664,6 +2698,40 @@ pub fn get_by_slug(conn: &Connection, slug: &str) -> Result<Option<PayLink>, App
         )
         .optional()?;
     Ok(row)
+}
+
+/// Batch-fetch payment links for `store_id` by slug in a single SQLite query
+/// (eliminating the up-to-20 N+1 lookups on `GET`/`POST /pay/cart`).
+pub fn get_by_slugs(
+    conn: &Connection,
+    store_id: &str,
+    slugs: &[String],
+) -> Result<HashMap<String, PayLink>, AppError> {
+    let clean: Vec<String> = slugs.iter().filter_map(|s| validate_slug(s).ok()).collect();
+    if clean.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let json_slugs = serde_json::to_string(&clean)
+        .map_err(|e| AppError::Internal(format!("json encode failed: {e}")))?;
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.store_id, p.slug, p.title, p.description, p.currency, p.fixed_amount,
+                p.presets_json, p.allow_custom, p.min_sats, p.max_sats, p.allow_note,
+                p.active, p.created_at, p.updated_at, p.return_url,
+                p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
+                p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
+                img.version, p.require_contact, p.kind, p.shipping_amount, p.shipping_note
+         FROM pay_links p
+         LEFT JOIN pay_link_images img ON img.link_id = p.id
+         WHERE p.store_id = ?1
+           AND p.slug IN (SELECT value FROM json_each(?2))",
+    )?;
+    let rows = stmt.query_map(params![store_id, json_slugs], row_to_link)?;
+    let mut map = HashMap::with_capacity(clean.len());
+    for row in rows {
+        let link = row?;
+        map.insert(link.slug.clone(), link);
+    }
+    Ok(map)
 }
 
 pub fn get_by_id(conn: &Connection, store_id: &str, id: &str) -> Result<Option<PayLink>, AppError> {

@@ -868,11 +868,11 @@ pub async fn public_link(
     let challenge = if !paused
         && matches!(avail, pay_links::LinkAvailability::Available { .. })
         && !is_plain_http_lan(&state.config, &headers, &ip)
-        && state
-            .pow
-            .needs_challenge_for_link(&ip, open_count, open_for_link, now)
     {
-        Some(crate::pow::issue(&link.slug, now))
+        state
+            .pow
+            .difficulty_for_link(&ip, open_count, open_for_link, now)
+            .map(|bits| crate::pow::issue_with_difficulty(&link.slug, now, bits))
     } else {
         None
     };
@@ -1038,6 +1038,7 @@ pub async fn public_submit(
     }
     let now = now_unix();
     let max_sats = state.config.max_invoice_sats;
+    let candidate_ip_open = state.pow.candidate_open_invoice_ids(&ip, now);
     let (
         enabled,
         store_opt,
@@ -1048,6 +1049,7 @@ pub async fn public_submit(
         has_other_active,
         cart_enabled,
         open_for_link,
+        still_open_for_ip,
     ) = state
         .db
         .call(move |conn| {
@@ -1063,6 +1065,7 @@ pub async fn public_submit(
                     false,
                     false,
                     0,
+                    Vec::new(),
                 ));
             }
             let link = pay_links::get_by_slug(conn, &slug)?;
@@ -1077,6 +1080,8 @@ pub async fn public_submit(
                 Some(l) => pay_links::count_open_invoices_for_link(conn, &l.id, now)?,
                 None => 0,
             };
+            let still_open_for_ip =
+                pay_links::filter_still_open_invoice_ids(conn, &candidate_ip_open, now)?;
             let (has_other_active, cart_enabled) = if paused {
                 (false, false)
             } else {
@@ -1132,9 +1137,13 @@ pub async fn public_submit(
                 has_other_active,
                 cart_enabled,
                 open_for_link,
+                still_open_for_ip,
             ))
         })
         .await?;
+    state
+        .pow
+        .retain_open_invoice_ids(&ip, &still_open_for_ip, now);
 
     if !enabled {
         return Ok(html_no_store_response(
@@ -1217,13 +1226,17 @@ pub async fn public_submit(
     let render_err_for = |current: &PayLink, status: StatusCode, msg: Option<&str>| {
         let eval_now = now_unix();
         let avail_cur = pay_links::availability(current, eval_now);
-        let next_pow_required = !paused
+        let challenge = if !paused
             && matches!(avail_cur, pay_links::LinkAvailability::Available { .. })
             && !plain_lan
-            && state
+        {
+            state
                 .pow
-                .needs_challenge_for_link(&ip, open_count, open_for_link, eval_now);
-        let challenge = next_pow_required.then(|| crate::pow::issue(&current.slug, eval_now));
+                .difficulty_for_link(&ip, open_count, open_for_link, eval_now)
+                .map(|bits| crate::pow::issue_with_difficulty(&current.slug, eval_now, bits))
+        } else {
+            None
+        };
         let html = pay_links::render_link_html_with_opts(
             &s.name,
             brand["logo"].as_str(),
@@ -1269,6 +1282,12 @@ pub async fn public_submit(
     }
     if let Err(err) = pay_links::check_availability(&link, 1, now) {
         return Ok(render_avail_err(&link, err));
+    }
+    if still_open_for_ip.len() >= pay_links::MAX_OPEN_INVOICES_PER_IP {
+        return Ok(render_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "You already have several open unpaid payment requests. Please finish paying one or wait a few minutes for it to expire before starting another.",
+        ));
     }
     if open_count >= pay_links::MAX_OPEN_INVOICES {
         return Ok(render_err(
@@ -1327,6 +1346,23 @@ pub async fn public_submit(
         return Ok(render_avail_err(&link, err));
     }
 
+    // Acquire a creation slot BEFORE consuming the single-use PoW nonce so a
+    // busy-server 503 never wastes a legitimate buyer's solved challenge.
+    let _slot = match tokio::time::timeout(
+        Duration::from_millis(500),
+        CREATE_SLOTS.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(slot)) => slot,
+        _ => {
+            return Ok(render_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The payment server is busy right now. Please try again in a moment.",
+            ))
+        }
+    };
+
     state.pow.note_attempt(&ip, now);
 
     if pow_required {
@@ -1353,6 +1389,15 @@ pub async fn public_submit(
         }
     }
 
+    // Charge the global Pay Page creation quota ONLY after valid slug, contact,
+    // availability, and PoW checks succeed so unauthenticated junk cannot burn it.
+    if !state.pow.allow_global_create() {
+        return Ok(render_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many payment attempts right now. Please wait a moment and try again.",
+        ));
+    }
+
     let invoice_id = new_id("inv");
     let est_price_meta: Option<serde_json::Value> = if charge.fiat_currency.is_none() {
         state.rates.quote("USD").ok().map(|q| {
@@ -1365,21 +1410,6 @@ pub async fn public_submit(
         })
     } else {
         None
-    };
-
-    let _slot = match tokio::time::timeout(
-        Duration::from_millis(500),
-        CREATE_SLOTS.clone().acquire_owned(),
-    )
-    .await
-    {
-        Ok(Ok(slot)) => slot,
-        _ => {
-            return Ok(render_err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "The payment server is busy right now. Please try again in a moment.",
-            ))
-        }
     };
 
     let fresh_address = || {
@@ -1746,6 +1776,13 @@ pub async fn public_submit(
         ));
     };
 
+    state.pow.record_open_invoice(
+        &ip,
+        invoice_id.clone(),
+        now.saturating_add(pay_links::OPEN_SECS),
+        now,
+    );
+
     let bolt11_desc = pay_links::bolt11_description_for_label(&default_label);
     let _ = issue_lightning(
         &state,
@@ -1868,10 +1905,11 @@ fn evaluate_cart_inputs(
     let mut cart_currency: Option<String> = None;
     let mut running_units: u32 = 0;
 
+    let all_slugs: Vec<String> = inputs.iter().map(|i| i.slug.clone()).collect();
+    let links_by_slug = pay_links::get_by_slugs(conn, store_id, &all_slugs)?;
+
     for inp in inputs {
-        let Some(link) =
-            pay_links::get_by_slug(conn, &inp.slug)?.filter(|l| l.store_id == store_id)
-        else {
+        let Some(link) = links_by_slug.get(&inp.slug).cloned() else {
             notices.push(format!(
                 "An item in your cart ({}) is no longer available and was removed.",
                 inp.slug
@@ -2219,11 +2257,11 @@ pub async fn public_cart_get(
     let challenge = if !paused
         && !eval.review_items.is_empty()
         && !is_plain_http_lan(&state.config, &headers, &ip)
-        && state
-            .pow
-            .needs_challenge_for_link(&ip, open_count, eval.open_scope_count, now)
     {
-        Some(crate::pow::issue("cart", now))
+        state
+            .pow
+            .difficulty_for_link(&ip, open_count, eval.open_scope_count, now)
+            .map(|bits| crate::pow::issue_with_difficulty("cart", now, bits))
     } else {
         None
     };
@@ -2260,6 +2298,7 @@ pub async fn public_cart_submit(
     }
     let now = now_unix();
     let max_sats = state.config.max_invoice_sats;
+    let candidate_ip_open = state.pow.candidate_open_invoice_ids(&ip, now);
 
     let strict_parsed = pay_links::parse_cart_spec(&form.items);
     let (lenient_inputs, _) = match &strict_parsed {
@@ -2268,7 +2307,7 @@ pub async fn public_cart_submit(
     };
     let inputs_for_db = lenient_inputs.clone();
 
-    let (enabled, store_opt, brand, paused, open_count, eval) = state
+    let (enabled, store_opt, brand, paused, open_count, eval, still_open_for_ip) = state
         .db
         .call(move |conn| {
             let enabled = pay_links::is_enabled(conn)?;
@@ -2285,6 +2324,7 @@ pub async fn public_cart_submit(
                         strict_error: None,
                         open_scope_count: 0,
                     },
+                    Vec::new(),
                 ));
             }
             let Some(s) = store::first(conn)? else {
@@ -2300,15 +2340,29 @@ pub async fn public_cart_submit(
                         strict_error: None,
                         open_scope_count: 0,
                     },
+                    Vec::new(),
                 ));
             };
             let brand = crate::brand::view(conn)?;
             let paused = crate::shopkey::is_paused(conn)?;
             let open_count = pay_links::count_open_invoices(conn, now)?;
             let eval = evaluate_cart_inputs(conn, &s.id, &inputs_for_db, now, max_sats)?;
-            Ok((true, Some(s), brand, paused, open_count, eval))
+            let still_open_for_ip =
+                pay_links::filter_still_open_invoice_ids(conn, &candidate_ip_open, now)?;
+            Ok((
+                true,
+                Some(s),
+                brand,
+                paused,
+                open_count,
+                eval,
+                still_open_for_ip,
+            ))
         })
         .await?;
+    state
+        .pow
+        .retain_open_invoice_ids(&ip, &still_open_for_ip, now);
 
     if !enabled {
         return Ok(html_no_store_response(
@@ -2354,13 +2408,14 @@ pub async fn public_cart_submit(
                                       open_scope: i64| {
         let eval_now = now_unix();
         let eff_paused = paused || override_paused;
-        let next_pow_required = !eff_paused
-            && !items.is_empty()
-            && !plain_lan
-            && state
+        let challenge = if !eff_paused && !items.is_empty() && !plain_lan {
+            state
                 .pow
-                .needs_challenge_for_link(&ip, open_count, open_scope, eval_now);
-        let challenge = next_pow_required.then(|| crate::pow::issue("cart", eval_now));
+                .difficulty_for_link(&ip, open_count, open_scope, eval_now)
+                .map(|bits| crate::pow::issue_with_difficulty("cart", eval_now, bits))
+        } else {
+            None
+        };
         let html = pay_links::render_cart_html(
             &s.name,
             brand["logo"].as_str(),
@@ -2448,6 +2503,15 @@ pub async fn public_cart_submit(
             &eval.notices,
             StatusCode::CONFLICT,
             Some("Your cart is empty."),
+            false,
+        ));
+    }
+    if still_open_for_ip.len() >= pay_links::MAX_OPEN_INVOICES_PER_IP {
+        return Ok(render_cart_err(
+            &eval.review_items,
+            &eval.notices,
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("You already have several open unpaid payment requests. Please finish paying one or wait a few minutes for it to expire before starting another."),
             false,
         ));
     }
@@ -2545,6 +2609,26 @@ pub async fn public_cart_submit(
         Err(e) => return Err(e),
     };
 
+    // Acquire a creation slot BEFORE consuming the single-use PoW nonce so a
+    // busy-server 503 never wastes a legitimate buyer's solved challenge.
+    let _slot = match tokio::time::timeout(
+        Duration::from_millis(500),
+        CREATE_SLOTS.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(slot)) => slot,
+        _ => {
+            return Ok(render_cart_err(
+                &eval.review_items,
+                &eval.notices,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("The payment server is busy right now. Please try again in a moment."),
+                false,
+            ));
+        }
+    };
+
     state.pow.note_attempt(&ip, now);
 
     if pow_required {
@@ -2577,6 +2661,18 @@ pub async fn public_cart_submit(
         }
     }
 
+    // Charge the global Pay Page creation quota ONLY after valid cart, contact,
+    // availability, and PoW checks succeed so unauthenticated junk cannot burn it.
+    if !state.pow.allow_global_create() {
+        return Ok(render_cart_err(
+            &eval.review_items,
+            &eval.notices,
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("Too many payment attempts right now. Please wait a moment and try again."),
+            false,
+        ));
+    }
+
     let invoice_id = new_id("inv");
     let est_price_meta: Option<serde_json::Value> = if charge.fiat_currency.is_none() {
         state.rates.quote("USD").ok().map(|q| {
@@ -2589,24 +2685,6 @@ pub async fn public_cart_submit(
         })
     } else {
         None
-    };
-
-    let _slot = match tokio::time::timeout(
-        Duration::from_millis(500),
-        CREATE_SLOTS.clone().acquire_owned(),
-    )
-    .await
-    {
-        Ok(Ok(slot)) => slot,
-        _ => {
-            return Ok(render_cart_err(
-                &eval.review_items,
-                &eval.notices,
-                StatusCode::SERVICE_UNAVAILABLE,
-                Some("The payment server is busy right now. Please try again in a moment."),
-                false,
-            ));
-        }
     };
 
     let fresh_address = || {
@@ -3063,6 +3141,13 @@ pub async fn public_cart_submit(
             false,
         ));
     };
+
+    state.pow.record_open_invoice(
+        &ip,
+        invoice_id.clone(),
+        now.saturating_add(pay_links::OPEN_SECS),
+        now,
+    );
 
     let bolt11_desc = pay_links::bolt11_description_for_label(&default_label);
     let _ = issue_lightning(

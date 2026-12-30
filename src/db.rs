@@ -35,6 +35,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0026_pay_link_contact.sql"),
     include_str!("../migrations/0027_pay_link_orders.sql"),
     include_str!("../migrations/0028_pay_link_cart.sql"),
+    include_str!("../migrations/0029_branta_upgrade_and_cart_slug.sql"),
 ];
 
 /// The newest schema version this build understands (what `PRAGMA user_version`
@@ -628,5 +629,106 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_0028_to_0029_preserves_branta_all_amounts_and_renames_cart_slug() {
+        // 1. Pre-upgrade v0.4.0-rc1 (schema v27) install with Branta already enabled
+        //    and a Pay Page using the now-reserved 'cart' slug.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for (idx, sql) in MIGRATIONS.iter().take(27).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (idx + 1) as i64)
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO stores (id, name, created_at) VALUES ('st_v27', 'Shop', 1700000000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('branta_enabled', '1', 1700000000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pay_links (
+                 id, store_id, slug, title, description, currency, fixed_amount,
+                 presets_json, allow_custom, min_sats, max_sats, allow_note,
+                 active, created_at, updated_at, return_url
+             ) VALUES (
+                 'pl_cart_old', 'st_v27', 'cart', 'Old Cart Page', '', 'USD', '10.00',
+                 '[]', 0, 1000, NULL, 0,
+                 1, 1700000000, 1700000000, NULL
+             )",
+            [],
+        )
+        .unwrap();
+
+        let db = Db::from_connection(conn).unwrap();
+        db.call(|c| {
+            assert!(
+                !crate::branta::min_sats_enabled(c)?,
+                "existing Branta-enabled install must keep verifying all amounts on upgrade"
+            );
+            assert_eq!(crate::branta::min_sats(c)?, crate::branta::DEFAULT_MIN_SATS);
+            let link = crate::pay_links::get_by_id(c, "st_v27", "pl_cart_old")?
+                .expect("pre-existing cart Pay Page must survive upgrade");
+            assert_eq!(link.slug, "cart-item");
+            assert!(crate::pay_links::validate_slug(&link.slug).is_ok());
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // 2. Pre-upgrade v27 install with Branta OFF still gets 10,000-sat default ON.
+        let conn_off = Connection::open_in_memory().unwrap();
+        conn_off.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for (idx, sql) in MIGRATIONS.iter().take(27).enumerate() {
+            conn_off.execute_batch(sql).unwrap();
+            conn_off
+                .pragma_update(None, "user_version", (idx + 1) as i64)
+                .unwrap();
+        }
+        let db_off = Db::from_connection(conn_off).unwrap();
+        db_off
+            .call(|c| {
+                assert!(
+                    crate::branta::min_sats_enabled(c)?,
+                    "new / Branta-off installs must default to 10,000-sat minimum ON"
+                );
+                assert_eq!(crate::branta::min_sats(c)?, crate::branta::DEFAULT_MIN_SATS);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // 3. Pre-upgrade v28 install that already explicitly turned min_sats_enabled ON keeps it ON.
+        let conn_v28 = Connection::open_in_memory().unwrap();
+        conn_v28.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for (idx, sql) in MIGRATIONS.iter().take(28).enumerate() {
+            conn_v28.execute_batch(sql).unwrap();
+            conn_v28
+                .pragma_update(None, "user_version", (idx + 1) as i64)
+                .unwrap();
+        }
+        conn_v28
+            .execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES ('branta_enabled', '1', 1700000000), ('branta_min_sats_enabled', '1', 1700000000)",
+                [],
+            )
+            .unwrap();
+        let db_v28 = Db::from_connection(conn_v28).unwrap();
+        db_v28
+            .call(|c| {
+                assert!(
+                    crate::branta::min_sats_enabled(c)?,
+                    "explicitly saved branta_min_sats_enabled = '1' must not be overwritten"
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 }

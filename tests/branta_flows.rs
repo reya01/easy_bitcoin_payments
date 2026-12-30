@@ -253,7 +253,8 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
         .unwrap();
     assert_eq!(second, "skipped_cap");
 
-    // 4b. Open underpaid invoice allows lazy Ark registration; paid invoice is skipped_closed.
+    // 4b. Open underpaid invoice allows lazy Ark registration, skips pending BOLT11
+    // (Lightning is hidden on underpaid top-ups), and paid invoice is skipped_closed.
     db.call(|c| br::save_settings(c, true, None, false, 10))
         .await
         .unwrap();
@@ -282,6 +283,16 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
             "inv_underpaid",
             "shop",
             20_000,
+            None,
+            Some("lnbc100n1ptestunderpaidbolt110000000"),
+            900,
+            exp
+        )?);
+        assert!(br::enqueue_for_invoice(
+            c,
+            "inv_underpaid",
+            "shop",
+            20_000,
             Some("ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqq7777"),
             None,
             900,
@@ -302,11 +313,19 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
     .await
     .unwrap();
     let sent = br::process_once(&db, env, None).await.unwrap();
-    assert_eq!(sent, 1, "underpaid invoice Ark top-up must register");
-    let (up_st, paid_st): (String, String) = db
+    assert_eq!(
+        sent, 1,
+        "underpaid invoice Ark top-up must register while pending BOLT11 is skipped"
+    );
+    let (up_ark_st, up_ln_st, paid_st): (String, String, String) = db
         .call(|c| {
-            let u: String = c.query_row(
-                "SELECT status FROM branta_outbox WHERE invoice_id = 'inv_underpaid'",
+            let ua: String = c.query_row(
+                "SELECT status FROM branta_outbox WHERE invoice_id = 'inv_underpaid' AND ark_address IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            let ul: String = c.query_row(
+                "SELECT status FROM branta_outbox WHERE invoice_id = 'inv_underpaid' AND bolt11 IS NOT NULL",
                 [],
                 |r| r.get(0),
             )?;
@@ -315,11 +334,12 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
                 [],
                 |r| r.get(0),
             )?;
-            Ok((u, p))
+            Ok((ua, ul, p))
         })
         .await
         .unwrap();
-    assert_eq!(up_st, "registered");
+    assert_eq!(up_ark_st, "registered");
+    assert_eq!(up_ln_st, "skipped_closed");
     assert_eq!(paid_st, "skipped_closed");
 
     // 5. An ambiguous server error is not retried: one POST, row failed,

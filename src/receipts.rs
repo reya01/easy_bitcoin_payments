@@ -152,6 +152,8 @@ pub struct BuyerReceiptView {
     /// Itemized line items for multi-item cart receipts (empty on single-item
     /// or non-cart invoices). Contains only merchant-authored item titles and prices.
     pub line_items: Vec<crate::pay_links::StoredLineItem>,
+    /// Formatted flat shipping charge included in the total (e.g. `"USD 5.00"`), if any.
+    pub shipping_display: Option<String>,
 }
 
 /// Non-capability human reference printed on buyer receipts (`RCPT-XXXXXXXX`)
@@ -334,6 +336,13 @@ pub fn lookup_by_token(
     } else {
         Vec::new()
     };
+    let shipping_display = if source == "pay_link" {
+        parsed_meta
+            .as_ref()
+            .and_then(crate::pay_links::format_metadata_shipping)
+    } else {
+        None
+    };
 
     Ok(Some(BuyerReceiptView {
         invoice_id,
@@ -349,6 +358,7 @@ pub fn lookup_by_token(
         item_label,
         is_store_order,
         line_items,
+        shipping_display,
     }))
 }
 
@@ -440,6 +450,13 @@ pub fn render_receipt_html(
             None => String::new(),
         }
     };
+    let shipping_row = match v.shipping_display.as_deref().filter(|s| !s.is_empty()) {
+        Some(ship) => format!(
+            "<div class=\"row\"><span>Flat shipping</span><strong>{}</strong></div>",
+            escape_html(ship)
+        ),
+        None => String::new(),
+    };
     let paid_ts = v.paid_at.unwrap_or(v.created_at);
     let paid_label = escape_html(&format_human_ts(paid_ts));
     let amt_heading = if v.status == InvoiceStatus::Overpaid {
@@ -488,6 +505,7 @@ pub fn render_receipt_html(
 <div class=\"details\">\n\
 <div class=\"row\"><span>Reference</span><strong>{safe_ref}</strong></div>\n\
 {item_row}\n\
+{shipping_row}\n\
 <div class=\"row\"><span>Paid on</span><strong>{paid_label}</strong></div>\n\
 {overpaid_row}\n\
 </div>\n\
@@ -704,6 +722,7 @@ mod tests {
                 item_label,
                 is_store_order: rng.below(2) == 0,
                 line_items: Vec::new(),
+                shipping_display: None,
             };
             let html = render_receipt_html(&v, rng.below(2) == 0, Some(&logo));
             let lower = html.to_ascii_lowercase();
@@ -744,6 +763,7 @@ mod tests {
             item_label: Some("Matcha".to_string()),
             is_store_order: false,
             line_items: Vec::new(),
+            shipping_display: None,
         };
         assert_eq!(amount_label(&view), "USD 1.00 (1,000 sats)");
 
@@ -929,6 +949,51 @@ mod tests {
             assert!(!html.contains("private-buyer@example.com"));
             assert!(!html.contains("@privatehandle"));
             assert!(!html.contains("Secret buyer PII note"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pay_link_receipt_renders_flat_shipping_without_pii() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Bean Roasters", None)?;
+            let inv = sample_invoice(
+                &s.id,
+                "inv_ship_rcpt",
+                r#"{"pay_link_title":"Espresso Bag","pay_link_qty":2,"pay_link_track_order":true,"pay_link_shipping_amount":"5.00","pay_link_shipping_currency":"USD"}"#,
+            );
+            insert(conn, &inv)?;
+            conn.execute(
+                "UPDATE invoices SET source = 'pay_link', status = 'paid', paid_sats = 45000, note = '123 Private St', paid_at = 1764000000 WHERE id = 'inv_ship_rcpt'",
+                [],
+            )?;
+            crate::pay_links::store_invoice_contact(
+                conn,
+                &s.id,
+                "inv_ship_rcpt",
+                &crate::pay_links::BuyerContact {
+                    email: Some("buyer@example.com".into()),
+                    handle: None,
+                },
+                1_764_000_000,
+            )?;
+
+            let paid = crate::invoice::get(conn, &s.id, "inv_ship_rcpt")?.unwrap();
+            let token = get_or_create_for_paid(conn, &paid)?.unwrap();
+            let view = lookup_by_token(conn, &token)?.unwrap();
+            assert_eq!(view.shipping_display.as_deref(), Some("USD 5.00"));
+            assert!(view.is_store_order);
+
+            let html = render_receipt_html(&view, false, None);
+            assert!(
+                html.contains("<div class=\"row\"><span>Flat shipping</span><strong>USD 5.00</strong></div>"),
+                "{html}"
+            );
+            assert!(!html.contains("buyer@example.com"));
+            assert!(!html.contains("123 Private St"));
             Ok(())
         })
         .await

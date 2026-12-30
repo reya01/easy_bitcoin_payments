@@ -4290,7 +4290,7 @@ function updateInvBadge(n) {
   b.classList.toggle("hidden", !count);
 }
 function plIsStoreLink(l) {
-  return !!(l && (l.kind === "store" || l.require_contact || l.stock_limit !== null && l.stock_limit !== undefined || l.allow_quantity));
+  return !!(l && (l.kind === "store" || l.require_contact || l.shipping_amount || l.stock_limit !== null && l.stock_limit !== undefined || l.allow_quantity));
 }
 function plSafeThumbUrl(l) {
   if (!l || !l.id || !l.image_version) return null;
@@ -4426,6 +4426,18 @@ function plFixedPlaceholder(currency) {
   if (c === "SATS") return "25000";
   if (c === "JPY") return "3000";
   return "25";
+}
+function plShippingPlaceholder(currency) {
+  var c = String(currency || "USD").toUpperCase();
+  if (c === "SATS") return "2000";
+  if (c === "JPY") return "500";
+  return "5.00";
+}
+function plFormatShipping(currency, amt) {
+  var c = String(currency || "").toUpperCase();
+  var formatted = plFormatAmt(c, amt);
+  if (!formatted) return "";
+  return c === "SATS" ? (formatted + " sats") : (c + " " + formatted);
 }
 function plFormatAmt(currency, amt) {
   var c = String(currency || "").toUpperCase();
@@ -4684,6 +4696,9 @@ function plBuildOrderCard(o, isHandled) {
   var amtParts = [amtText];
   if (o.fiat_amount && o.fiat_currency) {
     amtParts.push(o.fiat_currency + " " + plFormatAmt(o.fiat_currency, o.fiat_amount));
+  }
+  if (o.shipping_display) {
+    amtParts.push("incl. " + o.shipping_display + " shipping");
   }
   if (o.paid_at) amtParts.push(when(o.paid_at));
   if (o.receipt_ref) amtParts.push(o.receipt_ref);
@@ -5050,6 +5065,7 @@ function renderPayLinksList() {
       item.appendChild(head);
 
       var sub = "/pay/" + l.slug + " · " + plPriceSummary(l);
+      if (l.fixed_amount && l.shipping_amount) sub += " + " + plFormatShipping(l.currency, l.shipping_amount) + " shipping";
       if (l.allow_quantity && l.fixed_amount) sub += " · Qty up to " + (l.max_quantity || 10);
       if (l.require_contact) sub += " · Contact required";
       item.appendChild(el("div", sub, "muted"));
@@ -5120,7 +5136,7 @@ function renderPayLinksList() {
         ebox.setAttribute("data-pl-edit-box", l.slug);
         ebox.appendChild(el("strong", "Edit or restock \"" + l.title + "\""));
         ebox.appendChild(el("div", l.fixed_amount
-          ? "Web address (/pay/" + l.slug + ") and currency (" + l.currency + ") cannot be changed after creation. Price changes apply to new checkouts only."
+          ? "Web address (/pay/" + l.slug + ") and currency (" + l.currency + ") cannot be changed after creation. Price and shipping changes apply to new checkouts only."
           : "Web address (/pay/" + l.slug + ") and currency (" + l.currency + ") cannot be changed after creation.", "muted"));
 
         var eKind = el("select");
@@ -5135,11 +5151,17 @@ function renderPayLinksList() {
         eTitle.setAttribute("data-pl-edit-title", l.slug);
         var eFixed = null;
         var eFixedL = null;
+        var eShip = null;
         if (l.fixed_amount) {
           eFixed = el("input"); eFixed.type = "text"; eFixed.inputMode = "decimal"; eFixed.autocomplete = "off";
           eFixed.value = l.currency === "SATS" ? String(l.fixed_amount) : plFormatAmt(l.currency, l.fixed_amount);
           eFixed.placeholder = plFixedPlaceholder(l.currency);
           eFixed.setAttribute("data-pl-edit-price", l.slug);
+
+          eShip = el("input"); eShip.type = "text"; eShip.inputMode = "decimal"; eShip.autocomplete = "off";
+          eShip.value = l.shipping_amount ? (l.currency === "SATS" ? String(l.shipping_amount) : plFormatAmt(l.currency, l.shipping_amount)) : "";
+          eShip.placeholder = "Leave blank for none (e.g. " + plShippingPlaceholder(l.currency) + ")";
+          eShip.setAttribute("data-pl-edit-shipping", l.slug);
         }
         var eDesc = el("input"); eDesc.type = "text"; eDesc.maxLength = 240; eDesc.value = l.description || "";
         eDesc.setAttribute("data-pl-edit-desc", l.slug);
@@ -5156,6 +5178,12 @@ function renderPayLinksList() {
           eFixedL = el("label", (eKind.value === "store" ? "Price per item (" : "Fixed price (") + l.currency + ")");
           eFixedL.appendChild(eFixed);
           ebox.appendChild(eFixedL);
+        }
+        if (eShip) {
+          var eShipL = el("label", "Flat shipping (" + l.currency + ", optional)");
+          eShipL.appendChild(eShip);
+          ebox.appendChild(eShipL);
+          ebox.appendChild(el("div", "Added once per order \u2014 never multiplied by quantity. In a multi-item cart, only the highest flat shipping fee applies. Leave blank for none.", "muted"));
         }
         var eDescL = el("label", "Description (optional)"); eDescL.appendChild(eDesc); ebox.appendChild(eDescL);
         var eRetL = el("label", "Return page after paying (optional)"); eRetL.appendChild(eRet); ebox.appendChild(eRetL);
@@ -5220,9 +5248,9 @@ function renderPayLinksList() {
             eKindHint.textContent = "One-page store pages show up in Orders to fulfill when paid and alert your phone (when Phone alerts are on).";
             return;
           }
-          var hasStoreFlags = eReqContact.checked || eStock.value.trim() !== "" || !!(eAllowQty && eAllowQty.checked);
+          var hasStoreFlags = eReqContact.checked || !!(eShip && eShip.value.trim()) || eStock.value.trim() !== "" || !!(eAllowQty && eAllowQty.checked);
           eKindHint.textContent = hasStoreFlags
-            ? "Note: turning off buyer contact, stock limit, and quantity below is required for this page to act as a Simple pay page."
+            ? "Note: turning off buyer contact, flat shipping, stock limit, and quantity below is required for this page to act as a Simple pay page."
             : "Simple pay pages skip the Orders to fulfill checklist.";
         }
         eKind.addEventListener("change", function () {
@@ -5230,6 +5258,7 @@ function renderPayLinksList() {
           syncEditKindHint();
         });
         eReqContact.addEventListener("change", syncEditKindHint);
+        if (eShip) eShip.addEventListener("input", syncEditKindHint);
         eStock.addEventListener("input", syncEditKindHint);
         if (eAllowQty) eAllowQty.addEventListener("change", syncEditKindHint);
         syncEditKindHint();
@@ -5369,6 +5398,9 @@ function renderPayLinksList() {
           };
           if (fixedVal !== null) {
             patch.fixed_amount = fixedVal;
+          }
+          if (eShip) {
+            patch.shipping_amount = eShip.value.trim() || null;
           }
           if (eAllowQty && eMaxQty) {
             patch.allow_quantity = eAllowQty.checked;
@@ -5670,6 +5702,14 @@ function renderPayLinks() {
     var fFixed = el("input"); fFixed.type = "text"; fFixed.id = "pl-fixed"; fFixed.inputMode = "decimal"; fFixed.autocomplete = "off"; fFixed.placeholder = "Leave blank for tips & donations";
     var fFixedLabel = el("label", "Fixed price (optional)"); fFixedLabel.setAttribute("for", "pl-fixed");
     var fFixedHint = el("div", "Leave blank to let visitors pick a button or enter their own amount.", "muted");
+    var shippingBox = el("div"); shippingBox.id = "pl-shipping-box";
+    var fShip = el("input"); fShip.type = "text"; fShip.id = "pl-shipping"; fShip.inputMode = "decimal"; fShip.autocomplete = "off";
+    fShip.placeholder = "Leave blank for none (e.g. " + plShippingPlaceholder(fCur.value) + ")";
+    var fShipLabel = el("label", "Flat shipping (optional)"); fShipLabel.setAttribute("for", "pl-shipping");
+    var fShipHint = el("div", "Charged once per order (same currency as price, never multiplied by quantity). In a multi-item cart, only the highest flat shipping fee applies.", "muted");
+    shippingBox.appendChild(fShipLabel);
+    shippingBox.appendChild(fShip);
+    shippingBox.appendChild(fShipHint);
     var fCustomWrap = el("label", "", "ack"); var fCustom = el("input"); fCustom.type = "checkbox"; fCustom.id = "pl-custom"; fCustom.checked = (initKind === "simple");
     fCustomWrap.appendChild(fCustom); fCustomWrap.appendChild(el("span", "Allow visitors to enter a custom amount"));
 
@@ -5729,12 +5769,14 @@ function renderPayLinks() {
       kindNote.classList.toggle("hidden", !isStoreMode);
       tplBox.classList.toggle("hidden", isStoreMode);
       presetsBox.classList.toggle("hidden", isStoreMode);
+      shippingBox.classList.toggle("hidden", !isStoreMode);
       fCustomWrap.classList.toggle("hidden", isStoreMode);
       fFixedLabel.textContent = isStoreMode ? "Price per item" : "Fixed price (optional)";
       fFixedHint.textContent = isStoreMode
         ? "Fixed price per unit sold."
         : "Leave blank to let visitors pick a button or enter their own amount.";
       fFixed.placeholder = isStoreMode ? plFixedPlaceholder(fCur.value) : "Leave blank for tips & donations";
+      fShip.placeholder = "Leave blank for none (e.g. " + plShippingPlaceholder(fCur.value) + ")";
       fTitle.placeholder = isStoreMode ? "Signed poster" : "Buy me a coffee";
       fSlug.placeholder = isStoreMode ? "signed-poster" : "coffee";
       fDesc.placeholder = isStoreMode ? "Limited run \u2014 ships in 3 days" : "Thanks for supporting what I build!";
@@ -5766,6 +5808,7 @@ function renderPayLinks() {
         fCustom.checked = !isStoreMode;
         if (fAllowQty && !fAllowQty.dataset.edited) fAllowQty.checked = isStoreMode;
         if (!isStoreMode && !fFixed.dataset.edited) fFixed.value = "";
+        if (!isStoreMode && !fShip.dataset.edited) fShip.value = "";
         if (isStoreMode && !fPresets.dataset.edited) fPresets.value = "";
         if (onFixedChanged) onFixedChanged();
       }
@@ -5789,9 +5832,11 @@ function renderPayLinks() {
     fNote.addEventListener("change", function () { fNote.dataset.edited = "1"; });
     fPresets.addEventListener("input", function () { fPresets.dataset.edited = fPresets.value.trim() ? "1" : ""; });
     fFixed.addEventListener("input", function () { fFixed.dataset.edited = fFixed.value.trim() ? "1" : ""; });
+    fShip.addEventListener("input", function () { fShip.dataset.edited = fShip.value.trim() ? "1" : ""; });
     fCur.addEventListener("change", function () {
       fPresets.placeholder = plPresetsPlaceholder(fCur.value);
       if (PL.createKind === "store") fFixed.placeholder = plFixedPlaceholder(fCur.value);
+      fShip.placeholder = "Leave blank for none (e.g. " + plShippingPlaceholder(fCur.value) + ")";
       if (PL.tpl && !fPresets.dataset.edited && !fFixed.dataset.edited) {
         var amts = plTemplateAmounts(PL.tpl, fCur.value);
         fPresets.value = amts.presets;
@@ -5868,6 +5913,7 @@ function renderPayLinks() {
     f.appendChild(fFixedLabel);
     f.appendChild(fFixed);
     f.appendChild(fFixedHint);
+    f.appendChild(shippingBox);
     f.appendChild(fCustomWrap);
     f.appendChild(fReqContactWrap);
     f.appendChild(el("div", "Off by default for simple pay pages; turned on automatically when you pick One-page store so orders never get lost. Encrypted on this server and auto-deleted after 90 days.", "muted"));
@@ -5991,6 +6037,7 @@ function renderPayLinks() {
         description: fDesc.value,
         currency: fCur.value,
         fixed_amount: fixedStr,
+        shipping_amount: isStoreSubmit ? (fShip.value.trim() || null) : null,
         presets: presets,
         allow_custom: isStoreSubmit ? false : fCustom.checked,
         allow_note: fNote.checked,

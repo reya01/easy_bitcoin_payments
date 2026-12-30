@@ -170,6 +170,39 @@ h1 {
   color: var(--muted);
   margin-top: 4px;
 }
+.ship-note {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--muted);
+  margin-top: 4px;
+}
+.card-ship {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+}
+.cart-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1.5px solid var(--soft);
+  font-size: 13.5px;
+}
+.cart-bd-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--muted);
+}
+.cart-bd-row span:last-child {
+  font-weight: 700;
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .amt-total {
   font-size: 14px;
   font-weight: 700;

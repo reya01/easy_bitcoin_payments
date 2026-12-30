@@ -892,6 +892,19 @@ fn build_pay_link_payload(
             map.insert("items".into(), serde_json::Value::Array(items_json));
         }
     }
+    if let Some((ship_amount, ship_currency)) =
+        crate::pay_links::parse_metadata_shipping_parts(&meta)
+    {
+        if let Some(map) = pay_link_obj.as_object_mut() {
+            map.insert(
+                "shipping".into(),
+                serde_json::json!({
+                    "amount": ship_amount,
+                    "currency": ship_currency,
+                }),
+            );
+        }
+    }
     serde_json::json!({
         "event": event,
         "invoice_id": invoice.id,

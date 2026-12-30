@@ -310,6 +310,8 @@ pub struct CreateLinkRequest {
     pub require_contact: bool,
     #[serde(default = "default_kind")]
     pub kind: String,
+    #[serde(default)]
+    pub shipping_amount: Option<String>,
 }
 
 fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
@@ -350,6 +352,8 @@ pub struct UpdateLinkRequest {
     pub require_contact: Option<bool>,
     #[serde(default)]
     pub kind: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub shipping_amount: Option<Option<String>>,
 }
 
 fn default_currency() -> String {
@@ -1439,7 +1443,9 @@ pub async fn public_submit(
         let raw_note_for_tx = form.note.clone();
         let link_id_for_cap = link.id.clone();
         let expected_fixed_for_tx = link.fixed_amount.clone();
+        let expected_shipping_for_tx = link.shipping_amount.clone();
         let expected_currency_for_tx = link.currency.clone();
+        let shipping_amount_for_tx = charge.shipping_amount.clone();
         let qty_for_tx = charge.quantity;
         let contact_for_tx = buyer_contact.clone();
         let est_price_for_tx = est_price_meta.clone();
@@ -1464,6 +1470,7 @@ pub async fn public_submit(
                     return Ok(InsertOutcome::Paused(fresh.title, other));
                 }
                 if fresh.fixed_amount != expected_fixed_for_tx
+                    || fresh.shipping_amount != expected_shipping_for_tx
                     || !fresh
                         .currency
                         .eq_ignore_ascii_case(&expected_currency_for_tx)
@@ -1523,6 +1530,16 @@ pub async fn public_submit(
                     "pay_link_qty".into(),
                     serde_json::Value::Number(serde_json::Number::from(qty_for_tx)),
                 );
+                if let Some(ref ship_amt) = shipping_amount_for_tx {
+                    metadata.insert(
+                        "pay_link_shipping_amount".into(),
+                        serde_json::Value::String(ship_amt.clone()),
+                    );
+                    metadata.insert(
+                        "pay_link_shipping_currency".into(),
+                        serde_json::Value::String(fresh.currency.clone()),
+                    );
+                }
                 if fresh.is_store_item() {
                     metadata.insert("pay_link_track_order".into(), serde_json::Value::Bool(true));
                 }
@@ -2065,6 +2082,15 @@ fn evaluate_cart_inputs(
                 let unit_display = pay_links::format_minor_display(&link.currency, unit_minor);
                 let line_total_display =
                     pay_links::format_minor_display(&link.currency, line_minor);
+                let shipping_minor = pay_links::shipping_minor_for_link(&link)?;
+                let shipping_display = if shipping_minor > 0 {
+                    Some(pay_links::format_minor_display(
+                        &link.currency,
+                        shipping_minor,
+                    ))
+                } else {
+                    None
+                };
                 cart_currency.get_or_insert_with(|| link.currency.clone());
                 running_units = running_units.saturating_add(final_qty);
                 review_items.push(pay_links::CartReviewItem {
@@ -2074,6 +2100,8 @@ fn evaluate_cart_inputs(
                     unit_display,
                     line_total_display,
                     unit_minor: i64::try_from(unit_minor).unwrap_or(i64::MAX),
+                    shipping_minor: i64::try_from(shipping_minor).unwrap_or(i64::MAX),
+                    shipping_display,
                 });
             }
         }
@@ -2591,16 +2619,17 @@ pub async fn public_cart_submit(
         }
     };
 
-    // Snapshot expected per-item `(link_id, fixed_amount, currency, quantity)`
+    // Snapshot expected per-item `(link_id, fixed_amount, shipping_amount, currency, quantity)`
     // so the atomic SQLite transaction aborts with 409 if any item's price,
-    // availability, or policy changed between quote and insert (TOCTOU guard).
-    let expected_specs: Vec<(String, String, String, u32)> = eval
+    // flat shipping, availability, or policy changed between quote and insert (TOCTOU guard).
+    let expected_specs: Vec<(String, String, Option<String>, String, u32)> = eval
         .review_items
         .iter()
         .map(|it| {
             (
                 it.link.id.clone(),
                 it.link.fixed_amount.clone().unwrap_or_default(),
+                it.link.shipping_amount.clone(),
                 it.link.currency.clone(),
                 it.quantity,
             )
@@ -2661,6 +2690,7 @@ pub async fn public_cart_submit(
         let expected_for_tx = expected_specs.clone();
         let parsed_for_tx = parsed_inputs.clone();
         let stored_template = charge.items.clone();
+        let shipping_amount_for_tx = charge.shipping_amount.clone();
 
         let res = state
             .db
@@ -2679,7 +2709,7 @@ pub async fn public_cart_submit(
                 let mut any_fresh_note = false;
                 let mut any_fresh_store = expected_for_tx.len() > 1;
 
-                for (lid, exp_fixed, exp_cur, qty) in &expected_for_tx {
+                for (lid, exp_fixed, exp_shipping, exp_cur, qty) in &expected_for_tx {
                     let Some(fresh) = pay_links::get_by_id(&tx, &store_id, lid)? else {
                         let updated = evaluate_cart_inputs(&tx, &store_id, &parsed_for_tx, tx_now, max_sats)?;
                         return Ok(CartInsertOutcome::CartChanged(
@@ -2701,6 +2731,7 @@ pub async fn public_cart_submit(
                         ));
                     }
                     if fresh.fixed_amount.as_deref() != Some(exp_fixed.as_str())
+                        || fresh.shipping_amount != *exp_shipping
                         || !fresh.currency.eq_ignore_ascii_case(exp_cur)
                     {
                         let updated = evaluate_cart_inputs(&tx, &store_id, &parsed_for_tx, tx_now, max_sats)?;
@@ -2825,6 +2856,19 @@ pub async fn public_cart_submit(
                     );
                     summary
                 };
+
+                if let (Some(ref ship_amt), Some((first_fresh, _))) =
+                    (&shipping_amount_for_tx, fresh_links.first())
+                {
+                    metadata.insert(
+                        "pay_link_shipping_amount".into(),
+                        serde_json::Value::String(ship_amt.clone()),
+                    );
+                    metadata.insert(
+                        "pay_link_shipping_currency".into(),
+                        serde_json::Value::String(first_fresh.currency.clone()),
+                    );
+                }
 
                 if any_fresh_store {
                     metadata.insert("pay_link_track_order".into(), serde_json::Value::Bool(true));
@@ -3117,6 +3161,7 @@ pub async fn admin_create(
         description: req.description,
         currency: req.currency,
         fixed_amount: req.fixed_amount,
+        shipping_amount: req.shipping_amount,
         presets: req.presets,
         allow_custom: req.allow_custom,
         min_sats: req.min_sats,
@@ -3140,8 +3185,8 @@ pub async fn admin_create(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-/// `PATCH /api/v1/admin/pay-links/{id}` — update copy, price, return page, quantity,
-/// stock cap / restock, close date, storefront visibility, or sort order.
+/// `PATCH /api/v1/admin/pay-links/{id}` — update copy, price, flat shipping, return page,
+/// quantity, stock cap / restock, close date, storefront visibility, or sort order.
 pub async fn admin_update(
     State(state): State<AppState>,
     auth: OwnerAuth,
@@ -3154,6 +3199,7 @@ pub async fn admin_update(
         title: req.title,
         description: req.description,
         fixed_amount: req.fixed_amount,
+        shipping_amount: req.shipping_amount,
         allow_note: req.allow_note,
         return_url: req.return_url,
         allow_quantity: req.allow_quantity,

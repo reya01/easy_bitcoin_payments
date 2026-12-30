@@ -62,6 +62,7 @@ fuzz_target!(|data: &[u8]| {
         item_label: Some(s.to_string()),
         is_store_order: false,
         line_items: Vec::new(),
+        shipping_display: None,
     };
     let html = render_receipt_html(&view, false, Some(s));
     assert!(!html.to_ascii_lowercase().contains("<script"));

@@ -161,6 +161,8 @@ pub struct PayLink {
     pub require_contact: bool,
     /// `"simple"` (tips/donations/quick payments) or `"store"` (one-page store item with order tracking).
     pub kind: String,
+    /// Optional flat shipping amount in `currency`, charged once per order (only on fixed-price pages).
+    pub shipping_amount: Option<String>,
 }
 
 /// Simple Pay Page kind (tips, donations, quick payments).
@@ -217,6 +219,9 @@ pub struct ResolvedCartCharge {
     pub currency: String,
     pub fiat_currency: Option<String>,
     pub fiat_amount: Option<String>,
+    pub subtotal_display: String,
+    pub shipping_amount: Option<String>,
+    pub shipping_display: Option<String>,
     pub total_display: String,
     pub rate: Option<String>,
     pub rate_source: Option<String>,
@@ -237,6 +242,8 @@ pub struct CartReviewItem {
     pub unit_display: String,
     pub line_total_display: String,
     pub unit_minor: i64,
+    pub shipping_minor: i64,
+    pub shipping_display: Option<String>,
 }
 
 /// Owner-only view of a settled Pay Page store order for the Get Paid fulfillment checklist.
@@ -263,6 +270,8 @@ pub struct PayLinkOrder {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fiat_amount: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub shipping_display: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt_ref: Option<String>,
@@ -284,6 +293,7 @@ impl PayLink {
             || self.require_contact
             || self.stock_limit.is_some()
             || self.allow_quantity
+            || self.shipping_amount.is_some()
     }
 
     /// Units still available (`Some(0)` when sold out or oversold, `None` when unlimited).
@@ -349,6 +359,7 @@ pub struct CreatePayLink {
     pub sort_order: i64,
     pub require_contact: bool,
     pub kind: String,
+    pub shipping_amount: Option<String>,
 }
 
 impl Default for CreatePayLink {
@@ -374,11 +385,12 @@ impl Default for CreatePayLink {
             sort_order: 0,
             require_contact: false,
             kind: KIND_SIMPLE.to_string(),
+            shipping_amount: None,
         }
     }
 }
 
-/// Partial owner update for an existing Pay Page (price, store options, restock, visibility, ordering).
+/// Partial owner update for an existing Pay Page (price, flat shipping, store options, restock, visibility, ordering).
 #[derive(Debug, Clone, Default)]
 pub struct UpdatePayLink {
     pub title: Option<String>,
@@ -395,6 +407,7 @@ pub struct UpdatePayLink {
     pub sort_order: Option<i64>,
     pub require_contact: Option<bool>,
     pub kind: Option<String>,
+    pub shipping_amount: Option<Option<String>>,
 }
 
 fn valid_ascii_domain(domain: &str) -> bool {
@@ -766,6 +779,7 @@ pub struct ResolvedCharge {
     pub quantity: u32,
     pub fiat_currency: Option<String>,
     pub fiat_amount: Option<String>,
+    pub shipping_amount: Option<String>,
     pub rate: Option<String>,
     pub rate_source: Option<String>,
     pub rate_locked_at: Option<i64>,
@@ -973,6 +987,103 @@ pub fn validate_amount_for_currency(raw: &str, currency: &str) -> Result<(String
     Ok((clean, parsed))
 }
 
+/// True when `raw` represents an explicit zero amount for `currency` (e.g.
+/// `"0"`, `"0.00"`, `"$0.00"`, `"0,000"` for SATS) after refusing mismatched
+/// currency symbols and non-whole JPY decimals.
+fn is_explicit_zero_for_currency(raw: &str, currency: &str) -> Result<bool, AppError> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 24 {
+        return Ok(false);
+    }
+    let is_sats = currency.eq_ignore_ascii_case("SATS");
+    if is_sats {
+        let Some(clean) = strip_thousands_commas(t) else {
+            return Ok(false);
+        };
+        return Ok(!clean.is_empty() && clean.bytes().all(|b| b == b'0'));
+    }
+    if let Some(symbol) = t
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '$' | '€' | '£' | '¥'))
+    {
+        if !symbol_matches_currency(symbol, currency) {
+            return Err(AppError::BadRequest(format!(
+                "Enter the flat shipping amount in {currency} without a different currency symbol (for example 5.00)."
+            )));
+        }
+    }
+    let t = t
+        .strip_prefix(['$', '€', '£', '¥'])
+        .map(str::trim_start)
+        .unwrap_or(t);
+    if t.is_empty() || t.contains(',') {
+        return Ok(false);
+    }
+    let owned;
+    let t = if t.starts_with('.') {
+        owned = format!("0{t}");
+        owned.as_str()
+    } else {
+        t
+    };
+    if currency.eq_ignore_ascii_case("JPY") {
+        if t.contains('.') {
+            return Ok(false);
+        }
+        return Ok(!t.is_empty() && t.bytes().all(|b| b == b'0'));
+    }
+    let mut parts = t.split('.');
+    let whole = parts.next().unwrap_or("");
+    let frac = parts.next();
+    if parts.next().is_some()
+        || whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || frac
+            .is_some_and(|f| f.is_empty() || f.len() > 2 || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Ok(false);
+    }
+    let whole_zero = whole.bytes().all(|b| b == b'0');
+    let frac_zero = frac.is_none_or(|f| f.bytes().all(|b| b == b'0'));
+    Ok(whole_zero && frac_zero)
+}
+
+/// Validate and canonicalize an optional flat-rate shipping amount in `currency`.
+///
+/// Blank or explicit zero (`"0"`, `"0.00"`, `"$0"`) normalizes to `Ok(None)`
+/// (no flat shipping). Positive values are canonicalized (`"5"` → `"5.00"` for
+/// 2-decimal fiat, whole integers for `JPY` and `SATS`) and bounded by
+/// `ceiling_sats` (for `SATS`) or [`MAX_SCALED_FIAT_MINOR`] (for fiat).
+pub fn validate_shipping_amount(
+    raw: Option<&str>,
+    currency: &str,
+    ceiling_sats: i64,
+) -> Result<Option<String>, AppError> {
+    let Some(raw_str) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if is_explicit_zero_for_currency(trimmed, currency)? {
+        return Ok(None);
+    }
+    let (clean, _) = validate_amount_for_currency(trimmed, currency)?;
+    let minor = amount_to_minor_units(currency, &clean)?;
+    if currency.eq_ignore_ascii_case("SATS") {
+        let cap = ceiling_sats.min(crate::invoice::MAX_INVOICE_SATS);
+        if minor > i128::from(cap) {
+            return Err(AppError::BadRequest(format!(
+                "Flat shipping cannot exceed {} sats.",
+                format_sats(cap)
+            )));
+        }
+    }
+    Ok(Some(format_minor_plain(currency, minor)))
+}
+
 /// Maximum scaled minor-unit total accepted for quantity multiplication
 /// (9 trillion major units in 2-decimal fiat or 900 trillion JPY; fits
 /// exactly inside IEEE-754 `f64` integer mantissa without rounding drift).
@@ -1067,6 +1178,40 @@ pub fn parse_metadata_quantity(metadata_json: &str) -> u32 {
         .unwrap_or(1)
 }
 
+/// Parse validated `(canonical_amount, currency)` flat shipping details from a
+/// parsed invoice `metadata_json` object, returning `None` if absent or invalid.
+pub fn parse_metadata_shipping_parts(meta: &serde_json::Value) -> Option<(String, String)> {
+    let raw_amt = meta.get("pay_link_shipping_amount")?.as_str()?.trim();
+    let raw_cur = meta.get("pay_link_shipping_currency")?.as_str()?.trim();
+    if raw_amt.is_empty() || raw_cur.is_empty() {
+        return None;
+    }
+    let cur = validate_currency(raw_cur).ok()?;
+    let (clean, _) = validate_amount_for_currency(raw_amt, &cur).ok()?;
+    let minor = amount_to_minor_units(&cur, &clean).ok()?;
+    Some((format_minor_plain(&cur, minor), cur))
+}
+
+/// Format flat shipping from a parsed invoice `metadata_json` object for display
+/// (e.g. `"USD 5.00"`, `"JPY 500"`, or `"2,000 sats"`), or `None` when absent.
+pub fn format_metadata_shipping(meta: &serde_json::Value) -> Option<String> {
+    let (amt, cur) = parse_metadata_shipping_parts(meta)?;
+    Some(format_display_amount(&cur, &amt))
+}
+
+/// Parse a Pay Page's optional flat shipping into exact `i128` minor units
+/// (`0` for non-fixed pages or pages without flat shipping).
+pub fn shipping_minor_for_link(link: &PayLink) -> Result<i128, AppError> {
+    if link.fixed_amount.is_none() {
+        return Ok(0);
+    }
+    let Some(ref raw) = link.shipping_amount else {
+        return Ok(0);
+    };
+    let (clean, _) = validate_amount_for_currency(raw, &link.currency)?;
+    amount_to_minor_units(&link.currency, &clean)
+}
+
 /// Compute live availability of an active Pay Page at Unix timestamp `now`.
 pub fn availability(link: &PayLink, now: i64) -> LinkAvailability {
     if link.closes_at.is_some_and(|t| now >= t) {
@@ -1104,8 +1249,8 @@ pub fn effective_max_quantity(link: &PayLink, remaining: Option<i64>) -> u32 {
 }
 
 /// Same as [`effective_max_quantity`], also honoring the server's configured
-/// `max_invoice_sats` (`EBP_MAX_INVOICE_SATS`) so fixed-SATS `<select>` options
-/// never offer quantities that `POST /pay/{slug}` will reject.
+/// `max_invoice_sats` (`EBP_MAX_INVOICE_SATS`) and any flat shipping in sats so
+/// fixed-SATS `<select>` options never offer quantities that `POST /pay/{slug}` will reject.
 pub fn effective_max_quantity_with_cap(
     link: &PayLink,
     remaining: Option<i64>,
@@ -1121,8 +1266,17 @@ pub fn effective_max_quantity_with_cap(
         };
         if let (Some(max_sats), Some(fixed)) = (effective_sats_cap, link.fixed_amount.as_deref()) {
             if let Ok(unit) = fixed.trim().parse::<i64>() {
+                let ship_sats = link
+                    .shipping_amount
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(0);
                 if unit > 0 && max_sats > 0 {
-                    let by_sats = u32::try_from(max_sats / unit).unwrap_or(u32::MAX).max(1);
+                    let units_budget = max_sats.saturating_sub(ship_sats);
+                    let by_sats = u32::try_from(units_budget / unit)
+                        .unwrap_or(u32::MAX)
+                        .max(1);
                     cap = cap.min(by_sats);
                 }
             }
@@ -1225,7 +1379,8 @@ pub fn resolve_charge(
 }
 
 /// Resolve the exact charge in sats for a public submission, including optional
-/// server-validated quantity multiplication for fixed-price Pay Pages.
+/// server-validated quantity multiplication and flat shipping (charged once per
+/// order) for fixed-price Pay Pages.
 pub fn resolve_charge_with_qty(
     link: &PayLink,
     submitted_preset: Option<&str>,
@@ -1258,12 +1413,19 @@ pub fn resolve_charge_with_qty(
     };
 
     let (clean_str, _parsed) = validate_amount_for_currency(&chosen_raw, &link.currency)?;
+    let shipping_minor = shipping_minor_for_link(link)?;
+    let shipping_amount =
+        (shipping_minor > 0).then(|| format_minor_plain(&link.currency, shipping_minor));
+
     let (amount_sats, fiat_currency, fiat_amount, rate, rate_source, rate_locked_at) = if is_sats {
         let unit_sats: i64 = clean_str
             .parse()
             .map_err(|_| AppError::BadRequest("Invalid sats amount.".into()))?;
+        let ship_sats: i64 = i64::try_from(shipping_minor)
+            .map_err(|_| AppError::BadRequest("Total amount is too large.".into()))?;
         let total_sats = unit_sats
             .checked_mul(i64::from(quantity))
+            .and_then(|sub| sub.checked_add(ship_sats))
             .ok_or_else(|| AppError::BadRequest("Total amount is too large.".into()))?;
         (total_sats, None, None, None, None, None)
     } else {
@@ -1277,8 +1439,18 @@ pub fn resolve_charge_with_qty(
                 "Bitcoin price is temporarily unavailable. Please try again in a minute.".into(),
             ));
         }
-        let (total_fiat_str, total_fiat_val) =
-            multiply_fiat_amount(&link.currency, &clean_str, quantity)?;
+        let unit_minor = amount_to_minor_units(&link.currency, &clean_str)?;
+        let total_minor = unit_minor
+            .checked_mul(i128::from(quantity))
+            .and_then(|sub| sub.checked_add(shipping_minor))
+            .filter(|v| (1..=MAX_SCALED_FIAT_MINOR).contains(v))
+            .ok_or_else(|| AppError::BadRequest("Total amount is too large.".into()))?;
+        let total_fiat_str = format_minor_plain(&link.currency, total_minor);
+        let total_fiat_val = if link.currency.eq_ignore_ascii_case("JPY") {
+            total_minor as f64
+        } else {
+            (total_minor as f64) / 100.0
+        };
         let sats = fiat_to_sats(total_fiat_val, q.fiat_per_btc)?;
         (
             sats,
@@ -1314,6 +1486,7 @@ pub fn resolve_charge_with_qty(
         quantity,
         fiat_currency,
         fiat_amount,
+        shipping_amount,
         rate,
         rate_source,
         rate_locked_at,
@@ -1356,7 +1529,7 @@ pub fn is_cart_eligible(link: &PayLink, now: i64) -> bool {
 
 /// Maximum quantity a buyer may place in a cart for `link` right now, honoring
 /// `allow_quantity`, `max_quantity`, remaining `stock_limit`, and for fixed-SATS
-/// items the server's `server_max_sats` cap.
+/// items the server's `server_max_sats` cap (including any flat shipping).
 pub fn effective_cart_max_quantity(link: &PayLink, now: i64, server_max_sats: Option<i64>) -> u32 {
     let remaining = match availability(link, now) {
         LinkAvailability::Available { remaining } => remaining,
@@ -1371,7 +1544,14 @@ pub fn effective_cart_max_quantity(link: &PayLink, now: i64, server_max_sats: Op
         };
         if let (Some(max_sats), Some(fixed)) = (effective_sats_cap, link.fixed_amount.as_deref()) {
             if let Ok(unit) = fixed.trim().parse::<i64>() {
-                if unit <= 0 || max_sats <= 0 || unit > max_sats {
+                let ship_sats = link
+                    .shipping_amount
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(0);
+                let min_total = unit.checked_add(ship_sats);
+                if unit <= 0 || max_sats <= 0 || min_total.is_none_or(|t| t > max_sats) {
                     return 0;
                 }
             }
@@ -1612,8 +1792,8 @@ pub fn bolt11_description_for_label(label: &str) -> String {
 /// Security invariants:
 /// - Every item must be fixed-price (`fixed_amount.is_some()`); client prices are never trusted.
 /// - All items must share one currency (no ambiguous cross-currency mixing).
-/// - Exact `i128` minor-unit multiplication and summation before a single `fiat_to_sats`
-///   conversion (zero float rounding drift across line items).
+/// - Exact `i128` minor-unit multiplication, summation, and once-per-order max flat
+///   shipping before a single `fiat_to_sats` conversion (zero float rounding drift).
 /// - Enforces per-item quantity rules (`allow_quantity` / `max_quantity`), per-link
 ///   `max_sats` caps, cart caps, `MIN_AMOUNT_SATS`, and `server_max_sats`.
 pub fn resolve_cart_charge(
@@ -1632,9 +1812,15 @@ pub fn resolve_cart_charge(
 
     let currency = items[0].0.currency.clone();
     let is_sats = currency == "SATS";
+    let limit_minor = if is_sats {
+        i128::from(crate::invoice::MAX_INVOICE_SATS)
+    } else {
+        MAX_SCALED_FIAT_MINOR
+    };
     let mut seen_ids = std::collections::HashSet::with_capacity(items.len());
     let mut total_units: u32 = 0;
-    let mut grand_minor: i128 = 0;
+    let mut subtotal_minor: i128 = 0;
+    let mut max_shipping_minor: i128 = 0;
     let mut min_floor: i64 = MIN_AMOUNT_SATS;
     let mut require_contact = false;
     let mut allow_note = false;
@@ -1686,15 +1872,15 @@ pub fn resolve_cart_charge(
         let line_minor = unit_minor
             .checked_mul(i128::from(*qty))
             .ok_or_else(|| AppError::BadRequest("Total amount is too large.".into()))?;
-        let limit_minor = if is_sats {
-            i128::from(crate::invoice::MAX_INVOICE_SATS)
-        } else {
-            MAX_SCALED_FIAT_MINOR
-        };
-        grand_minor = grand_minor
+        subtotal_minor = subtotal_minor
             .checked_add(line_minor)
             .filter(|v| (1..=limit_minor).contains(v))
             .ok_or_else(|| AppError::BadRequest("Total amount is too large.".into()))?;
+
+        let item_shipping_minor = shipping_minor_for_link(link)?;
+        if item_shipping_minor > max_shipping_minor {
+            max_shipping_minor = item_shipping_minor;
+        }
 
         min_floor = min_floor.max(link.min_sats);
         require_contact |= link.require_contact;
@@ -1716,6 +1902,11 @@ pub fn resolve_cart_charge(
             line_total_display: format_minor_display(&link.currency, line_minor),
         });
     }
+
+    let grand_minor = subtotal_minor
+        .checked_add(max_shipping_minor)
+        .filter(|v| (1..=limit_minor).contains(v))
+        .ok_or_else(|| AppError::BadRequest("Total amount is too large.".into()))?;
 
     let (
         amount_sats,
@@ -1759,17 +1950,23 @@ pub fn resolve_cart_charge(
     };
 
     let ceiling = server_max_sats.min(crate::invoice::MAX_INVOICE_SATS);
+    let single_item_cart = items.len() == 1;
     for (link, line_minor) in &line_caps {
         if let Some(link_max) = link.max_sats {
             let item_cap = link_max.min(ceiling);
+            let checked_minor = if single_item_cart {
+                grand_minor
+            } else {
+                *line_minor
+            };
             let line_sats = if is_sats {
-                i64::try_from(*line_minor)
+                i64::try_from(checked_minor)
                     .map_err(|_| AppError::BadRequest("Total amount is too large.".into()))?
             } else {
                 let line_fiat_val = if currency.eq_ignore_ascii_case("JPY") {
-                    *line_minor as f64
+                    checked_minor as f64
                 } else {
-                    (*line_minor as f64) / 100.0
+                    (checked_minor as f64) / 100.0
                 };
                 let rate_f64 = fiat_per_btc_opt.ok_or_else(|| {
                     AppError::Unavailable(
@@ -1802,6 +1999,11 @@ pub fn resolve_cart_charge(
         )));
     }
 
+    let subtotal_display = format_minor_display(&currency, subtotal_minor);
+    let shipping_amount =
+        (max_shipping_minor > 0).then(|| format_minor_plain(&currency, max_shipping_minor));
+    let shipping_display =
+        (max_shipping_minor > 0).then(|| format_minor_display(&currency, max_shipping_minor));
     let total_display = format_minor_display(&currency, grand_minor);
     let summary_label = format_cart_summary(&stored_items);
 
@@ -1810,6 +2012,9 @@ pub fn resolve_cart_charge(
         currency,
         fiat_currency,
         fiat_amount,
+        subtotal_display,
+        shipping_amount,
+        shipping_display,
         total_display,
         rate,
         rate_source,
@@ -2049,6 +2254,7 @@ fn row_to_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<PayLink> {
                 raw
             }
         },
+        shipping_amount: r.get(27)?,
     })
 }
 
@@ -2109,22 +2315,6 @@ pub fn create(
             "Quantity selection is only available on fixed-price payment pages.".into(),
         ));
     }
-    let allow_custom = fixed_amount.is_none() && input.allow_custom;
-    let allow_quantity = input.allow_quantity;
-    let max_quantity = validate_max_quantity(input.max_quantity)?;
-    let stock_limit = validate_stock_limit(input.stock_limit)?;
-    let closes_at = validate_closes_at(input.closes_at)?;
-    let sort_order = validate_sort_order(input.sort_order)?;
-    // Keep persisted `kind` consistent with `PayLink::is_store_item()` (and
-    // migration 0027): any page with buyer contact, stock cap, or quantity
-    // selection is tracked as a Store item.
-    let kind =
-        if kind == KIND_STORE || input.require_contact || stock_limit.is_some() || allow_quantity {
-            KIND_STORE
-        } else {
-            KIND_SIMPLE
-        }
-        .to_string();
     let min_sats = input
         .min_sats
         .unwrap_or(MIN_AMOUNT_SATS)
@@ -2144,9 +2334,37 @@ pub fn create(
         Some(m) => Some(m.min(crate::invoice::MAX_INVOICE_SATS)),
         None => None,
     };
+    let ceiling = max_sats.unwrap_or(crate::invoice::MAX_INVOICE_SATS);
+    let shipping_amount =
+        validate_shipping_amount(input.shipping_amount.as_deref(), &currency, ceiling)?;
+    if fixed_amount.is_none() && shipping_amount.is_some() {
+        return Err(AppError::BadRequest(
+            "Flat shipping is only available on fixed-price payment pages.".into(),
+        ));
+    }
+    let allow_custom = fixed_amount.is_none() && input.allow_custom;
+    let allow_quantity = input.allow_quantity;
+    let max_quantity = validate_max_quantity(input.max_quantity)?;
+    let stock_limit = validate_stock_limit(input.stock_limit)?;
+    let closes_at = validate_closes_at(input.closes_at)?;
+    let sort_order = validate_sort_order(input.sort_order)?;
+    // Keep persisted `kind` consistent with `PayLink::is_store_item()` (and
+    // migration 0027): any page with buyer contact, stock cap, quantity
+    // selection, or flat shipping is tracked as a Store item.
+    let kind = if kind == KIND_STORE
+        || input.require_contact
+        || stock_limit.is_some()
+        || allow_quantity
+        || shipping_amount.is_some()
+    {
+        KIND_STORE
+    } else {
+        KIND_SIMPLE
+    }
+    .to_string();
+
     if is_sats {
-        let ceiling = max_sats.unwrap_or(crate::invoice::MAX_INVOICE_SATS);
-        let check_sats = |amt: &str| -> Result<(), AppError> {
+        let check_sats = |amt: &str| -> Result<i64, AppError> {
             let n: i64 = amt
                 .parse()
                 .map_err(|_| AppError::BadRequest("Invalid sats amount.".into()))?;
@@ -2157,10 +2375,21 @@ pub fn create(
                     format_sats(ceiling)
                 )));
             }
-            Ok(())
+            Ok(n)
         };
         if let Some(fixed) = fixed_amount.as_deref() {
-            check_sats(fixed)?;
+            let unit = check_sats(fixed)?;
+            if let Some(ship) = shipping_amount.as_deref() {
+                let ship_n: i64 = ship
+                    .parse()
+                    .map_err(|_| AppError::BadRequest("Invalid sats amount.".into()))?;
+                if unit.checked_add(ship_n).is_none_or(|t| t > ceiling) {
+                    return Err(AppError::BadRequest(format!(
+                        "Item price plus flat shipping cannot exceed {} sats.",
+                        format_sats(ceiling)
+                    )));
+                }
+            }
         }
         for preset in &presets {
             check_sats(preset)?;
@@ -2168,6 +2397,16 @@ pub fn create(
     } else {
         if let Some(fixed) = fixed_amount.as_deref() {
             multiply_fiat_amount(&currency, fixed, 1)?;
+            if let Some(ship) = shipping_amount.as_deref() {
+                let unit_minor = amount_to_minor_units(&currency, fixed)?;
+                let ship_minor = amount_to_minor_units(&currency, ship)?;
+                if unit_minor
+                    .checked_add(ship_minor)
+                    .is_none_or(|t| t > MAX_SCALED_FIAT_MINOR)
+                {
+                    return Err(AppError::BadRequest("Total amount is too large.".into()));
+                }
+            }
         }
         for preset in &presets {
             multiply_fiat_amount(&currency, preset, 1)?;
@@ -2197,13 +2436,13 @@ pub fn create(
             active, created_at, updated_at, return_url,
             allow_quantity, max_quantity, stock_limit, sold_count,
             closes_at, show_in_directory, hide_when_sold_out, sort_order,
-            require_contact, kind
+            require_contact, kind, shipping_amount
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
             1, ?13, ?13, ?14,
             ?15, ?16, ?17, 0,
             ?18, ?19, ?20, ?21,
-            ?22, ?23
+            ?22, ?23, ?24
         )",
         params![
             id,
@@ -2229,6 +2468,7 @@ pub fn create(
             sort_order,
             i64::from(input.require_contact),
             kind,
+            shipping_amount,
         ],
     )?;
 
@@ -2260,6 +2500,7 @@ pub fn create(
         image_version: None,
         require_contact: input.require_contact,
         kind,
+        shipping_amount,
     })
 }
 
@@ -2270,7 +2511,7 @@ pub fn list(conn: &Connection, store_id: &str) -> Result<Vec<PayLink>, AppError>
                 p.active, p.created_at, p.updated_at, p.return_url,
                 p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
                 p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                img.version, p.require_contact, p.kind
+                img.version, p.require_contact, p.kind, p.shipping_amount
          FROM pay_links p
          LEFT JOIN pay_link_images img ON img.link_id = p.id
          WHERE p.store_id = ?1
@@ -2291,7 +2532,7 @@ pub fn list_active_public(conn: &Connection, store_id: &str) -> Result<Vec<PayLi
                 p.active, p.created_at, p.updated_at, p.return_url,
                 p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
                 p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                img.version, p.require_contact, p.kind
+                img.version, p.require_contact, p.kind, p.shipping_amount
          FROM pay_links p
          LEFT JOIN pay_link_images img ON img.link_id = p.id
          WHERE p.store_id = ?1
@@ -2383,7 +2624,7 @@ pub fn get_by_slug(conn: &Connection, slug: &str) -> Result<Option<PayLink>, App
                     p.active, p.created_at, p.updated_at, p.return_url,
                     p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
                     p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                    img.version, p.require_contact, p.kind
+                    img.version, p.require_contact, p.kind, p.shipping_amount
              FROM pay_links p
              LEFT JOIN pay_link_images img ON img.link_id = p.id
              WHERE p.slug = ?1",
@@ -2402,7 +2643,7 @@ pub fn get_by_id(conn: &Connection, store_id: &str, id: &str) -> Result<Option<P
                     p.active, p.created_at, p.updated_at, p.return_url,
                     p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
                     p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                    img.version, p.require_contact, p.kind
+                    img.version, p.require_contact, p.kind, p.shipping_amount
              FROM pay_links p
              LEFT JOIN pay_link_images img ON img.link_id = p.id
              WHERE p.id = ?1 AND p.store_id = ?2",
@@ -2413,9 +2654,10 @@ pub fn get_by_id(conn: &Connection, store_id: &str, id: &str) -> Result<Option<P
     Ok(row)
 }
 
-/// Apply an owner partial update to an existing Pay Page (copy, return page,
-/// quantity, stock cap / restock, close date, storefront visibility, ordering).
-/// `sold_count` is managed exclusively by settled invoices and is never edited here.
+/// Apply an owner partial update to an existing Pay Page (copy, price, flat
+/// shipping, return page, quantity, stock cap / restock, close date, storefront
+/// visibility, ordering). `sold_count` is managed exclusively by settled
+/// invoices and is never edited here.
 pub fn update(
     conn: &Connection,
     store_id: &str,
@@ -2427,6 +2669,9 @@ pub fn update(
     let Some(existing) = get_by_id(&tx, store_id, id)? else {
         return Ok(None);
     };
+    let ceiling = existing
+        .max_sats
+        .unwrap_or(crate::invoice::MAX_INVOICE_SATS);
 
     let title = match patch.title {
         Some(raw) => {
@@ -2455,9 +2700,6 @@ pub fn update(
             }
             let (clean, _) = validate_amount_for_currency(trimmed, &existing.currency)?;
             if existing.currency == "SATS" {
-                let ceiling = existing
-                    .max_sats
-                    .unwrap_or(crate::invoice::MAX_INVOICE_SATS);
                 let n: i64 = clean
                     .parse()
                     .map_err(|_| AppError::BadRequest("Invalid sats amount.".into()))?;
@@ -2475,6 +2717,43 @@ pub fn update(
         }
         None => existing.fixed_amount,
     };
+    let shipping_amount = match patch.shipping_amount {
+        Some(opt) => {
+            let validated = validate_shipping_amount(opt.as_deref(), &existing.currency, ceiling)?;
+            if validated.is_some() && fixed_amount.is_none() {
+                return Err(AppError::BadRequest(
+                    "Flat shipping is only available on fixed-price payment pages.".into(),
+                ));
+            }
+            validated
+        }
+        None => existing.shipping_amount,
+    };
+    if let (Some(fixed), Some(ship)) = (fixed_amount.as_deref(), shipping_amount.as_deref()) {
+        if existing.currency == "SATS" {
+            let unit_n: i64 = fixed
+                .parse()
+                .map_err(|_| AppError::BadRequest("Invalid sats amount.".into()))?;
+            let ship_n: i64 = ship
+                .parse()
+                .map_err(|_| AppError::BadRequest("Invalid sats amount.".into()))?;
+            if unit_n.checked_add(ship_n).is_none_or(|t| t > ceiling) {
+                return Err(AppError::BadRequest(format!(
+                    "Item price plus flat shipping cannot exceed {} sats.",
+                    format_sats(ceiling)
+                )));
+            }
+        } else {
+            let unit_minor = amount_to_minor_units(&existing.currency, fixed)?;
+            let ship_minor = amount_to_minor_units(&existing.currency, ship)?;
+            if unit_minor
+                .checked_add(ship_minor)
+                .is_none_or(|t| t > MAX_SCALED_FIAT_MINOR)
+            {
+                return Err(AppError::BadRequest("Total amount is too large.".into()));
+            }
+        }
+    }
     let allow_note = patch.allow_note.unwrap_or(existing.allow_note);
     let return_url = match patch.return_url {
         Some(opt) => validate_return_url(opt.as_deref())?,
@@ -2523,13 +2802,14 @@ pub fn update(
         None => existing.sort_order,
     };
     let require_contact = patch.require_contact.unwrap_or(existing.require_contact);
-    let has_store_features = require_contact || stock_limit.is_some() || allow_quantity;
+    let has_store_features =
+        require_contact || stock_limit.is_some() || allow_quantity || shipping_amount.is_some();
     let kind = match patch.kind {
         Some(raw) => {
             let k = validate_kind(&raw)?;
             if k == KIND_SIMPLE && has_store_features {
                 return Err(AppError::BadRequest(
-                    "Turn off buyer contact, stock limit, and quantity selection before switching to a simple pay page."
+                    "Turn off buyer contact, stock limit, quantity selection, and flat shipping before switching to a simple pay page."
                         .into(),
                 ));
             }
@@ -2560,8 +2840,9 @@ pub fn update(
              sort_order = ?12,
              require_contact = ?13,
              kind = ?14,
-             updated_at = ?15
-         WHERE id = ?16 AND store_id = ?17",
+             shipping_amount = ?15,
+             updated_at = ?16
+         WHERE id = ?17 AND store_id = ?18",
         params![
             title,
             description,
@@ -2577,6 +2858,7 @@ pub fn update(
             sort_order,
             i64::from(require_contact),
             kind,
+            shipping_amount,
             now,
             id,
             store_id,
@@ -2897,17 +3179,18 @@ pub fn record_paid_sale_and_order(
                 params![qty, now, lid, store_id],
             )?;
             if changed > 0 {
-                let (stock_limit, sold_count, kind, req_contact, allow_qty): (
+                let (stock_limit, sold_count, kind, req_contact, allow_qty, ship_amt): (
                     Option<i64>,
                     i64,
                     String,
                     i64,
                     i64,
+                    Option<String>,
                 ) = conn.query_row(
-                    "SELECT stock_limit, sold_count, kind, require_contact, allow_quantity
+                    "SELECT stock_limit, sold_count, kind, require_contact, allow_quantity, shipping_amount
                      FROM pay_links WHERE id = ?1 AND store_id = ?2",
                     params![lid, store_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )?;
                 if stock_limit.is_some_and(|cap| sold_count > cap) {
                     oversold = true;
@@ -2916,7 +3199,8 @@ pub fn record_paid_sale_and_order(
                     || kind == KIND_STORE
                     || req_contact != 0
                     || stock_limit.is_some()
-                    || allow_qty != 0;
+                    || allow_qty != 0
+                    || ship_amt.is_some();
             }
         }
     } else {
@@ -2936,24 +3220,26 @@ pub fn record_paid_sale_and_order(
                 params![qty, now, lid, store_id],
             )?;
             if changed > 0 {
-                let (stock_limit, sold_count, kind, req_contact, allow_qty): (
+                let (stock_limit, sold_count, kind, req_contact, allow_qty, ship_amt): (
                     Option<i64>,
                     i64,
                     String,
                     i64,
                     i64,
+                    Option<String>,
                 ) = conn.query_row(
-                    "SELECT stock_limit, sold_count, kind, require_contact, allow_quantity
+                    "SELECT stock_limit, sold_count, kind, require_contact, allow_quantity, shipping_amount
                      FROM pay_links WHERE id = ?1 AND store_id = ?2",
                     params![lid, store_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )?;
                 oversold = stock_limit.is_some_and(|cap| sold_count > cap);
                 is_store_link = is_store_link
                     || kind == KIND_STORE
                     || req_contact != 0
                     || stock_limit.is_some()
-                    || allow_qty != 0;
+                    || allow_qty != 0
+                    || ship_amt.is_some();
             }
         }
     }
@@ -3058,6 +3344,7 @@ pub fn list_orders(
                 .unwrap_or("Pay Page order")
                 .to_string();
             let quantity = parse_quantity_from_meta(&meta);
+            let shipping_display = format_metadata_shipping(&meta);
             let default_label = if quantity > 1 {
                 format!("{pay_link_title} × {quantity}")
             } else {
@@ -3079,6 +3366,7 @@ pub fn list_orders(
                 paid_sats,
                 fiat_currency,
                 fiat_amount,
+                shipping_display,
                 note,
                 receipt_ref: None,
                 buyer_contact: None,
@@ -3261,7 +3549,7 @@ pub fn render_orders_csv(store_id: &str, rows: &[OrdersCsvRow]) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::from(
-        "\u{feff}receipt_ref,fulfillment_status,paid_at,processed_at,item_title,item_slug,quantity,payment_status,paid_sats,expected_sats,fiat_currency,fiat_amount,buyer_email,buyer_contact_handle,note,invoice_id\r\n",
+        "\u{feff}receipt_ref,fulfillment_status,paid_at,processed_at,item_title,item_slug,quantity,payment_status,paid_sats,expected_sats,fiat_currency,fiat_amount,buyer_email,buyer_contact_handle,note,invoice_id,shipping_amount\r\n",
     );
     for row in rows {
         let meta = serde_json::from_str::<serde_json::Value>(&row.meta_raw)
@@ -3278,6 +3566,7 @@ pub fn render_orders_csv(store_id: &str, rows: &[OrdersCsvRow]) -> String {
             .filter(|s| !s.is_empty())
             .unwrap_or("Pay Page order");
         let meta_qty = parse_quantity_from_meta(&meta);
+        let shipping_cell = format_metadata_shipping(&meta).unwrap_or_default();
         let default_label = if meta_qty > 1 {
             format!("{meta_title} × {meta_qty}")
         } else {
@@ -3372,6 +3661,8 @@ pub fn render_orders_csv(store_id: &str, rows: &[OrdersCsvRow]) -> String {
         push_csv_cell(&mut out, note);
         out.push(',');
         push_csv_cell(&mut out, &row.invoice_id);
+        out.push(',');
+        push_csv_cell(&mut out, &shipping_cell);
         out.push_str("\r\n");
     }
     out
@@ -3950,6 +4241,13 @@ pub fn render_directory_html_full(
                     None => price_pill,
                 },
             };
+            let ship_line = match (&l.fixed_amount, &l.shipping_amount) {
+                (Some(_), Some(ship)) => format!(
+                    "<span class=\"card-ship\">+ {} flat shipping</span>",
+                    escape_html(&format_display_amount(&l.currency, ship))
+                ),
+                _ => String::new(),
+            };
             if cart_enabled {
                 let currency_has_pair = eligible_by_currency
                     .get(&l.currency.to_ascii_uppercase())
@@ -3962,8 +4260,12 @@ pub fn render_directory_html_full(
                         if is_cart_eligible(l, clock) && max_qty > 0 {
                             let safe_unit = escape_html(fixed);
                             let safe_cur = escape_html(&l.currency);
+                            let ship_attr = match &l.shipping_amount {
+                                Some(ship) => format!(" data-shipping=\"{}\"", escape_html(ship)),
+                                None => String::new(),
+                            };
                             format!(
-                                "<div class=\"card-actions hidden\" data-cart-item data-slug=\"{safe_slug}\" data-title=\"{safe_title}\" data-unit=\"{safe_unit}\" data-currency=\"{safe_cur}\" data-max-qty=\"{max_qty}\" data-href=\"/pay/{safe_slug}\"><button type=\"button\" class=\"btn cart-add-btn\">+ Add to cart</button></div>"
+                                "<div class=\"card-actions hidden\" data-cart-item data-slug=\"{safe_slug}\" data-title=\"{safe_title}\" data-unit=\"{safe_unit}\" data-currency=\"{safe_cur}\"{ship_attr} data-max-qty=\"{max_qty}\" data-href=\"/pay/{safe_slug}\"><button type=\"button\" class=\"btn cart-add-btn\">+ Add to cart</button></div>"
                             )
                         } else {
                             String::new()
@@ -3975,11 +4277,11 @@ pub fn render_directory_html_full(
                     String::new()
                 };
                 buf.push_str(&format!(
-                    "<article class=\"catalog-card catalog-card-rich\"><a class=\"card-link\" href=\"/pay/{safe_slug}\">{card_img}<div class=\"card-body\"><strong>{safe_title}</strong>{safe_desc}<div class=\"card-meta\">{meta_html}</div></div></a>{actions_html}</article>\n"
+                    "<article class=\"catalog-card catalog-card-rich\"><a class=\"card-link\" href=\"/pay/{safe_slug}\">{card_img}<div class=\"card-body\"><strong>{safe_title}</strong>{safe_desc}<div class=\"card-meta\">{meta_html}</div>{ship_line}</div></a>{actions_html}</article>\n"
                 ));
             } else {
                 buf.push_str(&format!(
-                    "<a class=\"catalog-card\" href=\"/pay/{safe_slug}\">{card_img}<div class=\"card-body\"><strong>{safe_title}</strong>{safe_desc}<div class=\"card-meta\">{meta_html}</div></div></a>\n"
+                    "<a class=\"catalog-card\" href=\"/pay/{safe_slug}\">{card_img}<div class=\"card-body\"><strong>{safe_title}</strong>{safe_desc}<div class=\"card-meta\">{meta_html}</div>{ship_line}</div></a>\n"
                 ));
             }
         }
@@ -4234,6 +4536,7 @@ pub fn render_link_html_with_opts(
             ));
         }
 
+        let has_shipping = link.fixed_amount.is_some() && link.shipping_amount.is_some();
         let build_contact_and_note = || -> String {
             let mut fields = String::new();
             if link.require_contact {
@@ -4255,6 +4558,15 @@ pub fn render_link_html_with_opts(
                         format!(" value=\"{}\"", escape_html(&cut))
                     })
                     .unwrap_or_default();
+                let contact_purpose = if has_shipping {
+                    format!(
+                        "The seller will use this to coordinate shipping and fulfil your order; automatically deleted after {CONTACT_RETENTION_DAYS} days."
+                    )
+                } else {
+                    format!(
+                        "Used only to fulfil your order and automatically deleted after {CONTACT_RETENTION_DAYS} days."
+                    )
+                };
                 fields.push_str(&format!(
                     "<fieldset class=\"contact-box\">\n\
 <legend class=\"contact-legend\">How should the seller reach you? (enter at least one)</legend>\n\
@@ -4262,7 +4574,7 @@ pub fn render_link_html_with_opts(
 <input id=\"contact_email\" name=\"contact_email\" type=\"email\" maxlength=\"{MAX_CONTACT_EMAIL_LEN}\" autocomplete=\"email\" autocapitalize=\"none\" autocorrect=\"off\" placeholder=\"you@example.com\"{email_val}>\n\
 <label class=\"lbl\" for=\"contact_handle\">Nostr npub (White Noise chat) or X @handle</label>\n\
 <input id=\"contact_handle\" name=\"contact_handle\" type=\"text\" maxlength=\"{MAX_CONTACT_HANDLE_LEN}\" autocomplete=\"off\" autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" placeholder=\"npub1… or @yourhandle\"{handle_val}>\n\
-<p class=\"contact-hint\">For Nostr, enter your npub1… that can be contacted via White Noise chat. For X, enter your @handle. Used only to fulfil your order and automatically deleted after {CONTACT_RETENTION_DAYS} days.</p>\n\
+<p class=\"contact-hint\">For Nostr, enter your npub1… that can be contacted via White Noise chat. For X, enter your @handle. {contact_purpose}</p>\n\
 </fieldset>\n"
                 ));
             }
@@ -4285,10 +4597,22 @@ pub fn render_link_html_with_opts(
         };
 
         if let Some(fixed) = &link.fixed_amount {
-            // Fixed-price Store items show Price, Stock, and Quantity BEFORE
-            // Contact & Note so mobile buyers immediately see what it costs,
-            // followed by the primary Pay button at the bottom.
+            // Fixed-price Store items show Price, Shipping, Stock, and Quantity
+            // BEFORE Contact & Note so mobile buyers immediately see what it
+            // costs, followed by the primary Pay button at the bottom.
             let amt_label = escape_html(&format_display_amount(&link.currency, fixed));
+            let ship_opt = link
+                .shipping_amount
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let ship_html = match ship_opt {
+                Some(ship) => format!(
+                    "<div class=\"ship-note\">+ {} flat shipping (once per order)</div>",
+                    escape_html(&format_display_amount(&link.currency, ship))
+                ),
+                None => String::new(),
+            };
             let max_qty = if link.allow_quantity {
                 effective_max_quantity_with_cap(link, remaining, opts.server_max_sats)
             } else {
@@ -4299,8 +4623,12 @@ pub fn render_link_html_with_opts(
                 let selected_qty = opts.quantity.unwrap_or(1).clamp(1, max_qty);
                 let safe_fixed = escape_html(fixed);
                 let safe_currency = escape_html(&link.currency);
+                let ship_attr = match ship_opt {
+                    Some(ship) => format!(" data-shipping=\"{}\"", escape_html(ship)),
+                    None => String::new(),
+                };
                 body.push_str(&format!(
-                    "<div class=\"amt-box\" data-unit=\"{safe_fixed}\" data-currency=\"{safe_currency}\"><div class=\"amt-lbl\">Price each</div><div class=\"amt\">{amt_label}</div><div class=\"amt-total\" id=\"qty-total\" aria-live=\"polite\"></div>{stock_html}</div>\n\
+                    "<div class=\"amt-box\" data-unit=\"{safe_fixed}\" data-currency=\"{safe_currency}\"{ship_attr}><div class=\"amt-lbl\">Price each</div><div class=\"amt\">{amt_label}</div>{ship_html}<div class=\"amt-total\" id=\"qty-total\" aria-live=\"polite\"></div>{stock_html}</div>\n\
 <label class=\"lbl\" for=\"quantity\">Quantity</label>\n\
 <select id=\"quantity\" name=\"quantity\">\n"
                 ));
@@ -4318,6 +4646,23 @@ pub fn render_link_html_with_opts(
                 // pay-qty.js upgrades it to "Pay <total> with Bitcoin" immediately on load.
                 body.push_str(&format!(
                     "<button class=\"btn primary\" id=\"pay-submit-btn\" type=\"submit\"{pow_disabled}>Pay with Bitcoin</button>\n"
+                ));
+            } else if let Some(ship) = ship_opt {
+                let total_1_label = match (
+                    amount_to_minor_units(&link.currency, fixed),
+                    amount_to_minor_units(&link.currency, ship),
+                ) {
+                    (Ok(u), Ok(s)) => {
+                        escape_html(&format_minor_display(&link.currency, u.saturating_add(s)))
+                    }
+                    _ => amt_label.clone(),
+                };
+                body.push_str(&format!(
+                    "<div class=\"amt-box\"><div class=\"amt-lbl\">Price</div><div class=\"amt\">{amt_label}</div>{ship_html}<div class=\"amt-total\">Total: {total_1_label}</div>{stock_html}</div>\n"
+                ));
+                body.push_str(&build_contact_and_note());
+                body.push_str(&format!(
+                    "<button class=\"btn primary\" type=\"submit\"{pow_disabled}>Pay {total_1_label} with Bitcoin</button>\n"
                 ));
             } else {
                 body.push_str(&format!(
@@ -4553,14 +4898,32 @@ pub fn render_cart_html(
     let total_units: u32 = items
         .iter()
         .fold(0u32, |acc, it| acc.saturating_add(it.quantity));
-    let grand_minor: i128 = items.iter().fold(0i128, |acc, it| {
+    let subtotal_minor: i128 = items.iter().fold(0i128, |acc, it| {
         acc.saturating_add(i128::from(it.unit_minor).saturating_mul(i128::from(it.quantity)))
     });
+    let max_shipping_minor: i128 = items
+        .iter()
+        .map(|it| i128::from(it.shipping_minor.max(0)))
+        .max()
+        .unwrap_or(0);
+    let grand_minor = subtotal_minor.saturating_add(max_shipping_minor);
+    let subtotal_display = if items.is_empty() {
+        String::new()
+    } else {
+        format_minor_display(currency, subtotal_minor)
+    };
+    let shipping_display = if !items.is_empty() && max_shipping_minor > 0 {
+        format_minor_display(currency, max_shipping_minor)
+    } else {
+        String::new()
+    };
     let total_display = if items.is_empty() {
         String::new()
     } else {
         format_minor_display(currency, grand_minor)
     };
+    let safe_subtotal_display = escape_html(&subtotal_display);
+    let safe_shipping_display = escape_html(&shipping_display);
     let safe_total_display = escape_html(&total_display);
 
     let spec_pairs: Vec<(String, u32)> = items
@@ -4599,6 +4962,16 @@ pub fn render_cart_html(
             let safe_cur = escape_html(&it.link.currency);
             let safe_unit_disp = escape_html(&it.unit_display);
             let safe_line_disp = escape_html(&it.line_total_display);
+            let ship_attr = match &it.link.shipping_amount {
+                Some(ship) if it.shipping_minor > 0 => {
+                    format!(" data-shipping=\"{}\"", escape_html(ship))
+                }
+                _ => String::new(),
+            };
+            let ship_meta_suffix = match &it.shipping_display {
+                Some(sd) => format!(" · +{} flat shipping", escape_html(sd)),
+                None => String::new(),
+            };
             let thumb_html = match safe_image_src(&it.link) {
                 Some(src) => format!("<img class=\"cart-thumb\" src=\"{src}\" alt=\"\">"),
                 None => String::new(),
@@ -4629,11 +5002,11 @@ pub fn render_cart_html(
                 String::new()
             };
             body.push_str(&format!(
-                "<div class=\"cart-row\" data-cart-row data-slug=\"{safe_slug}\" data-unit=\"{safe_unit}\" data-currency=\"{safe_cur}\" data-qty=\"{}\" data-max-qty=\"{}\" data-require-contact=\"{req_attr}\" data-allow-note=\"{note_attr}\">\n\
+                "<div class=\"cart-row\" data-cart-row data-slug=\"{safe_slug}\" data-unit=\"{safe_unit}\" data-currency=\"{safe_cur}\"{ship_attr} data-qty=\"{}\" data-max-qty=\"{}\" data-require-contact=\"{req_attr}\" data-allow-note=\"{note_attr}\">\n\
 {thumb_html}\
 <div class=\"cart-row-info\">\
 <a class=\"cart-row-title\" href=\"/pay/{safe_slug}\">{safe_title}</a>\
-<div class=\"cart-row-meta\">{safe_unit_disp} each{stock_suffix}</div>\
+<div class=\"cart-row-meta\">{safe_unit_disp} each{ship_meta_suffix}{stock_suffix}</div>\
 </div>\n\
 <div class=\"cart-row-ctrl\">\
 <span class=\"cart-static-qty\" data-cart-static-qty>Qty {}</span>\
@@ -4648,8 +5021,17 @@ pub fn render_cart_html(
         body.push_str("</div>\n");
 
         let unit_word = if total_units == 1 { "item" } else { "items" };
+        let bd_hidden = if max_shipping_minor > 0 {
+            ""
+        } else {
+            " hidden"
+        };
         body.push_str(&format!(
             "<div class=\"amt-box cart-total-box\" aria-live=\"polite\" aria-atomic=\"true\">\n\
+<div class=\"cart-breakdown{bd_hidden}\" id=\"cart-breakdown\">\n\
+<div class=\"cart-bd-row\"><span>Items subtotal</span><span id=\"cart-subtotal\">{safe_subtotal_display}</span></div>\n\
+<div class=\"cart-bd-row\"><span>Flat shipping (once per order)</span><span id=\"cart-shipping\">{safe_shipping_display}</span></div>\n\
+</div>\n\
 <div class=\"amt-lbl\">Total (<span id=\"cart-unit-count\">{total_units} {unit_word}</span>)</div>\n\
 <div class=\"amt\" id=\"cart-grand-total\">{safe_total_display}</div>\n\
 </div>\n"
@@ -4674,6 +5056,15 @@ pub fn render_cart_html(
                     format!(" value=\"{}\"", escape_html(&cut))
                 })
                 .unwrap_or_default();
+            let contact_purpose = if max_shipping_minor > 0 {
+                format!(
+                    "The seller will use this to coordinate shipping and fulfil your order; automatically deleted after {CONTACT_RETENTION_DAYS} days."
+                )
+            } else {
+                format!(
+                    "Used only to fulfil your order and automatically deleted after {CONTACT_RETENTION_DAYS} days."
+                )
+            };
             body.push_str(&format!(
                 "<fieldset class=\"contact-box\" id=\"cart-contact-box\">\n\
 <legend class=\"contact-legend\">How should the seller reach you? (enter at least one)</legend>\n\
@@ -4681,7 +5072,7 @@ pub fn render_cart_html(
 <input id=\"contact_email\" name=\"contact_email\" type=\"email\" maxlength=\"{MAX_CONTACT_EMAIL_LEN}\" autocomplete=\"email\" autocapitalize=\"none\" autocorrect=\"off\" placeholder=\"you@example.com\"{email_val}>\n\
 <label class=\"lbl\" for=\"contact_handle\">Nostr npub (White Noise chat) or X @handle</label>\n\
 <input id=\"contact_handle\" name=\"contact_handle\" type=\"text\" maxlength=\"{MAX_CONTACT_HANDLE_LEN}\" autocomplete=\"off\" autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" placeholder=\"npub1… or @yourhandle\"{handle_val}>\n\
-<p class=\"contact-hint\">For Nostr, enter your npub1… that can be contacted via White Noise chat. For X, enter your @handle. Used only to fulfil your order and automatically deleted after {CONTACT_RETENTION_DAYS} days.</p>\n\
+<p class=\"contact-hint\">For Nostr, enter your npub1… that can be contacted via White Noise chat. For X, enter your @handle. {contact_purpose}</p>\n\
 </fieldset>\n"
             ));
         }
@@ -4869,6 +5260,7 @@ mod tests {
             image_version: None,
             require_contact: false,
             kind: KIND_SIMPLE.into(),
+            shipping_amount: None,
         }
     }
 
@@ -7470,12 +7862,12 @@ mod tests {
             assert_eq!(lines.len(), 4); // header + 2 rows + trailing empty after final CRLF
             assert_eq!(
                 lines[0],
-                "receipt_ref,fulfillment_status,paid_at,processed_at,item_title,item_slug,quantity,payment_status,paid_sats,expected_sats,fiat_currency,fiat_amount,buyer_email,buyer_contact_handle,note,invoice_id"
+                "receipt_ref,fulfillment_status,paid_at,processed_at,item_title,item_slug,quantity,payment_status,paid_sats,expected_sats,fiat_currency,fiat_amount,buyer_email,buyer_contact_handle,note,invoice_id,shipping_amount"
             );
             assert!(lines[1].starts_with("RCPT-1234ABCD,open,"));
-            assert!(lines[1].contains("\"Sticker, \"\"Limited\"\"\",sticker,2,overpaid,52000,50000,USD,50.00,alice@example.com,'@alice_btc,'=CMD(),inv_csv_open"));
+            assert!(lines[1].contains("\"Sticker, \"\"Limited\"\"\",sticker,2,overpaid,52000,50000,USD,50.00,alice@example.com,'@alice_btc,'=CMD(),inv_csv_open,"));
             assert!(lines[2].starts_with(",processed,"));
-            assert!(lines[2].ends_with(",,,inv_csv_done"));
+            assert!(lines[2].ends_with(",,,inv_csv_done,"));
 
             // Open-only CSV excludes processed orders.
             let csv_open = export_orders_csv(conn, &s.id, true)?;
@@ -7567,6 +7959,7 @@ mod tests {
             image_version: None,
             require_contact: true,
             kind: KIND_STORE.into(),
+            shipping_amount: None,
         };
         // Capped by max_sats / unit_sats = 150_000 / 50_000 = 3, and further by server_max_sats = 100_000 -> 2.
         assert_eq!(effective_max_quantity(&link, Some(8)), 3);
@@ -8266,6 +8659,8 @@ mod tests {
                 unit_display: "USD 20.00".into(),
                 line_total_display: "USD 40.00".into(),
                 unit_minor: 2000,
+                shipping_minor: 0,
+                shipping_display: None,
             },
             CartReviewItem {
                 link: b,
@@ -8274,6 +8669,8 @@ mod tests {
                 unit_display: "USD 15.00".into(),
                 line_total_display: "USD 15.00".into(),
                 unit_minor: 1500,
+                shipping_minor: 0,
+                shipping_display: None,
             },
         ];
         let cart_html = render_cart_html(
@@ -8396,6 +8793,7 @@ mod tests {
             image_version: None,
             require_contact: false,
             kind: KIND_STORE.into(),
+            shipping_amount: None,
         };
         // Even with allow_quantity=false, unit price above server or link cap returns 0.
         assert_eq!(effective_cart_max_quantity(&base, now, Some(25_000)), 0);
@@ -8415,5 +8813,363 @@ mod tests {
             effective_cart_max_quantity(&multi_qty, now, Some(200_000)),
             2
         );
+
+        // Flat shipping in SATS is subtracted from the cap before dividing by unit price.
+        let mut with_ship = multi_qty;
+        with_ship.shipping_amount = Some("25000".into());
+        // (120_000 - 25_000) / 50_000 = 1 unit max!
+        assert_eq!(
+            effective_cart_max_quantity(&with_ship, now, Some(200_000)),
+            1
+        );
+        // Unit + shipping (75_000) > server cap (70_000) -> 0 (not cart-eligible).
+        assert_eq!(
+            effective_cart_max_quantity(&with_ship, now, Some(70_000)),
+            0
+        );
+    }
+
+    #[test]
+    fn validate_shipping_amount_normalizes_zero_and_enforces_currency_rules() {
+        assert_eq!(
+            validate_shipping_amount(None, "USD", 1_000_000).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_shipping_amount(Some("   "), "USD", 1_000_000).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_shipping_amount(Some("0"), "USD", 1_000_000).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_shipping_amount(Some("0.00"), "USD", 1_000_000).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_shipping_amount(Some("$0.00"), "USD", 1_000_000).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_shipping_amount(Some(".00"), "USD", 1_000_000).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_shipping_amount(Some("0"), "JPY", 1_000_000).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_shipping_amount(Some("¥0"), "JPY", 1_000_000).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_shipping_amount(Some("0"), "SATS", 1_000_000).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_shipping_amount(Some("0,000"), "SATS", 1_000_000).unwrap(),
+            None
+        );
+
+        // Positive values canonicalize cleanly.
+        assert_eq!(
+            validate_shipping_amount(Some("$5"), "USD", 1_000_000).unwrap(),
+            Some("5.00".into())
+        );
+        assert_eq!(
+            validate_shipping_amount(Some("5.5"), "USD", 1_000_000).unwrap(),
+            Some("5.50".into())
+        );
+        assert_eq!(
+            validate_shipping_amount(Some("500"), "JPY", 1_000_000).unwrap(),
+            Some("500".into())
+        );
+        assert_eq!(
+            validate_shipping_amount(Some("2,500"), "SATS", 1_000_000).unwrap(),
+            Some("2500".into())
+        );
+
+        // Reject mismatched symbols, decimals on JPY, negative, comma fiat, and over-ceiling SATS.
+        assert!(validate_shipping_amount(Some("€0"), "USD", 1_000_000).is_err());
+        assert!(validate_shipping_amount(Some("€5"), "USD", 1_000_000).is_err());
+        assert!(validate_shipping_amount(Some("0.00"), "JPY", 1_000_000).is_err());
+        assert!(validate_shipping_amount(Some("5.50"), "JPY", 1_000_000).is_err());
+        assert!(validate_shipping_amount(Some("-5"), "USD", 1_000_000).is_err());
+        assert!(validate_shipping_amount(Some("5,00"), "USD", 1_000_000).is_err());
+        assert!(validate_shipping_amount(Some("50001"), "SATS", 50_000).is_err());
+    }
+
+    #[test]
+    fn flat_shipping_single_and_cart_charge_math_and_ssr_html() {
+        let quote = RateQuote {
+            currency: "USD".into(),
+            fiat_per_btc: 100_000.0,
+            source: "test".into(),
+            quoted_at: 1_700_000_000,
+        };
+        let mut mug = sample_link();
+        mug.id = "pl_mug".into();
+        mug.slug = "mug".into();
+        mug.title = "Ceramic Mug".into();
+        mug.currency = "USD".into();
+        mug.fixed_amount = Some("19.99".into());
+        mug.shipping_amount = Some("5.00".into());
+        mug.allow_quantity = true;
+        mug.max_quantity = 5;
+        mug.require_contact = true;
+        mug.kind = KIND_STORE.into();
+
+        // Single-item checkout: flat shipping is charged ONCE regardless of quantity.
+        let c1 =
+            resolve_charge_with_qty(&mug, None, None, Some("1"), Some(&quote), 10_000_000).unwrap();
+        assert_eq!(c1.fiat_amount.as_deref(), Some("24.99"));
+        assert_eq!(c1.shipping_amount.as_deref(), Some("5.00"));
+        assert_eq!(c1.amount_sats, 24_990);
+
+        let c3 =
+            resolve_charge_with_qty(&mug, None, None, Some("3"), Some(&quote), 10_000_000).unwrap();
+        assert_eq!(c3.fiat_amount.as_deref(), Some("64.97")); // 3 * 19.99 + 5.00 exact!
+        assert_eq!(c3.shipping_amount.as_deref(), Some("5.00"));
+        assert_eq!(c3.amount_sats, 64_970);
+
+        // Multi-item cart: highest configured flat shipping is charged ONCE across all items.
+        let mut sticker = sample_link();
+        sticker.id = "pl_st".into();
+        sticker.slug = "sticker".into();
+        sticker.title = "Sticker Pack".into();
+        sticker.currency = "USD".into();
+        sticker.fixed_amount = Some("4.00".into());
+        sticker.shipping_amount = Some("2.00".into());
+        sticker.allow_quantity = true;
+        sticker.kind = KIND_STORE.into();
+
+        let mut ebook = sample_link();
+        ebook.id = "pl_eb".into();
+        ebook.slug = "ebook".into();
+        ebook.title = "Digital Guide".into();
+        ebook.currency = "USD".into();
+        ebook.fixed_amount = Some("10.00".into());
+        ebook.shipping_amount = None;
+        ebook.kind = KIND_STORE.into();
+
+        let cart = resolve_cart_charge(
+            &[(&mug, 2), (&sticker, 1), (&ebook, 1)],
+            Some(&quote),
+            10_000_000,
+        )
+        .unwrap();
+        // Subtotal: 39.98 + 4.00 + 10.00 = 53.98; max shipping = 5.00; total = 58.98
+        assert_eq!(cart.subtotal_display, "USD 53.98");
+        assert_eq!(cart.shipping_amount.as_deref(), Some("5.00"));
+        assert_eq!(cart.shipping_display.as_deref(), Some("USD 5.00"));
+        assert_eq!(cart.total_display, "USD 58.98");
+        assert_eq!(cart.fiat_amount.as_deref(), Some("58.98"));
+        assert_eq!(cart.amount_sats, 58_980);
+
+        // SATS single-item + cart shipping and single-item cart max_sats cap includes shipping.
+        let mut sats_item = sample_link();
+        sats_item.id = "pl_sats".into();
+        sats_item.slug = "sats-mug".into();
+        sats_item.title = "Sats Mug".into();
+        sats_item.currency = "SATS".into();
+        sats_item.fixed_amount = Some("20000".into());
+        sats_item.shipping_amount = Some("5000".into());
+        sats_item.allow_quantity = true;
+        sats_item.max_sats = Some(46_000);
+        sats_item.kind = KIND_STORE.into();
+
+        let s2 =
+            resolve_charge_with_qty(&sats_item, None, None, Some("2"), None, 10_000_000).unwrap();
+        assert_eq!(s2.amount_sats, 45_000); // 2 * 20_000 + 5_000
+        assert_eq!(s2.shipping_amount.as_deref(), Some("5000"));
+        // 3 * 20_000 + 5_000 = 65_000 > 46_000 max_sats -> rejected.
+        assert!(
+            resolve_charge_with_qty(&sats_item, None, None, Some("3"), None, 10_000_000).is_err()
+        );
+
+        // Single-item cart enforces max_sats INCLUDING flat shipping (45_000 ok, 44_000 cap rejected).
+        let mut tight_sats = sats_item.clone();
+        tight_sats.max_sats = Some(44_000);
+        assert!(resolve_cart_charge(&[(&tight_sats, 2)], None, 10_000_000).is_err());
+
+        // SSR HTML renders flat shipping clearly on /pay, /pay/{slug}, and /pay/cart.
+        let dir_html = render_directory_html_full(
+            "Shop",
+            None,
+            &[mug.clone(), sticker.clone()],
+            false,
+            false,
+            Some(1_700_000_000),
+            Some(10_000_000),
+        );
+        assert!(dir_html.contains("+ USD 5.00 flat shipping"));
+        assert!(dir_html.contains("data-shipping=\"5.00\""));
+
+        let item_html = render_link_html("Shop", None, &mug, false, false, None);
+        assert!(item_html.contains("+ USD 5.00 flat shipping (once per order)"));
+        assert!(item_html.contains("data-shipping=\"5.00\""));
+        assert!(item_html.contains("coordinate shipping"));
+
+        // Fixed-quantity=1 page shows SSR total including shipping directly on the Pay button.
+        let mut one_mug = mug.clone();
+        one_mug.allow_quantity = false;
+        let one_html = render_link_html("Shop", None, &one_mug, false, false, None);
+        assert!(one_html.contains("Total: USD 24.99"));
+        assert!(one_html.contains("Pay USD 24.99 with Bitcoin"));
+
+        let review = vec![
+            CartReviewItem {
+                link: mug,
+                quantity: 2,
+                max_quantity: 5,
+                unit_display: "USD 19.99".into(),
+                line_total_display: "USD 39.98".into(),
+                unit_minor: 1999,
+                shipping_minor: 500,
+                shipping_display: Some("USD 5.00".into()),
+            },
+            CartReviewItem {
+                link: ebook,
+                quantity: 1,
+                max_quantity: 1,
+                unit_display: "USD 10.00".into(),
+                line_total_display: "USD 10.00".into(),
+                unit_minor: 1000,
+                shipping_minor: 0,
+                shipping_display: None,
+            },
+        ];
+        let cart_html = render_cart_html("Shop", None, &review, &[], RenderCartOpts::default());
+        assert!(cart_html.contains("class=\"cart-breakdown\" id=\"cart-breakdown\""));
+        assert!(cart_html.contains("Items subtotal"));
+        assert!(cart_html.contains("USD 49.98"));
+        assert!(cart_html.contains("Flat shipping (once per order)"));
+        assert!(cart_html.contains("USD 5.00"));
+        assert!(cart_html.contains("Pay USD 54.98 with Bitcoin"));
+        assert!(cart_html.contains("data-shipping=\"5.00\""));
+    }
+
+    #[tokio::test]
+    async fn flat_shipping_crud_orders_and_csv_roundtrip() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let s = store::create(conn, "Ship Shop")?;
+            let now = 1_700_000_000;
+
+            // Variable-price page refuses flat shipping.
+            assert!(create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "tip-bad".into(),
+                    title: "Tip".into(),
+                    currency: "USD".into(),
+                    allow_custom: true,
+                    shipping_amount: Some("5.00".into()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .is_err());
+
+            // SATS item whose price + shipping exceeds max_sats is refused.
+            assert!(create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "sats-over".into(),
+                    title: "Over".into(),
+                    currency: "SATS".into(),
+                    fixed_amount: Some("40000".into()),
+                    max_sats: Some(45_000),
+                    shipping_amount: Some("6000".into()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .is_err());
+
+            // Creating with flat shipping promotes to store item & canonicalizes amount.
+            let link = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "poster".into(),
+                    title: "Signed Poster".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("25".into()),
+                    shipping_amount: Some("7.5".into()),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            assert_eq!(link.shipping_amount.as_deref(), Some("7.50"));
+            assert_eq!(link.kind, KIND_STORE);
+            assert!(link.is_store_item());
+
+            // Cannot switch back to simple while flat shipping is set.
+            assert!(update(
+                conn,
+                &s.id,
+                &link.id,
+                UpdatePayLink {
+                    kind: Some(KIND_SIMPLE.into()),
+                    ..Default::default()
+                },
+                now + 10,
+            )
+            .is_err());
+
+            // Update shipping to a new value, then clear with "0.00" -> None.
+            let edited = update(
+                conn,
+                &s.id,
+                &link.id,
+                UpdatePayLink {
+                    shipping_amount: Some(Some("9".into())),
+                    ..Default::default()
+                },
+                now + 20,
+            )?
+            .unwrap();
+            assert_eq!(edited.shipping_amount.as_deref(), Some("9.00"));
+
+            let cleared = update(
+                conn,
+                &s.id,
+                &link.id,
+                UpdatePayLink {
+                    shipping_amount: Some(Some("0.00".into())),
+                    ..Default::default()
+                },
+                now + 30,
+            )?
+            .unwrap();
+            assert_eq!(cleared.shipping_amount, None);
+
+            // Order listing + CSV include formatted shipping_amount when stamped in metadata.
+            let meta = format!(
+                r#"{{"pay_link_id":"{}","pay_link_slug":"poster","pay_link_title":"Signed Poster","pay_link_qty":2,"pay_link_track_order":true,"pay_link_shipping_amount":"9.00","pay_link_shipping_currency":"USD"}}"#,
+                link.id
+            );
+            conn.execute(
+                "INSERT INTO invoices (id, store_id, status, amount_sats, paid_sats, fiat_currency, fiat_amount, ark_address, onchain_address, expires_at, created_at, paid_at, source, metadata_json, note)
+                 VALUES ('inv_ship_1', ?1, 'paid', 59000, 59000, 'USD', '59.00', 'ark_ship_1', '', ?2, ?3, ?3, 'pay_link', ?4, 'Signed Poster × 2')",
+                params![s.id, now + 600, now + 40, meta],
+            )?;
+            let outcome = record_paid_sale_and_order(conn, &s.id, "inv_ship_1", &meta, now + 40)?;
+            assert!(outcome.order_tracked);
+
+            let orders = list_orders(conn, &s.id, 10)?;
+            assert_eq!(orders.len(), 1);
+            assert_eq!(orders[0].shipping_display.as_deref(), Some("USD 9.00"));
+
+            let csv = export_orders_csv(conn, &s.id, false)?;
+            assert!(csv.contains("inv_ship_1,USD 9.00\r\n"));
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

@@ -336,6 +336,11 @@ fn parse_checkout_meta(
         return_url.is_some()
     };
     let item_label = if is_pay_link {
+        let ship_suffix = meta
+            .as_ref()
+            .and_then(crate::pay_links::format_metadata_shipping)
+            .map(|s| format!(" · includes {s} shipping"))
+            .unwrap_or_default();
         meta.as_ref()
             .and_then(|m| m.get("pay_link_title").and_then(|v| v.as_str()))
             .map(str::trim)
@@ -346,9 +351,9 @@ fn parse_checkout_meta(
                     .and_then(|m| m.get("pay_link_qty").and_then(|v| v.as_u64()))
                     .unwrap_or(1);
                 if qty > 1 {
-                    format!("{title} × {qty}")
+                    format!("{title} × {qty}{ship_suffix}")
                 } else {
-                    title.to_string()
+                    format!("{title}{ship_suffix}")
                 }
             })
     } else {

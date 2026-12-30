@@ -2590,6 +2590,7 @@ def main():
                     "paid_sats": 45776,
                     "fiat_currency": "USD",
                     "fiat_amount": "30.00",
+                    "shipping_display": "USD 4.50",
                     "note": "Ship fast",
                     "receipt_ref": "RCPT-2026-0001",
                     "buyer_contact": {"email": "buyer@example.com", "handle": "@satoshi"},
@@ -2646,6 +2647,7 @@ def main():
                         "kind": b.get("kind", "simple"),
                         "slug": b["slug"], "title": b["title"], "description": b.get("description", ""),
                         "currency": b.get("currency", "USD"), "fixed_amount": b.get("fixed_amount"),
+                        "shipping_amount": b.get("shipping_amount"),
                         "presets": b.get("presets", []), "allow_custom": b.get("allow_custom", True),
                         "min_sats": 1000, "max_sats": None, "allow_note": b.get("allow_note", False),
                         "return_url": b.get("return_url"),
@@ -2669,7 +2671,7 @@ def main():
                 rich_pl["patch_count"] += 1
                 for l in rich_pl["links"]:
                     if l["id"] == "pl_oversold":
-                        for k in ("kind", "title", "description", "fixed_amount", "return_url", "allow_note", "allow_quantity",
+                        for k in ("kind", "title", "description", "fixed_amount", "shipping_amount", "return_url", "allow_note", "allow_quantity",
                                   "max_quantity", "stock_limit", "closes_at", "show_in_directory",
                                   "hide_when_sold_out", "sort_order", "require_contact"):
                             if k in b: l[k] = b[k]
@@ -2714,6 +2716,7 @@ def main():
             want(pr, "Orders to fulfill heading rendered", p.inner_text("#pl-orders-wrap"), "Orders to fulfill (1)")
             want(pr, "order title and qty rendered", p.inner_text("#pl-open-orders"), "Bitcoin Zine × 2")
             want(pr, "overpaid order shows expected + extra sats", p.inner_text("#pl-open-orders"), "45,776 sats (expected 44,776, +1,000 sats extra)")
+            want(pr, "order shows included flat shipping", p.inner_text("#pl-open-orders"), "incl. USD 4.50 shipping")
             want(pr, "order buyer contact rendered", p.inner_text("#pl-open-orders"), "buyer@example.com · @satoshi")
             want(pr, "order note rendered", p.inner_text("#pl-open-orders"), "Note: Ship fast")
             p.click('[data-pl-handle="inv_ord_1"]'); p.wait_for_timeout(250)
@@ -2777,10 +2780,11 @@ def main():
             if p.input_value('[data-pl-edit-price="zine"]') != "15.00":
                 pr.append(f"Edit / Restock must prefill current price '15.00', got {p.input_value('[data-pl-edit-price=\"zine\"]')!r}")
             p.select_option('[data-pl-edit-kind="zine"]', "simple"); p.wait_for_timeout(100)
-            want(pr, "switching Store->Simple with stock/qty warns owner", p.inner_text('[data-pl-edit-kind-hint="zine"]'), "turning off buyer contact, stock limit, and quantity")
+            want(pr, "switching Store->Simple with stock/qty warns owner", p.inner_text('[data-pl-edit-kind-hint="zine"]'), "turning off buyer contact, flat shipping, stock limit, and quantity")
             p.select_option('[data-pl-edit-kind="zine"]', "store"); p.wait_for_timeout(100)
             p.fill('[data-pl-edit-title="zine"]', "Bitcoin Zine (Restocked)")
             p.fill('[data-pl-edit-price="zine"]', "19.50")
+            p.fill('[data-pl-edit-shipping="zine"]', "4.50")
             p.fill('[data-pl-edit-stock="zine"]', "10")
             p.check('[data-pl-edit-contact="zine"]')
             p.click('[data-pl-edit-box="zine"] button:text-is("Remove photo")'); p.wait_for_timeout(300)
@@ -2788,7 +2792,7 @@ def main():
                 pr.append("Remove photo must call DELETE /api/v1/admin/pay-links/{id}/image")
             if p.locator('#pl-list-wrap [data-pl-slug="zine"] img.pl-thumb').count():
                 pr.append("thumbnail must disappear in-place after photo removal")
-            if p.input_value('[data-pl-edit-title="zine"]') != "Bitcoin Zine (Restocked)" or p.input_value('[data-pl-edit-price="zine"]') != "19.50" or p.input_value('[data-pl-edit-stock="zine"]') != "10":
+            if p.input_value('[data-pl-edit-title="zine"]') != "Bitcoin Zine (Restocked)" or p.input_value('[data-pl-edit-price="zine"]') != "19.50" or p.input_value('[data-pl-edit-shipping="zine"]') != "4.50" or p.input_value('[data-pl-edit-stock="zine"]') != "10":
                 pr.append("Remove photo must NOT wipe unsaved edits inside the open Edit / Restock drawer")
 
             # Small non-image file must be rejected client-side BEFORE upload (MIME check runs before size fast-path).
@@ -2822,12 +2826,12 @@ def main():
             p.set_input_files('[data-pl-edit-photo="zine"]', {"name": "zine-new.png", "mimeType": "image/png", "buffer": PNG_BYTES})
             p.click('[data-pl-edit-box="zine"] button:text-is("Save changes")'); p.wait_for_timeout(450)
             want(pr, "restocked pill clears oversold", p.inner_text("#pl-list-wrap"), "4 / 10 sold")
-            want(pr, "updated price rendered on card after PATCH", p.inner_text('#pl-list-wrap [data-pl-slug="zine"]'), "USD 19.50")
+            want(pr, "updated price rendered on card after PATCH", p.inner_text('#pl-list-wrap [data-pl-slug="zine"]'), "USD 19.50 + USD 4.50 shipping")
             want(pr, "Contact required subtitle rendered after PATCH", p.inner_text('#pl-list-wrap [data-pl-slug="zine"]'), "Contact required")
             if "Oversold" in p.inner_text("#pl-list-wrap"):
                 pr.append("Oversold pill must clear once restocked above sold_count")
-            if not rich_pl["last_patch"] or rich_pl["last_patch"].get("fixed_amount") != "19.50" or rich_pl["last_patch"].get("stock_limit") != 10 or not rich_pl["last_patch"].get("require_contact") or rich_pl["last_patch"].get("kind") != "store":
-                pr.append(f"PATCH must send kind='store', fixed_amount='19.50', stock_limit=10 and require_contact=True, got {rich_pl['last_patch']!r}")
+            if not rich_pl["last_patch"] or rich_pl["last_patch"].get("fixed_amount") != "19.50" or rich_pl["last_patch"].get("shipping_amount") != "4.50" or rich_pl["last_patch"].get("stock_limit") != 10 or not rich_pl["last_patch"].get("require_contact") or rich_pl["last_patch"].get("kind") != "store":
+                pr.append(f"PATCH must send kind='store', fixed_amount='19.50', shipping_amount='4.50', stock_limit=10 and require_contact=True, got {rich_pl['last_patch']!r}")
             if rich_pl["img_uploads"] != 1:
                 pr.append("Save changes with a chosen photo file must auto-upload it via POST .../image")
             if not p.locator('#pl-list-wrap [data-pl-slug="zine"] img.pl-thumb').count():
@@ -2844,7 +2848,7 @@ def main():
 
             # 3. Create form: defaults to Simple pay page, shows beginner-friendly One-page store (Early testing) option,
             #    auto-opens Store options & checks quantity, buyer contact, and optional note by default when One-page store is picked,
-            #    rejects past close dates, and creates One-page store with photo.
+            #    rejects past close dates, and creates One-page store with photo and flat shipping.
             p.click('#inv-links-body button:text-is("+ New pay page")'); p.wait_for_timeout(200)
             store_card_txt = p.inner_text('#pl-create-card [data-pl-kind="store"]')
             want(pr, "One-page store title visible", store_card_txt, "One-page store")
@@ -2854,8 +2858,8 @@ def main():
                 pr.append("Simple pay page must be selected by default on + New pay page")
             if p.is_checked("#pl-require-contact") or p.is_checked("#pl-note") or p.is_checked("#pl-allow-qty") or not p.is_checked("#pl-custom"):
                 pr.append("Default Simple pay page must have require_contact, allow_note, allow_quantity unchecked and allow_custom checked")
-            if p.is_visible("#pl-kind-note"):
-                pr.append("Early testing store note must hide while Simple pay page is selected")
+            if p.is_visible("#pl-kind-note") or p.is_visible("#pl-shipping-box"):
+                pr.append("Early testing store note and flat shipping box must hide while Simple pay page is selected")
             if p.evaluate("document.getElementById('pl-store-opts').open"):
                 pr.append("One-page store options fold must start collapsed in Simple mode")
             # Clicking Fixed price template fills fixed price & highlights template (with aria-pressed); switching back to Simple must clear both!
@@ -2876,10 +2880,10 @@ def main():
             if p.evaluate("document.getElementById('pl-store-opts').open"):
                 pr.append("Switching back to Simple with untouched store fields must collapse #pl-store-opts")
             # Now pick One-page store: #pl-store-opts auto-opens, quick-pick/custom-amount/starters hide, fixed price becomes "Price per item",
-            # and Allow quantity selection, Require buyer contact, and Allow optional short note are all ON by default.
+            # #pl-shipping-box shows, and Allow quantity selection, Require buyer contact, and Allow optional short note are all ON by default.
             p.click('#pl-create-card [data-pl-kind="store"]'); p.wait_for_timeout(100)
-            if not p.is_checked("#pl-require-contact") or not p.is_checked("#pl-allow-qty") or not p.is_checked("#pl-note") or not p.is_visible("#pl-kind-note"):
-                pr.append("Picking One-page store must check require_contact, allow_quantity, and allow_note by default and show early-testing note")
+            if not p.is_checked("#pl-require-contact") or not p.is_checked("#pl-allow-qty") or not p.is_checked("#pl-note") or not p.is_visible("#pl-kind-note") or not p.is_visible("#pl-shipping-box"):
+                pr.append("Picking One-page store must check require_contact, allow_quantity, and allow_note by default and show early-testing note + flat shipping")
             if p.is_disabled("#pl-allow-qty") or p.is_disabled("#pl-max-qty"):
                 pr.append("One-page store mode must keep #pl-allow-qty and #pl-max-qty enabled by default")
             if p.is_visible("#pl-presets-box") or p.is_visible("#pl-custom") or p.is_visible("#pl-tpl-box"):
@@ -2895,6 +2899,7 @@ def main():
                 pr.append("One-page store with blank price must be rejected without POSTing")
             want(pr, "blank price error shown", p.inner_text("#pl-form-msg"), "Enter a fixed price per item.")
             p.fill("#pl-fixed", "18")
+            p.fill("#pl-shipping", "6.00")
             # Past close date must be rejected client-side before POST.
             p.fill("#pl-closes-at", "2020-01-01T12:00")
             p.click('#inv-links-body button:text-is("Create pay page")'); p.wait_for_timeout(150)
@@ -2912,12 +2917,13 @@ def main():
                 pr.append("Create pay page must POST /api/v1/admin/pay-links")
             else:
                 lc = rich_pl["last_create"]
-                if lc.get("kind") != "store" or lc.get("presets") != [] or lc.get("allow_custom") is not False or not lc.get("allow_quantity") or lc.get("max_quantity") != 4 or lc.get("stock_limit") != 25 or not lc.get("hide_when_sold_out") or lc.get("sort_order") != -5 or not lc.get("require_contact") or not lc.get("allow_note"):
+                if lc.get("kind") != "store" or lc.get("shipping_amount") != "6.00" or lc.get("presets") != [] or lc.get("allow_custom") is not False or not lc.get("allow_quantity") or lc.get("max_quantity") != 4 or lc.get("stock_limit") != 25 or not lc.get("hide_when_sold_out") or lc.get("sort_order") != -5 or not lc.get("require_contact") or not lc.get("allow_note"):
                     pr.append(f"Rich store options mismatch in POST body: {lc!r}")
             if rich_pl["img_uploads"] != 2:
                 pr.append("Selecting #pl-photo on create must auto-upload via POST .../image")
             want(pr, "new item shows stock pill", p.inner_text("#pl-list-wrap"), "0 / 25 sold")
             want(pr, "new item shows One-page store pill", p.inner_text('#pl-list-wrap [data-pl-slug="bitcoin-mug"]'), "One-page store")
+            want(pr, "new item shows flat shipping subtitle", p.inner_text('#pl-list-wrap [data-pl-slug="bitcoin-mug"]'), "USD 18.00 + USD 6.00 shipping")
             want(pr, "new item shows Contact required subtitle", p.inner_text('#pl-list-wrap [data-pl-slug="bitcoin-mug"]'), "Contact required")
             if not p.locator('#pl-list-wrap [data-pl-slug="bitcoin-mug"] img.pl-thumb').count():
                 pr.append("newly created item with photo must display thumbnail")

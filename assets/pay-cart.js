@@ -196,10 +196,12 @@
       var slug = (el.getAttribute("data-slug") || "").trim().toLowerCase();
       var title = el.getAttribute("data-title") || slug;
       var unit = (el.getAttribute("data-unit") || "").trim();
+      var shipRaw = (el.getAttribute("data-shipping") || "").trim();
       var currency = (el.getAttribute("data-currency") || "").trim().toUpperCase();
       var maxQty = parseCap(el, "data-max-qty", 1);
       var href = el.getAttribute("data-href") || ("/pay/" + slug);
       var unitMinor = parseUnitMinor(currency, unit);
+      var shippingMinor = shipRaw ? (parseUnitMinor(currency, shipRaw) || 0) : 0;
       if (!SLUG_RE.test(slug) || unitMinor === null) continue;
       var entry = {
         el: el,
@@ -209,7 +211,8 @@
         currency: currency,
         maxQty: maxQty,
         href: href,
-        unitMinor: unitMinor
+        unitMinor: unitMinor,
+        shippingMinor: shippingMinor
       };
       catalog.push(entry);
       bySlug[slug] = entry;
@@ -370,6 +373,7 @@
           if (barTotal) {
             var allKnown = true;
             var totalMinor = 0;
+            var maxShipMinor = 0;
             for (var j = 0; j < cart.items.length; j++) {
               var ci = bySlug[cart.items[j].slug];
               if (!ci || (activeCur && ci.currency !== activeCur)) {
@@ -377,9 +381,16 @@
                 break;
               }
               totalMinor += ci.unitMinor * cart.items[j].qty;
+              if (ci.shippingMinor > maxShipMinor) maxShipMinor = ci.shippingMinor;
             }
-            var disp = (allKnown && activeCur) ? formatMinor(activeCur, totalMinor) : "";
-            barTotal.textContent = disp ? (" \u00b7 " + disp) : "";
+            var grandMinor = totalMinor + maxShipMinor;
+            var disp = (allKnown && activeCur) ? formatMinor(activeCur, grandMinor) : "";
+            var shipDisp = (allKnown && activeCur && maxShipMinor > 0) ? formatMinor(activeCur, maxShipMinor) : "";
+            if (disp && shipDisp) {
+              barTotal.textContent = " \u00b7 " + disp + " (incl. " + shipDisp + " shipping)";
+            } else {
+              barTotal.textContent = disp ? (" \u00b7 " + disp) : "";
+            }
           }
           if (barGo) barGo.href = cartHref(cart.items);
         } else {
@@ -585,6 +596,9 @@
     var emptyState = document.getElementById("cart-empty-state");
     var itemsInput = document.getElementById("cart-items-input");
     var unitCountEl = document.getElementById("cart-unit-count");
+    var breakdownEl = document.getElementById("cart-breakdown");
+    var subtotalEl = document.getElementById("cart-subtotal");
+    var shippingEl = document.getElementById("cart-shipping");
     var grandTotalEl = document.getElementById("cart-grand-total");
     var submitBtn = document.getElementById("cart-submit-btn");
     var contactBox = document.getElementById("cart-contact-box");
@@ -633,10 +647,12 @@
       var rowEl = initialRows[i];
       var slug = (rowEl.getAttribute("data-slug") || "").trim().toLowerCase();
       var unit = (rowEl.getAttribute("data-unit") || "").trim();
+      var shipRaw = (rowEl.getAttribute("data-shipping") || "").trim();
       var rowCur = (rowEl.getAttribute("data-currency") || currency).trim().toUpperCase();
       var qty = parseCap(rowEl, "data-qty", 1);
       var maxQty = parseCap(rowEl, "data-max-qty", 1);
       var unitMinor = parseUnitMinor(rowCur, unit);
+      var shippingMinor = shipRaw ? (parseUnitMinor(rowCur, shipRaw) || 0) : 0;
       if (!SLUG_RE.test(slug) || unitMinor === null) continue;
       if (!currency) currency = rowCur;
 
@@ -659,6 +675,7 @@
         slug: slug,
         currency: rowCur,
         unitMinor: unitMinor,
+        shippingMinor: shippingMinor,
         qty: qty,
         maxQty: maxQty,
         requireContact: rowEl.getAttribute("data-require-contact") === "1",
@@ -713,7 +730,8 @@
 
     function syncCartDom() {
       var totalUnits = 0;
-      var grandMinor = 0;
+      var subtotalMinor = 0;
+      var maxShipMinor = 0;
       var anyContact = false;
       var anyNote = false;
       var items = [];
@@ -721,7 +739,8 @@
       for (var i = 0; i < rows.length; i++) {
         var m = rows[i];
         totalUnits += m.qty;
-        grandMinor += m.unitMinor * m.qty;
+        subtotalMinor += m.unitMinor * m.qty;
+        if (m.shippingMinor > maxShipMinor) maxShipMinor = m.shippingMinor;
         if (m.requireContact) anyContact = true;
         if (m.allowNote) anyNote = true;
         items.push({ slug: m.slug, qty: m.qty });
@@ -748,8 +767,20 @@
       saveCart({ currency: currency, items: items });
       var spec = encodeSpec(items);
       if (itemsInput) itemsInput.value = spec;
+      var grandMinor = subtotalMinor + maxShipMinor;
+      var subDisp = formatMinor(currency, subtotalMinor);
+      var shipDisp = maxShipMinor > 0 ? formatMinor(currency, maxShipMinor) : "";
       var totalDisp = formatMinor(currency, grandMinor);
       if (unitCountEl) unitCountEl.textContent = itemCountLabel(totalUnits);
+      if (breakdownEl) {
+        if (maxShipMinor > 0 && subDisp && shipDisp) {
+          if (subtotalEl) subtotalEl.textContent = subDisp;
+          if (shippingEl) shippingEl.textContent = shipDisp;
+          breakdownEl.classList.remove("hidden");
+        } else {
+          breakdownEl.classList.add("hidden");
+        }
+      }
       if (grandTotalEl && totalDisp) grandTotalEl.textContent = totalDisp;
       if (submitBtn && totalDisp) submitBtn.textContent = "Pay " + totalDisp + " with Bitcoin";
 

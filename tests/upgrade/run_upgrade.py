@@ -292,6 +292,19 @@ def main():
         assert c2 == 201 and res["webhook_secret"].startswith("whsec_"), (c2, res)
         state["custom_wh_id"] = res["endpoint"]["id"]
         state["custom_wh_secret"] = res["webhook_secret"]
+        c3, _, pl = jhttp("POST", f"{base}/api/v1/admin/pay-links", {
+            "kind": "store",
+            "title": "Upgrade Poster",
+            "slug": "upgrade-poster",
+            "currency": "USD",
+            "fixed_amount": "25.00",
+            "shipping_amount": "5.00",
+            "allow_custom": False,
+            "allow_quantity": True,
+            "require_contact": True,
+        }, headers=h)
+        assert c3 == 201 and pl.get("shipping_amount") == "5.00", (c3, pl)
+        state["ship_pl_id"] = pl["id"]
 
     if state["manual"]:
         @step("the invoice from the Invoices tab survived, with its late payment shown on it and under Alerts")
@@ -365,6 +378,9 @@ def main():
         h3 = {"cookie": cookie3, "x-ebp-csrf": b3["csrf"]}
         c4, _, eps = jhttp("GET", f"{b2}/api/v1/admin/webhook-endpoints", headers={"cookie": cookie3})
         assert c4 == 200 and any(e["id"] == state["custom_wh_id"] for e in eps.get("endpoints", [])), (c4, eps)
+        c_pl, _, pls = jhttp("GET", f"{b2}/api/v1/admin/pay-links", headers={"cookie": cookie3})
+        ship_rows = [x for x in pls.get("links", []) if x["id"] == state["ship_pl_id"]]
+        assert c_pl == 200 and ship_rows and ship_rows[0].get("shipping_amount") == "5.00", (c_pl, pls)
         # Prove the restored custom webhook's encrypted secret decrypts and signs a real test delivery.
         received_hooks.clear()
         c5, _, tres = jhttp("POST", f"{b2}/api/v1/admin/webhook-endpoints/{state['custom_wh_id']}/test", {}, headers=h3)

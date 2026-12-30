@@ -4677,6 +4677,18 @@ function plBuildOrderCard(o, isHandled) {
   if (o.receipt_ref) amtParts.push(o.receipt_ref);
   card.appendChild(el("div", amtParts.join(" \u00b7 "), "muted"));
 
+  if (Array.isArray(o.items) && o.items.length > 1) {
+    var ul = el("ul", "", "pl-ord-items");
+    o.items.forEach(function (it) {
+      var li = el("li", "");
+      var label = (it.title || it.slug || "Item") + " \u00d7 " + String(it.quantity || 1);
+      if (it.line_total_display) label += " \u00b7 " + it.line_total_display;
+      li.textContent = label;
+      ul.appendChild(li);
+    });
+    card.appendChild(ul);
+  }
+
   if (isHandled && o.handled_at) {
     card.appendChild(el("div", "Processed " + when(o.handled_at), "muted"));
   }

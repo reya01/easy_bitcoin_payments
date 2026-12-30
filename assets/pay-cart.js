@@ -1,0 +1,670 @@
+// Progressive multi-item cart for public Pay Pages (/pay, /pay/{slug}, /pay/cart).
+// Zero cookies, zero accounts, zero external dependencies, strict CSP (no innerHTML).
+// All totals here are display-only previews; Rust computes the authoritative invoice
+// total and enforces availability/stock/currency rules on GET and POST /pay/cart.
+(function () {
+  "use strict";
+
+  var STORAGE_KEY = "ebp_pay_cart_v1";
+  var SLUG_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+  var MAX_FIAT_MINOR = 900000000000000;
+  var DEFAULT_MAX_ITEMS = 20;
+  var DEFAULT_MAX_UNITS = 100;
+
+  function storageGet() {
+    try {
+      return window.sessionStorage ? window.sessionStorage.getItem(STORAGE_KEY) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function storageSet(val) {
+    try {
+      if (!window.sessionStorage) return;
+      if (val === null) window.sessionStorage.removeItem(STORAGE_KEY);
+      else window.sessionStorage.setItem(STORAGE_KEY, val);
+    } catch (e) {}
+  }
+
+  function loadCart(maxItems, maxUnits) {
+    var capItems = maxItems || DEFAULT_MAX_ITEMS;
+    var capUnits = maxUnits || DEFAULT_MAX_UNITS;
+    var raw = storageGet();
+    if (!raw) return { currency: "", items: [] };
+    try {
+      var parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.items)) {
+        return { currency: "", items: [] };
+      }
+      var cur = typeof parsed.currency === "string" ? parsed.currency.trim().toUpperCase() : "";
+      if (!/^[A-Z]{3,4}$/.test(cur)) cur = "";
+      var seen = {};
+      var items = [];
+      var total = 0;
+      for (var i = 0; i < parsed.items.length; i++) {
+        if (items.length >= capItems) break;
+        var it = parsed.items[i];
+        if (!it || typeof it !== "object") continue;
+        var slug = typeof it.slug === "string" ? it.slug.trim().toLowerCase() : "";
+        if (!SLUG_RE.test(slug) || slug === "cart" || seen[slug]) continue;
+        var qty = parseInt(it.qty, 10);
+        if (!isFinite(qty) || qty < 1) continue;
+        var avail = capUnits - total;
+        if (avail <= 0) break;
+        if (qty > avail) qty = avail;
+        seen[slug] = true;
+        items.push({ slug: slug, qty: qty });
+        total += qty;
+      }
+      if (!items.length) return { currency: "", items: [] };
+      return { currency: cur, items: items };
+    } catch (e) {
+      return { currency: "", items: [] };
+    }
+  }
+
+  function saveCart(cart) {
+    if (!cart || !cart.items || !cart.items.length) {
+      storageSet(null);
+      return;
+    }
+    try {
+      storageSet(JSON.stringify({
+        currency: (cart.currency || "").toUpperCase(),
+        items: cart.items.map(function (it) { return { slug: it.slug, qty: it.qty }; })
+      }));
+    } catch (e) {}
+  }
+
+  function totalCartUnits(cart) {
+    var sum = 0;
+    for (var i = 0; i < cart.items.length; i++) sum += cart.items[i].qty;
+    return sum;
+  }
+
+  function findItemIdx(cart, slug) {
+    for (var i = 0; i < cart.items.length; i++) {
+      if (cart.items[i].slug === slug) return i;
+    }
+    return -1;
+  }
+
+  function encodeSpec(items) {
+    var parts = [];
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].qty > 0) parts.push(items[i].slug + ":" + String(items[i].qty));
+    }
+    return parts.join(",");
+  }
+
+  function cartHref(items) {
+    var spec = encodeSpec(items);
+    return spec ? ("/pay/cart?i=" + spec) : "/pay/cart";
+  }
+
+  function parseUnitMinor(currency, unitStr) {
+    var cur = (currency || "").trim().toUpperCase();
+    var unit = (unitStr || "").trim();
+    if (!cur || !unit) return null;
+    if (cur === "SATS" || cur === "JPY") {
+      if (!/^\d+$/.test(unit)) return null;
+      var n = Number(unit);
+      if (!Number.isSafeInteger(n) || n <= 0) return null;
+      if (cur === "JPY" && n > MAX_FIAT_MINOR) return null;
+      return n;
+    }
+    var m = /^(\d+)(?:\.(\d{1,2}))?$/.exec(unit);
+    if (!m) return null;
+    var whole = Number(m[1]);
+    if (!Number.isSafeInteger(whole)) return null;
+    var fracStr = m[2] || "";
+    var frac = fracStr.length === 1
+      ? parseInt(fracStr, 10) * 10
+      : fracStr.length === 2
+        ? parseInt(fracStr, 10)
+        : 0;
+    var minor = whole * 100 + frac;
+    if (!Number.isSafeInteger(minor) || minor <= 0 || minor > MAX_FIAT_MINOR) return null;
+    return minor;
+  }
+
+  function formatSats(n) {
+    return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",") + " sats";
+  }
+
+  function formatMinor(currency, minor) {
+    var cur = (currency || "").trim().toUpperCase();
+    if (!Number.isSafeInteger(minor) || minor < 0) return "";
+    if (cur === "SATS") return formatSats(minor);
+    if (cur === "JPY") return "JPY " + String(minor);
+    var maj = Math.floor(minor / 100);
+    var rem = minor % 100;
+    return cur + " " + String(maj) + "." + (rem < 10 ? "0" : "") + String(rem);
+  }
+
+  function clearNode(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function mk(tag, cls, text) {
+    var el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text !== undefined && text !== null) el.textContent = text;
+    return el;
+  }
+
+  function itemCountLabel(n) {
+    return n === 1 ? "1 item" : (String(n) + " items");
+  }
+
+  function parseCap(el, attr, fallback) {
+    var v = parseInt((el && el.getAttribute(attr)) || "", 10);
+    return (isFinite(v) && v > 0) ? v : fallback;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Mode 1: Storefront Catalog (/pay)
+  // ---------------------------------------------------------------------------
+  function initCatalog(grid) {
+    var maxItems = parseCap(grid, "data-max-items", DEFAULT_MAX_ITEMS);
+    var maxUnits = parseCap(grid, "data-max-units", DEFAULT_MAX_UNITS);
+    var bar = document.getElementById("cart-bar");
+    var barCount = document.getElementById("cart-bar-count");
+    var barTotal = document.getElementById("cart-bar-total");
+    var barGo = document.getElementById("cart-bar-go");
+    var barClear = document.getElementById("cart-bar-clear");
+
+    var nodes = grid.querySelectorAll("[data-cart-item]");
+    var catalog = [];
+    var bySlug = {};
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var slug = (el.getAttribute("data-slug") || "").trim().toLowerCase();
+      var title = el.getAttribute("data-title") || slug;
+      var unit = (el.getAttribute("data-unit") || "").trim();
+      var currency = (el.getAttribute("data-currency") || "").trim().toUpperCase();
+      var maxQty = parseCap(el, "data-max-qty", 1);
+      var href = el.getAttribute("data-href") || ("/pay/" + slug);
+      var unitMinor = parseUnitMinor(currency, unit);
+      if (!SLUG_RE.test(slug) || unitMinor === null) continue;
+      var entry = {
+        el: el,
+        slug: slug,
+        title: title,
+        unit: unit,
+        currency: currency,
+        maxQty: maxQty,
+        href: href,
+        unitMinor: unitMinor
+      };
+      catalog.push(entry);
+      bySlug[slug] = entry;
+    }
+
+    function setItemQty(entry, nextQty) {
+      var cart = loadCart(maxItems, maxUnits);
+      if (cart.items.length > 0 && cart.currency && cart.currency !== entry.currency) {
+        return;
+      }
+      var idx = findItemIdx(cart, entry.slug);
+      var clamped = Math.max(0, Math.min(entry.maxQty, nextQty));
+      if (clamped === 0) {
+        if (idx >= 0) cart.items.splice(idx, 1);
+        if (!cart.items.length) cart.currency = "";
+      } else {
+        var otherUnits = totalCartUnits(cart) - (idx >= 0 ? cart.items[idx].qty : 0);
+        if (otherUnits + clamped > maxUnits) {
+          clamped = Math.max(0, maxUnits - otherUnits);
+        }
+        if (clamped === 0) return;
+        if (idx >= 0) {
+          cart.items[idx].qty = clamped;
+        } else {
+          if (cart.items.length >= maxItems) return;
+          cart.items.push({ slug: entry.slug, qty: clamped });
+        }
+        cart.currency = entry.currency;
+      }
+      saveCart(cart);
+      render();
+    }
+
+    function render() {
+      var cart = loadCart(maxItems, maxUnits);
+      // Clamp quantities for items visible in this catalog (e.g. stock dropped).
+      var changed = false;
+      for (var k = cart.items.length - 1; k >= 0; k--) {
+        var known = bySlug[cart.items[k].slug];
+        if (known) {
+          if (cart.items[k].qty > known.maxQty) {
+            cart.items[k].qty = known.maxQty;
+            changed = true;
+          }
+          if (!cart.currency) {
+            cart.currency = known.currency;
+            changed = true;
+          }
+        }
+      }
+      if (changed) saveCart(cart);
+
+      var totalUnits = totalCartUnits(cart);
+      var activeCur = cart.items.length > 0 ? cart.currency : "";
+
+      for (var i = 0; i < catalog.length; i++) {
+        var item = catalog[i];
+        item.el.classList.remove("hidden");
+        clearNode(item.el);
+
+        if (activeCur && activeCur !== item.currency) {
+          var sep = mk("a", "btn cart-sep-btn", "Buy separately");
+          sep.href = item.href;
+          item.el.appendChild(sep);
+          continue;
+        }
+
+        var idx = findItemIdx(cart, item.slug);
+        var qty = idx >= 0 ? cart.items[idx].qty : 0;
+
+        if (qty > 0 && item.maxQty === 1) {
+          var row = mk("div", "cart-in-row");
+          row.appendChild(mk("span", "cart-in-badge", "\u2713 In cart"));
+          var remBtn = mk("button", "cart-remove-btn", "Remove");
+          remBtn.type = "button";
+          remBtn.setAttribute("aria-label", "Remove " + item.title + " from cart");
+          (function (it) {
+            remBtn.addEventListener("click", function () { setItemQty(it, 0); });
+          })(item);
+          row.appendChild(remBtn);
+          item.el.appendChild(row);
+        } else if (qty > 0) {
+          var step = mk("div", "cart-step cart-step-card");
+          var dec = mk("button", "cart-step-btn", "\u2212");
+          dec.type = "button";
+          dec.setAttribute("aria-label", qty === 1 ? ("Remove " + item.title + " from cart") : ("Decrease quantity of " + item.title));
+          var num = mk("span", "cart-step-qty", String(qty));
+          var inc = mk("button", "cart-step-btn", "+");
+          inc.type = "button";
+          inc.setAttribute("aria-label", "Increase quantity of " + item.title);
+          if (qty >= item.maxQty || totalUnits >= maxUnits) inc.disabled = true;
+          (function (it, q) {
+            dec.addEventListener("click", function () { setItemQty(it, q - 1); });
+            inc.addEventListener("click", function () { setItemQty(it, q + 1); });
+          })(item, qty);
+          step.appendChild(dec);
+          step.appendChild(num);
+          step.appendChild(inc);
+          item.el.appendChild(step);
+        } else {
+          var addBtn = mk("button", "btn cart-add-btn", "+ Add to cart");
+          addBtn.type = "button";
+          if (cart.items.length >= maxItems || totalUnits >= maxUnits) {
+            addBtn.disabled = true;
+            addBtn.textContent = "Cart full";
+          } else {
+            (function (it) {
+              addBtn.addEventListener("click", function () { setItemQty(it, 1); });
+            })(item);
+          }
+          item.el.appendChild(addBtn);
+        }
+      }
+
+      if (bar) {
+        if (totalUnits > 0) {
+          bar.classList.remove("hidden");
+          document.body.classList.add("has-cart-bar");
+          if (barCount) barCount.textContent = itemCountLabel(totalUnits);
+          if (barTotal) {
+            var allKnown = true;
+            var totalMinor = 0;
+            for (var j = 0; j < cart.items.length; j++) {
+              var ci = bySlug[cart.items[j].slug];
+              if (!ci || (activeCur && ci.currency !== activeCur)) {
+                allKnown = false;
+                break;
+              }
+              totalMinor += ci.unitMinor * cart.items[j].qty;
+            }
+            var disp = (allKnown && activeCur) ? formatMinor(activeCur, totalMinor) : "";
+            barTotal.textContent = disp ? (" \u00b7 " + disp) : "";
+          }
+          if (barGo) barGo.href = cartHref(cart.items);
+        } else {
+          bar.classList.add("hidden");
+          document.body.classList.remove("has-cart-bar");
+        }
+      }
+    }
+
+    if (barClear) {
+      barClear.addEventListener("click", function () {
+        saveCart({ currency: "", items: [] });
+        render();
+      });
+    }
+    window.addEventListener("pageshow", render);
+    render();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Mode 2: Single Item Page (/pay/{slug})
+  // ---------------------------------------------------------------------------
+  function initSingle(box) {
+    var slug = (box.getAttribute("data-slug") || "").trim().toLowerCase();
+    var currency = (box.getAttribute("data-currency") || "").trim().toUpperCase();
+    var unit = (box.getAttribute("data-unit") || "").trim();
+    var maxQty = parseCap(box, "data-max-qty", 1);
+    var maxItems = parseCap(box, "data-max-items", DEFAULT_MAX_ITEMS);
+    var maxUnits = parseCap(box, "data-max-units", DEFAULT_MAX_UNITS);
+    var unitMinor = parseUnitMinor(currency, unit);
+    if (!SLUG_RE.test(slug) || unitMinor === null) return;
+
+    var addBtn = document.getElementById("item-add-cart-btn");
+    var feedback = document.getElementById("item-cart-feedback");
+    var pill = document.getElementById("cart-header-pill");
+    var qtySelect = document.getElementById("quantity");
+    if (!addBtn) return;
+
+    box.classList.remove("hidden");
+
+    function updatePill(cart) {
+      if (!pill) return;
+      var total = totalCartUnits(cart);
+      if (total > 0) {
+        pill.textContent = "Cart (" + String(total) + ")";
+        pill.href = cartHref(cart.items);
+        pill.classList.remove("hidden");
+      } else {
+        pill.classList.add("hidden");
+      }
+    }
+
+    function showAddedFeedback(cart, leadText) {
+      if (!feedback) return;
+      clearNode(feedback);
+      var msg = mk("div", "cart-added-msg", leadText);
+      var links = mk("div", "cart-added-links");
+      var go = mk("a", "btn primary cart-added-go", "Review cart (" + String(totalCartUnits(cart)) + ") & pay \u2192");
+      go.href = cartHref(cart.items);
+      var shop = mk("a", "cart-added-shop", "Continue shopping");
+      shop.href = "/pay";
+      links.appendChild(go);
+      links.appendChild(shop);
+      feedback.appendChild(msg);
+      feedback.appendChild(links);
+      feedback.classList.remove("hidden");
+    }
+
+    function showMismatchFeedback(cart) {
+      if (!feedback) return;
+      clearNode(feedback);
+      var msg = mk(
+        "div",
+        "cart-added-msg",
+        "Your cart has " + cart.currency + " items. Pay for this " + currency + " item above, or clear your cart to start a new " + currency + " cart."
+      );
+      var links = mk("div", "cart-added-links");
+      var resetBtn = mk("button", "btn cart-secondary-btn", "Clear cart & add this");
+      resetBtn.type = "button";
+      resetBtn.addEventListener("click", function () {
+        var desired = qtySelect ? parseInt(qtySelect.value, 10) : 1;
+        if (!isFinite(desired) || desired < 1) desired = 1;
+        var clamped = Math.min(maxQty, Math.min(maxUnits, desired));
+        var fresh = { currency: currency, items: [{ slug: slug, qty: clamped }] };
+        saveCart(fresh);
+        syncView(true, "\u2713 Added to cart");
+      });
+      var viewOld = mk("a", "cart-added-shop", "View " + cart.currency + " cart");
+      viewOld.href = cartHref(cart.items);
+      links.appendChild(resetBtn);
+      links.appendChild(viewOld);
+      feedback.appendChild(msg);
+      feedback.appendChild(links);
+      feedback.classList.remove("hidden");
+    }
+
+    function syncView(justAdded, noteText) {
+      var cart = loadCart(maxItems, maxUnits);
+      updatePill(cart);
+      var idx = findItemIdx(cart, slug);
+      var inCart = idx >= 0 ? cart.items[idx].qty : 0;
+
+      if (inCart > 0 && cart.currency === currency) {
+        if (inCart >= maxQty) {
+          addBtn.disabled = true;
+          addBtn.textContent = maxQty === 1 ? "\u2713 In cart" : ("In cart (" + String(inCart) + " max)");
+        } else {
+          addBtn.disabled = false;
+          addBtn.textContent = "Add more to cart (" + String(inCart) + " in cart)";
+        }
+        var lead = noteText || (justAdded ? "\u2713 Added to cart" : ("In your cart: " + String(inCart)));
+        showAddedFeedback(cart, lead);
+      } else {
+        addBtn.disabled = false;
+        addBtn.textContent = "Add to cart";
+        if (!justAdded && feedback) {
+          clearNode(feedback);
+          feedback.classList.add("hidden");
+        }
+      }
+    }
+
+    addBtn.addEventListener("click", function () {
+      var cart = loadCart(maxItems, maxUnits);
+      if (cart.items.length > 0 && cart.currency && cart.currency !== currency) {
+        showMismatchFeedback(cart);
+        return;
+      }
+      var desired = qtySelect ? parseInt(qtySelect.value, 10) : 1;
+      if (!isFinite(desired) || desired < 1) desired = 1;
+      var idx = findItemIdx(cart, slug);
+      var curQty = idx >= 0 ? cart.items[idx].qty : 0;
+      var otherUnits = totalCartUnits(cart) - curQty;
+      if (idx < 0 && cart.items.length >= maxItems) {
+        showAddedFeedback(cart, "Cart is limited to " + String(maxItems) + " different items.");
+        return;
+      }
+      var capForThis = Math.min(maxQty, Math.max(0, maxUnits - otherUnits));
+      if (curQty >= capForThis) {
+        syncView(true, "Maximum available quantity is already in your cart.");
+        return;
+      }
+      var nextQty = Math.min(capForThis, curQty + desired);
+      if (idx >= 0) cart.items[idx].qty = nextQty;
+      else cart.items.push({ slug: slug, qty: nextQty });
+      cart.currency = currency;
+      saveCart(cart);
+      syncView(true, "\u2713 Added to cart");
+    });
+
+    window.addEventListener("pageshow", function () { syncView(false); });
+    syncView(false);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Mode 3: Cart Review & Checkout Page (/pay/cart)
+  // ---------------------------------------------------------------------------
+  function initCartPage(main) {
+    var hadQuery = main.getAttribute("data-had-query") === "1";
+    var currency = (main.getAttribute("data-currency") || "").trim().toUpperCase();
+    var maxItems = parseCap(main, "data-max-items", DEFAULT_MAX_ITEMS);
+    var maxUnits = parseCap(main, "data-max-units", DEFAULT_MAX_UNITS);
+
+    var list = document.getElementById("cart-list");
+    var form = document.getElementById("cart-checkout-form");
+    var emptyState = document.getElementById("cart-empty-state");
+    var itemsInput = document.getElementById("cart-items-input");
+    var unitCountEl = document.getElementById("cart-unit-count");
+    var grandTotalEl = document.getElementById("cart-grand-total");
+    var submitBtn = document.getElementById("cart-submit-btn");
+    var contactBox = document.getElementById("cart-contact-box");
+    var noteWrap = document.getElementById("cart-note-wrap");
+    var capNote = document.getElementById("cart-cap-note");
+
+    var initialRows = list ? list.querySelectorAll("[data-cart-row]") : [];
+
+    // Hydrate bare /pay/cart from sessionStorage once (never loop when ?i= was
+    // already evaluated by the server and all items were removed as unavailable).
+    if (!hadQuery && initialRows.length === 0) {
+      var stored = loadCart(maxItems, maxUnits);
+      if (stored.items.length > 0) {
+        window.location.replace(cartHref(stored.items));
+        return;
+      }
+      return;
+    }
+
+    if (initialRows.length === 0) {
+      // Server evaluated ?i= and zero items survived (e.g. all sold out): sync
+      // sessionStorage to empty so stale items don't loop back later.
+      saveCart({ currency: "", items: [] });
+      return;
+    }
+
+    var rows = [];
+    for (var i = 0; i < initialRows.length; i++) {
+      var rowEl = initialRows[i];
+      var slug = (rowEl.getAttribute("data-slug") || "").trim().toLowerCase();
+      var unit = (rowEl.getAttribute("data-unit") || "").trim();
+      var rowCur = (rowEl.getAttribute("data-currency") || currency).trim().toUpperCase();
+      var qty = parseCap(rowEl, "data-qty", 1);
+      var maxQty = parseCap(rowEl, "data-max-qty", 1);
+      var unitMinor = parseUnitMinor(rowCur, unit);
+      if (!SLUG_RE.test(slug) || unitMinor === null) continue;
+      if (!currency) currency = rowCur;
+
+      var staticQty = rowEl.querySelector("[data-cart-static-qty]");
+      var step = rowEl.querySelector("[data-cart-step]");
+      var decBtn = rowEl.querySelector("[data-cart-dec]");
+      var incBtn = rowEl.querySelector("[data-cart-inc]");
+      var qtySpan = rowEl.querySelector("[data-cart-qty]");
+      var lineTotalEl = rowEl.querySelector("[data-cart-line-total]");
+      var remBtn = rowEl.querySelector("[data-cart-remove]");
+
+      if (step) {
+        step.classList.remove("hidden");
+        if (staticQty) staticQty.classList.add("hidden");
+      }
+      if (remBtn) remBtn.classList.remove("hidden");
+
+      var model = {
+        el: rowEl,
+        slug: slug,
+        currency: rowCur,
+        unitMinor: unitMinor,
+        qty: qty,
+        maxQty: maxQty,
+        requireContact: rowEl.getAttribute("data-require-contact") === "1",
+        allowNote: rowEl.getAttribute("data-allow-note") === "1",
+        decBtn: decBtn,
+        incBtn: incBtn,
+        qtySpan: qtySpan,
+        lineTotalEl: lineTotalEl
+      };
+      rows.push(model);
+
+      (function (m) {
+        if (m.decBtn) {
+          m.decBtn.addEventListener("click", function () {
+            if (m.qty > 1) {
+              m.qty -= 1;
+              syncCartDom();
+            }
+          });
+        }
+        if (m.incBtn) {
+          m.incBtn.addEventListener("click", function () {
+            var curTotal = 0;
+            for (var k = 0; k < rows.length; k++) curTotal += rows[k].qty;
+            if (m.qty < m.maxQty && curTotal < maxUnits) {
+              m.qty += 1;
+              syncCartDom();
+            }
+          });
+        }
+        if (remBtn) {
+          remBtn.addEventListener("click", function () {
+            var pos = rows.indexOf(m);
+            if (pos >= 0) rows.splice(pos, 1);
+            if (m.el.parentNode) m.el.parentNode.removeChild(m.el);
+            syncCartDom();
+          });
+        }
+      })(model);
+    }
+
+    function syncCartDom() {
+      var totalUnits = 0;
+      var grandMinor = 0;
+      var anyContact = false;
+      var anyNote = false;
+      var items = [];
+
+      for (var i = 0; i < rows.length; i++) {
+        var m = rows[i];
+        totalUnits += m.qty;
+        grandMinor += m.unitMinor * m.qty;
+        if (m.requireContact) anyContact = true;
+        if (m.allowNote) anyNote = true;
+        items.push({ slug: m.slug, qty: m.qty });
+      }
+
+      for (var j = 0; j < rows.length; j++) {
+        var r = rows[j];
+        r.el.setAttribute("data-qty", String(r.qty));
+        if (r.qtySpan) r.qtySpan.textContent = String(r.qty);
+        if (r.lineTotalEl) r.lineTotalEl.textContent = formatMinor(r.currency, r.unitMinor * r.qty);
+        if (r.decBtn) r.decBtn.disabled = r.qty <= 1;
+        if (r.incBtn) r.incBtn.disabled = r.qty >= r.maxQty || totalUnits >= maxUnits;
+      }
+
+      if (items.length === 0) {
+        saveCart({ currency: "", items: [] });
+        if (form) form.classList.add("hidden");
+        if (emptyState) emptyState.classList.remove("hidden");
+        try { window.history.replaceState(null, "", "/pay/cart"); } catch (e) {}
+        return;
+      }
+
+      saveCart({ currency: currency, items: items });
+      var spec = encodeSpec(items);
+      if (itemsInput) itemsInput.value = spec;
+      var totalDisp = formatMinor(currency, grandMinor);
+      if (unitCountEl) unitCountEl.textContent = itemCountLabel(totalUnits);
+      if (grandTotalEl && totalDisp) grandTotalEl.textContent = totalDisp;
+      if (submitBtn && totalDisp) submitBtn.textContent = "Pay " + totalDisp + " with Bitcoin";
+
+      if (contactBox) {
+        if (anyContact) contactBox.classList.remove("hidden");
+        else contactBox.classList.add("hidden");
+      }
+      if (noteWrap) {
+        if (anyNote) noteWrap.classList.remove("hidden");
+        else noteWrap.classList.add("hidden");
+      }
+      if (capNote) {
+        if (totalUnits >= maxUnits) {
+          capNote.textContent = "Maximum " + String(maxUnits) + " total items per checkout reached.";
+          capNote.classList.remove("hidden");
+        } else {
+          capNote.textContent = "";
+          capNote.classList.add("hidden");
+        }
+      }
+      try { window.history.replaceState(null, "", cartHref(items)); } catch (e) {}
+    }
+
+    syncCartDom();
+  }
+
+  var catalogGrid = document.querySelector('[data-cart-catalog="1"]');
+  if (catalogGrid) initCatalog(catalogGrid);
+
+  var singleBox = document.querySelector("[data-cart-single]");
+  if (singleBox) initSingle(singleBox);
+
+  var cartMain = document.querySelector('[data-cart-page="1"]');
+  if (cartMain) initCartPage(cartMain);
+})();

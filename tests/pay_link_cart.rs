@@ -1,0 +1,723 @@
+//! End-to-end HTTP, SQLite, webhook, receipt, and encrypted backup/restore
+//! integration tests for the lean multi-item Pay Page storefront cart (`/pay`,
+//! `/pay/cart`, `invoice_line_items`).
+
+use std::sync::Arc;
+
+use tokio::net::TcpListener;
+
+use easy_bitcoin_payments::config::Config;
+use easy_bitcoin_payments::db::Db;
+use easy_bitcoin_payments::invoice;
+use easy_bitcoin_payments::pay_links::{self, CreatePayLink, KIND_SIMPLE, KIND_STORE};
+use easy_bitcoin_payments::rates::RateService;
+use easy_bitcoin_payments::routes::{router, AppState};
+use easy_bitcoin_payments::store;
+use easy_bitcoin_payments::util::now_unix;
+use easy_bitcoin_payments::wallet::{
+    AspStatus, ReceiveAddresses, StubWallet, WalletAdapter, WalletError, WalletHealth,
+    WalletPayment,
+};
+use easy_bitcoin_payments::webhook::WebhookEmitter;
+
+async fn serve_with_rates(config: Config, rates: RateService) -> (String, AppState, String) {
+    let config = Arc::new(config);
+    let db = Db::open(":memory:").unwrap();
+    let (shop, _api_key, _) = db
+        .call(|conn| store::create(conn, "Roast & Press", None))
+        .await
+        .unwrap();
+    db.call(|conn| {
+        easy_bitcoin_payments::settings::set(conn, "setup_wallet_created", "true")?;
+        easy_bitcoin_payments::settings::set(conn, "setup_backup_confirmed", "true")?;
+        easy_bitcoin_payments::settings::set(conn, "setup_token_verified", "true")?;
+        easy_bitcoin_payments::settings::set(conn, "setup_complete", "true")
+    })
+    .await
+    .unwrap();
+    let state = AppState {
+        db,
+        config,
+        rates: Arc::new(rates),
+        wallet: Arc::new(StubWallet::new()),
+        webhooks: Arc::new(WebhookEmitter::new(5)),
+        pow: easy_bitcoin_payments::pow::PowTracker::new(),
+        logo_cache: easy_bitcoin_payments::routes::brand::LogoCache::new(),
+        pay_link_image_cache: easy_bitcoin_payments::routes::pay_links::PayLinkImageCache::new(),
+    };
+    let app = router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (base, state, shop.id)
+}
+
+async fn owner_session(base: &str, state: &AppState) -> (String, String) {
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::admin_auth::set_password(c, "a good long password", 1_000))
+        .await
+        .unwrap();
+    let login = reqwest::Client::new()
+        .post(format!("{base}/admin/login"))
+        .header("host", "localhost")
+        .json(&serde_json::json!({"password": "a good long password"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let csrf = login.json::<serde_json::Value>().await.unwrap()["csrf"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (cookie, csrf)
+}
+
+struct FixedPaymentWallet {
+    address: String,
+    amount_sats: i64,
+    vtxo_id: String,
+}
+
+impl WalletAdapter for FixedPaymentWallet {
+    fn receive_addresses(&self, _invoice_id: &str) -> Result<ReceiveAddresses, WalletError> {
+        unreachable!()
+    }
+    fn balance_sats(&self) -> Result<i64, WalletError> {
+        Ok(self.amount_sats)
+    }
+    fn poll_payments(&self, _since: i64) -> Result<Vec<WalletPayment>, WalletError> {
+        let now = now_unix();
+        Ok(vec![WalletPayment {
+            address: self.address.clone(),
+            rail: easy_bitcoin_payments::models::Rail::Ark,
+            amount_sats: self.amount_sats,
+            vtxo_id: Some(self.vtxo_id.clone()),
+            txid: None,
+            detected_at: now,
+            confirmed_at: Some(now),
+        }])
+    }
+    fn health(&self) -> WalletHealth {
+        WalletHealth {
+            reachable: true,
+            balance_sats: Some(self.amount_sats),
+            asp: AspStatus::Ok,
+            detail: "test".into(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn pay_link_cart_end_to_end_checkout_settlement_receipt_orders_csv_and_webhook() {
+    let (base, state, store_id) = serve_with_rates(
+        Config::default(),
+        RateService::seeded_for_tests(&[("USD", 100_000.0), ("EUR", 90_000.0)]),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+
+    // Local loopback webhook sink to capture signed pay_link.paid deliveries.
+    let captured_hooks: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_hooks);
+    let hook_app = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(move |axum::Json(v): axum::Json<serde_json::Value>| {
+            let cap = Arc::clone(&cap_clone);
+            async move {
+                cap.lock().unwrap().push(v);
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    let hook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_url = format!("http://{}/hook", hook_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(hook_listener, hook_app).await;
+    });
+
+    let sid_setup = store_id.clone();
+    let (coffee_id, mug_id) = state
+        .db
+        .call(move |c| {
+            let now = now_unix();
+            pay_links::set_enabled(c, true)?;
+            easy_bitcoin_payments::webhook_endpoints::create(
+                c,
+                &sid_setup,
+                "Cart Hook",
+                &hook_url,
+                None,
+                true,
+                now - 10,
+            )?;
+            let coffee = pay_links::create(
+                c,
+                &sid_setup,
+                CreatePayLink {
+                    slug: "coffee".into(),
+                    title: "Coffee Beans".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("19.99".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(5),
+                    stock_limit: Some(5),
+                    allow_note: true,
+                    require_contact: true,
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            let mug = pay_links::create(
+                c,
+                &sid_setup,
+                CreatePayLink {
+                    slug: "mug".into(),
+                    title: "Bitcoin Mug".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("15.01".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(5),
+                    stock_limit: Some(2),
+                    allow_note: false,
+                    require_contact: false,
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            pay_links::create(
+                c,
+                &sid_setup,
+                CreatePayLink {
+                    slug: "tea".into(),
+                    title: "Euro Tea".into(),
+                    currency: "EUR".into(),
+                    fixed_amount: Some("10.00".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(5),
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            pay_links::create(
+                c,
+                &sid_setup,
+                CreatePayLink {
+                    slug: "tips".into(),
+                    title: "Tip Jar".into(),
+                    currency: "USD".into(),
+                    fixed_amount: None,
+                    allow_custom: true,
+                    kind: KIND_SIMPLE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            Ok((coffee.id, mug.id))
+        })
+        .await
+        .unwrap();
+
+    // 1. Reserved slug "cart" is rejected by admin create API.
+    let bad_slug = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "slug": "cart",
+            "title": "Reserved",
+            "currency": "USD",
+            "fixed_amount": "10.00",
+            "kind": "store"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_slug.status(), 400);
+
+    // 2. `/assets/pay-cart.js` serves cleanly with strict headers & ETag.
+    let js_resp = client
+        .get(format!("{base}/assets/pay-cart.js"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(js_resp.status(), 200);
+    assert!(js_resp.headers().contains_key("etag"));
+    assert!(js_resp.text().await.unwrap().contains("ebp_pay_cart_v1"));
+
+    // 3. `/pay` shows progressive cart UI, `/pay/coffee` has Add-to-cart, `/pay/tips` does not.
+    let dir_html = client
+        .get(format!("{base}/pay"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(dir_html.contains("data-cart-catalog=\"1\""), "{dir_html}");
+    assert!(dir_html.contains("id=\"cart-bar\""), "{dir_html}");
+    assert!(dir_html.contains("/assets/pay-cart.js"), "{dir_html}");
+
+    let coffee_html = client
+        .get(format!("{base}/pay/coffee"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        coffee_html.contains("id=\"item-cart-box\""),
+        "{coffee_html}"
+    );
+    assert!(
+        coffee_html.contains("id=\"cart-header-pill\""),
+        "{coffee_html}"
+    );
+
+    let tip_html = client
+        .get(format!("{base}/pay/tips"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!tip_html.contains("id=\"item-cart-box\""), "{tip_html}");
+
+    // 4. Cross-site POST to `/pay/cart` is rejected with styled 403 HTML.
+    let xsite = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "cross-site")
+        .form(&[("items", "coffee:1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(xsite.status(), 403);
+    assert!(xsite.text().await.unwrap().contains("href=\"/pay/cart\""));
+
+    // 5. GET `/pay/cart` empty + GET `/pay/cart?i=coffee:2,tea:1,ghost:1` leniently drops invalid/mixed items.
+    let empty_cart = client
+        .get(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_cart.status(), 200);
+    let empty_html = empty_cart.text().await.unwrap();
+    assert!(empty_html.contains("data-had-query=\"0\""));
+    assert!(empty_html.contains("Browse items"));
+
+    let mixed_get = client
+        .get(format!("{base}/pay/cart?i=coffee:2,tea:1,ghost:1"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mixed_get.status(), 200);
+    let mixed_html = mixed_get.text().await.unwrap();
+    assert!(mixed_html.contains("data-had-query=\"1\""));
+    assert!(mixed_html.contains("value=\"coffee:2\""));
+    assert!(mixed_html.contains("cannot be combined with USD items"));
+    assert!(mixed_html.contains("is no longer available"));
+
+    // 6. POST `/pay/cart` rejects mixed currencies (400) and missing required buyer contact (400, preserves note).
+    let mixed_post = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[
+            ("items", "coffee:1,tea:1"),
+            ("contact_email", "cart@example.com"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mixed_post.status(), 400);
+
+    let missing_contact = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("items", "coffee:2,mug:1"), ("note", "Leave on porch")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_contact.status(), 400);
+    let mc_html = missing_contact.text().await.unwrap();
+    assert!(mc_html.contains("value=\"Leave on porch\""), "{mc_html}");
+
+    // 7. Valid 2-item cart checkout: 2 * 19.99 + 1 * 15.01 = USD 54.99 = 54,990 sats.
+    let sub = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[
+            ("items", "coffee:2,mug:1"),
+            ("contact_email", "cart@example.com"),
+            ("note", "Leave on porch"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub.status(), 303);
+    let loc = sub.headers()["location"].to_str().unwrap().to_string();
+    let inv_id = loc.strip_prefix("/i/").unwrap().to_string();
+
+    let j: serde_json::Value = client
+        .get(format!("{base}/i/{inv_id}/json?qr=0"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(j["amount_sats"], 54_990);
+    assert_eq!(j["fiat_currency"], "USD");
+    assert_eq!(j["fiat_amount"], "54.99");
+    assert_eq!(j["retry_url"], "/pay/cart");
+    assert_eq!(j["auto_return"], false);
+    assert_eq!(j["is_store_order"], true);
+    assert_eq!(j["has_contact"], true);
+    assert_eq!(j["item_label"], "Coffee Beans × 2, Bitcoin Mug");
+
+    // 8. Settle via PollingWatcher -> atomic multi-item stock, webhook with pay_link.items, receipt, orders API & CSV.
+    let inv_ark = state
+        .db
+        .call({
+            let sid = store_id.clone();
+            let iid = inv_id.clone();
+            move |c| Ok(invoice::get(c, &sid, &iid)?.unwrap().ark_address)
+        })
+        .await
+        .unwrap();
+
+    let emitter = Arc::new(WebhookEmitter::new(5));
+    let watcher = easy_bitcoin_payments::watcher::PollingWatcher::new(
+        Arc::new(FixedPaymentWallet {
+            address: inv_ark,
+            amount_sats: 54_990,
+            vtxo_id: "vtxo_cart_e2e_1".into(),
+        }),
+        state.db.clone(),
+        Arc::clone(&emitter),
+        std::time::Duration::from_secs(10),
+        604_800,
+    );
+    watcher.tick().await.unwrap();
+
+    // Verify stored webhook_deliveries payload has ZERO plaintext buyer contact.
+    let raw_payload: String = state
+        .db
+        .call(|c| {
+            c.query_row(
+                "SELECT payload_json FROM webhook_deliveries ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .await
+        .unwrap();
+    assert!(!raw_payload.contains("cart@example.com"));
+
+    let delivered = easy_bitcoin_payments::webhook_outbox::dispatch_due(&state.db, &emitter, true)
+        .await
+        .unwrap();
+    assert_eq!(delivered, 1);
+
+    {
+        let hooks = captured_hooks.lock().unwrap();
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0]["event"], "pay_link.paid");
+        assert_eq!(hooks[0]["pay_link"]["oversold"], false);
+        assert_eq!(hooks[0]["pay_link"]["contact"]["email"], "cart@example.com");
+        let items = hooks[0]["pay_link"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["slug"], "coffee");
+        assert_eq!(items[0]["quantity"], 2);
+        assert_eq!(items[0]["line_total"], "USD 39.98");
+        assert_eq!(items[1]["slug"], "mug");
+        assert_eq!(items[1]["quantity"], 1);
+        assert_eq!(items[1]["line_total"], "USD 15.01");
+    }
+
+    // Verify atomic sold_count on both items.
+    let (coffee_sold, mug_sold) = state
+        .db
+        .call(move |c| {
+            let co = pay_links::get_by_id(c, &store_id, &coffee_id)?.unwrap();
+            let mu = pay_links::get_by_id(c, &store_id, &mug_id)?.unwrap();
+            Ok((co.sold_count, mu.sold_count))
+        })
+        .await
+        .unwrap();
+    assert_eq!(coffee_sold, 2);
+    assert_eq!(mug_sold, 1);
+
+    // Paid SSR `/i/{inv_id}` routes Back link to `/pay` (not `/pay/cart`).
+    let paid_ssr = client
+        .get(format!("{base}/i/{inv_id}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!paid_ssr.contains("href=\"/pay/cart\""), "{paid_ssr}");
+    assert!(paid_ssr.contains("/pay\""), "{paid_ssr}");
+
+    // Owner Orders API + Orders CSV both surface itemized multi-item cart order.
+    let orders_resp: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/pay-links/orders"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(orders_resp["open_count"], 1);
+    let ord0 = &orders_resp["orders"][0];
+    assert_eq!(ord0["items"].as_array().unwrap().len(), 2);
+    assert_eq!(ord0["items"][0]["title"], "Coffee Beans");
+    assert_eq!(ord0["items"][1]["title"], "Bitcoin Mug");
+    assert_eq!(ord0["buyer_contact"]["email"], "cart@example.com");
+    assert_eq!(ord0["note"], "Leave on porch");
+
+    let csv = client
+        .get(format!(
+            "{base}/api/v1/admin/pay-links/orders.csv?scope=open"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(csv.contains("Coffee Beans × 2; Bitcoin Mug × 1"), "{csv}");
+    assert!(csv.contains("\"coffee,mug\""), "{csv}");
+    assert!(
+        csv.contains(",3,paid,54990,54990,USD,54.99,cart@example.com,"),
+        "{csv}"
+    );
+
+    // Buyer receipt `/r/{token}` renders itemized lines with zero buyer PII.
+    let paid_json: serde_json::Value = client
+        .get(format!("{base}/i/{inv_id}/json?qr=0"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rcpt_url = paid_json["receipt_url"].as_str().unwrap();
+    let rcpt_html = client
+        .get(format!("{base}{rcpt_url}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(rcpt_html.contains("class=\"rcpt-items\""), "{rcpt_html}");
+    assert!(rcpt_html.contains("Coffee Beans × 2"), "{rcpt_html}");
+    assert!(rcpt_html.contains("USD 39.98"), "{rcpt_html}");
+    assert!(rcpt_html.contains("Bitcoin Mug × 1"), "{rcpt_html}");
+    assert!(rcpt_html.contains("USD 15.01"), "{rcpt_html}");
+    assert!(!rcpt_html.contains("cart@example.com"));
+    assert!(!rcpt_html.contains("Leave on porch"));
+}
+
+#[tokio::test]
+async fn pay_link_cart_stock_conflict_oversell_and_backup_restore() {
+    let (base, state, store_id) = serve_with_rates(
+        Config::default(),
+        RateService::seeded_for_tests(&[("USD", 100_000.0)]),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let sid = store_id.clone();
+    let mug_id = state
+        .db
+        .call(move |c| {
+            let now = now_unix();
+            pay_links::set_enabled(c, true)?;
+            pay_links::create(
+                c,
+                &sid,
+                CreatePayLink {
+                    slug: "coffee".into(),
+                    title: "Coffee Beans".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("20.00".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(5),
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            let mug = pay_links::create(
+                c,
+                &sid,
+                CreatePayLink {
+                    slug: "mug".into(),
+                    title: "Limited Mug".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("10.00".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    max_quantity: Some(5),
+                    stock_limit: Some(1),
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            Ok(mug.id)
+        })
+        .await
+        .unwrap();
+
+    // 1. Requesting 2 mugs when only 1 left returns 409 Conflict with auto-adjusted review cart (mug:1).
+    let over_req = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("items", "coffee:1,mug:2")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_req.status(), 409);
+    let over_html = over_req.text().await.unwrap();
+    assert!(
+        over_html.contains("value=\"coffee:1,mug:1\""),
+        "{over_html}"
+    );
+    assert!(over_html.contains("only 1 left"), "{over_html}");
+
+    // 2. Two simultaneous buyers check out the last mug; both pay -> second triggers oversold alert without losing funds.
+    let mut inv_ids = Vec::new();
+    for _ in 0..2 {
+        let r = client
+            .post(format!("{base}/pay/cart"))
+            .header("host", "localhost")
+            .header("sec-fetch-site", "same-origin")
+            .form(&[("items", "coffee:1,mug:1")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 303);
+        let id = r.headers()["location"]
+            .to_str()
+            .unwrap()
+            .strip_prefix("/i/")
+            .unwrap()
+            .to_string();
+        inv_ids.push(id);
+    }
+
+    let sid_pay = store_id.clone();
+    let inv_ids_pay = inv_ids.clone();
+    let db_entry = state
+        .db
+        .call(move |c| {
+            let now = now_unix();
+            for (idx, iid) in inv_ids_pay.iter().enumerate() {
+                let inv = invoice::get(c, &sid_pay, iid)?.unwrap();
+                invoice::record_payment(
+                    c,
+                    &invoice::ObservedPayment {
+                        invoice_id: inv.id,
+                        rail: "ark".into(),
+                        amount_sats: inv.amount_sats,
+                        received_sats: Some(inv.amount_sats),
+                        vtxo_id: Some(format!("vtxo_cart_race_{idx}")),
+                        txid: None,
+                        detected_at: now + idx as i64,
+                        confirmed_at: Some(now + idx as i64),
+                    },
+                )?;
+            }
+            let mug = pay_links::get_by_id(c, &sid_pay, &mug_id)?.unwrap();
+            assert_eq!(mug.sold_count, 2);
+            assert!(mug.is_oversold());
+            let notices =
+                easy_bitcoin_payments::settings::get(c, "alert_notices")?.unwrap_or_default();
+            assert!(
+                notices.split(',').any(|n| n == "pay_link_oversold"),
+                "expected pay_link_oversold in {notices:?}"
+            );
+            assert!(
+                notices.split(',').any(|n| n == "pay_link_order_paid"),
+                "expected pay_link_order_paid in {notices:?}"
+            );
+            easy_bitcoin_payments::backup::database_entry(c)
+        })
+        .await
+        .unwrap();
+
+    // 3. Encrypted backup/restore round-trip preserves `invoice_line_items` intact.
+    let root = std::env::temp_dir().join(format!(
+        "ebp-cart-backup-test-{}",
+        easy_bitcoin_payments::util::random_hex(6)
+    ));
+    let restore_root = root.join("restored");
+    let pw = "CartBackupRoundTripPw123!";
+    let sealed = easy_bitcoin_payments::backup::seal_with(&[db_entry], pw, 1_000).unwrap();
+    let entries = easy_bitcoin_payments::backup::open(&sealed, pw).unwrap();
+    easy_bitcoin_payments::backup::restore_to(&entries, &restore_root).unwrap();
+
+    let restored_db = Db::open(restore_root.join("ebp.sqlite3").to_str().unwrap()).unwrap();
+    let first_inv = inv_ids[0].clone();
+    let restored_items = restored_db
+        .call(move |c| pay_links::get_invoice_line_items(c, &first_inv))
+        .await
+        .unwrap();
+    drop(restored_db);
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(restored_items.len(), 2);
+    assert_eq!(restored_items[0].slug, "coffee");
+    assert_eq!(restored_items[0].quantity, 1);
+    assert_eq!(restored_items[1].slug, "mug");
+    assert_eq!(restored_items[1].quantity, 1);
+}

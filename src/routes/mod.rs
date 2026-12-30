@@ -313,6 +313,7 @@ pub fn router(state: AppState) -> Router {
         .route("/r/{token}", get(checkout::receipt))
         // Opt-in public Payment Links (read-only pages).
         .route("/pay", get(pay_links::public_directory))
+        .route("/pay/cart", get(pay_links::public_cart_get))
         .route("/pay/{slug}", get(pay_links::public_link))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -375,11 +376,12 @@ pub fn router(state: AppState) -> Router {
             crate::ratelimit::limit,
         ));
 
-    // Public Payment Link invoice creation (POST /pay/{slug}): reject
-    // cross-site POSTs FIRST (outermost layer), then enforce per-IP caps
+    // Public Payment Link invoice creation (POST /pay/cart and POST /pay/{slug}):
+    // reject cross-site POSTs FIRST (outermost layer), then enforce per-IP caps
     // BEFORE the global cap so one IP cannot exhaust CREATE_GLOBAL_PER_MINUTE
     // for all legitimate buyers, with friendly HTML 429 responses.
     let public_pay_submit = Router::new()
+        .route("/pay/cart", post(pay_links::public_cart_submit))
         .route("/pay/{slug}", post(pay_links::public_submit))
         .layer(DefaultBodyLimit::max(4 * 1024))
         .layer(middleware::from_fn_with_state(
@@ -766,6 +768,7 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/pay.css", get(page_assets::pay_css))
         .route("/assets/pay-pow.js", get(page_assets::pay_pow_js))
         .route("/assets/pay-qty.js", get(page_assets::pay_qty_js))
+        .route("/assets/pay-cart.js", get(page_assets::pay_cart_js))
         .route("/assets/embed.js", get(page_assets::embed_js))
         .route("/assets/setup.js", get(page_assets::setup_js))
         .route("/assets/setup.css", get(page_assets::setup_css))

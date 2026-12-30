@@ -304,7 +304,14 @@ fn parse_checkout_meta(
                 .and_then(|v| v.as_str().map(str::to_owned))
         })
         .filter(|u| crate::routes::invoices::valid_return_url(u));
-    let retry_url = if is_pay_link {
+    let is_cart = is_pay_link
+        && meta
+            .as_ref()
+            .and_then(|m| m.get("pay_link_cart").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+    let retry_url = if is_cart {
+        Some("/pay/cart".to_string())
+    } else if is_pay_link {
         meta.as_ref()
             .and_then(|m| m.get("pay_link_slug").and_then(|v| v.as_str()))
             .and_then(|s| crate::pay_links::validate_slug(s).ok())
@@ -318,6 +325,7 @@ fn parse_checkout_meta(
     let auto_return = if is_pay_link {
         match custom_return {
             Some(v) => v && return_url.is_some(),
+            None if is_cart => false,
             None => match (return_url.as_deref(), retry_url.as_deref()) {
                 (Some(ret), Some(retry)) => !ret.ends_with(retry),
                 (Some(_), None) => true,
@@ -589,8 +597,11 @@ pub async fn page(
                     if let Some(href) = meta.return_url.as_deref() {
                         ssr_back = Some((href, format!("Done: return to {store_name}"), true));
                     }
-                } else if let Some(href) = meta.retry_url.as_deref().or(meta.return_url.as_deref())
-                {
+                } else if let Some(href) = if meta.retry_url.as_deref() == Some("/pay/cart") {
+                    meta.return_url.as_deref().or(Some("/pay"))
+                } else {
+                    meta.retry_url.as_deref().or(meta.return_url.as_deref())
+                } {
                     ssr_back = Some((href, format!("Back to {store_name}"), false));
                 }
                 let is_overpaid = inv.status == crate::models::InvoiceStatus::Overpaid;

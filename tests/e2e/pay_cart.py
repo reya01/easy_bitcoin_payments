@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""Playwright E2E tests for the lean multi-item Pay Page storefront cart.
+
+Tests `/assets/pay-cart.js`, `/assets/pay.css`, and `/assets/checkout.js` under
+EBP's exact strict Content-Security-Policy (read from `src/routes/mod.rs`):
+  1. `/pay` storefront catalog: `+ Add to cart`, `− qty +` steppers, maxQty=1
+     `In cart / Remove`, sticky `#cart-bar` totals/Clear, and mixed-currency
+     automatic `Buy separately` fallback (390px mobile, zero horizontal overflow).
+  2. `/pay/{slug}` single-item page: `Add to cart`, live `Cart (N)` header pill,
+     quantity dropdown integration, and calm currency-mismatch `Clear cart & add this`.
+  3. `/pay/cart` review & checkout page: bare `/pay/cart` hydration from
+     `sessionStorage`, in-place `−`/`+`/`Remove` preserving typed email & note,
+     hiding contact/note sections when remaining items don't need them, and empty
+     cart `Browse items` fallback.
+  4. All-sold-out `/pay/cart?i=...` (`data-had-query="1"`) clears stale
+     `sessionStorage` cleanly with zero redirect loop.
+  5. Checkout `/i/{id}` preserves `sessionStorage` cart while pending (Back link
+     -> `/pay/cart`) and clears it ONLY once paid (Back link -> `/pay`).
+  6. Zero-JS progressive enhancement: `.card-actions`, `.cart-step`, and
+     `.cart-remove-btn` stay hidden when JavaScript is disabled, leaving clean
+     clickable cards and a working SSR checkout form.
+
+Run: python3 tests/e2e/pay_cart.py
+"""
+import json
+import os
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+from playwright.sync_api import sync_playwright
+from page_assets import HEADERS, ROOT, watch_csp
+
+PAY_CSS = open(os.path.join(ROOT, "assets", "pay.css"), "rb").read()
+PAY_CART_JS = open(os.path.join(ROOT, "assets", "pay-cart.js"), "rb").read()
+PAY_QTY_JS = open(os.path.join(ROOT, "assets", "pay-qty.js"), "rb").read()
+CHECKOUT_HTML = open(os.path.join(ROOT, "assets", "checkout.html"), "rb").read()
+CHECKOUT_CSS = open(os.path.join(ROOT, "assets", "checkout.css"), "rb").read()
+CHECKOUT_JS = open(os.path.join(ROOT, "assets", "checkout.js"), "rb").read()
+
+
+CATALOG_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Pay Roast &amp; Press</title>
+<link rel="stylesheet" href="/assets/pay.css">
+</head>
+<body>
+<main class="store-main">
+<article class="sheet">
+<header><div class="brand"><span class="dot" aria-hidden="true"></span><div><h1>Roast &amp; Press</h1><div class="sub">Pay with Bitcoin (Lightning or Ark)</div></div></div></header>
+<div class="catalog-grid" data-cart-catalog="1" data-max-items="20" data-max-units="100">
+<article class="catalog-card catalog-card-rich">
+  <a class="card-link" href="/pay/coffee"><div class="card-body"><strong>Coffee Beans</strong><span class="item-desc">Fresh dark roast</span><div class="card-meta"><span class="pill">USD 19.99</span><span class="pill pill-stock">3 left</span></div></div></a>
+  <div class="card-actions hidden" data-cart-item data-slug="coffee" data-title="Coffee Beans" data-unit="19.99" data-currency="USD" data-max-qty="3" data-href="/pay/coffee"><button type="button" class="btn cart-add-btn">+ Add to cart</button></div>
+</article>
+<article class="catalog-card catalog-card-rich">
+  <a class="card-link" href="/pay/mug"><div class="card-body"><strong>Bitcoin Mug</strong><span class="item-desc">Ceramic 12oz</span><div class="card-meta"><span class="pill">USD 15.01</span><span class="pill pill-stock">Only 1 left</span></div></div></a>
+  <div class="card-actions hidden" data-cart-item data-slug="mug" data-title="Bitcoin Mug" data-unit="15.01" data-currency="USD" data-max-qty="1" data-href="/pay/mug"><button type="button" class="btn cart-add-btn">+ Add to cart</button></div>
+</article>
+<article class="catalog-card catalog-card-rich">
+  <a class="card-link" href="/pay/tea"><div class="card-body"><strong>Euro Tea</strong><div class="card-meta"><span class="pill">EUR 10.00</span></div></div></a>
+  <div class="card-actions hidden" data-cart-item data-slug="tea" data-title="Euro Tea" data-unit="10.00" data-currency="EUR" data-max-qty="5" data-href="/pay/tea"><button type="button" class="btn cart-add-btn">+ Add to cart</button></div>
+</article>
+<article class="catalog-card catalog-card-rich">
+  <a class="card-link" href="/pay/tips"><div class="card-body"><strong>Tip Jar</strong><div class="card-meta"><span class="pill">Choose amount</span></div></div></a>
+</article>
+</div>
+<footer><span>Bitcoin payments cannot be reversed.</span><span>Powered by Easy Bitcoin Payments</span></footer>
+</article>
+</main>
+<div id="cart-bar" class="cart-bar hidden" role="region" aria-label="Shopping cart">
+<div class="cart-bar-inner">
+<div class="cart-bar-summary"><strong id="cart-bar-count">0 items</strong><span id="cart-bar-total" class="cart-bar-total"></span></div>
+<div class="cart-bar-actions"><button type="button" id="cart-bar-clear" class="cart-clear-link">Clear</button><a id="cart-bar-go" class="btn primary cart-go-btn" href="/pay/cart">Review &amp; pay →</a></div>
+</div>
+</div>
+<script src="/assets/pay-cart.js" defer></script>
+</body>
+</html>"""
+
+
+def single_item_html(slug, title, unit, currency, max_qty, allow_qty):
+    qty_block = ""
+    if allow_qty and max_qty > 1:
+        opts = "".join(f'<option value="{q}">{q}</option>' for q in range(1, max_qty + 1))
+        qty_block = (
+            f'<div class="amt-box" data-unit="{unit}" data-currency="{currency}">'
+            f'<div class="amt-lbl">Price each</div><div class="amt">{currency} {unit}</div>'
+            f'<div class="amt-total" id="qty-total" aria-live="polite"></div></div>'
+            f'<label class="lbl" for="quantity">Quantity</label>'
+            f'<select id="quantity" name="quantity">{opts}</select>'
+            f'<button class="btn primary" id="pay-submit-btn" type="submit">Pay with Bitcoin</button>'
+        )
+        qty_js = '<script src="/assets/pay-qty.js" defer></script>'
+    else:
+        qty_block = (
+            f'<div class="amt-box"><div class="amt-lbl">Amount</div>'
+            f'<div class="amt">{currency} {unit}</div></div>'
+            f'<button class="btn primary" type="submit">Pay {currency} {unit} with Bitcoin</button>'
+        )
+        qty_js = ""
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{title} — Roast &amp; Press</title>
+<link rel="stylesheet" href="/assets/pay.css">
+</head>
+<body>
+<main>
+<article class="sheet">
+<header><div class="brand"><span class="dot" aria-hidden="true"></span><div><h1>Roast &amp; Press</h1><div class="sub">Bitcoin payment (Lightning or Ark)</div></div></div></header>
+<div class="back-catalog-wrap cart-top-row"><a class="back-catalog" href="/pay">← All items</a><a id="cart-header-pill" class="cart-pill hidden" href="/pay/cart">Cart (0)</a></div>
+<h2 class="title">{title}</h2>
+<form method="post" action="/pay/{slug}">
+{qty_block}
+</form>
+<div id="item-cart-box" class="item-cart-box hidden" data-cart-single data-slug="{slug}" data-title="{title}" data-unit="{unit}" data-currency="{currency}" data-max-qty="{max_qty}" data-max-items="20" data-max-units="100">
+<button type="button" class="btn cart-secondary-btn" id="item-add-cart-btn">Add to cart</button>
+<div id="item-cart-feedback" class="cart-added-box hidden" role="status" aria-live="polite"></div>
+</div>
+<footer><span>No account or tracking.</span><span>Easy Bitcoin Payments</span></footer>
+</article>
+</main>
+{qty_js}
+<script src="/assets/pay-cart.js" defer></script>
+</body>
+</html>"""
+
+
+ITEMS_META = {
+    "coffee": ("Coffee Beans", "19.99", "USD", 1999, 3, True, True),
+    "mug": ("Bitcoin Mug", "15.01", "USD", 1501, 1, False, False),
+    "tea": ("Euro Tea", "10.00", "EUR", 1000, 5, False, False),
+}
+
+
+def render_cart_page(spec):
+    had_query = bool(spec.strip())
+    rows_html = []
+    notices = []
+    pairs = []
+    total_minor = 0
+    total_units = 0
+    cur = ""
+    any_contact = False
+    any_note = False
+
+    for seg in [s.strip() for s in spec.split(",") if s.strip()]:
+        slug, qty_s = (seg.split(":", 1) + ["1"])[:2]
+        slug = slug.strip().lower()
+        qty = max(1, int(qty_s)) if qty_s.strip().isdigit() else 1
+        if slug not in ITEMS_META:
+            notices.append(f"Item ({slug}) is sold out and was removed from your cart.")
+            continue
+        title, unit, item_cur, unit_minor, max_qty, req_c, allow_n = ITEMS_META[slug]
+        if cur and cur != item_cur:
+            notices.append(f"{title} uses {item_cur} and was skipped.")
+            continue
+        cur = item_cur
+        qty = min(qty, max_qty)
+        line_minor = unit_minor * qty
+        total_minor += line_minor
+        total_units += qty
+        any_contact = any_contact or req_c
+        any_note = any_note or allow_n
+        pairs.append(f"{slug}:{qty}")
+        line_disp = f"{cur} {line_minor // 100}.{line_minor % 100:02d}"
+        step_html = ""
+        if max_qty > 1:
+            dec_dis = " disabled" if qty <= 1 else ""
+            inc_dis = " disabled" if qty >= max_qty else ""
+            step_html = (
+                f'<div class="cart-step hidden" data-cart-step>'
+                f'<button type="button" class="cart-step-btn" data-cart-dec aria-label="Decrease quantity of {title}"{dec_dis}>−</button>'
+                f'<span class="cart-step-qty" data-cart-qty>{qty}</span>'
+                f'<button type="button" class="cart-step-btn" data-cart-inc aria-label="Increase quantity of {title}"{inc_dis}>+</button>'
+                f"</div>"
+            )
+        rows_html.append(
+            f'<div class="cart-row" data-cart-row data-slug="{slug}" data-unit="{unit}" data-currency="{cur}" '
+            f'data-qty="{qty}" data-max-qty="{max_qty}" data-require-contact="{1 if req_c else 0}" data-allow-note="{1 if allow_n else 0}">'
+            f'<div class="cart-row-info"><a class="cart-row-title" href="/pay/{slug}">{title}</a>'
+            f'<div class="cart-row-meta">{cur} {unit} each</div></div>'
+            f'<div class="cart-row-ctrl">'
+            f'<span class="cart-static-qty" data-cart-static-qty>Qty {qty}</span>'
+            f"{step_html}"
+            f'<div class="cart-row-total" data-cart-line-total>{line_disp}</div>'
+            f'<button type="button" class="cart-remove-btn hidden" data-cart-remove aria-label="Remove {title}">Remove</button>'
+            f"</div></div>"
+        )
+
+    notice_html = ""
+    if notices:
+        notice_html = '<div class="cart-notice" role="status">' + "".join(f"<p>{n}</p>" for n in notices) + "</div>"
+
+    form_html = ""
+    if rows_html:
+        total_disp = f"{cur} {total_minor // 100}.{total_minor % 100:02d}"
+        unit_word = "item" if total_units == 1 else "items"
+        contact_html = (
+            '<fieldset class="contact-box" id="cart-contact-box">'
+            '<legend class="contact-legend">How should the seller reach you? (enter at least one)</legend>'
+            '<label class="lbl" for="contact_email">Email address</label>'
+            '<input id="contact_email" name="contact_email" type="email" placeholder="you@example.com">'
+            '<label class="lbl" for="contact_handle">Nostr npub (White Noise chat) or X @handle</label>'
+            '<input id="contact_handle" name="contact_handle" type="text" placeholder="npub1… or @yourhandle">'
+            "</fieldset>"
+        ) if any_contact else ""
+        note_html = (
+            '<div id="cart-note-wrap"><label class="lbl" for="note">Note (optional)</label>'
+            '<input id="note" name="note" type="text" placeholder="For example, your order or message"></div>'
+        ) if any_note else ""
+        form_html = (
+            f'<form method="post" action="/pay/cart" id="cart-checkout-form">'
+            f'<input type="hidden" name="items" id="cart-items-input" value="{",".join(pairs)}">'
+            f'<div class="cart-list" id="cart-list">{"".join(rows_html)}</div>'
+            f'<div class="amt-box cart-total-box"><div class="amt-lbl">Total (<span id="cart-unit-count">{total_units} {unit_word}</span>)</div>'
+            f'<div class="amt" id="cart-grand-total">{total_disp}</div></div>'
+            f"{contact_html}{note_html}"
+            f'<p class="muted cart-cap-note hidden" id="cart-cap-note" role="status" aria-live="polite"></p>'
+            f'<button class="btn primary" id="cart-submit-btn" type="submit">Pay {total_disp} with Bitcoin</button>'
+            f"</form>"
+        )
+    empty_cls = "cart-empty" if not rows_html else "cart-empty hidden"
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Your cart — Roast &amp; Press</title>
+<link rel="stylesheet" href="/assets/pay.css">
+</head>
+<body>
+<main data-cart-page="1" data-had-query="{1 if had_query else 0}" data-currency="{cur}" data-max-items="20" data-max-units="100">
+<article class="sheet">
+<header><div class="brand"><span class="dot" aria-hidden="true"></span><div><h1>Roast &amp; Press</h1><div class="sub">Your cart · Bitcoin checkout</div></div></div></header>
+<p class="back-catalog-wrap"><a class="back-catalog" href="/pay">← All items</a></p>
+<h2 class="title">Review your cart</h2>
+{notice_html}
+{form_html}
+<div id="cart-empty-state" class="{empty_cls}">
+<p class="desc">Your cart is empty. Pick items from the storefront to pay for them together in one Bitcoin payment.</p>
+<p><a class="btn primary" href="/pay">Browse items</a></p>
+</div>
+<footer><span>Bitcoin payments cannot be reversed.</span><span>Easy Bitcoin Payments</span></footer>
+</article>
+</main>
+<script src="/assets/pay-cart.js" defer></script>
+</body>
+</html>"""
+
+
+class CartServer:
+    def __init__(self):
+        self.inv_status = "pending"
+        self.cart_hits = 0
+        srv = self
+
+        class H(BaseHTTPRequestHandler):
+            def send_with_headers(self, code, ctype, body):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                for k, v in HEADERS.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                parsed = urlparse(self.path)
+                path = parsed.path
+                if path == "/assets/pay.css":
+                    return self.send_with_headers(200, "text/css; charset=utf-8", PAY_CSS)
+                if path == "/assets/pay-cart.js":
+                    return self.send_with_headers(200, "application/javascript; charset=utf-8", PAY_CART_JS)
+                if path == "/assets/pay-qty.js":
+                    return self.send_with_headers(200, "application/javascript; charset=utf-8", PAY_QTY_JS)
+                if path == "/assets/checkout.css":
+                    return self.send_with_headers(200, "text/css; charset=utf-8", CHECKOUT_CSS)
+                if path == "/assets/checkout.js":
+                    return self.send_with_headers(200, "application/javascript; charset=utf-8", CHECKOUT_JS)
+                if path == "/pay":
+                    return self.send_with_headers(200, "text/html; charset=utf-8", CATALOG_HTML.encode("utf-8"))
+                if path == "/pay/coffee":
+                    return self.send_with_headers(
+                        200, "text/html; charset=utf-8",
+                        single_item_html("coffee", "Coffee Beans", "19.99", "USD", 3, True).encode("utf-8"),
+                    )
+                if path == "/pay/tea":
+                    return self.send_with_headers(
+                        200, "text/html; charset=utf-8",
+                        single_item_html("tea", "Euro Tea", "10.00", "EUR", 5, False).encode("utf-8"),
+                    )
+                if path == "/pay/cart":
+                    srv.cart_hits += 1
+                    q = parse_qs(parsed.query)
+                    spec = (q.get("i") or [""])[0]
+                    return self.send_with_headers(200, "text/html; charset=utf-8", render_cart_page(spec).encode("utf-8"))
+                if path == "/i/inv_cart_1":
+                    return self.send_with_headers(200, "text/html; charset=utf-8", CHECKOUT_HTML)
+                if path == "/i/inv_cart_1/json":
+                    paid = srv.inv_status == "paid"
+                    payload = {
+                        "id": "inv_cart_1",
+                        "store_name": "Roast & Press",
+                        "status": srv.inv_status,
+                        "payable": not paid,
+                        "amount_sats": 54990,
+                        "received_sats": 54990 if paid else 0,
+                        "fiat_currency": "USD",
+                        "fiat_amount": "54.99",
+                        "expires_at_unix": 4000000000,
+                        "ark_address": "tark1cartexampleaddr",
+                        "lightning": {"bolt11": "lntbs549900n1test"},
+                        "return_url": f"http://127.0.0.1:{srv.port}/pay",
+                        "retry_url": "/pay/cart",
+                        "auto_return": False,
+                        "item_label": "Coffee Beans × 2, Bitcoin Mug",
+                        "is_store_order": True,
+                        "has_contact": True,
+                        "test_mode": True,
+                        "receipt_url": "/r/rcpt_" + ("a" * 64) if paid else None,
+                    }
+                    return self.send_with_headers(200, "application/json", json.dumps(payload).encode("utf-8"))
+                if path == "/i/inv_cart_1/status":
+                    paid = srv.inv_status == "paid"
+                    payload = {
+                        "status": srv.inv_status,
+                        "received_sats": 54990 if paid else 0,
+                        "remaining_sats": 0 if paid else 54990,
+                        "receipt_url": "/r/rcpt_" + ("a" * 64) if paid else None,
+                    }
+                    return self.send_with_headers(200, "application/json", json.dumps(payload).encode("utf-8"))
+                if path.startswith("/i/inv_cart_1/qr/") or path.startswith("/assets/mascot/"):
+                    return self.send_with_headers(200, "image/svg+xml", b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"></svg>')
+                return self.send_with_headers(404, "text/plain", b"not found")
+
+            def log_message(self, *a):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.port = self.server.server_address[1]
+        self.origin = f"http://127.0.0.1:{self.port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.server.shutdown()
+
+
+results = []
+
+
+def check(name, problems):
+    print(("FAIL  " if problems else "PASS  ") + name + ("  -> " + "; ".join(problems) if problems else ""))
+    results.append(not problems)
+
+
+def overflow_problem(page, label):
+    over = page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+    return [f"{label}: horizontal overflow on mobile"] if over else []
+
+
+def main():
+    srv = CartServer()
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+
+            # 1. Catalog: add, stepper, maxQty=1, sticky bar, mixed-currency Buy separately, Clear (390px phone).
+            ctx = browser.new_context(viewport={"width": 390, "height": 844})
+            p = ctx.new_page()
+            errs = []
+            p.on("pageerror", lambda e: errs.append(str(e)))
+            watch_csp(p, errs)
+            p.goto(srv.origin + "/pay")
+            p.wait_for_timeout(150)
+
+            pr = []
+            if not p.is_visible('[data-slug="coffee"] .cart-add-btn'):
+                pr.append("coffee + Add to cart must unhide when JS runs")
+            if p.is_visible("#cart-bar"):
+                pr.append("#cart-bar must stay hidden when cart is empty")
+            pr.extend(overflow_problem(p, "/pay empty"))
+
+            p.click('[data-slug="coffee"] .cart-add-btn')
+            p.wait_for_timeout(100)
+            if not p.is_visible("#cart-bar"):
+                pr.append("#cart-bar must appear after adding item")
+            if p.inner_text("#cart-bar-count").strip() != "1 item":
+                pr.append(f"expected '1 item', got {p.inner_text('#cart-bar-count')!r}")
+            if "USD 19.99" not in p.inner_text("#cart-bar-total"):
+                pr.append(f"expected USD 19.99 in bar, got {p.inner_text('#cart-bar-total')!r}")
+            if not p.locator('[data-slug="tea"] a.cart-sep-btn:text-is("Buy separately")').count():
+                pr.append("EUR tea item must switch to 'Buy separately' link while cart has USD items")
+
+            # Increment coffee to 2, add mug (maxQty=1).
+            p.click('[data-slug="coffee"] button[aria-label="Increase quantity of Coffee Beans"]')
+            p.click('[data-slug="mug"] .cart-add-btn')
+            p.wait_for_timeout(100)
+            if p.inner_text("#cart-bar-count").strip() != "3 items":
+                pr.append(f"expected '3 items', got {p.inner_text('#cart-bar-count')!r}")
+            if "USD 54.99" not in p.inner_text("#cart-bar-total"):
+                pr.append(f"expected USD 54.99 in bar, got {p.inner_text('#cart-bar-total')!r}")
+            go_href = p.get_attribute("#cart-bar-go", "href")
+            if go_href != "/pay/cart?i=coffee:2,mug:1":
+                pr.append(f"unexpected cart-bar-go href: {go_href!r}")
+            if not p.locator('[data-slug="mug"] .cart-in-badge').count():
+                pr.append("maxQty=1 mug must show 'In cart' badge + Remove")
+            pr.extend(overflow_problem(p, "/pay with cart bar"))
+
+            # Clear restores empty state & EUR tea button.
+            p.click("#cart-bar-clear")
+            p.wait_for_timeout(100)
+            if p.is_visible("#cart-bar"):
+                pr.append("Clear must hide #cart-bar")
+            if not p.locator('[data-slug="tea"] .cart-add-btn').count():
+                pr.append("EUR tea must restore + Add to cart after Clear")
+            pr.extend(errs)
+            check("catalog add, stepper, sticky bar, mixed-currency Buy separately, Clear (390px)", pr)
+
+            # 2. Single-item page: Add to cart, Cart pill, currency mismatch prompt & Clear-and-add.
+            errs = []
+            p.on("pageerror", lambda e: errs.append(str(e)))
+            p.goto(srv.origin + "/pay/coffee")
+            p.wait_for_timeout(150)
+            pr = []
+            p.select_option("#quantity", "2")
+            p.click("#item-add-cart-btn")
+            p.wait_for_timeout(100)
+            if not p.is_visible("#cart-header-pill") or p.inner_text("#cart-header-pill").strip() != "Cart (2)":
+                pr.append(f"expected visible 'Cart (2)' pill, got {p.inner_text('#cart-header-pill')!r}")
+            if "Added to cart" not in p.inner_text("#item-cart-feedback"):
+                pr.append(f"expected added confirmation, got {p.inner_text('#item-cart-feedback')!r}")
+            pr.extend(overflow_problem(p, "/pay/coffee added"))
+
+            p.goto(srv.origin + "/pay/tea")
+            p.wait_for_timeout(150)
+            if p.inner_text("#cart-header-pill").strip() != "Cart (2)":
+                pr.append("Cart (2) pill must persist across item pages")
+            p.click("#item-add-cart-btn")
+            p.wait_for_timeout(100)
+            fb = p.inner_text("#item-cart-feedback")
+            if "Your cart has USD items" not in fb:
+                pr.append(f"expected currency-mismatch message, got {fb!r}")
+            p.click('#item-cart-feedback button:text-is("Clear cart & add this")')
+            p.wait_for_timeout(100)
+            if p.inner_text("#cart-header-pill").strip() != "Cart (1)":
+                pr.append(f"expected Cart (1) after Clear & add, got {p.inner_text('#cart-header-pill')!r}")
+            pr.extend(errs)
+            check("single-item Add to cart, Cart pill & currency-mismatch recovery", pr)
+
+            # 3. /pay/cart hydration, in-place +/-/Remove preserving email & note, contact hiding & empty state.
+            errs = []
+            p.evaluate(
+                'window.sessionStorage.setItem("ebp_pay_cart_v1", JSON.stringify({currency:"USD",items:[{slug:"coffee",qty:2},{slug:"mug",qty:1}]}))'
+            )
+            p.goto(srv.origin + "/pay/cart")
+            p.wait_for_url("**/pay/cart?i=coffee:2,mug:1", timeout=3000)
+            p.wait_for_timeout(150)
+            pr = []
+            p.fill("#contact_email", "buyer@example.com")
+            p.fill("#note", "Leave by door")
+            p.click('[data-slug="coffee"] [data-cart-inc]')
+            p.wait_for_timeout(100)
+            if p.inner_text("#cart-grand-total").strip() != "USD 74.98":
+                pr.append(f"expected USD 74.98 after +, got {p.inner_text('#cart-grand-total')!r}")
+            if p.inner_text("#cart-submit-btn").strip() != "Pay USD 74.98 with Bitcoin":
+                pr.append(f"unexpected submit label: {p.inner_text('#cart-submit-btn')!r}")
+            if p.input_value("#cart-items-input") != "coffee:3,mug:1":
+                pr.append(f"unexpected hidden items value: {p.input_value('#cart-items-input')!r}")
+            if p.input_value("#contact_email") != "buyer@example.com" or p.input_value("#note") != "Leave by door":
+                pr.append("in-place cart quantity change must preserve typed email and note")
+            if not p.is_disabled('[data-slug="coffee"] [data-cart-inc]'):
+                pr.append("coffee + button must disable at maxQty=3")
+            pr.extend(overflow_problem(p, "/pay/cart populated"))
+
+            # Remove coffee (only item requiring contact & note) -> contact & note hide, total USD 15.01.
+            p.click('[data-slug="coffee"] [data-cart-remove]')
+            p.wait_for_timeout(100)
+            if p.inner_text("#cart-grand-total").strip() != "USD 15.01":
+                pr.append(f"expected USD 15.01 after removing coffee, got {p.inner_text('#cart-grand-total')!r}")
+            if p.is_visible("#cart-contact-box") or p.is_visible("#cart-note-wrap"):
+                pr.append("contact and note fields must hide when remaining items don't use them")
+
+            # Remove last item -> empty state with Browse items CTA, sessionStorage cleared.
+            p.click('[data-slug="mug"] [data-cart-remove]')
+            p.wait_for_timeout(100)
+            if p.is_visible("#cart-checkout-form") or not p.is_visible("#cart-empty-state"):
+                pr.append("removing last item must show #cart-empty-state")
+            if p.evaluate('window.sessionStorage.getItem("ebp_pay_cart_v1")') is not None:
+                pr.append("removing last item must clear sessionStorage cart")
+            pr.extend(errs)
+            check("/pay/cart hydration, in-place edits preserving inputs & empty state", pr)
+
+            # 4. All-sold-out ?i= clears sessionStorage without redirect loop.
+            pr = []
+            p.evaluate(
+                'window.sessionStorage.setItem("ebp_pay_cart_v1", JSON.stringify({currency:"USD",items:[{slug:"soldout",qty:1}]}))'
+            )
+            hits_before = srv.cart_hits
+            p.goto(srv.origin + "/pay/cart?i=soldout:1")
+            p.wait_for_timeout(250)
+            if srv.cart_hits - hits_before != 1:
+                pr.append(f"expected exactly 1 /pay/cart hit (no redirect loop), got {srv.cart_hits - hits_before}")
+            if p.evaluate('window.sessionStorage.getItem("ebp_pay_cart_v1")') is not None:
+                pr.append("all-sold-out ?i= must clear stale sessionStorage cart")
+            if not p.is_visible("#cart-empty-state"):
+                pr.append("all-sold-out ?i= must show #cart-empty-state")
+            check("all-sold-out /pay/cart clears storage without redirect loop", pr)
+
+            # 5. Checkout preserves cart while pending, clears ONLY when paid, routes paid Back link to /pay.
+            pr = []
+            p.evaluate(
+                'window.sessionStorage.setItem("ebp_pay_cart_v1", JSON.stringify({currency:"USD",items:[{slug:"coffee",qty:2},{slug:"mug",qty:1}]}))'
+            )
+            srv.inv_status = "pending"
+            p.goto(srv.origin + "/i/inv_cart_1")
+            p.wait_for_timeout(350)
+            if p.evaluate('window.sessionStorage.getItem("ebp_pay_cart_v1")') is None:
+                pr.append("pending checkout must NOT clear sessionStorage cart")
+            if p.get_attribute("#back-link", "href") != "/pay/cart":
+                pr.append(f"pending cart checkout Back link must go to /pay/cart, got {p.get_attribute('#back-link', 'href')!r}")
+
+            srv.inv_status = "paid"
+            p.reload()
+            p.wait_for_timeout(350)
+            if p.evaluate('window.sessionStorage.getItem("ebp_pay_cart_v1")') is not None:
+                pr.append("paid cart checkout must clear sessionStorage cart")
+            back_paid = p.get_attribute("#back-link", "href")
+            if not back_paid or not back_paid.endswith("/pay"):
+                pr.append(f"paid cart checkout Back link must go to /pay, got {back_paid!r}")
+            check("checkout keeps cart while pending and clears only when paid", pr)
+            ctx.close()
+
+            # 6. Zero-JS graceful degradation check.
+            nojs_ctx = browser.new_context(viewport={"width": 390, "height": 844}, java_script_enabled=False)
+            np = nojs_ctx.new_page()
+            pr = []
+            np.goto(srv.origin + "/pay")
+            if np.is_visible('[data-slug="coffee"] .card-actions') or np.is_visible("#cart-bar"):
+                pr.append("with JS disabled, .card-actions and #cart-bar must remain hidden")
+            np.goto(srv.origin + "/pay/cart?i=coffee:2,mug:1")
+            if np.is_visible('[data-slug="coffee"] [data-cart-step]') or np.is_visible('[data-slug="coffee"] [data-cart-remove]'):
+                pr.append("with JS disabled, JS-only stepper and Remove buttons must stay hidden")
+            if not np.is_visible('[data-slug="coffee"] [data-cart-static-qty]'):
+                pr.append("with JS disabled, static Qty label must remain visible")
+            if "Pay USD 54.99 with Bitcoin" not in np.inner_text("#cart-submit-btn"):
+                pr.append("with JS disabled, SSR submit total must remain intact")
+            check("zero-JS progressive enhancement hides inert buttons", pr)
+            nojs_ctx.close()
+            browser.close()
+    finally:
+        srv.stop()
+
+    print(f"\n{sum(results)}/{len(results)} cart E2E checks passed.")
+    if not all(results):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

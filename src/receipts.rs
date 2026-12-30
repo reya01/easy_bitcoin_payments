@@ -149,6 +149,9 @@ pub struct BuyerReceiptView {
     /// True for Pay Page Store orders (tracks fulfillment / buyer contact) so
     /// the receipt confirms the seller was notified to fulfill the order.
     pub is_store_order: bool,
+    /// Itemized line items for multi-item cart receipts (empty on single-item
+    /// or non-cart invoices). Contains only merchant-authored item titles and prices.
+    pub line_items: Vec<crate::pay_links::StoredLineItem>,
 }
 
 /// Non-capability human reference printed on buyer receipts (`RCPT-XXXXXXXX`)
@@ -326,6 +329,12 @@ pub fn lookup_by_token(
         _ => format_reference(&receipt_id),
     };
 
+    let line_items = if source == "pay_link" {
+        crate::pay_links::get_invoice_line_items(conn, &invoice_id)?
+    } else {
+        Vec::new()
+    };
+
     Ok(Some(BuyerReceiptView {
         invoice_id,
         reference,
@@ -339,6 +348,7 @@ pub fn lookup_by_token(
         created_at,
         item_label,
         is_store_order,
+        line_items,
     }))
 }
 
@@ -408,12 +418,27 @@ pub fn render_receipt_html(
         InvoiceStatus::Overpaid => "✓ Paid (overpaid)",
         _ => "✓ Paid in full",
     };
-    let item_row = match v.item_label.as_deref().filter(|s| !s.is_empty()) {
-        Some(lbl) => format!(
-            "<div class=\"row\"><span>For</span><strong>{}</strong></div>",
-            escape_html(lbl)
-        ),
-        None => String::new(),
+    let item_row = if v.line_items.len() > 1 {
+        let mut buf =
+            String::from("<div class=\"rcpt-items\"><div class=\"rcpt-items-hd\">Items</div>");
+        for it in &v.line_items {
+            let safe_title = escape_html(&it.title);
+            let safe_line = escape_html(&it.line_total_display);
+            buf.push_str(&format!(
+                "<div class=\"rcpt-item-row\"><span>{safe_title} × {}</span><strong>{safe_line}</strong></div>",
+                it.quantity
+            ));
+        }
+        buf.push_str("</div>");
+        buf
+    } else {
+        match v.item_label.as_deref().filter(|s| !s.is_empty()) {
+            Some(lbl) => format!(
+                "<div class=\"row\"><span>For</span><strong>{}</strong></div>",
+                escape_html(lbl)
+            ),
+            None => String::new(),
+        }
     };
     let paid_ts = v.paid_at.unwrap_or(v.created_at);
     let paid_label = escape_html(&format_human_ts(paid_ts));
@@ -678,6 +703,7 @@ mod tests {
                 created_at: 1_700_000_000,
                 item_label,
                 is_store_order: rng.below(2) == 0,
+                line_items: Vec::new(),
             };
             let html = render_receipt_html(&v, rng.below(2) == 0, Some(&logo));
             let lower = html.to_ascii_lowercase();
@@ -717,6 +743,7 @@ mod tests {
             created_at: 1_764_000_000,
             item_label: Some("Matcha".to_string()),
             is_store_order: false,
+            line_items: Vec::new(),
         };
         assert_eq!(amount_label(&view), "USD 1.00 (1,000 sats)");
 
@@ -827,6 +854,81 @@ mod tests {
             let html = render_receipt_html(&v3, false, None);
             assert!(html.contains("Espresso Bag × 3"));
             assert!(html.contains("Order received."));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pay_link_cart_receipt_renders_itemized_lines_without_pii() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Bean Roasters", None)?;
+            let inv = sample_invoice(
+                &s.id,
+                "inv_cart_rcpt",
+                r#"{"pay_link_cart":true,"pay_link_title":"Coffee Beans × 2, Bitcoin Mug","pay_link_qty":1,"pay_link_track_order":true}"#,
+            );
+            insert(conn, &inv)?;
+            conn.execute(
+                "UPDATE invoices SET source = 'pay_link', status = 'paid', paid_sats = 55000, note = 'Secret buyer PII note', paid_at = 1764000000 WHERE id = 'inv_cart_rcpt'",
+                [],
+            )?;
+            crate::pay_links::store_invoice_line_items(
+                conn,
+                &s.id,
+                "inv_cart_rcpt",
+                &[
+                    crate::pay_links::StoredLineItem {
+                        pay_link_id: None,
+                        slug: "coffee".into(),
+                        title: "Coffee Beans".into(),
+                        currency: "USD".into(),
+                        unit_amount: "20.00".into(),
+                        unit_amount_minor: 2000,
+                        quantity: 2,
+                        line_total_display: "USD 40.00".into(),
+                    },
+                    crate::pay_links::StoredLineItem {
+                        pay_link_id: None,
+                        slug: "mug".into(),
+                        title: "Bitcoin Mug".into(),
+                        currency: "USD".into(),
+                        unit_amount: "15.00".into(),
+                        unit_amount_minor: 1500,
+                        quantity: 1,
+                        line_total_display: "USD 15.00".into(),
+                    },
+                ],
+            )?;
+            crate::pay_links::store_invoice_contact(
+                conn,
+                &s.id,
+                "inv_cart_rcpt",
+                &crate::pay_links::BuyerContact {
+                    email: Some("private-buyer@example.com".into()),
+                    handle: Some("@privatehandle".into()),
+                },
+                1_764_000_000,
+            )?;
+
+            let paid = crate::invoice::get(conn, &s.id, "inv_cart_rcpt")?.unwrap();
+            let token = get_or_create_for_paid(conn, &paid)?.unwrap();
+            let view = lookup_by_token(conn, &token)?.unwrap();
+            assert!(view.is_store_order);
+            assert_eq!(view.line_items.len(), 2);
+
+            let html = render_receipt_html(&view, false, None);
+            assert!(html.contains("class=\"rcpt-items\""), "{html}");
+            assert!(html.contains("Coffee Beans × 2"), "{html}");
+            assert!(html.contains("USD 40.00"), "{html}");
+            assert!(html.contains("Bitcoin Mug × 1"), "{html}");
+            assert!(html.contains("USD 15.00"), "{html}");
+            assert!(html.contains("Order received."), "{html}");
+            assert!(!html.contains("private-buyer@example.com"));
+            assert!(!html.contains("@privatehandle"));
+            assert!(!html.contains("Secret buyer PII note"));
             Ok(())
         })
         .await

@@ -842,18 +842,13 @@ fn invoice_event_name(status: InvoiceStatus) -> Option<&'static str> {
 }
 
 fn pay_link_is_oversold(conn: &Connection, invoice: &crate::models::Invoice) -> bool {
-    let Ok(meta) = serde_json::from_str::<serde_json::Value>(&invoice.metadata_json) else {
-        return false;
-    };
-    let Some(link_id) = meta
-        .get("pay_link_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
-    crate::pay_links::is_oversold_by_id(conn, &invoice.store_id, link_id).unwrap_or(false)
+    crate::pay_links::is_invoice_oversold(
+        conn,
+        &invoice.store_id,
+        &invoice.id,
+        &invoice.metadata_json,
+    )
+    .unwrap_or(false)
 }
 
 fn build_pay_link_payload(
@@ -861,6 +856,7 @@ fn build_pay_link_payload(
     event: &str,
     note: Option<&str>,
     oversold: bool,
+    line_items: &[crate::pay_links::StoredLineItem],
 ) -> serde_json::Value {
     let meta = serde_json::from_str::<serde_json::Value>(&invoice.metadata_json)
         .unwrap_or(serde_json::Value::Null);
@@ -869,6 +865,33 @@ fn build_pay_link_payload(
     // and hydrated dynamically from encrypted `invoice_contacts` at delivery time
     // inside `webhook_outbox::deliver_one`, preserving at-rest encryption, immediate
     // `Clear contact` erasure (including on resend), and the 90-day retention cap.
+    let mut pay_link_obj = serde_json::json!({
+        "id": meta.get("pay_link_id").and_then(|v| v.as_str()),
+        "slug": meta.get("pay_link_slug").and_then(|v| v.as_str()),
+        "title": meta.get("pay_link_title").and_then(|v| v.as_str()),
+        "quantity": quantity,
+        "oversold": oversold,
+        "contact": serde_json::Value::Null,
+    });
+    if !line_items.is_empty() {
+        let items_json: Vec<serde_json::Value> = line_items
+            .iter()
+            .map(|it| {
+                serde_json::json!({
+                    "id": it.pay_link_id,
+                    "slug": it.slug,
+                    "title": it.title,
+                    "currency": it.currency,
+                    "unit_amount": it.unit_amount,
+                    "quantity": it.quantity,
+                    "line_total": it.line_total_display,
+                })
+            })
+            .collect();
+        if let Some(map) = pay_link_obj.as_object_mut() {
+            map.insert("items".into(), serde_json::Value::Array(items_json));
+        }
+    }
     serde_json::json!({
         "event": event,
         "invoice_id": invoice.id,
@@ -879,14 +902,7 @@ fn build_pay_link_payload(
         "fiat_currency": invoice.fiat_currency,
         "fiat_amount": invoice.fiat_amount,
         "paid_at": invoice.paid_at.map(to_rfc3339),
-        "pay_link": {
-            "id": meta.get("pay_link_id").and_then(|v| v.as_str()),
-            "slug": meta.get("pay_link_slug").and_then(|v| v.as_str()),
-            "title": meta.get("pay_link_title").and_then(|v| v.as_str()),
-            "quantity": quantity,
-            "oversold": oversold,
-            "contact": serde_json::Value::Null,
-        },
+        "pay_link": pay_link_obj,
         "note": note,
     })
 }
@@ -965,7 +981,10 @@ fn emit_invoice_event_conn(
             return;
         };
         let oversold = pay_link_is_oversold(conn, invoice);
-        let payload = build_pay_link_payload(invoice, event, note.as_deref(), oversold);
+        let line_items =
+            crate::pay_links::get_invoice_line_items(conn, &invoice.id).unwrap_or_default();
+        let payload =
+            build_pay_link_payload(invoice, event, note.as_deref(), oversold, &line_items);
         let event_ts = invoice.paid_at.unwrap_or(invoice.created_at);
         let res: Result<(), AppError> = (|| {
             let endpoints = crate::webhook_endpoints::matching_for_event(
@@ -1191,7 +1210,9 @@ fn gap_fill_recent_events(conn: &Connection, window_secs: i64, limit: i64) -> Re
                 if !exists {
                     let body = payload.get_or_insert_with(|| {
                         let oversold = pay_link_is_oversold(conn, &inv);
-                        build_pay_link_payload(&inv, event, note.as_deref(), oversold)
+                        let line_items = crate::pay_links::get_invoice_line_items(conn, &inv.id)
+                            .unwrap_or_default();
+                        build_pay_link_payload(&inv, event, note.as_deref(), oversold, &line_items)
                     });
                     if let Err(err) = crate::webhook_outbox::enqueue_for_endpoint(
                         conn,

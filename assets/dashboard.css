@@ -19,6 +19,9 @@ h2{font-size:18px;margin:24px 0 8px;font-weight:700}
 .row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1.5px solid var(--soft)}
 .row>*{min-width:0;overflow-wrap:anywhere}
 .row>button{flex:none;white-space:nowrap}
+.attn-txt{display:flex;flex-direction:column;gap:2px}
+.attn-sub{font-size:13px;line-height:1.35}
+.attn-num{flex:none;white-space:nowrap;font-variant-numeric:tabular-nums}
 .card{overflow-wrap:anywhere}
 .row:last-child{border-bottom:0}
 /* A passkey line: the text gets the full width and the Remove button sits under it, never squeezed beside it. */

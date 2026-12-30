@@ -2669,7 +2669,7 @@ def main():
                 rich_pl["patch_count"] += 1
                 for l in rich_pl["links"]:
                     if l["id"] == "pl_oversold":
-                        for k in ("kind", "title", "description", "return_url", "allow_note", "allow_quantity",
+                        for k in ("kind", "title", "description", "fixed_amount", "return_url", "allow_note", "allow_quantity",
                                   "max_quantity", "stock_limit", "closes_at", "show_in_directory",
                                   "hide_when_sold_out", "sort_order", "require_contact"):
                             if k in b: l[k] = b[k]
@@ -2774,10 +2774,13 @@ def main():
                 pr.append("Edit / Restock must select current kind='store'")
             want(pr, "edit drawer shows immutable fields note", p.inner_text('[data-pl-edit-box="zine"]'), "cannot be changed after creation")
             want(pr, "edit drawer shows sold count hint", p.inner_text('[data-pl-edit-box="zine"]'), "Sold so far: 4")
+            if p.input_value('[data-pl-edit-price="zine"]') != "15.00":
+                pr.append(f"Edit / Restock must prefill current price '15.00', got {p.input_value('[data-pl-edit-price=\"zine\"]')!r}")
             p.select_option('[data-pl-edit-kind="zine"]', "simple"); p.wait_for_timeout(100)
             want(pr, "switching Store->Simple with stock/qty warns owner", p.inner_text('[data-pl-edit-kind-hint="zine"]'), "turning off buyer contact, stock limit, and quantity")
             p.select_option('[data-pl-edit-kind="zine"]', "store"); p.wait_for_timeout(100)
             p.fill('[data-pl-edit-title="zine"]', "Bitcoin Zine (Restocked)")
+            p.fill('[data-pl-edit-price="zine"]', "19.50")
             p.fill('[data-pl-edit-stock="zine"]', "10")
             p.check('[data-pl-edit-contact="zine"]')
             p.click('[data-pl-edit-box="zine"] button:text-is("Remove photo")'); p.wait_for_timeout(300)
@@ -2785,7 +2788,7 @@ def main():
                 pr.append("Remove photo must call DELETE /api/v1/admin/pay-links/{id}/image")
             if p.locator('#pl-list-wrap [data-pl-slug="zine"] img.pl-thumb').count():
                 pr.append("thumbnail must disappear in-place after photo removal")
-            if p.input_value('[data-pl-edit-title="zine"]') != "Bitcoin Zine (Restocked)" or p.input_value('[data-pl-edit-stock="zine"]') != "10":
+            if p.input_value('[data-pl-edit-title="zine"]') != "Bitcoin Zine (Restocked)" or p.input_value('[data-pl-edit-price="zine"]') != "19.50" or p.input_value('[data-pl-edit-stock="zine"]') != "10":
                 pr.append("Remove photo must NOT wipe unsaved edits inside the open Edit / Restock drawer")
 
             # Small non-image file must be rejected client-side BEFORE upload (MIME check runs before size fast-path).
@@ -2794,6 +2797,14 @@ def main():
             if rich_pl["img_uploads"] != 0:
                 pr.append("non-image file under 250 KB must be rejected client-side before POST .../image")
             want(pr, "MIME error shown for non-image file", p.inner_text('[data-pl-edit-msg="zine"]'), "PNG, JPEG or WebP")
+
+            # Blank price must be rejected client-side before PATCH.
+            p.fill('[data-pl-edit-price="zine"]', "   ")
+            p.click('[data-pl-edit-box="zine"] button:text-is("Save changes")'); p.wait_for_timeout(150)
+            if rich_pl["patch_count"] != 0:
+                pr.append("blank price edit must be rejected without sending PATCH")
+            want(pr, "blank price edit error shown", p.inner_text('[data-pl-edit-msg="zine"]'), "Enter a fixed price per item.")
+            p.fill('[data-pl-edit-price="zine"]', "19.50")
 
             # Invalid numeric strings (1e3, 5.5) must be blocked client-side before PATCH.
             for bad_stock in ("1e3", "5.5"):
@@ -2811,11 +2822,12 @@ def main():
             p.set_input_files('[data-pl-edit-photo="zine"]', {"name": "zine-new.png", "mimeType": "image/png", "buffer": PNG_BYTES})
             p.click('[data-pl-edit-box="zine"] button:text-is("Save changes")'); p.wait_for_timeout(450)
             want(pr, "restocked pill clears oversold", p.inner_text("#pl-list-wrap"), "4 / 10 sold")
+            want(pr, "updated price rendered on card after PATCH", p.inner_text('#pl-list-wrap [data-pl-slug="zine"]'), "USD 19.50")
             want(pr, "Contact required subtitle rendered after PATCH", p.inner_text('#pl-list-wrap [data-pl-slug="zine"]'), "Contact required")
             if "Oversold" in p.inner_text("#pl-list-wrap"):
                 pr.append("Oversold pill must clear once restocked above sold_count")
-            if not rich_pl["last_patch"] or rich_pl["last_patch"].get("stock_limit") != 10 or not rich_pl["last_patch"].get("require_contact") or rich_pl["last_patch"].get("kind") != "store":
-                pr.append(f"PATCH must send kind='store', stock_limit=10 and require_contact=True, got {rich_pl['last_patch']!r}")
+            if not rich_pl["last_patch"] or rich_pl["last_patch"].get("fixed_amount") != "19.50" or rich_pl["last_patch"].get("stock_limit") != 10 or not rich_pl["last_patch"].get("require_contact") or rich_pl["last_patch"].get("kind") != "store":
+                pr.append(f"PATCH must send kind='store', fixed_amount='19.50', stock_limit=10 and require_contact=True, got {rich_pl['last_patch']!r}")
             if rich_pl["img_uploads"] != 1:
                 pr.append("Save changes with a chosen photo file must auto-upload it via POST .../image")
             if not p.locator('#pl-list-wrap [data-pl-slug="zine"] img.pl-thumb').count():
@@ -2830,9 +2842,9 @@ def main():
             if p.locator('[data-pl-edit-box="zine"]').count():
                 pr.append("leaving the Get Paid tab must clear PL.editingFor so the edit drawer closes")
 
-            # 3. Create form: defaults to Simple pay page, shows beginner-friendly Store item (Early testing) option,
-            #    auto-opens Store item options & swaps fixed-price label to "Price" when Store item is picked,
-            #    rejects past close dates, and creates Store item with photo.
+            # 3. Create form: defaults to Simple pay page, shows beginner-friendly One-page store (Early testing) option,
+            #    auto-opens Store options & checks quantity, buyer contact, and optional note by default when One-page store is picked,
+            #    rejects past close dates, and creates One-page store with photo.
             p.click('#inv-links-body button:text-is("+ New pay page")'); p.wait_for_timeout(200)
             store_card_txt = p.inner_text('#pl-create-card [data-pl-kind="store"]')
             want(pr, "One-page store title visible", store_card_txt, "One-page store")
@@ -2840,8 +2852,8 @@ def main():
             want(pr, "One-page store beginner-friendly subtitle visible", store_card_txt, "Sell a product, service, or ticket on one simple page.")
             if p.get_attribute('#pl-create-card [data-pl-kind="simple"]', "aria-pressed") != "true":
                 pr.append("Simple pay page must be selected by default on + New pay page")
-            if p.is_checked("#pl-require-contact") or not p.is_checked("#pl-custom"):
-                pr.append("Default Simple pay page must have require_contact unchecked and allow_custom checked")
+            if p.is_checked("#pl-require-contact") or p.is_checked("#pl-note") or p.is_checked("#pl-allow-qty") or not p.is_checked("#pl-custom"):
+                pr.append("Default Simple pay page must have require_contact, allow_note, allow_quantity unchecked and allow_custom checked")
             if p.is_visible("#pl-kind-note"):
                 pr.append("Early testing store note must hide while Simple pay page is selected")
             if p.evaluate("document.getElementById('pl-store-opts').open"):
@@ -2850,6 +2862,8 @@ def main():
             p.click('#pl-create-card button[data-tpl="fixed"]'); p.wait_for_timeout(100)
             if p.get_attribute('#pl-create-card [data-pl-kind="store"]', "aria-pressed") != "true" or not p.input_value("#pl-fixed"):
                 pr.append("Fixed price template must switch to One-page store and fill #pl-fixed")
+            if not p.is_checked("#pl-allow-qty") or not p.is_checked("#pl-require-contact") or not p.is_checked("#pl-note"):
+                pr.append("Fixed price template must default allow_quantity, require_contact, and allow_note to checked")
             if p.get_attribute('#pl-create-card button[data-tpl="fixed"]', "aria-pressed") != "true":
                 pr.append("Starter template button must set aria-pressed='true' when active")
             p.click('#pl-create-card [data-pl-kind="simple"]'); p.wait_for_timeout(100)
@@ -2857,22 +2871,23 @@ def main():
                 pr.append("Switching top kind picker must clear starter template .on highlight")
             if p.get_attribute('#pl-create-card button[data-tpl="fixed"]', "aria-pressed") != "false":
                 pr.append("Switching top kind picker must reset starter template aria-pressed='false'")
-            if p.input_value("#pl-fixed") != "" or p.is_checked("#pl-require-contact") or not p.is_checked("#pl-custom"):
-                pr.append("Switching to Simple must clear untouched fixed price, uncheck require_contact, and check allow_custom")
+            if p.input_value("#pl-fixed") != "" or p.is_checked("#pl-require-contact") or p.is_checked("#pl-note") or p.is_checked("#pl-allow-qty") or not p.is_checked("#pl-custom"):
+                pr.append("Switching to Simple must clear untouched fixed price, uncheck store defaults, and check allow_custom")
             if p.evaluate("document.getElementById('pl-store-opts').open"):
                 pr.append("Switching back to Simple with untouched store fields must collapse #pl-store-opts")
-            # Now pick One-page store: #pl-store-opts auto-opens, quick-pick/custom-amount/starters hide, and fixed price becomes "Price per item".
+            # Now pick One-page store: #pl-store-opts auto-opens, quick-pick/custom-amount/starters hide, fixed price becomes "Price per item",
+            # and Allow quantity selection, Require buyer contact, and Allow optional short note are all ON by default.
             p.click('#pl-create-card [data-pl-kind="store"]'); p.wait_for_timeout(100)
-            if not p.is_checked("#pl-require-contact") or not p.is_visible("#pl-kind-note"):
-                pr.append("Picking One-page store must check require_contact and show early-testing note")
+            if not p.is_checked("#pl-require-contact") or not p.is_checked("#pl-allow-qty") or not p.is_checked("#pl-note") or not p.is_visible("#pl-kind-note"):
+                pr.append("Picking One-page store must check require_contact, allow_quantity, and allow_note by default and show early-testing note")
+            if p.is_disabled("#pl-allow-qty") or p.is_disabled("#pl-max-qty"):
+                pr.append("One-page store mode must keep #pl-allow-qty and #pl-max-qty enabled by default")
             if p.is_visible("#pl-presets-box") or p.is_visible("#pl-custom") or p.is_visible("#pl-tpl-box"):
                 pr.append("One-page store mode must hide Quick-pick buttons, custom amount checkbox, and tip/donation starters")
             if not p.evaluate("document.getElementById('pl-store-opts').open"):
                 pr.append("Picking One-page store must auto-open #pl-store-opts")
             if p.inner_text('label[for="pl-fixed"]').strip() != "Price per item":
                 pr.append(f"One-page store mode must relabel fixed price as 'Price per item', got {p.inner_text('label[for=\"pl-fixed\"]')!r}")
-            if not p.is_disabled("#pl-allow-qty"):
-                pr.append("allow-quantity must be disabled until a fixed price is entered")
             p.fill("#pl-title", "Bitcoin Mug")
             # Blank price in One-page store mode must be refused client-side before POST.
             p.click('#inv-links-body button:text-is("Create pay page")'); p.wait_for_timeout(150)
@@ -2880,8 +2895,6 @@ def main():
                 pr.append("One-page store with blank price must be rejected without POSTing")
             want(pr, "blank price error shown", p.inner_text("#pl-form-msg"), "Enter a fixed price per item.")
             p.fill("#pl-fixed", "18")
-            if p.is_disabled("#pl-allow-qty"):
-                pr.append("allow-quantity must enable once a fixed price is entered")
             # Past close date must be rejected client-side before POST.
             p.fill("#pl-closes-at", "2020-01-01T12:00")
             p.click('#inv-links-body button:text-is("Create pay page")'); p.wait_for_timeout(150)
@@ -2889,7 +2902,6 @@ def main():
                 pr.append("Past close date must be rejected without POSTing")
             want(pr, "past close date error shown", p.inner_text("#pl-form-msg"), "Close date is in the past")
             p.fill("#pl-closes-at", "")
-            p.check("#pl-allow-qty")
             p.fill("#pl-max-qty", "4")
             p.fill("#pl-stock-limit", "25")
             p.check("#pl-hide-sold")
@@ -2900,7 +2912,7 @@ def main():
                 pr.append("Create pay page must POST /api/v1/admin/pay-links")
             else:
                 lc = rich_pl["last_create"]
-                if lc.get("kind") != "store" or lc.get("presets") != [] or lc.get("allow_custom") is not False or not lc.get("allow_quantity") or lc.get("max_quantity") != 4 or lc.get("stock_limit") != 25 or not lc.get("hide_when_sold_out") or lc.get("sort_order") != -5 or not lc.get("require_contact"):
+                if lc.get("kind") != "store" or lc.get("presets") != [] or lc.get("allow_custom") is not False or not lc.get("allow_quantity") or lc.get("max_quantity") != 4 or lc.get("stock_limit") != 25 or not lc.get("hide_when_sold_out") or lc.get("sort_order") != -5 or not lc.get("require_contact") or not lc.get("allow_note"):
                     pr.append(f"Rich store options mismatch in POST body: {lc!r}")
             if rich_pl["img_uploads"] != 2:
                 pr.append("Selecting #pl-photo on create must auto-upload via POST .../image")

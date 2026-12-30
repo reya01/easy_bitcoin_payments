@@ -305,6 +305,8 @@ pub struct UpdateLinkRequest {
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
+    pub fixed_amount: Option<String>,
+    #[serde(default)]
     pub allow_note: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub return_url: Option<Option<String>>,
@@ -1739,7 +1741,7 @@ pub async fn admin_create(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-/// `PATCH /api/v1/admin/pay-links/{id}` — update copy, return page, quantity,
+/// `PATCH /api/v1/admin/pay-links/{id}` — update copy, price, return page, quantity,
 /// stock cap / restock, close date, storefront visibility, or sort order.
 pub async fn admin_update(
     State(state): State<AppState>,
@@ -1752,6 +1754,7 @@ pub async fn admin_update(
     let patch = pay_links::UpdatePayLink {
         title: req.title,
         description: req.description,
+        fixed_amount: req.fixed_amount,
         allow_note: req.allow_note,
         return_url: req.return_url,
         allow_quantity: req.allow_quantity,
@@ -2437,6 +2440,7 @@ mod cross_site_tests {
     #[test]
     fn update_link_request_distinguishes_omitted_from_explicit_null() {
         let omitted: super::UpdateLinkRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.fixed_amount, None);
         assert_eq!(omitted.stock_limit, None);
         assert_eq!(omitted.closes_at, None);
         assert_eq!(omitted.return_url, None);
@@ -2451,9 +2455,10 @@ mod cross_site_tests {
         assert_eq!(cleared.return_url, Some(None));
 
         let set: super::UpdateLinkRequest = serde_json::from_str(
-            r#"{"stock_limit":25,"closes_at":1800000000,"return_url":"https://example.com/ok","sort_order":-5,"require_contact":true,"kind":"store"}"#,
+            r#"{"fixed_amount":"19.50","stock_limit":25,"closes_at":1800000000,"return_url":"https://example.com/ok","sort_order":-5,"require_contact":true,"kind":"store"}"#,
         )
         .unwrap();
+        assert_eq!(set.fixed_amount.as_deref(), Some("19.50"));
         assert_eq!(set.stock_limit, Some(Some(25)));
         assert_eq!(set.closes_at, Some(Some(1_800_000_000)));
         assert_eq!(

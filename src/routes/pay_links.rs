@@ -312,6 +312,8 @@ pub struct CreateLinkRequest {
     pub kind: String,
     #[serde(default)]
     pub shipping_amount: Option<String>,
+    #[serde(default)]
+    pub shipping_note: Option<String>,
 }
 
 fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
@@ -354,6 +356,8 @@ pub struct UpdateLinkRequest {
     pub kind: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub shipping_amount: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub shipping_note: Option<Option<String>>,
 }
 
 fn default_currency() -> String {
@@ -3162,6 +3166,7 @@ pub async fn admin_create(
         currency: req.currency,
         fixed_amount: req.fixed_amount,
         shipping_amount: req.shipping_amount,
+        shipping_note: req.shipping_note,
         presets: req.presets,
         allow_custom: req.allow_custom,
         min_sats: req.min_sats,
@@ -3200,6 +3205,7 @@ pub async fn admin_update(
         description: req.description,
         fixed_amount: req.fixed_amount,
         shipping_amount: req.shipping_amount,
+        shipping_note: req.shipping_note,
         allow_note: req.allow_note,
         return_url: req.return_url,
         allow_quantity: req.allow_quantity,
@@ -3886,6 +3892,8 @@ mod cross_site_tests {
         assert_eq!(req.sort_order, 0);
         assert!(!req.require_contact);
         assert_eq!(req.kind, crate::pay_links::KIND_SIMPLE);
+        assert_eq!(req.shipping_amount, None);
+        assert_eq!(req.shipping_note, None);
     }
 
     #[test]
@@ -3897,16 +3905,21 @@ mod cross_site_tests {
         assert_eq!(omitted.return_url, None);
         assert_eq!(omitted.require_contact, None);
         assert_eq!(omitted.kind, None);
+        assert_eq!(omitted.shipping_amount, None);
+        assert_eq!(omitted.shipping_note, None);
 
-        let cleared: super::UpdateLinkRequest =
-            serde_json::from_str(r#"{"stock_limit":null,"closes_at":null,"return_url":null}"#)
-                .unwrap();
+        let cleared: super::UpdateLinkRequest = serde_json::from_str(
+            r#"{"stock_limit":null,"closes_at":null,"return_url":null,"shipping_amount":null,"shipping_note":null}"#,
+        )
+        .unwrap();
         assert_eq!(cleared.stock_limit, Some(None));
         assert_eq!(cleared.closes_at, Some(None));
         assert_eq!(cleared.return_url, Some(None));
+        assert_eq!(cleared.shipping_amount, Some(None));
+        assert_eq!(cleared.shipping_note, Some(None));
 
         let set: super::UpdateLinkRequest = serde_json::from_str(
-            r#"{"fixed_amount":"19.50","stock_limit":25,"closes_at":1800000000,"return_url":"https://example.com/ok","sort_order":-5,"require_contact":true,"kind":"store"}"#,
+            r#"{"fixed_amount":"19.50","stock_limit":25,"closes_at":1800000000,"return_url":"https://example.com/ok","sort_order":-5,"require_contact":true,"kind":"store","shipping_amount":"5.00","shipping_note":"US 48 states only"}"#,
         )
         .unwrap();
         assert_eq!(set.fixed_amount.as_deref(), Some("19.50"));
@@ -3919,5 +3932,10 @@ mod cross_site_tests {
         assert_eq!(set.sort_order, Some(-5));
         assert_eq!(set.require_contact, Some(true));
         assert_eq!(set.kind.as_deref(), Some("store"));
+        assert_eq!(set.shipping_amount, Some(Some("5.00".to_string())));
+        assert_eq!(
+            set.shipping_note,
+            Some(Some("US 48 states only".to_string()))
+        );
     }
 }

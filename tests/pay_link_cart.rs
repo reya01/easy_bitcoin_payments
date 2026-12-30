@@ -1177,6 +1177,10 @@ async fn pay_link_flat_shipping_single_cart_toctou_receipt_webhook_and_csv() {
                     currency: "USD".into(),
                     fixed_amount: Some("19.99".into()),
                     shipping_amount: Some("5.00".into()),
+                    shipping_note: Some(
+                        "We only ship to the continental 48 US states — email for elsewhere."
+                            .into(),
+                    ),
                     allow_custom: false,
                     allow_quantity: true,
                     max_quantity: Some(5),
@@ -1196,6 +1200,7 @@ async fn pay_link_flat_shipping_single_cart_toctou_receipt_webhook_and_csv() {
                     currency: "USD".into(),
                     fixed_amount: Some("15.01".into()),
                     shipping_amount: Some("8.00".into()),
+                    shipping_note: Some("Ships worldwide via tracked post.".into()),
                     allow_custom: false,
                     allow_quantity: true,
                     max_quantity: Some(5),
@@ -1235,7 +1240,8 @@ async fn pay_link_flat_shipping_single_cart_toctou_receipt_webhook_and_csv() {
         .await
         .unwrap();
 
-    // 1. /pay storefront shows flat shipping badges and data-shipping attributes.
+    // 1. /pay storefront shows flat shipping badges and data-shipping attributes, and
+    //    /pay/coffee displays the merchant's shipping requirements note.
     let dir_html = client
         .get(format!("{base}/pay"))
         .header("host", "localhost")
@@ -1248,6 +1254,22 @@ async fn pay_link_flat_shipping_single_cart_toctou_receipt_webhook_and_csv() {
     assert!(dir_html.contains("+ USD 5.00 flat shipping"), "{dir_html}");
     assert!(dir_html.contains("data-shipping=\"5.00\""), "{dir_html}");
     assert!(dir_html.contains("+ USD 8.00 flat shipping"), "{dir_html}");
+
+    let coffee_get = client
+        .get(format!("{base}/pay/coffee"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        coffee_get.contains(
+            "<div class=\"ship-reqs\">We only ship to the continental 48 US states — email for elsewhere.</div>"
+        ),
+        "{coffee_get}"
+    );
 
     // 2. Single-item POST /pay/coffee with qty=2 adds $5.00 shipping ONCE -> $44.98 = 44,980 sats.
     let single_post = client
@@ -1284,7 +1306,8 @@ async fn pay_link_flat_shipping_single_cart_toctou_receipt_webhook_and_csv() {
         "{single_json}"
     );
 
-    // 3. Multi-item GET & POST /pay/cart applies max shipping ($8.00) ONCE across coffee ($5) + mug ($8) + ebook (none).
+    // 3. Multi-item GET & POST /pay/cart applies max shipping ($8.00) ONCE across coffee ($5) + mug ($8) + ebook (none)
+    //    and lists distinct item shipping notes clearly inside #cart-ship-reqs.
     let cart_get = client
         .get(format!("{base}/pay/cart?i=coffee:2,mug:1,ebook:1"))
         .header("host", "localhost")
@@ -1297,6 +1320,12 @@ async fn pay_link_flat_shipping_single_cart_toctou_receipt_webhook_and_csv() {
     assert!(cart_get.contains("id=\"cart-breakdown\""), "{cart_get}");
     assert!(cart_get.contains("USD 64.99"), "{cart_get}");
     assert!(cart_get.contains("USD 8.00"), "{cart_get}");
+    assert!(
+        cart_get.contains(
+            "<p>Coffee Beans: We only ship to the continental 48 US states — email for elsewhere.</p><p>Heavy Mug: Ships worldwide via tracked post.</p>"
+        ),
+        "{cart_get}"
+    );
     assert!(
         cart_get.contains("Pay USD 72.99 with Bitcoin"),
         "{cart_get}"

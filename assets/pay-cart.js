@@ -600,6 +600,7 @@
     var subtotalEl = document.getElementById("cart-subtotal");
     var shippingEl = document.getElementById("cart-shipping");
     var grandTotalEl = document.getElementById("cart-grand-total");
+    var shipReqsEl = document.getElementById("cart-ship-reqs");
     var submitBtn = document.getElementById("cart-submit-btn");
     var contactBox = document.getElementById("cart-contact-box");
     var noteWrap = document.getElementById("cart-note-wrap");
@@ -646,8 +647,10 @@
     for (var i = 0; i < initialRows.length; i++) {
       var rowEl = initialRows[i];
       var slug = (rowEl.getAttribute("data-slug") || "").trim().toLowerCase();
+      var title = (rowEl.getAttribute("data-title") || slug).trim();
       var unit = (rowEl.getAttribute("data-unit") || "").trim();
       var shipRaw = (rowEl.getAttribute("data-shipping") || "").trim();
+      var shipNote = (rowEl.getAttribute("data-shipping-note") || "").trim();
       var rowCur = (rowEl.getAttribute("data-currency") || currency).trim().toUpperCase();
       var qty = parseCap(rowEl, "data-qty", 1);
       var maxQty = parseCap(rowEl, "data-max-qty", 1);
@@ -673,9 +676,11 @@
       var model = {
         el: rowEl,
         slug: slug,
+        title: title,
         currency: rowCur,
         unitMinor: unitMinor,
         shippingMinor: shippingMinor,
+        shippingNote: shipNote,
         qty: qty,
         maxQty: maxQty,
         requireContact: rowEl.getAttribute("data-require-contact") === "1",
@@ -735,12 +740,24 @@
       var anyContact = false;
       var anyNote = false;
       var items = [];
+      var shipNoteGroups = [];
 
       for (var i = 0; i < rows.length; i++) {
         var m = rows[i];
         totalUnits += m.qty;
         subtotalMinor += m.unitMinor * m.qty;
         if (m.shippingMinor > maxShipMinor) maxShipMinor = m.shippingMinor;
+        if (m.shippingNote) {
+          var foundGroup = null;
+          for (var g = 0; g < shipNoteGroups.length; g++) {
+            if (shipNoteGroups[g].note === m.shippingNote) {
+              foundGroup = shipNoteGroups[g];
+              break;
+            }
+          }
+          if (foundGroup) foundGroup.titles.push(m.title);
+          else shipNoteGroups.push({ note: m.shippingNote, titles: [m.title] });
+        }
         if (m.requireContact) anyContact = true;
         if (m.allowNote) anyNote = true;
         items.push({ slug: m.slug, qty: m.qty });
@@ -782,6 +799,20 @@
         }
       }
       if (grandTotalEl && totalDisp) grandTotalEl.textContent = totalDisp;
+      if (shipReqsEl) {
+        clearNode(shipReqsEl);
+        if (shipNoteGroups.length > 0) {
+          for (var ng = 0; ng < shipNoteGroups.length; ng++) {
+            var lineText = shipNoteGroups.length === 1
+              ? shipNoteGroups[ng].note
+              : (shipNoteGroups[ng].titles.join(", ") + ": " + shipNoteGroups[ng].note);
+            shipReqsEl.appendChild(mk("p", "", lineText));
+          }
+          shipReqsEl.classList.remove("hidden");
+        } else {
+          shipReqsEl.classList.add("hidden");
+        }
+      }
       if (submitBtn && totalDisp) submitBtn.textContent = "Pay " + totalDisp + " with Bitcoin";
 
       if (contactBox) {

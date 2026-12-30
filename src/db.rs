@@ -775,6 +775,7 @@ mod tests {
             let link = crate::pay_links::get_by_id(c, "st_v29", "pl_pre_ship")?
                 .expect("existing pay_link must survive v29 -> v30 migration");
             assert_eq!(link.shipping_amount, None);
+            assert_eq!(link.shipping_note, None);
             Ok(())
         })
         .await

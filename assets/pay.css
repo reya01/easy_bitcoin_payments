@@ -176,6 +176,24 @@ h1 {
   color: var(--muted);
   margin-top: 4px;
 }
+.ship-reqs {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+}
+.ship-reqs p {
+  margin: 0;
+}
+.ship-reqs p + p {
+  margin-top: 4px;
+}
+.cart-total-box .ship-reqs {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--soft);
+}
 .card-ship {
   font-size: 12px;
   font-weight: 700;

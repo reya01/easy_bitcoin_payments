@@ -92,16 +92,17 @@ CATALOG_HTML = """<!doctype html>
 </html>"""
 
 
-def single_item_html(slug, title, unit, currency, max_qty, allow_qty, shipping=None):
+def single_item_html(slug, title, unit, currency, max_qty, allow_qty, shipping=None, shipping_note=None):
     qty_block = ""
     ship_attr = f' data-shipping="{shipping}"' if shipping else ""
     ship_note = f'<div class="ship-note">+ {currency} {shipping} flat shipping (once per order)</div>' if shipping else ""
+    ship_reqs = f'<div class="ship-reqs">{shipping_note}</div>' if shipping_note else ""
     if allow_qty and max_qty > 1:
         opts = "".join(f'<option value="{q}">{q}</option>' for q in range(1, max_qty + 1))
         qty_block = (
             f'<div class="amt-box" data-unit="{unit}" data-currency="{currency}"{ship_attr}>'
             f'<div class="amt-lbl">Price each</div><div class="amt">{currency} {unit}</div>'
-            f'{ship_note}'
+            f'{ship_note}{ship_reqs}'
             f'<div class="amt-total" id="qty-total" aria-live="polite"></div></div>'
             f'<label class="lbl" for="quantity">Quantity</label>'
             f'<select id="quantity" name="quantity">{opts}</select>'
@@ -111,7 +112,7 @@ def single_item_html(slug, title, unit, currency, max_qty, allow_qty, shipping=N
     else:
         qty_block = (
             f'<div class="amt-box"><div class="amt-lbl">Amount</div>'
-            f'<div class="amt">{currency} {unit}</div>{ship_note}</div>'
+            f'<div class="amt">{currency} {unit}</div>{ship_note}{ship_reqs}</div>'
             f'<button class="btn primary" type="submit">Pay {currency} {unit} with Bitcoin</button>'
         )
         qty_js = ""
@@ -148,12 +149,12 @@ def single_item_html(slug, title, unit, currency, max_qty, allow_qty, shipping=N
 LONG_SLUG = "a" * 48
 
 ITEMS_META = {
-    "coffee": ("Coffee Beans", "19.99", "USD", 1999, 3, True, True, None, 0),
-    "mug": ("Bitcoin Mug", "15.01", "USD", 1501, 1, False, False, None, 0),
-    "tea": ("Euro Tea", "10.00", "EUR", 1000, 5, False, False, None, 0),
-    "poster": ("Signed Poster", "20.00", "USD", 2000, 5, True, True, "5.00", 500),
-    "hoodie": ("Bitcoin Hoodie", "45.00", "USD", 4500, 3, True, False, "8.00", 800),
-    LONG_SLUG: ("Long Slug Item", "5.00", "USD", 500, 100, False, False, None, 0),
+    "coffee": ("Coffee Beans", "19.99", "USD", 1999, 3, True, True, None, 0, None),
+    "mug": ("Bitcoin Mug", "15.01", "USD", 1501, 1, False, False, None, 0, None),
+    "tea": ("Euro Tea", "10.00", "EUR", 1000, 5, False, False, None, 0, None),
+    "poster": ("Signed Poster", "20.00", "USD", 2000, 5, True, True, "5.00", 500, "We only ship to the continental 48 US states — email for elsewhere."),
+    "hoodie": ("Bitcoin Hoodie", "45.00", "USD", 4500, 3, True, False, "8.00", 800, "Ships worldwide via tracked post."),
+    LONG_SLUG: ("Long Slug Item", "5.00", "USD", 500, 100, False, False, None, 0, None),
 }
 
 
@@ -162,6 +163,7 @@ def render_cart_page(spec, paused=False):
     rows_html = []
     notices = []
     pairs = []
+    ship_note_groups = []
     subtotal_minor = 0
     max_ship_minor = 0
     total_units = 0
@@ -176,7 +178,7 @@ def render_cart_page(spec, paused=False):
         if slug not in ITEMS_META:
             notices.append(f"Item ({slug}) is sold out and was removed from your cart.")
             continue
-        title, unit, item_cur, unit_minor, max_qty, req_c, allow_n, ship_str, ship_minor = ITEMS_META[slug]
+        title, unit, item_cur, unit_minor, max_qty, req_c, allow_n, ship_str, ship_minor, ship_note_str = ITEMS_META[slug]
         if cur and cur != item_cur:
             notices.append(f"{title} uses {item_cur} and was skipped.")
             continue
@@ -186,12 +188,19 @@ def render_cart_page(spec, paused=False):
         subtotal_minor += line_minor
         if ship_minor > max_ship_minor:
             max_ship_minor = ship_minor
+        if ship_note_str:
+            existing = next((g for g in ship_note_groups if g[0] == ship_note_str), None)
+            if existing is not None:
+                existing[1].append(title)
+            else:
+                ship_note_groups.append((ship_note_str, [title]))
         total_units += qty
         any_contact = any_contact or req_c
         any_note = any_note or allow_n
         pairs.append(f"{slug}:{qty}")
         line_disp = f"{cur} {line_minor // 100}.{line_minor % 100:02d}"
         ship_attr = f' data-shipping="{ship_str}"' if ship_str else ""
+        ship_note_attr = f' data-shipping-note="{ship_note_str}"' if ship_note_str else ""
         ship_meta = f" · + {cur} {ship_str} flat shipping" if ship_str else ""
         step_html = ""
         if max_qty > 1:
@@ -205,7 +214,7 @@ def render_cart_page(spec, paused=False):
                 f"</div>"
             )
         rows_html.append(
-            f'<div class="cart-row" data-cart-row data-slug="{slug}" data-unit="{unit}"{ship_attr} data-currency="{cur}" '
+            f'<div class="cart-row" data-cart-row data-slug="{slug}" data-title="{title}" data-unit="{unit}"{ship_attr}{ship_note_attr} data-currency="{cur}" '
             f'data-qty="{qty}" data-max-qty="{max_qty}" data-require-contact="{1 if req_c else 0}" data-allow-note="{1 if allow_n else 0}">'
             f'<div class="cart-row-info"><a class="cart-row-title" href="/pay/{slug}">{title}</a>'
             f'<div class="cart-row-meta">{cur} {unit} each{ship_meta}</div></div>'
@@ -233,6 +242,11 @@ def render_cart_page(spec, paused=False):
         total_disp = f"{cur} {grand_minor // 100}.{grand_minor % 100:02d}"
         unit_word = "item" if total_units == 1 else "items"
         bd_hidden = "" if max_ship_minor > 0 else " hidden"
+        reqs_hidden = "" if ship_note_groups else " hidden"
+        if len(ship_note_groups) == 1:
+            reqs_inner = f"<p>{ship_note_groups[0][0]}</p>"
+        else:
+            reqs_inner = "".join(f"<p>{', '.join(ts)}: {note}</p>" for note, ts in ship_note_groups)
         contact_html = (
             '<fieldset class="contact-box" id="cart-contact-box">'
             '<legend class="contact-legend">How should the seller reach you? (enter at least one)</legend>'
@@ -256,7 +270,8 @@ def render_cart_page(spec, paused=False):
             f'<div class="cart-bd-row"><span>Flat shipping (once per order)</span><span id="cart-shipping">{ship_disp}</span></div>'
             f'</div>'
             f'<div class="amt-lbl">Total (<span id="cart-unit-count">{total_units} {unit_word}</span>)</div>'
-            f'<div class="amt" id="cart-grand-total">{total_disp}</div></div>'
+            f'<div class="amt" id="cart-grand-total">{total_disp}</div>'
+            f'<div class="ship-reqs{reqs_hidden}" id="cart-ship-reqs">{reqs_inner}</div></div>'
             f"{contact_html}{note_html}"
             f'<p class="muted cart-cap-note hidden" id="cart-cap-note" role="status" aria-live="polite"></p>'
             f'<button class="btn primary" id="cart-submit-btn" type="submit">Pay {total_disp} with Bitcoin</button>'
@@ -352,7 +367,11 @@ class CartServer:
                 if path == "/pay/poster":
                     return self.send_with_headers(
                         200, "text/html; charset=utf-8",
-                        single_item_html("poster", "Signed Poster", "20.00", "USD", 5, True, shipping="5.00").encode("utf-8"),
+                        single_item_html(
+                            "poster", "Signed Poster", "20.00", "USD", 5, True,
+                            shipping="5.00",
+                            shipping_note="We only ship to the continental 48 US states — email for elsewhere.",
+                        ).encode("utf-8"),
                     )
                 if path == f"/pay/{LONG_SLUG}":
                     return self.send_with_headers(
@@ -736,13 +755,15 @@ def main():
             watch_csp(shp, sherrs)
             pr = []
 
-            # 8a. Single-item /pay/poster ($20.00 + $5.00 flat shipping once per order)
+            # 8a. Single-item /pay/poster ($20.00 + $5.00 flat shipping once per order + shipping requirements note)
             shp.goto(srv.origin + "/pay/poster")
             shp.wait_for_timeout(150)
             if shp.inner_text("#pay-submit-btn").strip() != "Pay USD 25.00 with Bitcoin":
                 pr.append(f"qty=1 submit must include $5 shipping -> USD 25.00, got {shp.inner_text('#pay-submit-btn')!r}")
             if "Total: USD 25.00 (includes USD 5.00 shipping)" not in shp.inner_text("#qty-total"):
                 pr.append(f"qty=1 #qty-total unexpected: {shp.inner_text('#qty-total')!r}")
+            if "continental 48 US states" not in shp.inner_text(".ship-reqs"):
+                pr.append(f"/pay/poster must display shipping requirements note, got {shp.inner_text('.ship-reqs')!r}")
             shp.select_option("#quantity", "3")
             shp.wait_for_timeout(100)
             if shp.inner_text("#pay-submit-btn").strip() != "Pay USD 65.00 with Bitcoin":
@@ -766,7 +787,7 @@ def main():
                 pr.append(f"expected $92.99 incl. $8.00 shipping in bar, got {shp.inner_text('#cart-bar-total')!r}")
             pr.extend(overflow_problem(shp, "/pay shipping bar"))
 
-            # 8c. /pay/cart breakdown updates dynamically from $8 -> $5 -> hidden when removing shipped items.
+            # 8c. /pay/cart breakdown & #cart-ship-reqs update dynamically from $8 -> $5 -> hidden when removing shipped items.
             shp.goto(srv.origin + "/pay/cart?i=poster:2,hoodie:1,coffee:1")
             shp.wait_for_timeout(150)
             if not shp.is_visible("#cart-breakdown"):
@@ -777,19 +798,27 @@ def main():
                 pr.append(f"expected shipping USD 8.00, got {shp.inner_text('#cart-shipping')!r}")
             if shp.inner_text("#cart-grand-total").strip() != "USD 112.99":
                 pr.append(f"expected grand total USD 112.99, got {shp.inner_text('#cart-grand-total')!r}")
+            reqs_txt = shp.inner_text("#cart-ship-reqs").strip()
+            if "Signed Poster: We only ship to the continental 48 US states" not in reqs_txt or "Bitcoin Hoodie: Ships worldwide via tracked post." not in reqs_txt:
+                pr.append(f"expected both labeled shipping notes in #cart-ship-reqs, got {reqs_txt!r}")
             pr.extend(overflow_problem(shp, "/pay/cart shipping breakdown"))
 
-            # Remove hoodie ($8 shipping) -> shipping drops to poster's $5.00!
+            # Remove hoodie ($8 shipping) -> shipping drops to poster's $5.00 and #cart-ship-reqs simplifies to poster's note alone!
             shp.click('[data-slug="hoodie"] [data-cart-remove]')
             shp.wait_for_timeout(100)
             if shp.inner_text("#cart-subtotal").strip() != "USD 59.99" or shp.inner_text("#cart-shipping").strip() != "USD 5.00" or shp.inner_text("#cart-grand-total").strip() != "USD 64.99":
                 pr.append(f"removing hoodie should drop shipping to $5.00 -> total $64.99, got sub={shp.inner_text('#cart-subtotal')!r} ship={shp.inner_text('#cart-shipping')!r} total={shp.inner_text('#cart-grand-total')!r}")
+            reqs_after = shp.inner_text("#cart-ship-reqs").strip()
+            if reqs_after != "We only ship to the continental 48 US states — email for elsewhere.":
+                pr.append(f"removing hoodie should show single clean shipping note, got {reqs_after!r}")
 
-            # Remove poster ($5 shipping) -> only coffee (no shipping) remains -> #cart-breakdown hides!
+            # Remove poster ($5 shipping) -> only coffee (no shipping) remains -> #cart-breakdown and #cart-ship-reqs hide!
             shp.click('[data-slug="poster"] [data-cart-remove]')
             shp.wait_for_timeout(100)
             if shp.is_visible("#cart-breakdown"):
                 pr.append("#cart-breakdown must hide once all shipped items are removed")
+            if shp.is_visible("#cart-ship-reqs"):
+                pr.append("#cart-ship-reqs must hide once all items with shipping notes are removed")
             if shp.inner_text("#cart-grand-total").strip() != "USD 19.99" or shp.inner_text("#cart-submit-btn").strip() != "Pay USD 19.99 with Bitcoin":
                 pr.append(f"remaining unshipped item total mismatch: {shp.inner_text('#cart-grand-total')!r} / {shp.inner_text('#cart-submit-btn')!r}")
 

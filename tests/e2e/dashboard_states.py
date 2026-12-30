@@ -2648,6 +2648,7 @@ def main():
                         "slug": b["slug"], "title": b["title"], "description": b.get("description", ""),
                         "currency": b.get("currency", "USD"), "fixed_amount": b.get("fixed_amount"),
                         "shipping_amount": b.get("shipping_amount"),
+                        "shipping_note": b.get("shipping_note"),
                         "presets": b.get("presets", []), "allow_custom": b.get("allow_custom", True),
                         "min_sats": 1000, "max_sats": None, "allow_note": b.get("allow_note", False),
                         "return_url": b.get("return_url"),
@@ -2671,7 +2672,7 @@ def main():
                 rich_pl["patch_count"] += 1
                 for l in rich_pl["links"]:
                     if l["id"] == "pl_oversold":
-                        for k in ("kind", "title", "description", "fixed_amount", "shipping_amount", "return_url", "allow_note", "allow_quantity",
+                        for k in ("kind", "title", "description", "fixed_amount", "shipping_amount", "shipping_note", "return_url", "allow_note", "allow_quantity",
                                   "max_quantity", "stock_limit", "closes_at", "show_in_directory",
                                   "hide_when_sold_out", "sort_order", "require_contact"):
                             if k in b: l[k] = b[k]
@@ -2780,11 +2781,12 @@ def main():
             if p.input_value('[data-pl-edit-price="zine"]') != "15.00":
                 pr.append(f"Edit / Restock must prefill current price '15.00', got {p.input_value('[data-pl-edit-price=\"zine\"]')!r}")
             p.select_option('[data-pl-edit-kind="zine"]', "simple"); p.wait_for_timeout(100)
-            want(pr, "switching Store->Simple with stock/qty warns owner", p.inner_text('[data-pl-edit-kind-hint="zine"]'), "turning off buyer contact, flat shipping, stock limit, and quantity")
+            want(pr, "switching Store->Simple with stock/qty warns owner", p.inner_text('[data-pl-edit-kind-hint="zine"]'), "turning off buyer contact, shipping, stock limit, and quantity")
             p.select_option('[data-pl-edit-kind="zine"]', "store"); p.wait_for_timeout(100)
             p.fill('[data-pl-edit-title="zine"]', "Bitcoin Zine (Restocked)")
             p.fill('[data-pl-edit-price="zine"]', "19.50")
             p.fill('[data-pl-edit-shipping="zine"]', "4.50")
+            p.fill('[data-pl-edit-shipping-note="zine"]', "Continental 48 US states only.")
             p.fill('[data-pl-edit-stock="zine"]', "10")
             p.check('[data-pl-edit-contact="zine"]')
             p.click('[data-pl-edit-box="zine"] button:text-is("Remove photo")'); p.wait_for_timeout(300)
@@ -2792,7 +2794,7 @@ def main():
                 pr.append("Remove photo must call DELETE /api/v1/admin/pay-links/{id}/image")
             if p.locator('#pl-list-wrap [data-pl-slug="zine"] img.pl-thumb').count():
                 pr.append("thumbnail must disappear in-place after photo removal")
-            if p.input_value('[data-pl-edit-title="zine"]') != "Bitcoin Zine (Restocked)" or p.input_value('[data-pl-edit-price="zine"]') != "19.50" or p.input_value('[data-pl-edit-shipping="zine"]') != "4.50" or p.input_value('[data-pl-edit-stock="zine"]') != "10":
+            if p.input_value('[data-pl-edit-title="zine"]') != "Bitcoin Zine (Restocked)" or p.input_value('[data-pl-edit-price="zine"]') != "19.50" or p.input_value('[data-pl-edit-shipping="zine"]') != "4.50" or p.input_value('[data-pl-edit-shipping-note="zine"]') != "Continental 48 US states only." or p.input_value('[data-pl-edit-stock="zine"]') != "10":
                 pr.append("Remove photo must NOT wipe unsaved edits inside the open Edit / Restock drawer")
 
             # Small non-image file must be rejected client-side BEFORE upload (MIME check runs before size fast-path).
@@ -2827,11 +2829,12 @@ def main():
             p.click('[data-pl-edit-box="zine"] button:text-is("Save changes")'); p.wait_for_timeout(450)
             want(pr, "restocked pill clears oversold", p.inner_text("#pl-list-wrap"), "4 / 10 sold")
             want(pr, "updated price rendered on card after PATCH", p.inner_text('#pl-list-wrap [data-pl-slug="zine"]'), "USD 19.50 + USD 4.50 shipping")
+            want(pr, "updated shipping note rendered on card after PATCH", p.inner_text('#pl-list-wrap [data-pl-slug="zine"]'), "Shipping note: Continental 48 US states only.")
             want(pr, "Contact required subtitle rendered after PATCH", p.inner_text('#pl-list-wrap [data-pl-slug="zine"]'), "Contact required")
             if "Oversold" in p.inner_text("#pl-list-wrap"):
                 pr.append("Oversold pill must clear once restocked above sold_count")
-            if not rich_pl["last_patch"] or rich_pl["last_patch"].get("fixed_amount") != "19.50" or rich_pl["last_patch"].get("shipping_amount") != "4.50" or rich_pl["last_patch"].get("stock_limit") != 10 or not rich_pl["last_patch"].get("require_contact") or rich_pl["last_patch"].get("kind") != "store":
-                pr.append(f"PATCH must send kind='store', fixed_amount='19.50', shipping_amount='4.50', stock_limit=10 and require_contact=True, got {rich_pl['last_patch']!r}")
+            if not rich_pl["last_patch"] or rich_pl["last_patch"].get("fixed_amount") != "19.50" or rich_pl["last_patch"].get("shipping_amount") != "4.50" or rich_pl["last_patch"].get("shipping_note") != "Continental 48 US states only." or rich_pl["last_patch"].get("stock_limit") != 10 or not rich_pl["last_patch"].get("require_contact") or rich_pl["last_patch"].get("kind") != "store":
+                pr.append(f"PATCH must send kind='store', fixed_amount='19.50', shipping_amount='4.50', shipping_note, stock_limit=10 and require_contact=True, got {rich_pl['last_patch']!r}")
             if rich_pl["img_uploads"] != 1:
                 pr.append("Save changes with a chosen photo file must auto-upload it via POST .../image")
             if not p.locator('#pl-list-wrap [data-pl-slug="zine"] img.pl-thumb').count():
@@ -2900,6 +2903,7 @@ def main():
             want(pr, "blank price error shown", p.inner_text("#pl-form-msg"), "Enter a fixed price per item.")
             p.fill("#pl-fixed", "18")
             p.fill("#pl-shipping", "6.00")
+            p.fill("#pl-shipping-note", "We only ship to the continental 48 US states — email for elsewhere.")
             # Past close date must be rejected client-side before POST.
             p.fill("#pl-closes-at", "2020-01-01T12:00")
             p.click('#inv-links-body button:text-is("Create pay page")'); p.wait_for_timeout(150)
@@ -2917,13 +2921,14 @@ def main():
                 pr.append("Create pay page must POST /api/v1/admin/pay-links")
             else:
                 lc = rich_pl["last_create"]
-                if lc.get("kind") != "store" or lc.get("shipping_amount") != "6.00" or lc.get("presets") != [] or lc.get("allow_custom") is not False or not lc.get("allow_quantity") or lc.get("max_quantity") != 4 or lc.get("stock_limit") != 25 or not lc.get("hide_when_sold_out") or lc.get("sort_order") != -5 or not lc.get("require_contact") or not lc.get("allow_note"):
+                if lc.get("kind") != "store" or lc.get("shipping_amount") != "6.00" or lc.get("shipping_note") != "We only ship to the continental 48 US states — email for elsewhere." or lc.get("presets") != [] or lc.get("allow_custom") is not False or not lc.get("allow_quantity") or lc.get("max_quantity") != 4 or lc.get("stock_limit") != 25 or not lc.get("hide_when_sold_out") or lc.get("sort_order") != -5 or not lc.get("require_contact") or not lc.get("allow_note"):
                     pr.append(f"Rich store options mismatch in POST body: {lc!r}")
             if rich_pl["img_uploads"] != 2:
                 pr.append("Selecting #pl-photo on create must auto-upload via POST .../image")
             want(pr, "new item shows stock pill", p.inner_text("#pl-list-wrap"), "0 / 25 sold")
             want(pr, "new item shows One-page store pill", p.inner_text('#pl-list-wrap [data-pl-slug="bitcoin-mug"]'), "One-page store")
             want(pr, "new item shows flat shipping subtitle", p.inner_text('#pl-list-wrap [data-pl-slug="bitcoin-mug"]'), "USD 18.00 + USD 6.00 shipping")
+            want(pr, "new item shows shipping note", p.inner_text('#pl-list-wrap [data-pl-slug="bitcoin-mug"]'), "Shipping note: We only ship to the continental 48 US states — email for elsewhere.")
             want(pr, "new item shows Contact required subtitle", p.inner_text('#pl-list-wrap [data-pl-slug="bitcoin-mug"]'), "Contact required")
             if not p.locator('#pl-list-wrap [data-pl-slug="bitcoin-mug"] img.pl-thumb').count():
                 pr.append("newly created item with photo must display thumbnail")

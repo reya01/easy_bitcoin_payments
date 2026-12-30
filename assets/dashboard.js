@@ -4290,7 +4290,7 @@ function updateInvBadge(n) {
   b.classList.toggle("hidden", !count);
 }
 function plIsStoreLink(l) {
-  return !!(l && (l.kind === "store" || l.require_contact || l.shipping_amount || l.stock_limit !== null && l.stock_limit !== undefined || l.allow_quantity));
+  return !!(l && (l.kind === "store" || l.require_contact || l.shipping_amount || l.shipping_note || l.stock_limit !== null && l.stock_limit !== undefined || l.allow_quantity));
 }
 function plSafeThumbUrl(l) {
   if (!l || !l.id || !l.image_version) return null;
@@ -5069,6 +5069,7 @@ function renderPayLinksList() {
       if (l.allow_quantity && l.fixed_amount) sub += " · Qty up to " + (l.max_quantity || 10);
       if (l.require_contact) sub += " · Contact required";
       item.appendChild(el("div", sub, "muted"));
+      if (l.fixed_amount && l.shipping_note) item.appendChild(el("div", "Shipping note: " + l.shipping_note, "muted"));
       if (l.closes_at !== null && l.closes_at !== undefined) {
         var cLabel = plFormatCloseDate(l.closes_at);
         if (cLabel) item.appendChild(el("div", (l.closes_at <= nowSec ? "Closed " : "Closes ") + cLabel, "muted"));
@@ -5152,6 +5153,7 @@ function renderPayLinksList() {
         var eFixed = null;
         var eFixedL = null;
         var eShip = null;
+        var eShipNote = null;
         if (l.fixed_amount) {
           eFixed = el("input"); eFixed.type = "text"; eFixed.inputMode = "decimal"; eFixed.autocomplete = "off";
           eFixed.value = l.currency === "SATS" ? String(l.fixed_amount) : plFormatAmt(l.currency, l.fixed_amount);
@@ -5162,6 +5164,11 @@ function renderPayLinksList() {
           eShip.value = l.shipping_amount ? (l.currency === "SATS" ? String(l.shipping_amount) : plFormatAmt(l.currency, l.shipping_amount)) : "";
           eShip.placeholder = "Leave blank for none (e.g. " + plShippingPlaceholder(l.currency) + ")";
           eShip.setAttribute("data-pl-edit-shipping", l.slug);
+
+          eShipNote = el("input"); eShipNote.type = "text"; eShipNote.maxLength = 160; eShipNote.autocomplete = "off";
+          eShipNote.value = l.shipping_note || "";
+          eShipNote.placeholder = "e.g. Continental 48 US states only \u2014 email for elsewhere";
+          eShipNote.setAttribute("data-pl-edit-shipping-note", l.slug);
         }
         var eDesc = el("input"); eDesc.type = "text"; eDesc.maxLength = 240; eDesc.value = l.description || "";
         eDesc.setAttribute("data-pl-edit-desc", l.slug);
@@ -5184,6 +5191,12 @@ function renderPayLinksList() {
           eShipL.appendChild(eShip);
           ebox.appendChild(eShipL);
           ebox.appendChild(el("div", "Added once per order \u2014 never multiplied by quantity. In a multi-item cart, only the highest flat shipping fee applies. Leave blank for none.", "muted"));
+        }
+        if (eShipNote) {
+          var eShipNoteL = el("label", "Shipping requirements / note (optional)");
+          eShipNoteL.appendChild(eShipNote);
+          ebox.appendChild(eShipNoteL);
+          ebox.appendChild(el("div", "Shown to buyers before they pay (for example, regions you ship to or how to ask about other areas). Leave blank for none.", "muted"));
         }
         var eDescL = el("label", "Description (optional)"); eDescL.appendChild(eDesc); ebox.appendChild(eDescL);
         var eRetL = el("label", "Return page after paying (optional)"); eRetL.appendChild(eRet); ebox.appendChild(eRetL);
@@ -5248,9 +5261,9 @@ function renderPayLinksList() {
             eKindHint.textContent = "One-page store pages show up in Orders to fulfill when paid and alert your phone (when Phone alerts are on).";
             return;
           }
-          var hasStoreFlags = eReqContact.checked || !!(eShip && eShip.value.trim()) || eStock.value.trim() !== "" || !!(eAllowQty && eAllowQty.checked);
+          var hasStoreFlags = eReqContact.checked || !!(eShip && eShip.value.trim()) || !!(eShipNote && eShipNote.value.trim()) || eStock.value.trim() !== "" || !!(eAllowQty && eAllowQty.checked);
           eKindHint.textContent = hasStoreFlags
-            ? "Note: turning off buyer contact, flat shipping, stock limit, and quantity below is required for this page to act as a Simple pay page."
+            ? "Note: turning off buyer contact, shipping, stock limit, and quantity below is required for this page to act as a Simple pay page."
             : "Simple pay pages skip the Orders to fulfill checklist.";
         }
         eKind.addEventListener("change", function () {
@@ -5259,6 +5272,7 @@ function renderPayLinksList() {
         });
         eReqContact.addEventListener("change", syncEditKindHint);
         if (eShip) eShip.addEventListener("input", syncEditKindHint);
+        if (eShipNote) eShipNote.addEventListener("input", syncEditKindHint);
         eStock.addEventListener("input", syncEditKindHint);
         if (eAllowQty) eAllowQty.addEventListener("change", syncEditKindHint);
         syncEditKindHint();
@@ -5401,6 +5415,9 @@ function renderPayLinksList() {
           }
           if (eShip) {
             patch.shipping_amount = eShip.value.trim() || null;
+          }
+          if (eShipNote) {
+            patch.shipping_note = eShipNote.value.trim() || null;
           }
           if (eAllowQty && eMaxQty) {
             patch.allow_quantity = eAllowQty.checked;
@@ -5707,9 +5724,16 @@ function renderPayLinks() {
     fShip.placeholder = "Leave blank for none (e.g. " + plShippingPlaceholder(fCur.value) + ")";
     var fShipLabel = el("label", "Flat shipping (optional)"); fShipLabel.setAttribute("for", "pl-shipping");
     var fShipHint = el("div", "Charged once per order (same currency as price, never multiplied by quantity). In a multi-item cart, only the highest flat shipping fee applies.", "muted");
+    var fShipNote = el("input"); fShipNote.type = "text"; fShipNote.id = "pl-shipping-note"; fShipNote.maxLength = 160; fShipNote.autocomplete = "off";
+    fShipNote.placeholder = "e.g. Continental 48 US states only \u2014 email for elsewhere";
+    var fShipNoteLabel = el("label", "Shipping requirements / note (optional)"); fShipNoteLabel.setAttribute("for", "pl-shipping-note");
+    var fShipNoteHint = el("div", "Short note shown to buyers before they pay (for example, regions you ship to or how to ask about other areas).", "muted");
     shippingBox.appendChild(fShipLabel);
     shippingBox.appendChild(fShip);
     shippingBox.appendChild(fShipHint);
+    shippingBox.appendChild(fShipNoteLabel);
+    shippingBox.appendChild(fShipNote);
+    shippingBox.appendChild(fShipNoteHint);
     var fCustomWrap = el("label", "", "ack"); var fCustom = el("input"); fCustom.type = "checkbox"; fCustom.id = "pl-custom"; fCustom.checked = (initKind === "simple");
     fCustomWrap.appendChild(fCustom); fCustomWrap.appendChild(el("span", "Allow visitors to enter a custom amount"));
 
@@ -5809,6 +5833,7 @@ function renderPayLinks() {
         if (fAllowQty && !fAllowQty.dataset.edited) fAllowQty.checked = isStoreMode;
         if (!isStoreMode && !fFixed.dataset.edited) fFixed.value = "";
         if (!isStoreMode && !fShip.dataset.edited) fShip.value = "";
+        if (!isStoreMode && !fShipNote.dataset.edited) fShipNote.value = "";
         if (isStoreMode && !fPresets.dataset.edited) fPresets.value = "";
         if (onFixedChanged) onFixedChanged();
       }
@@ -5833,6 +5858,7 @@ function renderPayLinks() {
     fPresets.addEventListener("input", function () { fPresets.dataset.edited = fPresets.value.trim() ? "1" : ""; });
     fFixed.addEventListener("input", function () { fFixed.dataset.edited = fFixed.value.trim() ? "1" : ""; });
     fShip.addEventListener("input", function () { fShip.dataset.edited = fShip.value.trim() ? "1" : ""; });
+    fShipNote.addEventListener("input", function () { fShipNote.dataset.edited = fShipNote.value.trim() ? "1" : ""; });
     fCur.addEventListener("change", function () {
       fPresets.placeholder = plPresetsPlaceholder(fCur.value);
       if (PL.createKind === "store") fFixed.placeholder = plFixedPlaceholder(fCur.value);
@@ -6038,6 +6064,7 @@ function renderPayLinks() {
         currency: fCur.value,
         fixed_amount: fixedStr,
         shipping_amount: isStoreSubmit ? (fShip.value.trim() || null) : null,
+        shipping_note: isStoreSubmit ? (fShipNote.value.trim() || null) : null,
         presets: presets,
         allow_custom: isStoreSubmit ? false : fCustom.checked,
         allow_note: fNote.checked,

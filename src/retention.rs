@@ -303,8 +303,8 @@ mod tests {
         )
         .unwrap();
         c.execute(
-            "INSERT INTO unmatched_payments (id, store_id, rail, external_id, amount_sats, address, invoice_id, reason, created_at)
-             VALUES ('u1', 's', 'ark', 'ext1', 1000, 'addr', 'pl_old_with_unmatched', 'late', ?1)",
+            "INSERT INTO unmatched_payments (id, address, invoice_id, rail, amount_sats, reason, detected_at, created_at)
+             VALUES ('u1', 'addr', 'pl_old_with_unmatched', 'ark', 1000, 'late', ?1, ?1)",
             params![old],
         )
         .unwrap();

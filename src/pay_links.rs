@@ -9054,7 +9054,7 @@ mod tests {
     async fn flat_shipping_crud_orders_and_csv_roundtrip() {
         let db = Db::open(":memory:").unwrap();
         db.call(|conn| {
-            let s = store::create(conn, "Ship Shop")?;
+            let (s, _, _) = store::create(conn, "Ship Shop", None)?;
             let now = 1_700_000_000;
 
             // Variable-price page refuses flat shipping.

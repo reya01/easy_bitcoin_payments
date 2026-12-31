@@ -16,6 +16,8 @@ would look first, read [THREAT_MODEL.md](THREAT_MODEL.md).
 | The shop (WooCommerce plugin) | The store API key | Create, read and cancel shop invoices (`source = 'shop'`) for its orders. It cannot read standalone invoices or Pay Pages, sign in, change the payout address or move money: those routes take only the admin session. |
 | Anyone | Nothing | Checkout pages (`/i/{id}`), buyer receipt links (`/r/{token}`), public Pay Pages (`/pay`, `/pay/{slug}`), `/brand/logo`, `/.well-known/ebp-check/{token}`, static assets (including `/assets/embed.js`), `/api/v1/health`, and the setup wizard before setup is complete (all rate-limited where applicable). |
 
+The static `EBP_ADMIN_TOKEN` (`src/config.rs`, `src/routes/admin.rs`) is a **legacy read-only stopgap** for selected operator views (status, doctor, exports, help, settlements). Do not expand it into a general agent credential; scoped agent tokens, pairing, approval queue, audit and the capability matrix are planned in `ROADMAP.md` (v0.5).
+
 ## Where money can leave the server
 
 Only two ways:
@@ -67,6 +69,16 @@ Only two ways:
 - Code that is only used by tests or fuzz targets (for example the Rust
   `webhook::verify_signature`; the plugin checks signatures in PHP) is not reachable from the
   network.
+
+## Agent-safe design review
+
+For any new or substantially changed workflow, also check:
+
+- Can a merchant or buyer AI agent use it through a documented machine-readable API/contract with least privilege, or is the UI-only part an explicit human-only safety checkpoint?
+- Can an agent escalate, self-approve, or bypass a human approval? Are risky actions server-gated with owner approval and single-use confirmation?
+- Are credentials scoped, revocable, audited and rate-limited, and kept out of logs, prompts and tool output? `EBP_ADMIN_TOKEN` must stay a legacy read-only stopgap, not grow new privileges.
+- Is customer/order content treated as untrusted input (prompt-injection boundary), and are fields exposed to an agent limited to the minimum needed?
+- Does the beginner human path stay the default and work unchanged?
 
 ## A useful report
 

@@ -166,6 +166,17 @@ Server (a project we respect). It is for the merchants BTCPay does not reach.
 - Docs: condensed, DigitalOcean-first, steps say they are approximate (every host differs), and say
   plainly where a file is (no "ask the maintainer"). One-time secrets go in a password manager.
   Never tell a user to share passwords, API keys, signing secrets or recovery words with an AI.
+- **Design for merchant and buyer AI agents, not only human UI.** Here "agent" means a future AI
+  agent acting for a merchant or buyer, not the contributor AI reading this file. For every new or
+  substantially changed feature, add a documented machine-readable API/contract that an agent could
+  use with least-privilege capabilities, or state why the step is intentionally human-only. Keep
+  human safety checkpoints server-enforced: agents must never see or handle the admin password,
+  recovery words, signing secrets, backups, or unrestricted owner/store keys. Prefer stable IDs,
+  idempotency, preview/validate steps and structured errors over browser-only automation; add an
+  agent-path test where practical. Before adding new admin or storefront surfaces, follow the agent
+  capability/auth model on the roadmap (scoped tokens, pairing, approval queue, audit, capability
+  matrix); `EBP_ADMIN_TOKEN` is a legacy read-only stopgap and must not grow into a general agent
+  credential.
 - Release notes include **every step** for the reader, assuming they have no tools (for example, show
   how to get cosign before the verify command).
 - Do not edit the README unless asked. Do not add mockups; the owner prefers to see changes live.

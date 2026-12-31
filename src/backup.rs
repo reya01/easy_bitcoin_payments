@@ -498,11 +498,14 @@ pub fn open_in_place(bytes: &mut [u8], password: &str) -> Result<Vec<Entry>, App
     decode(plain.0)
 }
 
+struct BackupHeader {
+    header: [u8; HEADER_LEN],
+    nonce: [u8; 12],
+    key: zeroize::Zeroizing<[u8; 32]>,
+}
+
 /// Validate the 40-byte backup header and derive the AEAD key from `password`.
-fn parse_and_derive_key(
-    bytes: &[u8],
-    password: &str,
-) -> Result<([u8; HEADER_LEN], [u8; 12], zeroize::Zeroizing<[u8; 32]>), AppError> {
+fn parse_and_derive_key(bytes: &[u8], password: &str) -> Result<BackupHeader, AppError> {
     if bytes.len() < HEADER_LEN + crate::aead::TAG_LEN || &bytes[..8] != MAGIC {
         return Err(AppError::BadRequest(
             "this is not an Easy Bitcoin Payments backup file".into(),
@@ -517,7 +520,7 @@ fn parse_and_derive_key(
     let salt = &header[12..28];
     let nonce: [u8; 12] = header[28..40].try_into().map_err(|_| corrupt())?;
     let key = zeroize::Zeroizing::new(derive_key(password, salt, iterations));
-    Ok((header, nonce, key))
+    Ok(BackupHeader { header, nonce, key })
 }
 
 fn decrypt_failed() -> AppError {
@@ -528,15 +531,16 @@ fn decrypt_failed() -> AppError {
 
 /// Check the header and decrypt in place; returns the plaintext subslice.
 fn decrypt_in_place<'a>(bytes: &'a mut [u8], password: &str) -> Result<&'a mut [u8], AppError> {
-    let (header, nonce, key) = parse_and_derive_key(bytes, password)?;
-    crate::aead::open_in_place(&key, &nonce, &header, &mut bytes[HEADER_LEN..])
+    let hdr = parse_and_derive_key(bytes, password)?;
+    crate::aead::open_in_place(&hdr.key, &hdr.nonce, &hdr.header, &mut bytes[HEADER_LEN..])
         .ok_or_else(decrypt_failed)
 }
 
 /// Check the header and decrypt; the plaintext is the encoded entry list.
 fn decrypt(bytes: &[u8], password: &str) -> Result<Vec<u8>, AppError> {
-    let (header, nonce, key) = parse_and_derive_key(bytes, password)?;
-    crate::aead::open(&key, &nonce, &header, &bytes[HEADER_LEN..]).ok_or_else(decrypt_failed)
+    let hdr = parse_and_derive_key(bytes, password)?;
+    crate::aead::open(&hdr.key, &hdr.nonce, &hdr.header, &bytes[HEADER_LEN..])
+        .ok_or_else(decrypt_failed)
 }
 
 fn inspect_plain(buf: &[u8]) -> Result<Vec<(String, usize)>, AppError> {

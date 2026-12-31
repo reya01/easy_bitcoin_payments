@@ -77,17 +77,26 @@ fn secret() -> &'static [u8; 32] {
     })
 }
 
-fn sign(slug: &str, payload_hex: &str) -> String {
+fn sign_bound(slug: &str, client_ip: &str, payload_hex: &str) -> String {
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret());
-    let mut msg = Vec::with_capacity(slug.len() + 1 + payload_hex.len());
+    let extra = if client_ip.is_empty() {
+        0
+    } else {
+        1 + client_ip.len()
+    };
+    let mut msg = Vec::with_capacity(slug.len() + extra + 1 + payload_hex.len());
     msg.extend_from_slice(slug.as_bytes());
+    if !client_ip.is_empty() {
+        msg.push(0);
+        msg.extend_from_slice(client_ip.as_bytes());
+    }
     msg.push(b':');
     msg.extend_from_slice(payload_hex.as_bytes());
     let tag = hmac::sign(&key, &msg);
     hex::encode(tag.as_ref())
 }
 
-fn issue_at(slug: &str, now: i64, difficulty: u32) -> PowChallenge {
+fn issue_bound_at(slug: &str, client_ip: &str, now: i64, difficulty: u32) -> PowChallenge {
     let expiry = now.saturating_add(CHALLENGE_LIFETIME_SECS).max(0) as u64;
     let mut payload = Vec::with_capacity(24);
     payload.extend_from_slice(&expiry.to_be_bytes());
@@ -96,11 +105,15 @@ fn issue_at(slug: &str, now: i64, difficulty: u32) -> PowChallenge {
     rand::rngs::OsRng.fill_bytes(&mut random);
     payload.extend_from_slice(&random);
     let payload_hex = hex::encode(&payload);
-    let signature = sign(slug, &payload_hex);
+    let signature = sign_bound(slug, client_ip, &payload_hex);
     PowChallenge {
         token: format!("{payload_hex}.{signature}"),
         difficulty,
     }
+}
+
+fn issue_at(slug: &str, now: i64, difficulty: u32) -> PowChallenge {
+    issue_bound_at(slug, "", now, difficulty)
 }
 
 /// Issue a fresh signed challenge for this payment link at the base difficulty.
@@ -113,6 +126,17 @@ pub fn issue(slug: &str, now: i64) -> PowChallenge {
 pub fn issue_with_difficulty(slug: &str, now: i64, difficulty: u32) -> PowChallenge {
     issue_at(
         slug,
+        now,
+        difficulty.clamp(DIFFICULTY_BITS, HIGH_PRESSURE_DIFFICULTY_BITS),
+    )
+}
+
+/// Issue a fresh signed challenge bound to both `slug` and the normalized
+/// `client_ip` so pre-fetched challenges cannot be replayed from other IPs.
+pub fn issue_for_client(slug: &str, client_ip: &str, now: i64, difficulty: u32) -> PowChallenge {
+    issue_bound_at(
+        slug,
+        client_ip,
         now,
         difficulty.clamp(DIFFICULTY_BITS, HIGH_PRESSURE_DIFFICULTY_BITS),
     )
@@ -145,6 +169,33 @@ pub fn verify(slug: &str, token: &str, nonce: &str, now: i64) -> bool {
 /// Like [`verify`], distinguishing an expired challenge from an invalid or
 /// incomplete submission so the UI can show accurate recovery guidance.
 pub fn verify_outcome(slug: &str, token: &str, nonce: &str, now: i64) -> VerifyOutcome {
+    verify_outcome_bound(slug, "", token, nonce, now, 1)
+}
+
+/// Like [`verify_outcome`], binding the challenge HMAC to `client_ip` and
+/// enforcing a difficulty floor (`max(DIFFICULTY_BITS, required_difficulty - 2)`)
+/// so bots cannot harvest 14-bit challenges before 18-bit escalation hits while
+/// still granting real buyers a 1-tier grace band when pool pressure rises.
+pub fn verify_outcome_for_client(
+    slug: &str,
+    client_ip: &str,
+    token: &str,
+    nonce: &str,
+    now: i64,
+    required_difficulty: u32,
+) -> VerifyOutcome {
+    let min_difficulty = required_difficulty.saturating_sub(2).max(DIFFICULTY_BITS);
+    verify_outcome_bound(slug, client_ip, token, nonce, now, min_difficulty)
+}
+
+fn verify_outcome_bound(
+    slug: &str,
+    client_ip: &str,
+    token: &str,
+    nonce: &str,
+    now: i64,
+    min_difficulty: u32,
+) -> VerifyOutcome {
     let Some((payload_hex, signature_hex)) = token.split_once('.') else {
         return VerifyOutcome::Invalid;
     };
@@ -164,8 +215,17 @@ pub fn verify_outcome(slug: &str, token: &str, nonce: &str, now: i64) -> VerifyO
         return VerifyOutcome::Invalid;
     };
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret());
-    let mut msg = Vec::with_capacity(slug.len() + 1 + payload_hex.len());
+    let extra = if client_ip.is_empty() {
+        0
+    } else {
+        1 + client_ip.len()
+    };
+    let mut msg = Vec::with_capacity(slug.len() + extra + 1 + payload_hex.len());
     msg.extend_from_slice(slug.as_bytes());
+    if !client_ip.is_empty() {
+        msg.push(0);
+        msg.extend_from_slice(client_ip.as_bytes());
+    }
     msg.push(b':');
     msg.extend_from_slice(payload_hex.as_bytes());
     if hmac::verify(&key, &msg, &signature).is_err() {
@@ -180,7 +240,7 @@ pub fn verify_outcome(slug: &str, token: &str, nonce: &str, now: i64) -> VerifyO
         return VerifyOutcome::Invalid;
     }
     let difficulty = u32::from(u16::from_be_bytes(payload[8..10].try_into().unwrap()));
-    if difficulty == 0 || difficulty > 32 {
+    if difficulty == 0 || difficulty > 32 || difficulty < min_difficulty {
         return VerifyOutcome::Invalid;
     }
     let mut input = Vec::with_capacity(token.len() + 1 + nonce.len());
@@ -231,16 +291,51 @@ struct AttemptState {
 #[derive(Default)]
 struct OpenByIpState {
     map: HashMap<String, Vec<(String, i64)>>,
+    in_flight: HashMap<String, usize>,
     last_prune: Option<i64>,
 }
 
-/// Per-server attempt counter, post-PoW global create limiter, and per-IP
-/// open-invoice tracker for public Pay Pages.
+/// Waitlist PoW thresholds (30% / 50% / 75% of per-link 500 and global 5,000 caps).
+const WAITLIST_LINK_LOW_THRESHOLD: i64 = 150;
+const WAITLIST_LINK_MEDIUM_THRESHOLD: i64 = 250;
+const WAITLIST_LINK_HIGH_THRESHOLD: i64 = 375;
+const WAITLIST_TOTAL_LOW_THRESHOLD: i64 = 1_500;
+const WAITLIST_TOTAL_MEDIUM_THRESHOLD: i64 = 2_500;
+const WAITLIST_TOTAL_HIGH_THRESHOLD: i64 = 3_750;
+
+/// RAII reservation of one in-flight Pay Page invoice creation for a client IP
+/// bucket, ensuring concurrent bursts from one IP cannot race past
+/// `MAX_OPEN_INVOICES_PER_IP`.
+pub struct InFlightIpGuard {
+    state: Arc<Mutex<OpenByIpState>>,
+    key: String,
+    released: bool,
+}
+
+impl Drop for InFlightIpGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.in_flight.get_mut(&self.key) {
+            if *count <= 1 {
+                guard.in_flight.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Per-server attempt counter, post-PoW global create/waitlist limiters, and
+/// per-IP open-invoice & in-flight tracker for public Pay Pages.
 #[derive(Clone)]
 pub struct PowTracker {
     hash_state: Arc<RandomState>,
     attempts: Arc<Mutex<AttemptState>>,
     global_create: Arc<crate::ratelimit::SmoothLimiter>,
+    global_waitlist: Arc<crate::ratelimit::SmoothLimiter>,
     open_by_ip: Arc<Mutex<OpenByIpState>>,
 }
 
@@ -251,6 +346,9 @@ impl Default for PowTracker {
             attempts: Arc::new(Mutex::new(AttemptState::default())),
             global_create: Arc::new(crate::ratelimit::SmoothLimiter::new_global(
                 crate::pay_links::CREATE_GLOBAL_PER_MINUTE,
+            )),
+            global_waitlist: Arc::new(crate::ratelimit::SmoothLimiter::new_global(
+                crate::pay_links::WAITLIST_GLOBAL_PER_MINUTE,
             )),
             open_by_ip: Arc::new(Mutex::new(OpenByIpState::default())),
         }
@@ -270,11 +368,53 @@ impl PowTracker {
         self.global_create.allow("global")
     }
 
-    fn open_bucket_key(&self, map: &HashMap<String, Vec<(String, i64)>>, ip: &str) -> String {
-        if map.contains_key(ip) || map.len() < MAX_TRACKED_CLIENTS {
+    /// Global Pay Page waitlist-signup quota (`WAITLIST_GLOBAL_PER_MINUTE`),
+    /// enforced inside `POST /pay/{slug}/waitlist` ONLY after valid slug,
+    /// availability, contact, and PoW checks succeed.
+    pub fn allow_global_waitlist(&self) -> bool {
+        self.global_waitlist.allow("global")
+    }
+
+    fn open_bucket_key(&self, state: &OpenByIpState, ip: &str) -> String {
+        if state.map.contains_key(ip)
+            || state.in_flight.contains_key(ip)
+            || state.map.len().max(state.in_flight.len()) < MAX_TRACKED_CLIENTS
+        {
             ip.to_string()
         } else {
             overflow_shard_key(&self.hash_state, ip)
+        }
+    }
+
+    fn insert_open_invoice_locked(
+        &self,
+        state: &mut OpenByIpState,
+        ip: &str,
+        invoice_id: String,
+        expires_at: i64,
+        now: i64,
+    ) {
+        if state.map.len() >= MAX_TRACKED_CLIENTS
+            && state
+                .last_prune
+                .is_none_or(|prev| now < prev || now.saturating_sub(prev) >= PRUNE_INTERVAL_SECS)
+        {
+            state.last_prune = Some(now);
+            state.map.retain(|_, entries| {
+                entries.retain(|(_, exp)| *exp > now);
+                !entries.is_empty()
+            });
+        }
+        let key = self.open_bucket_key(state, ip);
+        let entries = state.map.entry(key).or_default();
+        entries.retain(|(_, exp)| *exp > now);
+        if !entries.iter().any(|(id, _)| id == &invoice_id) {
+            // Keep vector strictly bounded even in an overflow shard.
+            let cap = crate::pay_links::MAX_OPEN_INVOICES_PER_IP.saturating_mul(2);
+            if entries.len() >= cap {
+                entries.remove(0);
+            }
+            entries.push((invoice_id, expires_at));
         }
     }
 
@@ -300,10 +440,20 @@ impl PowTracker {
         }
     }
 
-    /// Reconcile `ip`'s tracked open invoice IDs with the subset SQLite confirmed
-    /// are still `pending`/`underpaid` and unexpired (freeing slots immediately
-    /// when a customer pays or cancels an order).
-    pub fn retain_open_invoice_ids(&self, ip: &str, still_open: &[String], now: i64) {
+    /// Reconcile `ip`'s tracked open invoice IDs using the `checked_candidates`
+    /// snapshot that SQLite verified, removing ONLY expired IDs or checked IDs
+    /// that SQLite confirmed are no longer open — so an overlapping request's
+    /// newly created invoice is never wiped.
+    pub fn reconcile_open_invoice_ids(
+        &self,
+        ip: &str,
+        checked_candidates: &[String],
+        still_open: &[String],
+        now: i64,
+    ) {
+        if checked_candidates.is_empty() {
+            return;
+        }
         let mut state = self.open_by_ip.lock().unwrap_or_else(|e| e.into_inner());
         let key = if state.map.contains_key(ip) {
             ip.to_string()
@@ -313,42 +463,97 @@ impl PowTracker {
             return;
         };
         if let Some(entries) = state.map.get_mut(&key) {
-            entries.retain(|(id, exp)| *exp > now && still_open.iter().any(|s| s == id));
+            entries.retain(|(id, exp)| {
+                *exp > now
+                    && (!checked_candidates.iter().any(|c| c == id)
+                        || still_open.iter().any(|s| s == id))
+            });
             if entries.is_empty() {
                 state.map.remove(&key);
             }
         }
     }
 
+    /// Legacy helper kept for existing unit tests; reconciles every currently
+    /// tracked ID for `ip` against `still_open`.
+    pub fn retain_open_invoice_ids(&self, ip: &str, still_open: &[String], now: i64) {
+        let checked = self.candidate_open_invoice_ids(ip, now);
+        self.reconcile_open_invoice_ids(ip, &checked, still_open, now);
+    }
+
     /// Record a newly created open Pay Page invoice for `ip`.
     pub fn record_open_invoice(&self, ip: &str, invoice_id: String, expires_at: i64, now: i64) {
         let mut state = self.open_by_ip.lock().unwrap_or_else(|e| e.into_inner());
-        if state.map.len() >= MAX_TRACKED_CLIENTS
-            && state
-                .last_prune
-                .is_none_or(|prev| now < prev || now.saturating_sub(prev) >= PRUNE_INTERVAL_SECS)
-        {
-            state.last_prune = Some(now);
-            state.map.retain(|_, entries| {
-                entries.retain(|(_, exp)| *exp > now);
-                !entries.is_empty()
-            });
-        }
-        let key = self.open_bucket_key(&state.map, ip);
-        let entries = state.map.entry(key).or_default();
-        entries.retain(|(_, exp)| *exp > now);
-        if !entries.iter().any(|(id, _)| id == &invoice_id) {
-            // Keep vector strictly bounded even in an overflow shard.
-            let cap = crate::pay_links::MAX_OPEN_INVOICES_PER_IP.saturating_mul(2);
-            if entries.len() >= cap {
-                entries.remove(0);
-            }
-            entries.push((invoice_id, expires_at));
-        }
+        self.insert_open_invoice_locked(&mut state, ip, invoice_id, expires_at, now);
     }
 
-    fn recent_attempts(&self, ip: &str, now: i64) -> u32 {
-        let state = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+    /// Atomically promote an in-flight reservation into a tracked open invoice
+    /// under the same mutex so there is neither a double-count window nor a
+    /// gap between releasing `in_flight` and recording the new `invoice_id`.
+    pub fn commit_open_invoice(
+        &self,
+        mut guard: InFlightIpGuard,
+        ip: &str,
+        invoice_id: String,
+        expires_at: i64,
+        now: i64,
+    ) {
+        let mut state = self.open_by_ip.lock().unwrap_or_else(|e| e.into_inner());
+        self.insert_open_invoice_locked(&mut state, ip, invoice_id, expires_at, now);
+        if let Some(count) = state.in_flight.get_mut(&guard.key) {
+            if *count <= 1 {
+                state.in_flight.remove(&guard.key);
+            } else {
+                *count -= 1;
+            }
+        }
+        guard.released = true;
+    }
+
+    /// Atomically reserve an in-flight open-invoice slot for `ip` (rejecting
+    /// with `None` if `max(confirmed_open, live_tracked_open) + in_flight >= max_open`)
+    /// AND evaluate then increment the per-IP attempt counter so concurrent
+    /// bursts from one IP cannot race past `MAX_OPEN_INVOICES_PER_IP` or
+    /// `IP_ATTEMPTS_BEFORE_POW`.
+    pub fn try_claim_create_turn(
+        &self,
+        ip: &str,
+        confirmed_open: usize,
+        max_open: usize,
+        open_invoices: i64,
+        open_for_link: i64,
+        now: i64,
+    ) -> Option<(InFlightIpGuard, Option<u32>)> {
+        let guard = {
+            let mut state = self.open_by_ip.lock().unwrap_or_else(|e| e.into_inner());
+            let key = self.open_bucket_key(&state, ip);
+            let tracked_open = if let Some(entries) = state.map.get_mut(&key) {
+                entries.retain(|(_, exp)| *exp > now);
+                let len = entries.len();
+                if len == 0 {
+                    state.map.remove(&key);
+                }
+                len
+            } else {
+                0
+            };
+            let current = state.in_flight.get(&key).copied().unwrap_or(0);
+            if confirmed_open.max(tracked_open).saturating_add(current) >= max_open {
+                return None;
+            }
+            state.in_flight.insert(key.clone(), current + 1);
+            InFlightIpGuard {
+                state: Arc::clone(&self.open_by_ip),
+                key,
+                released: false,
+            }
+        };
+        let required_bits =
+            self.check_and_note_attempt_for_link(ip, open_invoices, open_for_link, now);
+        Some((guard, required_bits))
+    }
+
+    fn recent_attempts_locked(&self, state: &AttemptState, ip: &str, now: i64) -> u32 {
         if let Some((start, count)) = state.map.get(ip) {
             return if now.saturating_sub(*start) < ATTEMPT_WINDOW_SECS {
                 *count
@@ -369,9 +574,7 @@ impl PowTracker {
         0
     }
 
-    /// Count one Pay Page POST attempt for this client.
-    pub fn note_attempt(&self, ip: &str, now: i64) {
-        let mut state = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+    fn bump_attempt_locked(&self, state: &mut AttemptState, ip: &str, now: i64) {
         if state.map.len() >= MAX_TRACKED_CLIENTS
             && state
                 .last_prune
@@ -399,6 +602,97 @@ impl PowTracker {
             *entry = (now, 0);
         }
         entry.1 = entry.1.saturating_add(1);
+    }
+
+    fn recent_attempts(&self, ip: &str, now: i64) -> u32 {
+        let state = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        self.recent_attempts_locked(&state, ip, now)
+    }
+
+    /// Count one Pay Page POST attempt for this client.
+    pub fn note_attempt(&self, ip: &str, now: i64) {
+        let mut state = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        self.bump_attempt_locked(&mut state, ip, now);
+    }
+
+    fn difficulty_from_counts(
+        attempts: u32,
+        open_invoices: i64,
+        open_for_link: i64,
+    ) -> Option<u32> {
+        if open_invoices >= OPEN_INVOICE_HIGH_THRESHOLD
+            || open_for_link >= PER_LINK_HIGH_THRESHOLD
+            || attempts >= IP_ATTEMPTS_HIGH_POW
+        {
+            Some(HIGH_PRESSURE_DIFFICULTY_BITS)
+        } else if open_invoices >= OPEN_INVOICE_MEDIUM_THRESHOLD
+            || open_for_link >= PER_LINK_MEDIUM_THRESHOLD
+            || attempts >= IP_ATTEMPTS_MEDIUM_POW
+        {
+            Some(MEDIUM_PRESSURE_DIFFICULTY_BITS)
+        } else if open_invoices >= OPEN_INVOICE_THRESHOLD
+            || open_for_link >= PER_LINK_OPEN_THRESHOLD
+            || attempts >= IP_ATTEMPTS_BEFORE_POW
+        {
+            Some(DIFFICULTY_BITS)
+        } else {
+            None
+        }
+    }
+
+    fn difficulty_from_waitlist(
+        attempts: u32,
+        link_waitlist: i64,
+        total_waitlist: i64,
+    ) -> Option<u32> {
+        if link_waitlist >= WAITLIST_LINK_HIGH_THRESHOLD
+            || total_waitlist >= WAITLIST_TOTAL_HIGH_THRESHOLD
+            || attempts >= IP_ATTEMPTS_HIGH_POW
+        {
+            Some(HIGH_PRESSURE_DIFFICULTY_BITS)
+        } else if link_waitlist >= WAITLIST_LINK_MEDIUM_THRESHOLD
+            || total_waitlist >= WAITLIST_TOTAL_MEDIUM_THRESHOLD
+            || attempts >= IP_ATTEMPTS_MEDIUM_POW
+        {
+            Some(MEDIUM_PRESSURE_DIFFICULTY_BITS)
+        } else if link_waitlist >= WAITLIST_LINK_LOW_THRESHOLD
+            || total_waitlist >= WAITLIST_TOTAL_LOW_THRESHOLD
+            || attempts >= IP_ATTEMPTS_BEFORE_POW
+        {
+            Some(DIFFICULTY_BITS)
+        } else {
+            None
+        }
+    }
+
+    fn check_and_note_attempt_for_link(
+        &self,
+        ip: &str,
+        open_invoices: i64,
+        open_for_link: i64,
+        now: i64,
+    ) -> Option<u32> {
+        let mut state = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        let attempts = self.recent_attempts_locked(&state, ip, now);
+        let diff = Self::difficulty_from_counts(attempts, open_invoices, open_for_link);
+        self.bump_attempt_locked(&mut state, ip, now);
+        diff
+    }
+
+    /// Atomically evaluate waitlist PoW difficulty and increment the client's
+    /// attempt counter so concurrent bursts cannot skip waitlist PoW.
+    pub fn check_and_note_waitlist_attempt(
+        &self,
+        ip: &str,
+        link_waitlist: i64,
+        total_waitlist: i64,
+        now: i64,
+    ) -> Option<u32> {
+        let mut state = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        let attempts = self.recent_attempts_locked(&state, ip, now);
+        let diff = Self::difficulty_from_waitlist(attempts, link_waitlist, total_waitlist);
+        self.bump_attempt_locked(&mut state, ip, now);
+        diff
     }
 
     /// Should this GET/POST use the proof-of-work path?
@@ -429,24 +723,21 @@ impl PowTracker {
         now: i64,
     ) -> Option<u32> {
         let attempts = self.recent_attempts(ip, now);
-        if open_invoices >= OPEN_INVOICE_HIGH_THRESHOLD
-            || open_for_link >= PER_LINK_HIGH_THRESHOLD
-            || attempts >= IP_ATTEMPTS_HIGH_POW
-        {
-            Some(HIGH_PRESSURE_DIFFICULTY_BITS)
-        } else if open_invoices >= OPEN_INVOICE_MEDIUM_THRESHOLD
-            || open_for_link >= PER_LINK_MEDIUM_THRESHOLD
-            || attempts >= IP_ATTEMPTS_MEDIUM_POW
-        {
-            Some(MEDIUM_PRESSURE_DIFFICULTY_BITS)
-        } else if open_invoices >= OPEN_INVOICE_THRESHOLD
-            || open_for_link >= PER_LINK_OPEN_THRESHOLD
-            || attempts >= IP_ATTEMPTS_BEFORE_POW
-        {
-            Some(DIFFICULTY_BITS)
-        } else {
-            None
-        }
+        Self::difficulty_from_counts(attempts, open_invoices, open_for_link)
+    }
+
+    /// Adaptive PoW difficulty for waitlist signups, driven by per-link and
+    /// global waitlist saturation rather than open invoice counts (which are
+    /// normally zero on scheduled drops and sold-out items).
+    pub fn difficulty_for_waitlist(
+        &self,
+        ip: &str,
+        link_waitlist: i64,
+        total_waitlist: i64,
+        now: i64,
+    ) -> Option<u32> {
+        let attempts = self.recent_attempts(ip, now);
+        Self::difficulty_from_waitlist(attempts, link_waitlist, total_waitlist)
     }
 }
 
@@ -761,5 +1052,153 @@ mod tests {
         assert!(tracker
             .candidate_open_invoice_ids("ip1", now + 901)
             .is_empty());
+    }
+
+    #[test]
+    fn ip_bound_pow_rejects_cross_ip_replay_and_low_difficulty_hoarding() {
+        let now = 80_000;
+        let ch14 = issue_for_client("coffee", "203.0.113.10", now, DIFFICULTY_BITS);
+        let nonce14 = solve(&ch14, 0);
+        // Wrong IP cannot verify a challenge issued to another IP.
+        assert_eq!(
+            verify_outcome_for_client(
+                "coffee",
+                "203.0.113.11",
+                &ch14.token,
+                &nonce14,
+                now + 1,
+                DIFFICULTY_BITS,
+            ),
+            VerifyOutcome::Invalid
+        );
+        // A 14-bit challenge is rejected when required difficulty escalated to 18 bits
+        // (floor is 18 - 2 = 16 bits).
+        assert_eq!(
+            verify_outcome_for_client(
+                "coffee",
+                "203.0.113.10",
+                &ch14.token,
+                &nonce14,
+                now + 1,
+                HIGH_PRESSURE_DIFFICULTY_BITS,
+            ),
+            VerifyOutcome::Invalid
+        );
+        // Same 14-bit challenge still passes under 16-bit medium escalation (1-tier grace)
+        // and from the matching IP.
+        assert_eq!(
+            verify_outcome_for_client(
+                "coffee",
+                "203.0.113.10",
+                &ch14.token,
+                &nonce14,
+                now + 1,
+                MEDIUM_PRESSURE_DIFFICULTY_BITS,
+            ),
+            VerifyOutcome::Valid
+        );
+        // Single-use still enforced after success.
+        assert_eq!(
+            verify_outcome_for_client(
+                "coffee",
+                "203.0.113.10",
+                &ch14.token,
+                &nonce14,
+                now + 2,
+                DIFFICULTY_BITS,
+            ),
+            VerifyOutcome::Invalid
+        );
+    }
+
+    #[test]
+    fn reconcile_preserves_concurrent_new_invoices_and_inflight_caps_burst() {
+        let now = 90_000;
+        let tracker = PowTracker::new();
+        tracker.record_open_invoice("ip1", "inv_old".into(), now + 900, now);
+        // Overlapping request snapshotted only `inv_old` before another request created `inv_new`.
+        let snapshot = vec!["inv_old".to_string()];
+        tracker.record_open_invoice("ip1", "inv_new".into(), now + 900, now);
+        // SQLite confirms `inv_old` is closed -> reconcile removes ONLY `inv_old`, preserving `inv_new`.
+        tracker.reconcile_open_invoice_ids("ip1", &snapshot, &[], now);
+        assert_eq!(
+            tracker.candidate_open_invoice_ids("ip1", now),
+            vec!["inv_new"]
+        );
+
+        // With 1 live invoice already tracked (`inv_new`) and max_open = 3, only 2 more
+        // concurrent claims can proceed; a 3rd concurrent claim is rejected with None.
+        let (g1, d1) = tracker
+            .try_claim_create_turn("ip1", 1, 3, 0, 0, now)
+            .expect("2nd slot");
+        assert_eq!(d1, None);
+        let (g2, d2) = tracker
+            .try_claim_create_turn("ip1", 1, 3, 0, 0, now)
+            .expect("3rd slot");
+        assert_eq!(d2, None);
+        assert!(
+            tracker
+                .try_claim_create_turn("ip1", 1, 3, 0, 0, now)
+                .is_none(),
+            "4th concurrent turn must be rejected before wallet/DB creation"
+        );
+        // Promoting g1 atomically moves it from in_flight to tracked open without
+        // opening a gap for an overlapping request with stale confirmed_open = 0.
+        tracker.commit_open_invoice(g1, "ip1", "inv_2".into(), now + 900, now);
+        assert!(
+            tracker
+                .try_claim_create_turn("ip1", 0, 3, 0, 0, now)
+                .is_none(),
+            "tracked_open (2) + remaining in_flight (1) == 3 must still block stale burst"
+        );
+        // Dropping g2 without committing (failed request) frees one slot.
+        drop(g2);
+        let (_g3, d3) = tracker
+            .try_claim_create_turn("ip1", 2, 3, 0, 0, now)
+            .expect("freed slot");
+        assert_eq!(d3, None);
+    }
+
+    #[test]
+    fn waitlist_pow_scales_with_waitlist_counts_and_global_quota_caps() {
+        let now = 100_000;
+        let tracker = PowTracker::new();
+        assert_eq!(tracker.difficulty_for_waitlist("ip_w", 0, 0, now), None);
+        assert_eq!(
+            tracker.difficulty_for_waitlist("ip_w", WAITLIST_LINK_LOW_THRESHOLD, 0, now),
+            Some(DIFFICULTY_BITS)
+        );
+        assert_eq!(
+            tracker.difficulty_for_waitlist("ip_w", WAITLIST_LINK_MEDIUM_THRESHOLD, 0, now),
+            Some(MEDIUM_PRESSURE_DIFFICULTY_BITS)
+        );
+        assert_eq!(
+            tracker.difficulty_for_waitlist("ip_w", WAITLIST_LINK_HIGH_THRESHOLD, 0, now),
+            Some(HIGH_PRESSURE_DIFFICULTY_BITS)
+        );
+        assert_eq!(
+            tracker.difficulty_for_waitlist("ip_w", 0, WAITLIST_TOTAL_LOW_THRESHOLD, now),
+            Some(DIFFICULTY_BITS)
+        );
+        assert_eq!(
+            tracker.difficulty_for_waitlist("ip_w", 0, WAITLIST_TOTAL_HIGH_THRESHOLD, now),
+            Some(HIGH_PRESSURE_DIFFICULTY_BITS)
+        );
+        // After IP_ATTEMPTS_BEFORE_POW attempts, waitlist requires PoW even at 0 rows.
+        for _ in 0..IP_ATTEMPTS_BEFORE_POW {
+            assert_eq!(
+                tracker.check_and_note_waitlist_attempt("ip_w2", 0, 0, now),
+                None
+            );
+        }
+        assert_eq!(
+            tracker.check_and_note_waitlist_attempt("ip_w2", 0, 0, now),
+            Some(DIFFICULTY_BITS)
+        );
+        // Global waitlist quota admits up to WAITLIST_GLOBAL_PER_MINUTE and rejects beyond.
+        for _ in 0..crate::pay_links::WAITLIST_GLOBAL_PER_MINUTE {
+            assert!(tracker.allow_global_waitlist());
+        }
+        assert!(!tracker.allow_global_waitlist());
     }
 }

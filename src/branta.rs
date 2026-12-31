@@ -188,7 +188,7 @@ pub fn pay_page_hourly_subcap(monthly_cap: i64) -> i64 {
 pub fn home_summary(conn: &Connection, mode: &str) -> &'static str {
     let enabled = is_enabled(conn).unwrap_or(false);
     if enabled {
-        if key_error(conn).ok().flatten().is_some() {
+        if key_error(conn).ok().flatten().is_some() || !has_api_key(conn).unwrap_or(false) {
             "on_problem"
         } else if mode == "live" {
             "on_production"
@@ -818,6 +818,21 @@ pub async fn process_once(
     Ok(registered)
 }
 
+fn skip_pay_page_subcap_if_hit(conn: &Connection, cap: i64, now: i64) -> Result<usize, AppError> {
+    let pp_month = used_since_for_source(conn, "pay_page", month_start_unix(now))?;
+    let pp_hour = used_since_for_source(conn, "pay_page", now.saturating_sub(3_600))?;
+    if pp_month >= pay_page_monthly_subcap(cap) || pp_hour >= pay_page_hourly_subcap(cap) {
+        let skipped = conn.execute(
+            "UPDATE branta_outbox
+             SET status = 'skipped_cap', last_error = 'Pay Page safety cap reached', updated_at = ?1
+             WHERE status = 'pending' AND source = 'pay_page' AND next_attempt_at <= ?1",
+            params![now],
+        )?;
+        return Ok(skipped);
+    }
+    Ok(0)
+}
+
 async fn process_once_with_cache(
     db: &Db,
     environment: BrantaEnvironment,
@@ -832,8 +847,17 @@ async fn process_once_with_cache(
             if !is_enabled(conn)? || key_error(conn)?.is_some() {
                 return Ok(BatchGate::Disabled);
             }
-            let Some(api_key) = load_api_key(conn)? else {
-                return Ok(BatchGate::Disabled);
+            let api_key = match load_api_key(conn) {
+                Ok(Some(k)) => k,
+                Ok(None) => return Ok(BatchGate::Disabled),
+                Err(_) => {
+                    let _ = settings::set(
+                        conn,
+                        KEY_ERROR,
+                        "Your saved Branta API key could not be read (the server's encryption key may have changed). Paste your key again in Settings \u{2192} Safety \u{2192} Wallet checkmark (Branta).",
+                    );
+                    return Ok(BatchGate::Disabled);
+                }
             };
 
             // If the owner turned off Pay Page Branta verification, immediately
@@ -905,6 +929,9 @@ async fn process_once_with_cache(
                     params![now],
                 )?;
                 return Ok(BatchGate::PausedAtCap);
+            }
+            if pay_pages_enabled(conn)? {
+                let _ = skip_pay_page_subcap_if_hit(conn, cap, now)?;
             }
 
             // Prioritize interactive lazy Ark-only rows (where the buyer just
@@ -2136,6 +2163,113 @@ mod tests {
             })
             .await
             .unwrap();
+        });
+    }
+
+    #[test]
+    fn home_summary_flags_missing_key_and_gate1_skips_pay_page_subcap_backlog() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let db = test_db();
+            let now = now_unix();
+            db.call(move |c| {
+                // Enabled without a saved API key must report `on_problem`, never `on_production`.
+                c.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, '1')
+                     ON CONFLICT(key) DO UPDATE SET value = '1'",
+                    params![KEY_ENABLED],
+                )?;
+                assert_eq!(home_summary(c, "live"), "on_problem");
+
+                // Save a corrupted encrypted key -> process_once_with_cache must persist KEY_ERROR
+                // so Home flips to `on_problem` instead of silently returning Err.
+                c.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, 'enc:v1:corrupted')
+                     ON CONFLICT(key) DO UPDATE SET value = 'enc:v1:corrupted'",
+                    params![KEY_API_KEY_ENC],
+                )?;
+                Ok::<_, AppError>(())
+            })
+            .await
+            .unwrap();
+
+            let mut cache = None;
+            let res = process_once_with_cache(&db, BrantaEnvironment::Staging, None, &mut cache)
+                .await
+                .unwrap();
+            assert_eq!(res, (0, false, 0));
+            let summary_after_corrupt = db
+                .call(|c| Ok::<_, AppError>((home_summary(c, "live"), status(c)?.key_error)))
+                .await
+                .unwrap();
+            assert_eq!(summary_after_corrupt.0, "on_problem");
+            assert!(summary_after_corrupt.1.is_some());
+
+            // Save a real key, saturate pay_page hourly subcap, and insert 25 pending pay_page rows
+            // ahead of 1 pending shop row -> Gate 1 helper must bulk-skip all pending pay_page rows
+            // so the shop row is never starved behind 25 pay_page rows.
+            db.call(move |c| {
+                save_settings(c, true, Some("branta_test_key"), true, 500)?;
+                for i in 0..MAX_PAY_PAGE_HOURLY_CAP {
+                    c.execute(
+                        "INSERT INTO branta_outbox (
+                            invoice_id, source, ark_address, bolt11, dedup_key,
+                            ttl_secs, expires_at, status, attempts, next_attempt_at,
+                            registered_at, created_at, updated_at
+                        ) VALUES (?1, 'pay_page', ?2, NULL, ?3, 900, ?4, 'registered', 1, ?5, ?5, ?5, ?5)",
+                        params![
+                            format!("reg_pp_{i}"),
+                            format!("ark1regpp{i:024}"),
+                            format!("reg_pp_{i}:a:"),
+                            now + 900,
+                            now
+                        ],
+                    )?;
+                }
+                for i in 0..25 {
+                    c.execute(
+                        "INSERT INTO branta_outbox (
+                            invoice_id, source, ark_address, bolt11, dedup_key,
+                            ttl_secs, expires_at, status, attempts, next_attempt_at,
+                            created_at, updated_at
+                        ) VALUES (?1, 'pay_page', ?2, NULL, ?3, 900, ?4, 'pending', 0, ?5, ?5, ?5)",
+                        params![
+                            format!("pend_pp_{i}"),
+                            format!("ark1pendpp{i:023}"),
+                            format!("pend_pp_{i}:a:"),
+                            now + 900,
+                            now - 10
+                        ],
+                    )?;
+                }
+                c.execute(
+                    "INSERT INTO branta_outbox (
+                        invoice_id, source, ark_address, bolt11, dedup_key,
+                        ttl_secs, expires_at, status, attempts, next_attempt_at,
+                        created_at, updated_at
+                    ) VALUES ('pend_shop_1', 'shop', 'ark1pendshop000000000000000001', NULL, 'pend_shop_1:a:', 900, ?1, 'pending', 0, ?2, ?2, ?2)",
+                    params![now + 900, now - 5],
+                )?;
+                Ok::<_, AppError>(())
+            })
+            .await
+            .unwrap();
+
+            let (skipped_pp, remaining_shop) = db
+                .call(move |c| {
+                    let s = status(c)?;
+                    let skipped = skip_pay_page_subcap_if_hit(c, s.monthly_cap, now)?;
+                    let shop_pend: i64 = c.query_row(
+                        "SELECT COUNT(*) FROM branta_outbox WHERE status = 'pending' AND source = 'shop'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    Ok::<_, AppError>((skipped, shop_pend))
+                })
+                .await
+                .unwrap();
+            assert_eq!(skipped_pp, 25);
+            assert_eq!(remaining_shop, 1);
         });
     }
 }

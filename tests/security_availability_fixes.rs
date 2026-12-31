@@ -815,3 +815,208 @@ async fn dos_hardening_admin_api_split_static_assets_pay_page_caps_waiters_and_p
         "one IP flooding PasswordlessSignIn must only evict its own entries"
     );
 }
+
+#[tokio::test]
+async fn pre_release_security_hardening_shared_nat_concurrent_burst_and_q_ver() {
+    use easy_bitcoin_payments::{pay_links, ratelimit};
+
+    let config = Arc::new(Config {
+        public_base_url: "http://localhost:8080".into(),
+        public_rate_limit_per_min: 1000,
+        trust_proxy_headers: true,
+        ..Config::default()
+    });
+    let db = Db::open(":memory:").unwrap();
+    let (shop, api_key, _) = db
+        .call(|conn| store::create(conn, "Hardening Shop", None))
+        .await
+        .unwrap();
+    db.call(|conn| {
+        easy_bitcoin_payments::settings::set(conn, "setup_wallet_created", "true")?;
+        easy_bitcoin_payments::settings::set(conn, "setup_backup_confirmed", "true")?;
+        easy_bitcoin_payments::settings::set(conn, "setup_token_verified", "true")?;
+        easy_bitcoin_payments::settings::set(conn, "setup_complete", "true")?;
+        pay_links::set_enabled(conn, true)
+    })
+    .await
+    .unwrap();
+    let state = AppState {
+        db,
+        config,
+        rates: Arc::new(RateService::new()),
+        wallet: Arc::new(StubWallet),
+        webhooks: Arc::new(WebhookEmitter::new(5)),
+        pow: easy_bitcoin_payments::pow::PowTracker::new(),
+        logo_cache: easy_bitcoin_payments::routes::brand::LogoCache::new(),
+        pay_link_image_cache: easy_bitcoin_payments::routes::pay_links::PayLinkImageCache::new(),
+    };
+    let app = router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (cookie, _csrf) = owner_session(&base, &state).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Shared-NAT isolation: exhausting `anon_per_ip` on IP A (unauthenticated probes
+    //    or forged Bearer on unauth entry path `/admin/session`) must NEVER lock out a
+    //    signed-in owner or valid shop on that SAME IP A.
+    let nat_ip = "198.51.100.77";
+    let mut anon_hit_429 = false;
+    for _ in 0..(ratelimit::ADMIN_API_ANON_PER_IP_PER_MINUTE + 5) {
+        let r = client
+            .get(format!("{base}/admin/session"))
+            .header("host", "localhost")
+            .header("x-forwarded-for", nat_ip)
+            .bearer_auth("ebp_forged_entry_probe")
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 429 {
+            anon_hit_429 = true;
+            break;
+        }
+    }
+    assert!(
+        anon_hit_429,
+        "forged Bearer on /admin/session must still stay in anon_per_ip and hit 429"
+    );
+    let same_nat_owner = client
+        .get(format!("{base}/api/v1/admin/status"))
+        .header("host", "localhost")
+        .header("x-forwarded-for", nat_ip)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        same_nat_owner.status(),
+        200,
+        "unauthenticated anon_per_ip flood on shared NAT must NOT lock out signed-in owner on same IP"
+    );
+    let same_nat_shop = client
+        .get(format!("{base}/api/v1/invoices"))
+        .header("host", "localhost")
+        .header("x-forwarded-for", nat_ip)
+        .bearer_auth(&api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        same_nat_shop.status(),
+        200,
+        "unauthenticated anon_per_ip flood on shared NAT must NOT lock out valid shop on same IP"
+    );
+
+    // 2. Forged Bearer 404 flood across many IPs is refunded from `cred_global` so a
+    //    distributed probe never exhausts the authenticated global bucket.
+    for ip_idx in 1..=20u8 {
+        let r = client
+            .get(format!("{base}/api/v1/does-not-exist-{ip_idx}"))
+            .header("host", "localhost")
+            .header("x-forwarded-for", format!("198.51.100.{ip_idx}"))
+            .bearer_auth("ebp_forged_404_probe")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+    }
+
+    // 3. Concurrent burst of 5 simultaneous POST /pay/{slug} from one IP creates at most
+    //    MAX_OPEN_INVOICES_PER_IP (3) open invoices and returns 429 for the remaining 2.
+    let sid = shop.id.clone();
+    let link = state
+        .db
+        .call(move |c| {
+            pay_links::create(
+                c,
+                &sid,
+                pay_links::CreatePayLink {
+                    slug: "shirt".into(),
+                    title: "Bitcoin Tee".into(),
+                    currency: "SATS".into(),
+                    fixed_amount: Some("5000".into()),
+                    kind: "store".into(),
+                    custom_questions: vec![pay_links::CustomQuestion {
+                        id: String::new(),
+                        label: "Size".into(),
+                        kind: "select".into(),
+                        options: vec!["S".into(), "M".into(), "L".into()],
+                        required: true,
+                    }],
+                    ..Default::default()
+                },
+                now_unix(),
+            )
+        })
+        .await
+        .unwrap();
+    let q_id = link.custom_questions[0].id.clone();
+    let q_field = format!("q_{q_id}");
+    let q_ver_ok = pay_links::questions_fingerprint(&link.custom_questions);
+
+    // Stale q_ver mismatch must return 409 Conflict (never silently mislabel).
+    let stale_q = client
+        .post(format!("{base}/pay/shirt"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .header("x-forwarded-for", "198.51.100.40")
+        .form(&[("q_ver", "deadbeef00000000"), (q_field.as_str(), "M")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_q.status(), 409);
+
+    // Fire 5 simultaneous valid submissions from one IP (all within 5/min per-IP limit).
+    let mut burst = Vec::new();
+    for _ in 0..5 {
+        let c = client.clone();
+        let url = format!("{base}/pay/shirt");
+        let qf = q_field.clone();
+        let qv = q_ver_ok.clone();
+        burst.push(tokio::spawn(async move {
+            c.post(url)
+                .header("host", "localhost")
+                .header("sec-fetch-site", "same-origin")
+                .header("x-forwarded-for", "198.51.100.55")
+                .form(&[("q_ver", qv.as_str()), (qf.as_str(), "M")])
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }));
+    }
+    let mut ok_303 = 0usize;
+    let mut blocked_429 = 0usize;
+    for h in burst {
+        match h.await.unwrap() {
+            303 => ok_303 += 1,
+            429 => blocked_429 += 1,
+            other => panic!("unexpected burst status: {other}"),
+        }
+    }
+    assert_eq!(
+        ok_303,
+        pay_links::MAX_OPEN_INVOICES_PER_IP,
+        "concurrent burst from one IP must create at most MAX_OPEN_INVOICES_PER_IP invoices"
+    );
+    assert_eq!(blocked_429, 5 - pay_links::MAX_OPEN_INVOICES_PER_IP);
+
+    // 4. Missing-slug waitlist submission returns clean 404 (never 500).
+    let missing_wl = client
+        .post(format!("{base}/pay/ghost-drop/waitlist"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .header("x-forwarded-for", "198.51.100.60")
+        .form(&[("contact_email", "buyer@example.com")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_wl.status(), 404);
+}

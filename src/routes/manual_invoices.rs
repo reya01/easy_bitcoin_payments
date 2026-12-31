@@ -320,14 +320,28 @@ pub(crate) async fn issue_lightning(
     match result {
         Ok(ln) => {
             let id = invoice_id.to_string();
+            let check_now = now_unix();
             state
                 .db
                 .call(move |conn| {
-                    invoice::set_lightning_invoice(conn, &id, &ln.bolt11, ln.identifier.as_deref())?;
+                    use rusqlite::OptionalExtension;
+                    let tx = conn.transaction()?;
+                    let still_open: Option<(String, i64)> = tx
+                        .query_row(
+                            "SELECT status, expires_at FROM invoices WHERE id = ?1",
+                            rusqlite::params![&id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    if !matches!(still_open, Some((ref st, exp)) if st == "pending" && exp > check_now)
+                    {
+                        return Ok(());
+                    }
+                    invoice::set_lightning_invoice(&tx, &id, &ln.bolt11, ln.identifier.as_deref())?;
                     // Remember the fee shown, like checkout does. Keep the largest
                     // estimate seen while pending so a late refresh never lowers
                     // tolerance for an already-issued BOLT11 or mutates a paid row.
-                    conn.execute(
+                    tx.execute(
                         "UPDATE invoices
                          SET metadata_json = json_set(
                              metadata_json,
@@ -337,6 +351,7 @@ pub(crate) async fn issue_lightning(
                          WHERE id = ?1 AND status = 'pending' AND json_valid(metadata_json)",
                         rusqlite::params![id, fee],
                     )?;
+                    tx.commit()?;
                     Ok(())
                 })
                 .await
@@ -653,6 +668,11 @@ pub async fn fresh_lightning(
         .call(move |conn| manual_invoice::get(conn, &store_id, &id))
         .await?
         .ok_or(AppError::NotFound)?;
+    if m.invoice.status != crate::models::InvoiceStatus::Pending {
+        return Err(AppError::Conflict(
+            "This invoice is no longer open, so it gets no new Lightning invoice.".into(),
+        ));
+    }
     if m.bolt11.is_none() || !lightning_expiry(&m).is_some_and(|t| t > now) {
         return Err(AppError::Unavailable(
             "The wallet could not make a Lightning invoice just now. The Ark option still works; try again in a few minutes.".into(),

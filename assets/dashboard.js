@@ -5219,9 +5219,9 @@ function plBuildOrderCard(o, isHandled) {
     var handleVal = (o.buyer_contact && o.buyer_contact.handle) ? String(o.buyer_contact.handle).trim() : "";
     if (emailVal) {
       cRow.appendChild(makeCopyAction("Copy email", emailVal));
-      if (/^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/.test(emailVal)) {
+      if (/^[^\s@<>"?&#%]+@[^\s@<>"?&#%]+\.[^\s@<>"?&#%]+$/.test(emailVal)) {
         var mailLink = el("a", "Email buyer", "btn small");
-        mailLink.href = "mailto:" + emailVal + "?subject=" + encodeURIComponent("Your order: " + (o.pay_link_title || "Bitcoin payment"));
+        mailLink.href = "mailto:" + encodeURIComponent(emailVal).replace(/%40/g, "@") + "?subject=" + encodeURIComponent("Your order: " + (o.pay_link_title || "Bitcoin payment"));
         cRow.appendChild(mailLink);
       }
     }
@@ -5740,9 +5740,9 @@ function renderPayLinksList() {
             }
             if (entry.email) {
               rowActs.appendChild(mkWlCopy("Copy email", entry.email));
-              if (/^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/.test(entry.email)) {
+              if (/^[^\s@<>"?&#%]+@[^\s@<>"?&#%]+\.[^\s@<>"?&#%]+$/.test(entry.email)) {
                 var mLink = el("a", "Email", "btn small");
-                mLink.href = "mailto:" + entry.email + "?subject=" + encodeURIComponent(l.title + " is available!");
+                mLink.href = "mailto:" + encodeURIComponent(entry.email).replace(/%40/g, "@") + "?subject=" + encodeURIComponent(l.title + " is available!");
                 rowActs.appendChild(mLink);
               }
             }

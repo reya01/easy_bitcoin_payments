@@ -371,46 +371,92 @@ impl AnalyticsWindow {
     }
 }
 
-fn query_top_pay_link_item(
-    conn: &rusqlite::Connection,
-    since: Option<i64>,
-) -> Result<Option<Value>, AppError> {
-    let row: Option<(String, i64, i64)> = conn
-        .query_row(
-            "SELECT title, SUM(units) AS total_units, COUNT(DISTINCT inv_id) AS order_count
-             FROM (
-                 SELECT li.invoice_id AS inv_id, li.title_snapshot AS title, li.quantity AS units
-                 FROM invoice_line_items li
-                 JOIN invoices i ON i.id = li.invoice_id
-                 WHERE i.source = 'pay_link'
-                   AND i.status IN ('paid', 'overpaid')
-                   AND (?1 IS NULL OR COALESCE(i.paid_at, i.created_at) >= ?1)
-                 UNION ALL
-                 SELECT i.id AS inv_id,
-                        TRIM(json_extract(i.metadata_json, '$.pay_link_title')) AS title,
-                        MAX(1, COALESCE(CAST(json_extract(i.metadata_json, '$.pay_link_qty') AS INTEGER), 1)) AS units
-                 FROM invoices i
-                 WHERE i.source = 'pay_link'
-                   AND i.status IN ('paid', 'overpaid')
-                   AND (?1 IS NULL OR COALESCE(i.paid_at, i.created_at) >= ?1)
-                   AND NOT EXISTS (SELECT 1 FROM invoice_line_items li WHERE li.invoice_id = i.id)
-                   AND json_type(i.metadata_json, '$.pay_link_title') = 'text'
-                   AND TRIM(json_extract(i.metadata_json, '$.pay_link_title')) <> ''
-             )
-             GROUP BY title
-             ORDER BY total_units DESC, order_count DESC, title ASC
-             LIMIT 1",
-            params![since],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+fn pick_top_item(map: &std::collections::HashMap<String, (i64, i64)>) -> Option<Value> {
+    map.iter()
+        .max_by(
+            |(title_a, (units_a, orders_a)), (title_b, (units_b, orders_b))| {
+                units_a
+                    .cmp(units_b)
+                    .then_with(|| orders_a.cmp(orders_b))
+                    .then_with(|| title_b.cmp(title_a))
+            },
         )
-        .optional()?;
-    Ok(row.map(|(title, units, orders)| {
-        json!({
-            "title": title,
-            "units": units,
-            "orders": orders,
+        .map(|(title, &(units, orders))| {
+            json!({
+                "title": title,
+                "units": units,
+                "orders": orders,
+            })
         })
-    }))
+}
+
+/// Compute top-selling Pay Page item for `7d`, `30d`, and `all` in a single
+/// pass over paid `pay_link` invoices (driving from `idx_invoices_pay_link_open`
+/// into `idx_invoice_line_items_invoice`, and guarding legacy JSON with
+/// `json_valid`).
+fn query_top_pay_link_items(
+    conn: &rusqlite::Connection,
+    d7_start: i64,
+    d30_start: i64,
+) -> Result<(Option<Value>, Option<Value>, Option<Value>), AppError> {
+    use std::collections::HashMap;
+    let mut by_d7: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut by_d30: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut by_all: HashMap<String, (i64, i64)> = HashMap::new();
+
+    let mut stmt = conn.prepare(
+        "SELECT inv_id, MIN(ts), title, SUM(units)
+         FROM (
+             SELECT i.id AS inv_id,
+                    COALESCE(i.paid_at, i.created_at) AS ts,
+                    li.title_snapshot AS title,
+                    li.quantity AS units
+             FROM invoices i
+             JOIN invoice_line_items li ON li.invoice_id = i.id
+             WHERE i.source = 'pay_link'
+               AND i.status IN ('paid', 'overpaid')
+             UNION ALL
+             SELECT i.id AS inv_id,
+                    COALESCE(i.paid_at, i.created_at) AS ts,
+                    TRIM(json_extract(i.metadata_json, '$.pay_link_title')) AS title,
+                    MAX(1, COALESCE(CAST(json_extract(i.metadata_json, '$.pay_link_qty') AS INTEGER), 1)) AS units
+             FROM invoices i
+             WHERE i.source = 'pay_link'
+               AND i.status IN ('paid', 'overpaid')
+               AND NOT EXISTS (SELECT 1 FROM invoice_line_items li WHERE li.invoice_id = i.id)
+               AND json_valid(i.metadata_json)
+               AND json_type(i.metadata_json, '$.pay_link_title') = 'text'
+               AND TRIM(json_extract(i.metadata_json, '$.pay_link_title')) <> ''
+         )
+         GROUP BY inv_id, title",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (ts, title, units) = row?;
+        let add = |m: &mut HashMap<String, (i64, i64)>, t: &str, u: i64| {
+            let e = m.entry(t.to_string()).or_insert((0, 0));
+            e.0 = e.0.saturating_add(u);
+            e.1 = e.1.saturating_add(1);
+        };
+        add(&mut by_all, &title, units);
+        if ts >= d30_start {
+            add(&mut by_d30, &title, units);
+        }
+        if ts >= d7_start {
+            add(&mut by_d7, &title, units);
+        }
+    }
+    Ok((
+        pick_top_item(&by_d7),
+        pick_top_item(&by_d30),
+        pick_top_item(&by_all),
+    ))
 }
 
 fn read_home_analytics(conn: &rusqlite::Connection, now: i64) -> Result<Value, AppError> {
@@ -464,15 +510,27 @@ fn read_home_analytics(conn: &rusqlite::Connection, now: i64) -> Result<Value, A
         }
     }
 
+    // Fold abandoned unpaid Pay Page checkouts pruned by 7-day retention back
+    // into `finished_count` so `30d` and `All` conversion rates never drift up.
+    let pruned = crate::retention::read_pruned_pay_link_counts(conn);
+    all.finished_count = all.finished_count.saturating_add(pruned.all.max(0));
+
     let has_activity = all.paid_count > 0 || all.finished_count > 0;
     if has_activity {
-        // 2. Paid/overpaid invoices in the last 60 days (covers 7d, prior 7d,
-        //    30d, prior 30d, and the 7-day sparkline buckets in one indexed scan).
+        // 2. Paid/overpaid invoices in the last 60 days using an indexed UNION ALL
+        //    over `idx_invoices_paid_at` and `idx_invoices_created` (avoiding a
+        //    `COALESCE(paid_at, created_at)` predicate that defeats indexes).
         let mut stmt = conn.prepare(
-            "SELECT COALESCE(paid_at, created_at), paid_sats, source
+            "SELECT paid_at, paid_sats, source
              FROM invoices
              WHERE status IN ('paid', 'overpaid')
-               AND COALESCE(paid_at, created_at) >= ?1",
+               AND paid_at >= ?1
+             UNION ALL
+             SELECT created_at, paid_sats, source
+             FROM invoices
+             WHERE status IN ('paid', 'overpaid')
+               AND paid_at IS NULL
+               AND created_at >= ?1",
         )?;
         let rows = stmt.query_map(params![d60_start], |r| {
             Ok((
@@ -524,26 +582,31 @@ fn read_home_analytics(conn: &rusqlite::Connection, now: i64) -> Result<Value, A
             params![d7_start, d30_start],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-        d7.finished_count = f7;
+        let d7_min_day = d7_start.div_euclid(ANALYTICS_DAY);
+        let d30_min_day = d30_start.div_euclid(ANALYTICS_DAY);
+        let mut pruned_7d: i64 = 0;
+        let mut pruned_30d: i64 = 0;
+        for (&day, &cnt) in &pruned.days {
+            if cnt <= 0 {
+                continue;
+            }
+            if day >= d30_min_day {
+                pruned_30d = pruned_30d.saturating_add(cnt);
+            }
+            if day >= d7_min_day {
+                pruned_7d = pruned_7d.saturating_add(cnt);
+            }
+        }
+        d7.finished_count = f7.saturating_add(pruned_7d);
         d7.paid_created_count = p7;
-        d30.finished_count = f30;
+        d30.finished_count = f30.saturating_add(pruned_30d);
         d30.paid_created_count = p30;
     }
 
-    let top_d7 = if d7.pay_link_paid > 0 {
-        query_top_pay_link_item(conn, Some(d7_start))?
+    let (top_d7, top_d30, top_all) = if all.pay_link_paid > 0 {
+        query_top_pay_link_items(conn, d7_start, d30_start)?
     } else {
-        None
-    };
-    let top_d30 = if d30.pay_link_paid > 0 {
-        query_top_pay_link_item(conn, Some(d30_start))?
-    } else {
-        None
-    };
-    let top_all = if all.pay_link_paid > 0 {
-        query_top_pay_link_item(conn, None)?
-    } else {
-        None
+        (None, None, None)
     };
 
     let max_day_sats = daily_sats.iter().copied().max().unwrap_or(0);
@@ -2103,5 +2166,51 @@ mod status_snapshot_tests {
         assert_eq!(bars[6]["level"], 10);
         assert_eq!(bars[0]["sales_sats"], 0);
         assert_eq!(bars[0]["level"], 0);
+    }
+
+    #[tokio::test]
+    async fn analytics_folds_pruned_pay_links_and_survives_malformed_metadata() {
+        let db = Db::open(":memory:").unwrap();
+        let now = 1_780_000_000_i64;
+        db.call(move |c| {
+            let (s, _, _) = crate::store::create(c, "Robust Shop", None)?;
+            // Paid Pay Page invoice with valid metadata + another with malformed metadata_json
+            c.execute(
+                "INSERT INTO invoices (id, store_id, source, status, amount_sats, paid_sats, ark_address, created_at, expires_at, paid_at, metadata_json)
+                 VALUES
+                   ('p_ok', ?1, 'pay_link', 'paid', 20000, 20000, 'ark1_p_ok', ?2, ?3, ?2, '{\"pay_link_title\":\"Coffee\",\"pay_link_qty\":2}'),
+                   ('p_bad_json', ?1, 'pay_link', 'paid', 10000, 10000, 'ark1_p_bad', ?2, ?3, ?2, '{not valid json'),
+                   ('exp_10d', ?1, 'pay_link', 'expired', 10000, 0, 'ark1_exp_10d', ?4, ?5, NULL, '{}'),
+                   ('exp_40d', ?1, 'pay_link', 'expired', 10000, 0, 'ark1_exp_40d', ?6, ?7, NULL, '{}')",
+                params![
+                    &s.id,
+                    now - ANALYTICS_DAY,
+                    now,
+                    now - 10 * ANALYTICS_DAY,
+                    now - 10 * ANALYTICS_DAY + 900,
+                    now - 40 * ANALYTICS_DAY,
+                    now - 40 * ANALYTICS_DAY + 900,
+                ],
+            )?;
+            let before = read_home_analytics(c, now)?;
+            assert_eq!(before["d30"]["finished_count"], 3);
+            assert_eq!(before["all"]["finished_count"], 4);
+            assert_eq!(before["d7"]["top_item"]["title"], "Coffee");
+            assert_eq!(before["d7"]["top_item"]["units"], 2);
+
+            // Sweep prunes both 10d-old and 40d-old unpaid pay_links; conversion denominators
+            // must remain identical (`d30` finished = 3, `all` finished = 4).
+            let swept = crate::retention::sweep_at(c, now)?;
+            assert_eq!(swept.unpaid_pay_links, 2);
+
+            let after = read_home_analytics(c, now)?;
+            assert_eq!(after["d30"]["finished_count"], 3);
+            assert_eq!(after["d30"]["conversion_pct"], before["d30"]["conversion_pct"]);
+            assert_eq!(after["all"]["finished_count"], 4);
+            assert_eq!(after["all"]["conversion_pct"], before["all"]["conversion_pct"]);
+            Ok::<_, AppError>(())
+        })
+        .await
+        .unwrap();
     }
 }

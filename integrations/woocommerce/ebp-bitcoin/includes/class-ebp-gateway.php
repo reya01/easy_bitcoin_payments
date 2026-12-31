@@ -197,36 +197,125 @@ class EBP_Gateway extends WC_Payment_Gateway {
 	}
 
 	/**
+	 * Resolve the client IP for checkout throttling.
+	 *
+	 * Defaults strictly to REMOTE_ADDR so an attacker cannot bypass or spoof
+	 * limits via X-Real-IP / X-Forwarded-For. Sites behind a trusted reverse
+	 * proxy can opt in with `add_filter( 'ebp_checkout_trust_proxy_headers', '__return_true' )`,
+	 * which inspects X-Forwarded-For from right to left (taking the rightmost
+	 * public IP appended by the trusted proxy chain).
+	 */
+	private function checkout_client_ip() {
+		$remote = ! empty( $_SERVER['REMOTE_ADDR'] )
+			? trim( (string) sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) )
+			: '';
+		$trust_proxy = (bool) apply_filters( 'ebp_checkout_trust_proxy_headers', false );
+		if ( $trust_proxy && ! empty( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) {
+			$raw_xff = (string) sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] ) );
+			$parts   = array_reverse( explode( ',', $raw_xff ) );
+			foreach ( $parts as $candidate ) {
+				$candidate = trim( $candidate );
+				if ( '' !== $candidate && false !== filter_var( $candidate, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
+					return $candidate;
+				}
+			}
+		}
+		return $remote;
+	}
+
+	/**
+	 * Canonicalize a public IP for rate-limit bucketing (collapsing IPv6 to /56
+	 * so rotating addresses within one /64 allocation shares a single bucket).
+	 * Returns empty string for invalid, loopback, private, or reserved IPs.
+	 */
+	private function canonical_public_ip_bucket( $ip ) {
+		$ip = trim( (string) $ip );
+		if ( '' === $ip || false === filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
+			return '';
+		}
+		$packed = @inet_pton( $ip );
+		if ( false === $packed ) {
+			return '';
+		}
+		if ( 16 === strlen( $packed ) ) {
+			// Unwrap IPv4-mapped IPv6 (::ffff:a.b.c.d) to its IPv4 address.
+			if ( 0 === substr_compare( $packed, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff", 0, 12 ) ) {
+				$v4 = @inet_ntop( substr( $packed, 12, 4 ) );
+				if ( false === $v4 || false === filter_var( $v4, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
+					return '';
+				}
+				return $v4;
+			}
+			// Mask IPv6 to /56 (keep first 7 bytes, zero remaining 9 bytes).
+			$masked = substr( $packed, 0, 7 ) . str_repeat( "\x00", 9 );
+			$ntop   = @inet_ntop( $masked );
+			return false === $ntop ? '' : ( $ntop . '/56' );
+		}
+		$ntop = @inet_ntop( $packed );
+		return false === $ntop ? '' : $ntop;
+	}
+
+	/**
 	 * Lightweight per-public-IP rate limit for new unpaid Bitcoin checkouts (10 per 10 min)
 	 * so an unauthenticated guest-checkout bot cannot flood the payment server or
 	 * burn Branta verification codes. Existing order retries, shop admins, and
-	 * loopback/private proxy IPs (so local tests and shops behind unconfigured
-	 * proxies never lock out real shoppers) are exempt.
+	 * loopback/private IPs (so local tests and unconfigured proxy setups never
+	 * lock out real shoppers) are exempt.
 	 */
 	private function check_checkout_rate_limit() {
 		if ( function_exists( 'current_user_can' ) && current_user_can( 'manage_woocommerce' ) ) {
 			return true;
 		}
-		if ( ! function_exists( 'get_transient' ) || ! function_exists( 'set_transient' ) ) {
+		$bucket_ip = $this->canonical_public_ip_bucket( $this->checkout_client_ip() );
+		if ( '' === $bucket_ip ) {
 			return true;
 		}
-		$ip = '';
-		if ( class_exists( 'WC_Geolocation' ) ) {
-			$ip = (string) WC_Geolocation::get_ip_address();
-		} elseif ( ! empty( $_SERVER['REMOTE_ADDR'] ) ) {
-			$ip = sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) );
-		}
-		$ip = trim( $ip );
-		if ( '' === $ip || false === filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
-			return true;
-		}
-		$key    = 'ebp_chk_' . substr( hash( 'sha256', $ip ), 0, 24 );
 		$window = 10 * MINUTE_IN_SECONDS;
 		$limit  = (int) apply_filters( 'ebp_checkout_ip_limit_per_10min', 10 );
 		if ( $limit <= 0 ) {
 			return true;
 		}
-		$now   = time();
+		$key = 'ebp_chk_' . substr( hash( 'sha256', $bucket_ip ), 0, 24 );
+
+		// When a persistent external object cache (Redis/Memcached) is active, use
+		// atomic cache increments to avoid RMW races and never touch wp_options.
+		if ( function_exists( 'wp_using_ext_object_cache' ) && wp_using_ext_object_cache() && function_exists( 'wp_cache_add' ) && function_exists( 'wp_cache_incr' ) ) {
+			$group = 'ebp_ratelimit';
+			if ( wp_cache_add( $key, 1, $group, $window ) ) {
+				return true;
+			}
+			$count = wp_cache_incr( $key, 1, $group );
+			if ( false === $count ) {
+				wp_cache_set( $key, 1, $group, $window );
+				return true;
+			}
+			return (int) $count <= $limit;
+		}
+
+		if ( ! function_exists( 'get_transient' ) || ! function_exists( 'set_transient' ) ) {
+			return true;
+		}
+		$now = time();
+
+		// Guard wp_options against transient-row bloat during a distributed IP flood:
+		// cap distinct new transient keys created per 10-minute window.
+		$global_limit = (int) apply_filters( 'ebp_checkout_global_limit_per_10min', 120 );
+		if ( $global_limit > 0 ) {
+			$g_key   = 'ebp_chk_global';
+			$g_state = get_transient( $g_key );
+			if ( ! is_array( $g_state ) || empty( $g_state['start'] ) || ( $now - (int) $g_state['start'] ) >= $window ) {
+				set_transient( $g_key, array( 'start' => $now, 'count' => 1 ), $window );
+			} else {
+				$g_count = (int) ( $g_state['count'] ?? 0 );
+				if ( $g_count >= $global_limit ) {
+					return false;
+				}
+				$g_state['count'] = $g_count + 1;
+				$g_remaining      = max( 1, $window - ( $now - (int) $g_state['start'] ) );
+				set_transient( $g_key, $g_state, $g_remaining );
+			}
+		}
+
 		$state = get_transient( $key );
 		if ( ! is_array( $state ) || empty( $state['start'] ) || ( $now - (int) $state['start'] ) >= $window ) {
 			set_transient(

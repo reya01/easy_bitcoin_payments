@@ -618,16 +618,22 @@ pub async fn limit(State(limiter): State<Arc<RateLimiter>>, req: Request, next: 
 }
 
 /// Split rate-limiters for `/admin` and `/api/` traffic:
-/// - Requests without a session cookie or Bearer header use the tighter `anon_*`
-///   buckets and can never touch `cred_global`.
-/// - Requests carrying a session cookie or Bearer header check `cred_per_ip`
-///   STRICTLY BEFORE `cred_global` so one noisy IP cannot drain the global pool;
-///   forged credentials that return `401` also charge `anon_per_ip`, capping a
-///   single IP at `ADMIN_API_ANON_PER_IP_PER_MINUTE` forged attempts/min.
+/// - Requests without a session cookie or Bearer header (plus unauthenticated
+///   entry/login routes like `/admin`, `/admin/session`, `/admin/login*`) use
+///   the tighter `anon_*` buckets and can never touch `cred_global`.
+/// - Requests carrying a session cookie or Bearer header check `forged_per_ip`
+///   and `cred_per_ip` STRICTLY BEFORE `cred_global` so one noisy IP cannot
+///   drain the global pool and unauthenticated shared-NAT traffic cannot lock
+///   out an authenticated owner/shop.
+/// - Forged-credential responses (`401`, `404`, `405`, plus `403` for refund)
+///   refund `cred_global` so forged floods across any number of IPs cannot
+///   exhaust `cred_global`, and `401`/`404`/`405` charge `forged_per_ip` to cap
+///   a single IP at `ADMIN_API_ANON_PER_IP_PER_MINUTE` bad attempts/min.
 #[derive(Clone)]
 pub struct AdminApiLimiters {
     pub cred_per_ip: Arc<RateLimiter>,
     pub cred_global: Arc<RateLimiter>,
+    pub forged_per_ip: Arc<RateLimiter>,
     pub anon_per_ip: Arc<RateLimiter>,
     pub anon_global: Arc<RateLimiter>,
 }
@@ -640,6 +646,10 @@ impl AdminApiLimiters {
                 trust_proxy_headers,
             )),
             cred_global: Arc::new(RateLimiter::new_global(ADMIN_API_GLOBAL_PER_MINUTE)),
+            forged_per_ip: Arc::new(RateLimiter::new(
+                ADMIN_API_ANON_PER_IP_PER_MINUTE,
+                trust_proxy_headers,
+            )),
             anon_per_ip: Arc::new(RateLimiter::new(
                 ADMIN_API_ANON_PER_IP_PER_MINUTE,
                 trust_proxy_headers,
@@ -672,11 +682,25 @@ fn has_admin_or_api_credential(headers: &axum::http::HeaderMap) -> bool {
         })
 }
 
+fn is_unauth_admin_entry_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/admin"
+            | "/admin/"
+            | "/admin/session"
+            | "/admin/login"
+            | "/admin/login/passkey"
+            | "/admin/login/passkey/begin"
+            | "/admin/login/passkey/finish"
+    )
+}
+
 /// Per-IP and global request caps for the admin and API route families.
 ///
 /// Enforces per-IP limits strictly BEFORE global limits so one IP can never
 /// drain the shared global bucket, and isolates unauthenticated traffic (plus
-/// forged-credential `401` floods) from the authenticated owner/shop budget.
+/// forged-credential `401`/`404`/`405` floods) from the authenticated
+/// owner/shop budget.
 pub async fn limit_admin_and_api(
     State(limiters): State<AdminApiLimiters>,
     req: Request,
@@ -687,11 +711,11 @@ pub async fn limit_admin_and_api(
     if !is_probe && (path.starts_with("/admin") || path.starts_with("/api/")) {
         let key = limiters.cred_per_ip.client_key(&req);
         let now = now_unix();
-        let has_cred = has_admin_or_api_credential(req.headers());
+        let has_cred =
+            !is_unauth_admin_entry_path(path) && has_admin_or_api_credential(req.headers());
         if has_cred {
-            if limiters.anon_per_ip.is_exhausted(&key, now)
+            if limiters.forged_per_ip.is_exhausted(&key, now)
                 || !limiters.cred_per_ip.allow(&key, now)
-                || !limiters.cred_global.allow("global", now)
             {
                 return (
                     StatusCode::TOO_MANY_REQUESTS,
@@ -703,9 +727,34 @@ pub async fn limit_admin_and_api(
                 )
                     .into_response();
             }
+            let (global_ok, global_bucket, global_start) = limiters.cred_global.take("global", now);
+            if !global_ok {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(
+                        header::RETRY_AFTER,
+                        limiters.cred_global.window_secs.to_string(),
+                    )],
+                    "rate limit exceeded",
+                )
+                    .into_response();
+            }
             let resp = next.run(req).await;
-            if resp.status() == StatusCode::UNAUTHORIZED {
-                let _ = limiters.anon_per_ip.allow(&key, now);
+            let status = resp.status();
+            if matches!(
+                status,
+                StatusCode::UNAUTHORIZED
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::NOT_FOUND
+                    | StatusCode::METHOD_NOT_ALLOWED
+            ) {
+                limiters.cred_global.refund(&global_bucket, global_start);
+            }
+            if matches!(
+                status,
+                StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ) {
+                let _ = limiters.forged_per_ip.allow(&key, now);
             }
             return resp;
         }

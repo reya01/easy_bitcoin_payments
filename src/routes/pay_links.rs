@@ -254,6 +254,7 @@ pub struct PaySubmit {
     pub contact_handle: Option<String>,
     pub pow_challenge: Option<String>,
     pub pow_nonce: Option<String>,
+    pub q_ver: Option<String>,
     pub answers: HashMap<String, String>,
 }
 
@@ -271,6 +272,7 @@ fn parse_pay_submit_pairs(pairs: Vec<(String, String)>) -> PaySubmit {
             "contact_handle" => out.contact_handle = Some(v),
             "pow_challenge" => out.pow_challenge = Some(v),
             "pow_nonce" => out.pow_nonce = Some(v),
+            "q_ver" => out.q_ver = Some(v.chars().take(64).collect()),
             _ if k.starts_with("q_")
                 && k.len() <= 80
                 && out.answers.len() < MAX_FORM_ANSWER_FIELDS =>
@@ -301,6 +303,7 @@ pub struct CartSubmit {
     pub contact_handle: Option<String>,
     pub pow_challenge: Option<String>,
     pub pow_nonce: Option<String>,
+    pub q_vers: HashMap<String, String>,
     pub answers: HashMap<String, String>,
 }
 
@@ -314,6 +317,15 @@ fn parse_cart_submit_pairs(pairs: Vec<(String, String)>) -> CartSubmit {
             "contact_handle" => out.contact_handle = Some(v),
             "pow_challenge" => out.pow_challenge = Some(v),
             "pow_nonce" => out.pow_nonce = Some(v),
+            _ if k.starts_with("q_ver_")
+                && k.len() <= 72
+                && out.q_vers.len() < pay_links::MAX_CART_ITEMS =>
+            {
+                if let Some(slug) = k.strip_prefix("q_ver_") {
+                    out.q_vers
+                        .insert(slug.to_string(), v.chars().take(64).collect());
+                }
+            }
             _ if k.starts_with("q_")
                 && k.len() <= 80
                 && out.answers.len() < MAX_FORM_ANSWER_FIELDS =>
@@ -856,6 +868,8 @@ pub async fn public_link(
         storefront_cart_enabled,
         open_count,
         open_for_link,
+        wl_link,
+        wl_total,
     ) = state
         .db
         .call(move |conn| {
@@ -872,6 +886,8 @@ pub async fn public_link(
                     false,
                     0,
                     0,
+                    0,
+                    0,
                 ));
             }
             let link = pay_links::get_by_slug(conn, &slug)?;
@@ -886,6 +902,8 @@ pub async fn public_link(
                 Some(l) => pay_links::count_open_invoices_for_link(conn, &l.id, now)?,
                 None => 0,
             };
+            let (wl_link, wl_total) =
+                pay_links::count_waitlist_counts(conn, link.as_ref().map(|l| l.id.as_str()))?;
             let (has_other_active, cart_enabled, storefront_cart) = if paused {
                 (false, false, false)
             } else {
@@ -945,6 +963,8 @@ pub async fn public_link(
                 storefront_cart,
                 open_count,
                 open_for_link,
+                wl_link,
+                wl_total,
             ))
         })
         .await?;
@@ -1029,13 +1049,13 @@ pub async fn public_link(
             state
                 .pow
                 .difficulty_for_link(&ip, open_count, open_for_link, now)
-                .map(|bits| crate::pow::issue_with_difficulty(&link.slug, now, bits))
+                .map(|bits| crate::pow::issue_for_client(&link.slug, &ip, now, bits))
         } else if is_waitlist_open && waitlist_status.is_none() {
             state
                 .pow
-                .difficulty_for_link(&ip, open_count, open_for_link, now)
+                .difficulty_for_waitlist(&ip, wl_link, wl_total, now)
                 .map(|bits| {
-                    crate::pow::issue_with_difficulty(&format!("wl:{}", link.slug), now, bits)
+                    crate::pow::issue_for_client(&format!("wl:{}", link.slug), &ip, now, bits)
                 })
         } else {
             None
@@ -1083,51 +1103,38 @@ pub async fn public_waitlist_submit(
         return Ok(cross_site_forbidden_response(&path, is_test));
     }
     let now = now_unix();
-    let (enabled, store_opt, link_opt, brand, paused, has_other_active, open_count, open_for_link) =
-        state
-            .db
-            .call(move |conn| {
-                let enabled = pay_links::is_enabled(conn)?;
-                if !enabled {
-                    return Ok((
-                        false,
-                        None,
-                        None,
-                        serde_json::Value::Null,
-                        false,
-                        false,
-                        0,
-                        0,
-                    ));
-                }
-                let link = pay_links::get_by_slug(conn, &slug)?;
-                let s = match &link {
-                    Some(l) => store::get(conn, &l.store_id)?,
-                    None => store::first(conn)?,
-                };
-                let brand = crate::brand::view(conn)?;
-                let paused = crate::shopkey::is_paused(conn)?;
-                let open_count = pay_links::count_open_invoices(conn, now)?;
-                let open_for_link = match &link {
-                    Some(l) => pay_links::count_open_invoices_for_link(conn, &l.id, now)?,
-                    None => 0,
-                };
-                let other_avail = match (&s, paused) {
-                    (Some(st), false) => pay_links::has_any_available_public(conn, &st.id, now)?,
-                    _ => false,
-                };
-                Ok((
-                    true,
-                    s,
-                    link,
-                    brand,
-                    paused,
-                    other_avail,
-                    open_count,
-                    open_for_link,
-                ))
-            })
-            .await?;
+    let (enabled, store_opt, link_opt, brand, paused, has_other_active, wl_link, wl_total) = state
+        .db
+        .call(move |conn| {
+            let enabled = pay_links::is_enabled(conn)?;
+            if !enabled {
+                return Ok((
+                    false,
+                    None,
+                    None,
+                    serde_json::Value::Null,
+                    false,
+                    false,
+                    0,
+                    0,
+                ));
+            }
+            let link = pay_links::get_by_slug(conn, &slug)?;
+            let s = match &link {
+                Some(l) => store::get(conn, &l.store_id)?,
+                None => store::first(conn)?,
+            };
+            let brand = crate::brand::view(conn)?;
+            let paused = crate::shopkey::is_paused(conn)?;
+            let (wl_link, wl_total) =
+                pay_links::count_waitlist_counts(conn, link.as_ref().map(|l| l.id.as_str()))?;
+            let other_avail = match (&s, paused) {
+                (Some(st), false) => pay_links::has_any_available_public(conn, &st.id, now)?,
+                _ => false,
+            };
+            Ok((true, s, link, brand, paused, other_avail, wl_link, wl_total))
+        })
+        .await?;
 
     if !enabled {
         return Ok(html_no_store_response(
@@ -1199,12 +1206,12 @@ pub async fn public_waitlist_submit(
     }
 
     let plain_lan = is_plain_http_lan(&state.config, &headers, &ip);
-    let render_wl_err = |status: StatusCode, msg: &str| {
+    let render_wl_err_for = |current: &PayLink, status: StatusCode, msg: &str| {
         let eval_now = now_unix();
         let challenge = if !paused
-            && link.allow_waitlist
+            && current.allow_waitlist
             && matches!(
-                pay_links::availability(&link, eval_now),
+                pay_links::availability(current, eval_now),
                 pay_links::LinkAvailability::Scheduled { .. }
                     | pay_links::LinkAvailability::SoldOut
             )
@@ -1212,9 +1219,14 @@ pub async fn public_waitlist_submit(
         {
             state
                 .pow
-                .difficulty_for_link(&ip, open_count, open_for_link, eval_now)
+                .difficulty_for_waitlist(&ip, wl_link, wl_total, eval_now)
                 .map(|bits| {
-                    crate::pow::issue_with_difficulty(&format!("wl:{}", link.slug), eval_now, bits)
+                    crate::pow::issue_for_client(
+                        &format!("wl:{}", current.slug),
+                        &ip,
+                        eval_now,
+                        bits,
+                    )
                 })
         } else {
             None
@@ -1222,7 +1234,7 @@ pub async fn public_waitlist_submit(
         let html = pay_links::render_link_html_with_opts(
             &s.name,
             brand["logo"].as_str(),
-            &link,
+            current,
             pay_links::RenderLinkOpts {
                 is_test_mode: is_test,
                 paused,
@@ -1236,8 +1248,16 @@ pub async fn public_waitlist_submit(
                 ..Default::default()
             },
         );
-        html_no_store_response(status, html)
+        let mut resp = html_no_store_response(status, html);
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                HeaderValue::from_static("60"),
+            );
+        }
+        resp
     };
+    let render_wl_err = |status: StatusCode, msg: &str| render_wl_err_for(&link, status, msg);
 
     if paused {
         return Ok(render_wl_err(
@@ -1273,49 +1293,102 @@ pub async fn public_waitlist_submit(
         Err(e) => return Err(e),
     };
 
-    let pow_required = !plain_lan
-        && state
-            .pow
-            .needs_challenge_for_link(&ip, open_count, open_for_link, now);
-    state.pow.note_attempt(&ip, now);
-    if pow_required {
-        let pow_scope = format!("wl:{}", link.slug);
-        let outcome = match (form.pow_challenge.as_deref(), form.pow_nonce.as_deref()) {
-            (Some(challenge), Some(nonce)) => {
-                crate::pow::verify_outcome(&pow_scope, challenge, nonce, now)
-            }
-            _ => crate::pow::VerifyOutcome::Invalid,
-        };
-        match outcome {
-            crate::pow::VerifyOutcome::Valid => {}
-            crate::pow::VerifyOutcome::Expired => {
-                return Ok(render_wl_err(
-                    StatusCode::BAD_REQUEST,
-                    "The quick anti-spam check expired while this page was open. Please wait a moment and try again.",
-                ));
-            }
-            crate::pow::VerifyOutcome::Invalid => {
-                return Ok(render_wl_err(
-                    StatusCode::BAD_REQUEST,
-                    "Please wait a moment for the quick anti-spam check below to finish, then try again.",
-                ));
+    let required_bits = state
+        .pow
+        .check_and_note_waitlist_attempt(&ip, wl_link, wl_total, now);
+    if !plain_lan {
+        if let Some(req_bits) = required_bits {
+            let pow_scope = format!("wl:{}", link.slug);
+            let outcome = match (form.pow_challenge.as_deref(), form.pow_nonce.as_deref()) {
+                (Some(challenge), Some(nonce)) => crate::pow::verify_outcome_for_client(
+                    &pow_scope, &ip, challenge, nonce, now, req_bits,
+                ),
+                _ => crate::pow::VerifyOutcome::Invalid,
+            };
+            match outcome {
+                crate::pow::VerifyOutcome::Valid => {}
+                crate::pow::VerifyOutcome::Expired => {
+                    return Ok(render_wl_err(
+                        StatusCode::BAD_REQUEST,
+                        "The quick anti-spam check expired while this page was open. Please wait a moment and try again.",
+                    ));
+                }
+                crate::pow::VerifyOutcome::Invalid => {
+                    return Ok(render_wl_err(
+                        StatusCode::BAD_REQUEST,
+                        "Please wait a moment for the quick anti-spam check below to finish, then try again.",
+                    ));
+                }
             }
         }
     }
 
-    let store_id = s.id.clone();
-    let link_id = link.id.clone();
+    // Charge global waitlist quota ONLY after valid slug, availability, contact,
+    // and PoW checks succeed so junk probes cannot starve real waitlist signups.
+    if !state.pow.allow_global_waitlist() {
+        return Ok(render_wl_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many waitlist requests right now. Please wait a moment and try again.",
+        ));
+    }
+
     let slug_clean = link.slug.clone();
     let outcome = state
         .db
-        .call(move |conn| pay_links::add_waitlist_entry(conn, &store_id, &link_id, &contact, now))
+        .call(move |conn| pay_links::try_join_waitlist_tx(conn, &slug_clean, &contact, now))
         .await?;
-    let param = match outcome {
-        pay_links::WaitlistJoinOutcome::Added => "joined",
-        pay_links::WaitlistJoinOutcome::AlreadyJoined => "already",
-        pay_links::WaitlistJoinOutcome::Full => "full",
-    };
-    Ok(Redirect::to(&format!("/pay/{slug_clean}?waitlist={param}")).into_response())
+    match outcome {
+        pay_links::WaitlistSubmitOutcome::Joined(join_res, final_slug) => {
+            let param = match join_res {
+                pay_links::WaitlistJoinOutcome::Added => "joined",
+                pay_links::WaitlistJoinOutcome::AlreadyJoined => "already",
+                pay_links::WaitlistJoinOutcome::Full => "full",
+            };
+            Ok(Redirect::to(&format!("/pay/{final_slug}?waitlist={param}")).into_response())
+        }
+        pay_links::WaitlistSubmitOutcome::Disabled => Ok(html_no_store_response(
+            StatusCode::NOT_FOUND,
+            pay_links::render_notice_html(
+                None,
+                None,
+                "Payment pages are not enabled",
+                "This server is not accepting payments through public pay pages right now.",
+                None,
+                None,
+                is_test,
+            ),
+        )),
+        pay_links::WaitlistSubmitOutcome::Paused => Ok(render_wl_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Payments are paused right now. Please try again later.",
+        )),
+        pay_links::WaitlistSubmitOutcome::NotFound => Ok(html_no_store_response(
+            StatusCode::NOT_FOUND,
+            pay_links::render_notice_html(
+                Some(&s.name),
+                brand["logo"].as_str(),
+                "Payment page not found",
+                "We couldn't find that payment page. It may have been paused or removed.",
+                action_href,
+                action_label,
+                is_test,
+            ),
+        )),
+        pay_links::WaitlistSubmitOutcome::NotOpen(fresh_link) => {
+            if matches!(
+                pay_links::availability(&fresh_link, now_unix()),
+                pay_links::LinkAvailability::Available { .. }
+            ) {
+                Ok(Redirect::to(&format!("/pay/{}", fresh_link.slug)).into_response())
+            } else {
+                Ok(render_wl_err_for(
+                    &fresh_link,
+                    StatusCode::CONFLICT,
+                    "The waitlist is not open for this item right now.",
+                ))
+            }
+        }
+    }
 }
 
 /// Block drive-by cross-site POSTs (e.g. a hidden form on an attacker's page
@@ -1472,6 +1545,7 @@ pub async fn public_submit(
     let now = now_unix();
     let max_sats = state.config.max_invoice_sats;
     let candidate_ip_open = state.pow.candidate_open_invoice_ids(&ip, now);
+    let candidate_ip_open_db = candidate_ip_open.clone();
     let (
         enabled,
         store_opt,
@@ -1518,7 +1592,7 @@ pub async fn public_submit(
                 None => 0,
             };
             let still_open_for_ip =
-                pay_links::filter_still_open_invoice_ids(conn, &candidate_ip_open, now)?;
+                pay_links::filter_still_open_invoice_ids(conn, &candidate_ip_open_db, now)?;
             let oldest_open_exp = if still_open_for_ip.len() >= pay_links::MAX_OPEN_INVOICES_PER_IP
             {
                 pay_links::oldest_open_invoice_expires_at(conn, &still_open_for_ip, now)?
@@ -1589,9 +1663,11 @@ pub async fn public_submit(
             ))
         })
         .await?;
-    state
-        .pow
-        .retain_open_invoice_ids(&ip, &still_open_for_ip, now);
+    if enabled {
+        state
+            .pow
+            .reconcile_open_invoice_ids(&ip, &candidate_ip_open, &still_open_for_ip, now);
+    }
 
     if !enabled {
         return Ok(html_no_store_response(
@@ -1656,16 +1732,7 @@ pub async fn public_submit(
         ));
     };
 
-    // Evaluate PoW against the pre-attempt count (matching what GET /pay/{slug}
-    // rendered for this visitor). Only count an attempt toward progressive PoW
-    // after cheap syntax/contact/availability validation passes so typos do not
-    // prematurely trigger PoW.
     let plain_lan = is_plain_http_lan(&state.config, &headers, &ip);
-    let pow_required = !paused
-        && !plain_lan
-        && state
-            .pow
-            .needs_challenge_for_link(&ip, open_count, open_for_link, now);
     let submitted_qty = form
         .quantity
         .as_deref()
@@ -1682,7 +1749,7 @@ pub async fn public_submit(
                 state
                     .pow
                     .difficulty_for_link(&ip, open_count, open_for_link, eval_now)
-                    .map(|bits| crate::pow::issue_with_difficulty(&current.slug, eval_now, bits))
+                    .map(|bits| crate::pow::issue_for_client(&current.slug, &ip, eval_now, bits))
             } else {
                 None
             };
@@ -1772,6 +1839,15 @@ pub async fn public_submit(
         Err(AppError::BadRequest(msg)) => return Ok(render_err(StatusCode::BAD_REQUEST, &msg)),
         Err(e) => return Err(e),
     };
+    if let Some(ref submitted_ver) = form.q_ver {
+        let expected_ver = pay_links::questions_fingerprint(&link.custom_questions);
+        if submitted_ver.trim() != expected_ver {
+            return Ok(render_err(
+                StatusCode::CONFLICT,
+                "The checkout questions for this item were updated — please review and answer them below.",
+            ));
+        }
+    }
     if let Err(err) = pay_links::validate_question_answers(&link, &form.answers, false) {
         match err {
             AppError::BadRequest(msg) => return Ok(render_err(StatusCode::BAD_REQUEST, &msg)),
@@ -1830,28 +1906,48 @@ pub async fn public_submit(
         }
     };
 
-    state.pow.note_attempt(&ip, now);
+    // Atomically claim an in-flight per-IP slot AND evaluate+increment the
+    // attempt counter so concurrent bursts from one IP cannot race past
+    // `MAX_OPEN_INVOICES_PER_IP` or `IP_ATTEMPTS_BEFORE_POW`.
+    let Some((in_flight_guard, required_bits)) = state.pow.try_claim_create_turn(
+        &ip,
+        still_open_for_ip.len(),
+        pay_links::MAX_OPEN_INVOICES_PER_IP,
+        open_count,
+        open_for_link,
+        now,
+    ) else {
+        let msg = open_limit_message(oldest_open_exp, now);
+        return Ok(render_err_opts(
+            &link,
+            StatusCode::TOO_MANY_REQUESTS,
+            Some(&msg),
+            true,
+        ));
+    };
 
-    if pow_required {
-        let outcome = match (form.pow_challenge.as_deref(), form.pow_nonce.as_deref()) {
-            (Some(challenge), Some(nonce)) => {
-                crate::pow::verify_outcome(&link.slug, challenge, nonce, now)
-            }
-            _ => crate::pow::VerifyOutcome::Invalid,
-        };
-        match outcome {
-            crate::pow::VerifyOutcome::Valid => {}
-            crate::pow::VerifyOutcome::Expired => {
-                return Ok(render_err(
-                    StatusCode::BAD_REQUEST,
-                    "The quick anti-spam check expired while this page was open. Please wait a moment for the fresh check below and try again.",
-                ));
-            }
-            crate::pow::VerifyOutcome::Invalid => {
-                return Ok(render_err(
-                    StatusCode::BAD_REQUEST,
-                    "Please wait a moment for the quick anti-spam check below to finish, then try again.",
-                ));
+    if !plain_lan {
+        if let Some(req_bits) = required_bits {
+            let outcome = match (form.pow_challenge.as_deref(), form.pow_nonce.as_deref()) {
+                (Some(challenge), Some(nonce)) => crate::pow::verify_outcome_for_client(
+                    &link.slug, &ip, challenge, nonce, now, req_bits,
+                ),
+                _ => crate::pow::VerifyOutcome::Invalid,
+            };
+            match outcome {
+                crate::pow::VerifyOutcome::Valid => {}
+                crate::pow::VerifyOutcome::Expired => {
+                    return Ok(render_err(
+                        StatusCode::BAD_REQUEST,
+                        "The quick anti-spam check expired while this page was open. Please wait a moment for the fresh check below and try again.",
+                    ));
+                }
+                crate::pow::VerifyOutcome::Invalid => {
+                    return Ok(render_err(
+                        StatusCode::BAD_REQUEST,
+                        "Please wait a moment for the quick anti-spam check below to finish, then try again.",
+                    ));
+                }
             }
         }
     }
@@ -1949,6 +2045,7 @@ pub async fn public_submit(
         let expected_fixed_for_tx = link.fixed_amount.clone();
         let expected_shipping_for_tx = link.shipping_amount.clone();
         let expected_currency_for_tx = link.currency.clone();
+        let expected_questions_for_tx = link.custom_questions.clone();
         let shipping_amount_for_tx = charge.shipping_amount.clone();
         let qty_for_tx = charge.quantity;
         let contact_for_tx = buyer_contact.clone();
@@ -1983,6 +2080,13 @@ pub async fn public_submit(
                 }
                 if fresh.require_contact && contact_for_tx.is_none() {
                     return Ok(InsertOutcome::ContactRequired(Box::new(fresh)));
+                }
+                if fresh.custom_questions != expected_questions_for_tx {
+                    return Ok(InsertOutcome::QuestionsChanged(
+                        Box::new(fresh),
+                        "The checkout questions for this item were updated while you were checking out — please review and answer them below."
+                            .to_string(),
+                    ));
                 }
                 let fresh_answers =
                     match pay_links::validate_question_answers(&fresh, &raw_answers_for_tx, false) {
@@ -2261,7 +2365,8 @@ pub async fn public_submit(
         ));
     };
 
-    state.pow.record_open_invoice(
+    state.pow.commit_open_invoice(
+        in_flight_guard,
         &ip,
         invoice_id.clone(),
         now.saturating_add(pay_links::OPEN_SECS),
@@ -2761,7 +2866,7 @@ pub async fn public_cart_get(
         state
             .pow
             .difficulty_for_link(&ip, open_count, eval.open_scope_count, now)
-            .map(|bits| crate::pow::issue_with_difficulty("cart", now, bits))
+            .map(|bits| crate::pow::issue_for_client("cart", &ip, now, bits))
     } else {
         None
     };
@@ -2800,6 +2905,7 @@ pub async fn public_cart_submit(
     let now = now_unix();
     let max_sats = state.config.max_invoice_sats;
     let candidate_ip_open = state.pow.candidate_open_invoice_ids(&ip, now);
+    let candidate_ip_open_db = candidate_ip_open.clone();
 
     let strict_parsed = pay_links::parse_cart_spec(&form.items);
     let (lenient_inputs, _) = match &strict_parsed {
@@ -2852,7 +2958,7 @@ pub async fn public_cart_submit(
                 let open_count = pay_links::count_open_invoices(conn, now)?;
                 let eval = evaluate_cart_inputs(conn, &s.id, &inputs_for_db, now, max_sats)?;
                 let still_open_for_ip =
-                    pay_links::filter_still_open_invoice_ids(conn, &candidate_ip_open, now)?;
+                    pay_links::filter_still_open_invoice_ids(conn, &candidate_ip_open_db, now)?;
                 let oldest_open_exp =
                     if still_open_for_ip.len() >= pay_links::MAX_OPEN_INVOICES_PER_IP {
                         pay_links::oldest_open_invoice_expires_at(conn, &still_open_for_ip, now)?
@@ -2871,9 +2977,11 @@ pub async fn public_cart_submit(
                 ))
             })
             .await?;
-    state
-        .pow
-        .retain_open_invoice_ids(&ip, &still_open_for_ip, now);
+    if enabled && store_opt.is_some() {
+        state
+            .pow
+            .reconcile_open_invoice_ids(&ip, &candidate_ip_open, &still_open_for_ip, now);
+    }
 
     if !enabled {
         return Ok(html_no_store_response(
@@ -2905,11 +3013,6 @@ pub async fn public_cart_submit(
     };
 
     let plain_lan = is_plain_http_lan(&state.config, &headers, &ip);
-    let pow_required = !paused
-        && !plain_lan
-        && state
-            .pow
-            .needs_challenge_for_link(&ip, open_count, eval.open_scope_count, now);
 
     let render_cart_err_opts = |items: &[pay_links::CartReviewItem],
                                 notices: &[String],
@@ -2924,7 +3027,7 @@ pub async fn public_cart_submit(
             state
                 .pow
                 .difficulty_for_link(&ip, open_count, open_scope, eval_now)
-                .map(|bits| crate::pow::issue_with_difficulty("cart", eval_now, bits))
+                .map(|bits| crate::pow::issue_for_client("cart", &ip, eval_now, bits))
         } else {
             None
         };
@@ -3101,6 +3204,21 @@ pub async fn public_cart_submit(
         Err(e) => return Err(e),
     };
     for it in &eval.review_items {
+        if let Some(submitted_ver) = form.q_vers.get(&it.link.slug) {
+            let expected_ver = pay_links::questions_fingerprint(&it.link.custom_questions);
+            if submitted_ver.trim() != expected_ver {
+                return Ok(render_cart_err(
+                    &eval.review_items,
+                    &eval.notices,
+                    StatusCode::CONFLICT,
+                    Some(&format!(
+                        "The checkout questions for {} were updated — please review and answer them below.",
+                        it.link.title
+                    )),
+                    false,
+                ));
+            }
+        }
         if let Err(err) = pay_links::validate_question_answers(&it.link, &form.answers, true) {
             match err {
                 AppError::BadRequest(msg) => {
@@ -3183,34 +3301,57 @@ pub async fn public_cart_submit(
         }
     };
 
-    state.pow.note_attempt(&ip, now);
+    // Atomically claim an in-flight per-IP slot AND evaluate+increment the
+    // attempt counter so concurrent cart bursts from one IP cannot race past
+    // `MAX_OPEN_INVOICES_PER_IP` or `IP_ATTEMPTS_BEFORE_POW`.
+    let Some((in_flight_guard, required_bits)) = state.pow.try_claim_create_turn(
+        &ip,
+        still_open_for_ip.len(),
+        pay_links::MAX_OPEN_INVOICES_PER_IP,
+        open_count,
+        eval.open_scope_count,
+        now,
+    ) else {
+        let msg = open_limit_message(oldest_open_exp, now);
+        return Ok(render_cart_err_opts(
+            &eval.review_items,
+            &eval.notices,
+            StatusCode::TOO_MANY_REQUESTS,
+            Some(&msg),
+            false,
+            eval.open_scope_count,
+            true,
+        ));
+    };
 
-    if pow_required {
-        let outcome = match (form.pow_challenge.as_deref(), form.pow_nonce.as_deref()) {
-            (Some(challenge), Some(nonce)) => {
-                crate::pow::verify_outcome("cart", challenge, nonce, now)
-            }
-            _ => crate::pow::VerifyOutcome::Invalid,
-        };
-        match outcome {
-            crate::pow::VerifyOutcome::Valid => {}
-            crate::pow::VerifyOutcome::Expired => {
-                return Ok(render_cart_err(
-                    &eval.review_items,
-                    &eval.notices,
-                    StatusCode::BAD_REQUEST,
-                    Some("The quick anti-spam check expired while this page was open. Please wait a moment for the fresh check below and try again."),
-                    false,
-                ));
-            }
-            crate::pow::VerifyOutcome::Invalid => {
-                return Ok(render_cart_err(
-                    &eval.review_items,
-                    &eval.notices,
-                    StatusCode::BAD_REQUEST,
-                    Some("Please wait a moment for the quick anti-spam check below to finish, then try again."),
-                    false,
-                ));
+    if !plain_lan {
+        if let Some(req_bits) = required_bits {
+            let outcome = match (form.pow_challenge.as_deref(), form.pow_nonce.as_deref()) {
+                (Some(challenge), Some(nonce)) => crate::pow::verify_outcome_for_client(
+                    "cart", &ip, challenge, nonce, now, req_bits,
+                ),
+                _ => crate::pow::VerifyOutcome::Invalid,
+            };
+            match outcome {
+                crate::pow::VerifyOutcome::Valid => {}
+                crate::pow::VerifyOutcome::Expired => {
+                    return Ok(render_cart_err(
+                        &eval.review_items,
+                        &eval.notices,
+                        StatusCode::BAD_REQUEST,
+                        Some("The quick anti-spam check expired while this page was open. Please wait a moment for the fresh check below and try again."),
+                        false,
+                    ));
+                }
+                crate::pow::VerifyOutcome::Invalid => {
+                    return Ok(render_cart_err(
+                        &eval.review_items,
+                        &eval.notices,
+                        StatusCode::BAD_REQUEST,
+                        Some("Please wait a moment for the quick anti-spam check below to finish, then try again."),
+                        false,
+                    ));
+                }
             }
         }
     }
@@ -3252,20 +3393,30 @@ pub async fn public_cart_submit(
         }
     };
 
-    // Snapshot expected per-item `(link_id, fixed_amount, shipping_amount, currency, quantity)`
+    #[derive(Clone)]
+    struct ExpectedCartItem {
+        link_id: String,
+        fixed_amount: String,
+        shipping_amount: Option<String>,
+        currency: String,
+        quantity: u32,
+        custom_questions: Vec<pay_links::CustomQuestion>,
+    }
+
+    // Snapshot expected per-item pricing, shipping, quantity, and questions
     // so the atomic SQLite transaction aborts with 409 if any item's price,
-    // flat shipping, availability, or policy changed between quote and insert (TOCTOU guard).
-    let expected_specs: Vec<(String, String, Option<String>, String, u32)> = eval
+    // flat shipping, questions, availability, or policy changed between quote
+    // and insert (TOCTOU guard).
+    let expected_specs: Vec<ExpectedCartItem> = eval
         .review_items
         .iter()
-        .map(|it| {
-            (
-                it.link.id.clone(),
-                it.link.fixed_amount.clone().unwrap_or_default(),
-                it.link.shipping_amount.clone(),
-                it.link.currency.clone(),
-                it.quantity,
-            )
+        .map(|it| ExpectedCartItem {
+            link_id: it.link.id.clone(),
+            fixed_amount: it.link.fixed_amount.clone().unwrap_or_default(),
+            shipping_amount: it.link.shipping_amount.clone(),
+            currency: it.link.currency.clone(),
+            quantity: it.quantity,
+            custom_questions: it.link.custom_questions.clone(),
         })
         .collect();
 
@@ -3345,8 +3496,8 @@ pub async fn public_cart_submit(
                 let mut any_fresh_note = false;
                 let mut any_fresh_store = expected_for_tx.len() > 1;
 
-                for (lid, exp_fixed, exp_shipping, exp_cur, qty) in &expected_for_tx {
-                    let Some(fresh) = pay_links::get_by_id(&tx, &store_id, lid)? else {
+                for exp in &expected_for_tx {
+                    let Some(fresh) = pay_links::get_by_id(&tx, &store_id, &exp.link_id)? else {
                         let updated = evaluate_cart_inputs(&tx, &store_id, &parsed_for_tx, tx_now, max_sats)?;
                         return Ok(CartInsertOutcome::CartChanged(
                             "One or more items in your cart are no longer available. Review your updated cart below."
@@ -3366,9 +3517,9 @@ pub async fn public_cart_submit(
                             updated.open_scope_count,
                         ));
                     }
-                    if fresh.fixed_amount.as_deref() != Some(exp_fixed.as_str())
-                        || fresh.shipping_amount != *exp_shipping
-                        || !fresh.currency.eq_ignore_ascii_case(exp_cur)
+                    if fresh.fixed_amount.as_deref() != Some(exp.fixed_amount.as_str())
+                        || fresh.shipping_amount != exp.shipping_amount
+                        || !fresh.currency.eq_ignore_ascii_case(&exp.currency)
                     {
                         let updated = evaluate_cart_inputs(&tx, &store_id, &parsed_for_tx, tx_now, max_sats)?;
                         return Ok(CartInsertOutcome::PriceChanged(
@@ -3377,9 +3528,9 @@ pub async fn public_cart_submit(
                             updated.open_scope_count,
                         ));
                     }
-                    let qty_allowed = *qty == 1
+                    let qty_allowed = exp.quantity == 1
                         || (fresh.allow_quantity
-                            && *qty
+                            && exp.quantity
                                 <= fresh
                                     .max_quantity
                                     .clamp(1, pay_links::MAX_QUANTITY_HARD_CAP));
@@ -3393,10 +3544,28 @@ pub async fn public_cart_submit(
                             updated.open_scope_count,
                         ));
                     }
-                    if let Err(err) = pay_links::check_availability(&fresh, *qty, tx_now) {
+                    if let Err(err) = pay_links::check_availability(&fresh, exp.quantity, tx_now) {
                         let updated = evaluate_cart_inputs(&tx, &store_id, &parsed_for_tx, tx_now, max_sats)?;
                         return Ok(CartInsertOutcome::CartChanged(
                             err.message(),
+                            updated.review_items,
+                            updated.notices,
+                            updated.open_scope_count,
+                        ));
+                    }
+                    if fresh.custom_questions != exp.custom_questions {
+                        let updated = evaluate_cart_inputs(
+                            &tx,
+                            &store_id,
+                            &parsed_for_tx,
+                            tx_now,
+                            max_sats,
+                        )?;
+                        return Ok(CartInsertOutcome::CartChanged(
+                            format!(
+                                "The checkout questions for {} were updated while you were checking out — please review and answer them below.",
+                                fresh.title
+                            ),
                             updated.review_items,
                             updated.notices,
                             updated.open_scope_count,
@@ -3424,7 +3593,7 @@ pub async fn public_cart_submit(
                     any_fresh_contact |= fresh.require_contact;
                     any_fresh_note |= fresh.allow_note;
                     any_fresh_store |= fresh.is_store_item();
-                    fresh_links.push((fresh, *qty));
+                    fresh_links.push((fresh, exp.quantity));
                 }
 
                 if any_fresh_contact && contact_for_tx.is_none() {
@@ -3727,7 +3896,8 @@ pub async fn public_cart_submit(
         ));
     };
 
-    state.pow.record_open_invoice(
+    state.pow.commit_open_invoice(
+        in_flight_guard,
         &ip,
         invoice_id.clone(),
         now.saturating_add(pay_links::OPEN_SECS),

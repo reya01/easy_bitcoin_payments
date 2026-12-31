@@ -536,7 +536,6 @@ fn notice_not_ready(is_test: bool, no_store: bool) -> Response {
 }
 
 fn verify_pow_error(
-    plain_lan: bool,
     required_bits: Option<u32>,
     scope: &str,
     ip: &str,
@@ -545,9 +544,6 @@ fn verify_pow_error(
     now: i64,
     expired_msg: &'static str,
 ) -> Option<&'static str> {
-    if plain_lan {
-        return None;
-    }
     let req_bits = required_bits?;
     let outcome = match (challenge, nonce) {
         (Some(challenge), Some(nonce)) => {
@@ -625,8 +621,7 @@ async fn claim_create_gate(
     };
 
     if let Some(msg) = verify_pow_error(
-        plain_lan,
-        required_bits,
+        required_bits.filter(|_| !plain_lan),
         scope,
         ip,
         challenge,
@@ -1360,8 +1355,7 @@ pub async fn public_waitlist_submit(
         .check_and_note_waitlist_attempt(&ip, wl_link, wl_total, now);
     let pow_scope = format!("wl:{}", link.slug);
     if let Some(msg) = verify_pow_error(
-        plain_lan,
-        required_bits,
+        required_bits.filter(|_| !plain_lan),
         &pow_scope,
         &ip,
         form.pow_challenge.as_deref(),

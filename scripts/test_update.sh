@@ -20,6 +20,7 @@ new_sandbox() {
   git init -q
   git config user.email t@example.com; git config user.name t
   cp "$here/scripts/update.sh" scripts/
+  cp -r "$here/scripts/lib" scripts/
   printf '#!/usr/bin/env bash\necho "start image=${EBP_IMAGE:-} require=${EBP_REQUIRE_PREBUILT:-} head=$(git rev-parse --short HEAD)" >> "%s/start.log"\n[ "${FAKE_START_FAILS:-}" = 1 ] && exit 1\nexit 0\n' "$work" > scripts/start.sh
   chmod +x scripts/*.sh
   echo one > file.txt
@@ -233,6 +234,7 @@ echo "ok  --from-source builds the tag and also refuses downgrades"
 sandbox2="$(mktemp -d)"; trap 'rm -rf "$sandbox2"' EXIT
 mkdir -p "$sandbox2/scripts" "$sandbox2/bin"
 cp "$here/scripts/start.sh" "$sandbox2/scripts/"
+cp -r "$here/scripts/lib" "$sandbox2/scripts/"
 cat > "$sandbox2/bin/docker" <<'F'
 #!/usr/bin/env bash
 echo "$*" >> "$FAKE_LOG"
@@ -306,6 +308,7 @@ git add file.txt; git commit -q -m ahead
 git push -q origin HEAD:refs/heads/main 2>/dev/null
 git clone -q --depth 1 --branch main "file://$work/origin.git" "$work/shallow"
 cp "$here/scripts/update.sh" "$work/shallow/scripts/"
+cp -r "$here/scripts/lib" "$work/shallow/scripts/"
 cd "$work/shallow"
 PATH="$work/bin:$PATH" ./scripts/update.sh --prepare-only --allow-unknown-running-version --yes 0.2.1-rc1 >/dev/null
 grep -qx "EBP_IMAGE=$REF_OK" .env || fail "shallow --prepare-only did not store EBP_IMAGE"

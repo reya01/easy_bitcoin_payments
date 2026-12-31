@@ -16,6 +16,28 @@
 # presses Update on the Home tab, twice, after seeing the signature result.
 set -euo pipefail
 
+_script_dir="$(cd -P "$(dirname "$0")" && pwd -P)"
+_host_lib_dir="$_script_dir/lib"
+_host_lib="$_host_lib_dir/host-common.sh"
+if [ "$(id -u)" = 0 ]; then
+  _ebp_uid="${EBP_CONTAINER_UID:-10001}"
+  for _p in "$_host_lib_dir" "$_host_lib"; do
+    [ ! -L "$_p" ] || { echo "Refusing symlink $_p" >&2; exit 1; }
+    _uid="$(stat -c %u "$_p" 2>/dev/null || echo "$_ebp_uid")"
+    [ "$_uid" != "$_ebp_uid" ] || { echo "Refusing container-owned $_p" >&2; exit 1; }
+    _mode="$(stat -c %a "$_p" 2>/dev/null || echo 777)"
+    if [ "$_uid" = 0 ]; then
+      (( (8#$_mode & 8#022) == 0 )) || { echo "$_p must not be group/world-writable" >&2; exit 1; }
+    else
+      (( (8#$_mode & 8#002) == 0 )) || { echo "$_p must not be world-writable" >&2; exit 1; }
+    fi
+  done
+  unset _ebp_uid _p _uid _mode
+fi
+# shellcheck source=scripts/lib/host-common.sh
+source "$_host_lib"
+unset _script_dir _host_lib_dir _host_lib
+
 main() {
   cd "$(dirname "$0")/.."
   local dir; dir="$(pwd)"
@@ -29,28 +51,11 @@ main() {
   # (uid 10001), symlinked scripts/.git, mixed-owner, world-writable, or
   # group-writable root-owned directories while staying compatible with
   # existing non-root installs (M9).
-  local real_dir p uid base_uid="" mode
+  local real_dir
   real_dir="$(cd -P "$dir" && pwd -P)"
-  for p in "$real_dir" "$real_dir/scripts" "$real_dir/.git"; do
-    [ -e "$p" ] || continue
-    [ ! -L "$p" ] || { echo "Refusing symlink $p" >&2; exit 1; }
-    uid="$(stat -c %u "$p" 2>/dev/null || echo "$ebp_uid")"
-    [ "$uid" != "$ebp_uid" ] || { echo "Refusing container-owned directory $p" >&2; exit 1; }
-    if [ -z "$base_uid" ]; then
-      base_uid="$uid"
-    elif [ "$uid" != "$base_uid" ] && [ "$uid" != 0 ]; then
-      echo "Refusing mixed-owner directory $p (uid $uid != $base_uid)" >&2
-      exit 1
-    fi
-    mode="$(stat -c %a "$p" 2>/dev/null || echo 777)"
-    if [ "$uid" = 0 ]; then
-      (( (8#$mode & 8#022) == 0 )) || { echo "$p must not be group/world-writable (run: sudo chmod go-w $p)" >&2; exit 1; }
-    else
-      (( (8#$mode & 8#002) == 0 )) || { echo "$p must not be world-writable (run: chmod o-w $p)" >&2; exit 1; }
-    fi
-  done
-  if [ "${base_uid:-0}" != 0 ] && [ "${1:-}" != "--refresh" ] && [ "${1:-}" != "--uninstall" ]; then
-    echo "Note: $real_dir is owned by uid $base_uid; for strongest host isolation, keep it owned by root:root." >&2
+  verify_root_dir "install-update-helper" "$dir" --with-git || exit 1
+  if [ "${EBP_ROOT_DIR_UID:-0}" != 0 ] && [ "${1:-}" != "--refresh" ] && [ "${1:-}" != "--uninstall" ]; then
+    echo "Note: $real_dir is owned by uid $EBP_ROOT_DIR_UID; for strongest host isolation, keep it owned by root:root." >&2
   fi
 
   if [ "${1:-}" = "--uninstall" ]; then
@@ -97,11 +102,7 @@ main() {
     ./scripts/update-helper.sh || true
     ./scripts/address-helper.sh || true
   else
-    local ah_tmp
-    ah_tmp="$(mktemp "$dir/updates/status/.tmp.XXXXXX")"
-    printf '{"helper_version":1,"at":%s}\n' "$(date +%s)" > "$ah_tmp"
-    chmod 0644 "$ah_tmp"
-    mv -f -T "$ah_tmp" "$dir/updates/status/address-helper.json"
+    write_json "$dir/updates/status/address-helper.json" "{\"helper_version\":1,\"at\":$(date +%s)}"
   fi
 
   if [ "$refresh" = 0 ]; then

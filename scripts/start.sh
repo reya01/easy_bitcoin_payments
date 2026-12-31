@@ -24,6 +24,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/lib/host-common.sh
+source ./scripts/lib/host-common.sh
 
 # Test hook only: extra curl flags for the https wait (CI uses -k because a
 # local test certificate is not publicly trusted). Empty for everyone else.
@@ -58,28 +60,6 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
-
-# Write or replace KEY=VALUE in .env (docker compose reads it automatically).
-set_env() {
-  if [ -L .env ]; then
-    echo "error: .env is a symlink; refusing to modify it" >&2
-    exit 1
-  fi
-  local tmp rc=0
-  tmp="$(umask 077 && mktemp .env.XXXXXX)"
-  if [ -f .env ]; then
-    grep -v "^$1=" .env > "$tmp" || rc=$?
-    if [ "$rc" -gt 1 ]; then
-      rm -f "$tmp"
-      return 1
-    fi
-    chmod --reference=.env "$tmp" 2>/dev/null || chmod 0600 "$tmp"
-  else
-    chmod 0600 "$tmp"
-  fi
-  printf '%s=%s\n' "$1" "$2" >> "$tmp"
-  mv -f -T "$tmp" .env
-}
 
 if [ -n "$want_https" ]; then
   ip="$(curl -fsS -m 10 https://api.ipify.org 2>/dev/null || curl -fsS -m 10 https://ifconfig.me 2>/dev/null || true)"

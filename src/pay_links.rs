@@ -3028,21 +3028,32 @@ pub fn create(
     })
 }
 
+/// Compile-time SQL builder for `PayLink` reads so all 33 column positions stay
+/// locked to [`row_to_link`] with zero runtime string formatting.
+macro_rules! pay_link_select {
+    ($waitlist_col:literal, $clause:literal) => {
+        concat!(
+            "SELECT p.id, p.store_id, p.slug, p.title, p.description, p.currency, p.fixed_amount,\n",
+            "       p.presets_json, p.allow_custom, p.min_sats, p.max_sats, p.allow_note,\n",
+            "       p.active, p.created_at, p.updated_at, p.return_url,\n",
+            "       p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,\n",
+            "       p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,\n",
+            "       img.version, p.require_contact, p.kind, p.shipping_amount, p.shipping_note,\n",
+            "       p.custom_questions, p.opens_at, p.allow_waitlist,\n",
+            "       ",
+            $waitlist_col,
+            "\nFROM pay_links p\n",
+            "LEFT JOIN pay_link_images img ON img.link_id = p.id\n",
+            $clause,
+        )
+    };
+}
+
 pub fn list(conn: &Connection, store_id: &str) -> Result<Vec<PayLink>, AppError> {
-    let mut stmt = conn.prepare(
-        "SELECT p.id, p.store_id, p.slug, p.title, p.description, p.currency, p.fixed_amount,
-                p.presets_json, p.allow_custom, p.min_sats, p.max_sats, p.allow_note,
-                p.active, p.created_at, p.updated_at, p.return_url,
-                p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
-                p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                img.version, p.require_contact, p.kind, p.shipping_amount, p.shipping_note,
-                p.custom_questions, p.opens_at, p.allow_waitlist,
-                (SELECT COUNT(*) FROM pay_link_waitlist w WHERE w.link_id = p.id)
-         FROM pay_links p
-         LEFT JOIN pay_link_images img ON img.link_id = p.id
-         WHERE p.store_id = ?1
-         ORDER BY p.sort_order ASC, p.created_at DESC, p.id DESC",
-    )?;
+    let mut stmt = conn.prepare(pay_link_select!(
+        "(SELECT COUNT(*) FROM pay_link_waitlist w WHERE w.link_id = p.id)",
+        "WHERE p.store_id = ?1 ORDER BY p.sort_order ASC, p.created_at DESC, p.id DESC"
+    ))?;
     let rows = stmt.query_map(params![store_id], row_to_link)?;
     let mut out = Vec::new();
     for r in rows {
@@ -3053,23 +3064,14 @@ pub fn list(conn: &Connection, store_id: &str) -> Result<Vec<PayLink>, AppError>
 }
 
 pub fn list_active_public(conn: &Connection, store_id: &str) -> Result<Vec<PayLink>, AppError> {
-    let mut stmt = conn.prepare(
-        "SELECT p.id, p.store_id, p.slug, p.title, p.description, p.currency, p.fixed_amount,
-                p.presets_json, p.allow_custom, p.min_sats, p.max_sats, p.allow_note,
-                p.active, p.created_at, p.updated_at, p.return_url,
-                p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
-                p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                img.version, p.require_contact, p.kind, p.shipping_amount, p.shipping_note,
-                p.custom_questions, p.opens_at, p.allow_waitlist,
-                0
-         FROM pay_links p
-         LEFT JOIN pay_link_images img ON img.link_id = p.id
-         WHERE p.store_id = ?1
+    let mut stmt = conn.prepare(pay_link_select!(
+        "0",
+        "WHERE p.store_id = ?1
            AND p.active = 1
            AND p.show_in_directory = 1
            AND NOT (p.hide_when_sold_out = 1 AND p.stock_limit IS NOT NULL AND p.sold_count >= p.stock_limit)
-         ORDER BY p.sort_order ASC, p.created_at ASC, p.id ASC",
-    )?;
+         ORDER BY p.sort_order ASC, p.created_at ASC, p.id ASC"
+    ))?;
     let rows = stmt.query_map(params![store_id], row_to_link)?;
     let mut out = Vec::new();
     for r in rows {
@@ -3276,17 +3278,7 @@ pub fn get_by_slug(conn: &Connection, slug: &str) -> Result<Option<PayLink>, App
     };
     let mut row = conn
         .query_row(
-            "SELECT p.id, p.store_id, p.slug, p.title, p.description, p.currency, p.fixed_amount,
-                    p.presets_json, p.allow_custom, p.min_sats, p.max_sats, p.allow_note,
-                    p.active, p.created_at, p.updated_at, p.return_url,
-                    p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
-                    p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                    img.version, p.require_contact, p.kind, p.shipping_amount, p.shipping_note,
-                    p.custom_questions, p.opens_at, p.allow_waitlist,
-                    0
-             FROM pay_links p
-             LEFT JOIN pay_link_images img ON img.link_id = p.id
-             WHERE p.slug = ?1",
+            pay_link_select!("0", "WHERE p.slug = ?1"),
             params![clean],
             row_to_link,
         )
@@ -3310,20 +3302,10 @@ pub fn get_by_slugs(
     }
     let json_slugs = serde_json::to_string(&clean)
         .map_err(|e| AppError::Internal(format!("json encode failed: {e}")))?;
-    let mut stmt = conn.prepare(
-        "SELECT p.id, p.store_id, p.slug, p.title, p.description, p.currency, p.fixed_amount,
-                p.presets_json, p.allow_custom, p.min_sats, p.max_sats, p.allow_note,
-                p.active, p.created_at, p.updated_at, p.return_url,
-                p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
-                p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                img.version, p.require_contact, p.kind, p.shipping_amount, p.shipping_note,
-                p.custom_questions, p.opens_at, p.allow_waitlist,
-                0
-         FROM pay_links p
-         LEFT JOIN pay_link_images img ON img.link_id = p.id
-         WHERE p.store_id = ?1
-           AND p.slug IN (SELECT value FROM json_each(?2))",
-    )?;
+    let mut stmt = conn.prepare(pay_link_select!(
+        "0",
+        "WHERE p.store_id = ?1 AND p.slug IN (SELECT value FROM json_each(?2))"
+    ))?;
     let rows = stmt.query_map(params![store_id, json_slugs], row_to_link)?;
     let mut links = Vec::with_capacity(clean.len());
     for row in rows {
@@ -3340,17 +3322,10 @@ pub fn get_by_slugs(
 pub fn get_by_id(conn: &Connection, store_id: &str, id: &str) -> Result<Option<PayLink>, AppError> {
     let mut row = conn
         .query_row(
-            "SELECT p.id, p.store_id, p.slug, p.title, p.description, p.currency, p.fixed_amount,
-                    p.presets_json, p.allow_custom, p.min_sats, p.max_sats, p.allow_note,
-                    p.active, p.created_at, p.updated_at, p.return_url,
-                    p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
-                    p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                    img.version, p.require_contact, p.kind, p.shipping_amount, p.shipping_note,
-                    p.custom_questions, p.opens_at, p.allow_waitlist,
-                    (SELECT COUNT(*) FROM pay_link_waitlist w WHERE w.link_id = p.id)
-             FROM pay_links p
-             LEFT JOIN pay_link_images img ON img.link_id = p.id
-             WHERE p.id = ?1 AND p.store_id = ?2",
+            pay_link_select!(
+                "(SELECT COUNT(*) FROM pay_link_waitlist w WHERE w.link_id = p.id)",
+                "WHERE p.id = ?1 AND p.store_id = ?2"
+            ),
             params![id, store_id],
             row_to_link,
         )
@@ -5280,19 +5255,64 @@ pub fn list_active_photo_slots(
     Ok(out)
 }
 
-fn escape_html(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
+use crate::display::{escape_html, format_commas as format_sats};
+
+/// Shared SSR document shell for `/pay`, `/pay/{slug}`, `/pay/cart`, and
+/// `/pay/*` notice pages (zero inline scripts or styles, strict CSP).
+struct PayShell<'a> {
+    page_title: &'a str,
+    main_open: &'a str,
+    is_test_mode: bool,
+    logo_html: &'a str,
+    safe_store: &'a str,
+    subtitle: &'a str,
+    footer_left: &'a str,
+    footer_right: &'a str,
+    scripts: &'a str,
+}
+
+fn render_pay_shell(shell: PayShell<'_>, sheet_body: &str) -> String {
+    let pay_css_v = crate::routes::page_assets::pay_css_etag_hex();
+    let test_banner = if shell.is_test_mode {
+        "<div class=\"banner\">TEST MODE: play money (signet). Nothing here is real.</div>\n"
+    } else {
+        ""
+    };
+    format!(
+        "<!doctype html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+<meta charset=\"utf-8\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n\
+<meta name=\"color-scheme\" content=\"light dark\">\n\
+<meta name=\"robots\" content=\"noindex, nofollow\">\n\
+<title>{}</title>\n\
+<link rel=\"stylesheet\" href=\"/assets/pay.css?v={}\">\n\
+</head>\n\
+<body>\n\
+{}\n\
+{}\
+<article class=\"sheet\">\n\
+<header><div class=\"brand\">{}<div><h1>{}</h1><div class=\"sub\">{}</div></div></div></header>\n\
+{}\
+<footer><span>{}</span><span>{}</span></footer>\n\
+</article>\n\
+</main>\n\
+{}\
+</body>\n\
+</html>",
+        shell.page_title,
+        pay_css_v,
+        shell.main_open,
+        test_banner,
+        shell.logo_html,
+        shell.safe_store,
+        shell.subtitle,
+        sheet_body,
+        shell.footer_left,
+        shell.footer_right,
+        shell.scripts,
+    )
 }
 
 /// Normalize a merchant-chosen button label for the copy-paste website button.
@@ -5374,18 +5394,6 @@ pub fn website_button_markdown(public_base: &str, slug: &str, label: &str) -> Op
         }
     }
     Some(format!("[{escaped}]({url})"))
-}
-
-fn format_sats(n: i64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 && ch != '-' {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out.chars().rev().collect()
 }
 
 /// Format a fiat amount string with two decimal places for standard fiat
@@ -5734,11 +5742,6 @@ pub fn render_directory_html_full(
 ) -> String {
     let safe_store = escape_html(store_name);
     let logo = logo_markup(logo_url);
-    let test_banner = if is_test_mode {
-        "<div class=\"banner\">TEST MODE: play money (signet). Nothing here is real.</div>\n"
-    } else {
-        ""
-    };
     let paused_html = if paused {
         "<div class=\"err\" role=\"alert\">Payments are paused right now. Please try again later.</div>\n"
     } else {
@@ -5907,7 +5910,6 @@ pub fn render_directory_html_full(
     let has_scheduled_drop = links
         .iter()
         .any(|l| matches!(availability(l, clock), LinkAvailability::Scheduled { .. }));
-    let pay_css_v = crate::routes::page_assets::pay_css_etag_hex();
     let drop_date_script = if has_scheduled_drop {
         format!(
             "<script src=\"/assets/pay-page.js?v={}\" defer></script>\n",
@@ -5931,32 +5933,22 @@ pub fn render_directory_html_full(
         String::new()
     };
 
-    format!(
-        "<!doctype html>\n\
-<html lang=\"en\">\n\
-<head>\n\
-<meta charset=\"utf-8\">\n\
-<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n\
-<meta name=\"color-scheme\" content=\"light dark\">\n\
-<meta name=\"robots\" content=\"noindex, nofollow\">\n\
-<title>Pay {safe_store}</title>\n\
-<link rel=\"stylesheet\" href=\"/assets/pay.css?v={pay_css_v}\">\n\
-</head>\n\
-<body>\n\
-{main_open}\n\
-{test_banner}\
-<article class=\"sheet\">\n\
-<header><div class=\"brand\">{logo}<div><h1>{safe_store}</h1><div class=\"sub\">Pay with Bitcoin (Lightning or Ark)</div></div></div></header>\n\
-{paused_html}\
-{sats_note_html}\
-{items_html}\n\
-<footer><span>Bitcoin payments cannot be reversed.</span><span>Powered by Easy Bitcoin Payments</span></footer>\n\
-</article>\n\
-</main>\n\
-{drop_date_script}\
-{cart_bar_and_script}\
-</body>\n\
-</html>"
+    let page_title = format!("Pay {safe_store}");
+    let sheet_body = format!("{paused_html}{sats_note_html}{items_html}\n");
+    let scripts = format!("{drop_date_script}{cart_bar_and_script}");
+    render_pay_shell(
+        PayShell {
+            page_title: &page_title,
+            main_open,
+            is_test_mode,
+            logo_html: &logo,
+            safe_store: &safe_store,
+            subtitle: "Pay with Bitcoin (Lightning or Ark)",
+            footer_left: "Bitcoin payments cannot be reversed.",
+            footer_right: "Powered by Easy Bitcoin Payments",
+            scripts: &scripts,
+        },
+        &sheet_body,
     )
 }
 
@@ -6045,11 +6037,6 @@ pub fn render_link_html_with_opts(
         .filter(|h| h.starts_with('/') && !h.starts_with("//"));
     let image_srcs = safe_image_srcs(link);
     let hero_html = render_gallery_html(&image_srcs);
-    let test_banner = if opts.is_test_mode {
-        "<div class=\"banner\">TEST MODE: play money (signet). Nothing here is real.</div>\n"
-    } else {
-        ""
-    };
     let desc_html = if link.description.is_empty() {
         String::new()
     } else {
@@ -6524,7 +6511,6 @@ pub fn render_link_html_with_opts(
         body
     };
 
-    let pay_css_v = crate::routes::page_assets::pay_css_etag_hex();
     let page_script = if image_srcs.len() > 1 || is_scheduled {
         format!(
             "<script src=\"/assets/pay-page.js?v={}\" defer></script>\n",
@@ -6566,37 +6552,24 @@ pub fn render_link_html_with_opts(
     } else {
         "Bitcoin payments cannot be reversed. No account or tracking."
     };
-    format!(
-        "<!doctype html>\n\
-<html lang=\"en\">\n\
-<head>\n\
-<meta charset=\"utf-8\">\n\
-<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n\
-<meta name=\"color-scheme\" content=\"light dark\">\n\
-<meta name=\"robots\" content=\"noindex, nofollow\">\n\
-<title>{safe_title} — {safe_store}</title>\n\
-<link rel=\"stylesheet\" href=\"/assets/pay.css?v={pay_css_v}\">\n\
-</head>\n\
-<body>\n\
-<main>\n\
-{test_banner}\
-<article class=\"sheet\">\n\
-<header><div class=\"brand\">{logo}<div><h1>{safe_store}</h1><div class=\"sub\">Bitcoin payment (Lightning or Ark)</div></div></div></header>\n\
-{back_catalog_html}\
-{hero_html}\
-<h2 class=\"title\">{safe_title}</h2>\n\
-{desc_html}\
-{err_html}\
-{form_html}\n\
-<footer><span>{footer_privacy}</span><span>Easy Bitcoin Payments</span></footer>\n\
-</article>\n\
-</main>\n\
-{page_script}\
-{qty_script}\
-{cart_script}\
-{pow_script}\
-</body>\n\
-</html>"
+    let page_title = format!("{safe_title} — {safe_store}");
+    let sheet_body = format!(
+        "{back_catalog_html}{hero_html}<h2 class=\"title\">{safe_title}</h2>\n{desc_html}{err_html}{form_html}\n"
+    );
+    let scripts = format!("{page_script}{qty_script}{cart_script}{pow_script}");
+    render_pay_shell(
+        PayShell {
+            page_title: &page_title,
+            main_open: "<main>",
+            is_test_mode: opts.is_test_mode,
+            logo_html: &logo,
+            safe_store: &safe_store,
+            subtitle: "Bitcoin payment (Lightning or Ark)",
+            footer_left: footer_privacy,
+            footer_right: "Easy Bitcoin Payments",
+            scripts: &scripts,
+        },
+        &sheet_body,
     )
 }
 
@@ -6665,11 +6638,6 @@ pub fn render_cart_html(
 ) -> String {
     let safe_store = escape_html(store_name);
     let logo = logo_markup(logo_url);
-    let test_banner = if opts.is_test_mode {
-        "<div class=\"banner\">TEST MODE: play money (signet). Nothing here is real.</div>\n"
-    } else {
-        ""
-    };
     let paused_html = if opts.paused {
         "<div class=\"err\" role=\"alert\">Payments are paused right now. Please try again later.</div>\n"
     } else {
@@ -6974,7 +6942,6 @@ pub fn render_cart_html(
 </div>\n"
     );
 
-    let pay_css_v = crate::routes::page_assets::pay_css_etag_hex();
     let pay_cart_v = crate::routes::page_assets::pay_cart_js_etag_hex();
     let pow_script = if !opts.paused && !items.is_empty() && opts.pow.is_some() {
         format!(
@@ -6990,36 +6957,30 @@ pub fn render_cart_html(
         "Bitcoin payments cannot be reversed. No account or tracking."
     };
 
-    format!(
-        "<!doctype html>\n\
-<html lang=\"en\">\n\
-<head>\n\
-<meta charset=\"utf-8\">\n\
-<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n\
-<meta name=\"color-scheme\" content=\"light dark\">\n\
-<meta name=\"robots\" content=\"noindex, nofollow\">\n\
-<title>Your cart — {safe_store}</title>\n\
-<link rel=\"stylesheet\" href=\"/assets/pay.css?v={pay_css_v}\">\n\
-</head>\n\
-<body>\n\
-<main data-cart-page=\"1\" data-had-query=\"{had_query_attr}\" data-paused=\"{paused_attr}\" data-currency=\"{safe_currency}\" data-max-items=\"{MAX_CART_ITEMS}\" data-max-units=\"{MAX_CART_TOTAL_UNITS}\">\n\
-{test_banner}\
-<article class=\"sheet\">\n\
-<header><div class=\"brand\">{logo}<div><h1>{safe_store}</h1><div class=\"sub\">Your cart · Bitcoin checkout</div></div></div></header>\n\
-<p class=\"back-catalog-wrap\"><a class=\"back-catalog\" href=\"/pay\">← All items</a></p>\n\
+    let page_title = format!("Your cart — {safe_store}");
+    let main_open = format!(
+        "<main data-cart-page=\"1\" data-had-query=\"{had_query_attr}\" data-paused=\"{paused_attr}\" data-currency=\"{safe_currency}\" data-max-items=\"{MAX_CART_ITEMS}\" data-max-units=\"{MAX_CART_TOTAL_UNITS}\">"
+    );
+    let sheet_body = format!(
+        "<p class=\"back-catalog-wrap\"><a class=\"back-catalog\" href=\"/pay\">← All items</a></p>\n\
 <h2 class=\"title\">Review your cart</h2>\n\
-{paused_html}\
-{notices_html}\
-{err_html}\
-{form_html}\
-{empty_html}\
-<footer><span>{footer_privacy}</span><span>Easy Bitcoin Payments</span></footer>\n\
-</article>\n\
-</main>\n\
-<script src=\"/assets/pay-cart.js?v={pay_cart_v}\" defer></script>\n\
-{pow_script}\
-</body>\n\
-</html>"
+{paused_html}{notices_html}{err_html}{form_html}{empty_html}"
+    );
+    let scripts =
+        format!("<script src=\"/assets/pay-cart.js?v={pay_cart_v}\" defer></script>\n{pow_script}");
+    render_pay_shell(
+        PayShell {
+            page_title: &page_title,
+            main_open: &main_open,
+            is_test_mode: opts.is_test_mode,
+            logo_html: &logo,
+            safe_store: &safe_store,
+            subtitle: "Your cart · Bitcoin checkout",
+            footer_left: footer_privacy,
+            footer_right: "Easy Bitcoin Payments",
+            scripts: &scripts,
+        },
+        &sheet_body,
     )
 }
 
@@ -7038,11 +6999,6 @@ pub fn render_notice_html(
     let safe_heading = escape_html(heading);
     let safe_message = escape_html(message);
     let logo = logo_markup(logo_url);
-    let test_banner = if is_test_mode {
-        "<div class=\"banner\">TEST MODE: play money (signet). Nothing here is real.</div>\n"
-    } else {
-        ""
-    };
     let action_html = match (action_href, action_label) {
         (Some(href), Some(label)) if href.starts_with('/') && !href.starts_with("//") => {
             format!(
@@ -7053,31 +7009,23 @@ pub fn render_notice_html(
         }
         _ => String::new(),
     };
-    let pay_css_v = crate::routes::page_assets::pay_css_etag_hex();
-    format!(
-        "<!doctype html>\n\
-<html lang=\"en\">\n\
-<head>\n\
-<meta charset=\"utf-8\">\n\
-<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n\
-<meta name=\"color-scheme\" content=\"light dark\">\n\
-<meta name=\"robots\" content=\"noindex, nofollow\">\n\
-<title>{safe_heading} — {safe_store}</title>\n\
-<link rel=\"stylesheet\" href=\"/assets/pay.css?v={pay_css_v}\">\n\
-</head>\n\
-<body>\n\
-<main>\n\
-{test_banner}\
-<article class=\"sheet\">\n\
-<header><div class=\"brand\">{logo}<div><h1>{safe_store}</h1><div class=\"sub\">Bitcoin payments (Lightning or Ark)</div></div></div></header>\n\
-<h2 class=\"title\">{safe_heading}</h2>\n\
-<p class=\"desc\">{safe_message}</p>\n\
-{action_html}\
-<footer><span>No account or tracking.</span><span>Easy Bitcoin Payments</span></footer>\n\
-</article>\n\
-</main>\n\
-</body>\n\
-</html>"
+    let page_title = format!("{safe_heading} — {safe_store}");
+    let sheet_body = format!(
+        "<h2 class=\"title\">{safe_heading}</h2>\n<p class=\"desc\">{safe_message}</p>\n{action_html}"
+    );
+    render_pay_shell(
+        PayShell {
+            page_title: &page_title,
+            main_open: "<main>",
+            is_test_mode,
+            logo_html: &logo,
+            safe_store: &safe_store,
+            subtitle: "Bitcoin payments (Lightning or Ark)",
+            footer_left: "No account or tracking.",
+            footer_right: "Easy Bitcoin Payments",
+            scripts: "",
+        },
+        &sheet_body,
     )
 }
 

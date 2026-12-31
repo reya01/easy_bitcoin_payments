@@ -18,16 +18,38 @@
 # as a path.
 set -euo pipefail
 
+_script_dir="$(cd -P "$(dirname "$0")" && pwd -P)"
+_host_lib_dir="$_script_dir/lib"
+_host_lib="$_host_lib_dir/host-common.sh"
+if [ "$(id -u)" = 0 ]; then
+  _ebp_uid="${EBP_CONTAINER_UID:-10001}"
+  for _p in "$_host_lib_dir" "$_host_lib"; do
+    [ ! -L "$_p" ] || { echo "address helper: refusing symlink $_p" >&2; exit 1; }
+    _uid="$(stat -c %u "$_p" 2>/dev/null || echo "$_ebp_uid")"
+    [ "$_uid" != "$_ebp_uid" ] || { echo "address helper: refusing container-owned $_p" >&2; exit 1; }
+    _mode="$(stat -c %a "$_p" 2>/dev/null || echo 777)"
+    if [ "$_uid" = 0 ]; then
+      (( (8#$_mode & 8#022) == 0 )) || { echo "address helper: $_p must not be group/world-writable" >&2; exit 1; }
+    else
+      (( (8#$_mode & 8#002) == 0 )) || { echo "address helper: $_p must not be world-writable" >&2; exit 1; }
+    fi
+  done
+  unset _ebp_uid _p _uid _mode
+fi
+# shellcheck source=scripts/lib/host-common.sh
+source "$_host_lib"
+unset _script_dir _host_lib_dir _host_lib
+
 HELPER_VERSION=1
 
 main() {
   cd "$(dirname "$0")/.."
-  verify_root_dir "$PWD" || exit 1
+  verify_root_dir "address helper" "$PWD" || exit 1
   local dir="${EBP_UPDATES_DIR:-$PWD/updates}"
   local inbox="$dir/inbox" outdir="$dir/status"
   local req="$inbox/address-request.json" status_file="$outdir/address-status.json"
   [ -d "$inbox" ] && [ -d "$outdir" ] || { echo "address helper: $inbox or $outdir is missing (run scripts/install-update-helper.sh)" >&2; exit 1; }
-  verify_updates_dirs "$dir" "$outdir" || exit 1
+  verify_updates_dirs "address helper" "$dir" "$outdir" || exit 1
   [ ! -L "$outdir/.lock" ] || { echo "address helper: refusing symlink lock $outdir/.lock" >&2; exit 1; }
 
   # Shared lock with update-helper.sh so .env writes and git checkouts never race (M10).
@@ -119,70 +141,6 @@ main() {
   fi
 }
 
-# Verify updates/ and updates/status/ are real directories (not symlinks), and
-# when running as root are root-owned and not group/world-writable.
-verify_updates_dirs() {
-  local p uid mode
-  for p in "$@"; do
-    [ ! -L "$p" ] || { echo "address helper: refusing symlink $p" >&2; return 1; }
-    [ -d "$p" ] || { echo "address helper: $p is not a directory" >&2; return 1; }
-    if [ "$(id -u)" = 0 ]; then
-      uid="$(stat -c %u "$p" 2>/dev/null || echo 1)"
-      [ "$uid" = 0 ] || { echo "address helper: $p must be root-owned" >&2; return 1; }
-      mode="$(stat -c %a "$p" 2>/dev/null || echo 777)"
-      (( (8#$mode & 8#022) == 0 )) || { echo "address helper: $p must not be group/world-writable" >&2; return 1; }
-    fi
-  done
-  return 0
-}
-
-# When running as root, verify the install folder and scripts are not owned by
-# the container uid (10001), symlinked, mixed-owner, or world-writable (and not
-# group-writable when root-owned) before executing from them (M9).
-verify_root_dir() {
-  [ "$(id -u)" = 0 ] || return 0
-  local base="$1" real_base ebp_uid="${EBP_CONTAINER_UID:-10001}" p uid base_uid="" mode
-  real_base="$(cd -P "$base" && pwd -P)"
-  for p in "$real_base" "$real_base/scripts"; do
-    [ -e "$p" ] || continue
-    [ ! -L "$p" ] || { echo "address helper: refusing symlink $p" >&2; return 1; }
-    uid="$(stat -c %u "$p" 2>/dev/null || echo "$ebp_uid")"
-    [ "$uid" != "$ebp_uid" ] || { echo "address helper: refusing container-owned $p" >&2; return 1; }
-    if [ -z "$base_uid" ]; then
-      base_uid="$uid"
-    elif [ "$uid" != "$base_uid" ] && [ "$uid" != 0 ]; then
-      echo "address helper: refusing mixed-owner $p" >&2
-      return 1
-    fi
-    mode="$(stat -c %a "$p" 2>/dev/null || echo 777)"
-    if [ "$uid" = 0 ]; then
-      (( (8#$mode & 8#022) == 0 )) || { echo "address helper: $p must not be group/world-writable" >&2; return 1; }
-    else
-      (( (8#$mode & 8#002) == 0 )) || { echo "address helper: $p must not be world-writable" >&2; return 1; }
-    fi
-  done
-  return 0
-}
-
-# Write or replace KEY=VALUE in .env (0600 temp file, then atomic rename).
-set_env() {
-  [ ! -L .env ] || return 1
-  local tmp rc=0
-  tmp="$(umask 077 && mktemp .env.XXXXXX)"
-  if [ -f .env ]; then
-    grep -v "^$1=" .env > "$tmp" || rc=$?
-    if [ "$rc" -gt 1 ]; then
-      rm -f "$tmp"
-      return 1
-    fi
-    chmod --reference=.env "$tmp" 2>/dev/null || chmod 0600 "$tmp"
-  else
-    chmod 0600 "$tmp"
-  fi
-  printf '%s=%s\n' "$1" "$2" >> "$tmp"
-  mv -f -T "$tmp" .env
-}
-
 # Prints four lines (id, main, site names, aliases) when the request is valid;
 # "BAD_ID:<id>" when validation fails on a request with a valid hex id; nothing otherwise.
 parse_request() {
@@ -233,38 +191,6 @@ except SystemExit:
 except Exception:
     sys.exit(1)
 PY
-}
-
-# Write a file by temp-and-rename, so a symlink at the target is replaced, not followed.
-write_json() {
-  local target="$1" body="$2" tmp
-  tmp="$(mktemp "$(dirname "$target")/.tmp.XXXXXX")"
-  printf '%s\n' "$body" > "$tmp"
-  chmod 0644 "$tmp"
-  mv -f -T "$tmp" "$target"
-}
-
-pick_rust_bin() {
-  local cand pdir mode pmode
-  for cand in "${EBP_HOST_BIN:-}" "$PWD/updates/bin/ebp"; do
-    [ -n "$cand" ] || continue
-    [ -f "$cand" ] && [ ! -L "$cand" ] && [ -x "$cand" ] || continue
-    # When running as root, require root ownership and no group/world write bits
-    # on both the binary and its parent directory.
-    if [ "$(id -u)" = 0 ]; then
-      pdir="$(dirname "$cand")"
-      [ "$(stat -c %u "$cand" 2>/dev/null || echo 1)" = 0 ] || continue
-      [ "$(stat -c %u "$pdir" 2>/dev/null || echo 1)" = 0 ] || continue
-      mode="$(stat -c %a "$cand" 2>/dev/null || echo 777)"
-      pmode="$(stat -c %a "$pdir" 2>/dev/null || echo 777)"
-      (( (8#$mode & 8#022) == 0 )) || continue
-      (( (8#$pmode & 8#022) == 0 )) || continue
-    fi
-    [ "$("$cand" host-helper self-test 2>/dev/null || true)" = "ok" ] || continue
-    printf '%s\n' "$cand"
-    return 0
-  done
-  return 1
 }
 
 main "$@"

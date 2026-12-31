@@ -67,17 +67,16 @@ pub struct PowChallenge {
     pub difficulty: u32,
 }
 
-fn secret() -> &'static [u8; 32] {
-    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+fn hmac_key() -> &'static hmac::Key {
+    static KEY: OnceLock<hmac::Key> = OnceLock::new();
     KEY.get_or_init(|| {
-        let mut key = [0u8; 32];
-        crate::util::fill_random(&mut key);
-        key
+        let mut raw = [0u8; 32];
+        crate::util::fill_random(&mut raw);
+        hmac::Key::new(hmac::HMAC_SHA256, &raw)
     })
 }
 
-fn sign_bound(slug: &str, client_ip: &str, payload_hex: &str) -> String {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret());
+fn build_hmac_msg(slug: &str, client_ip: &str, payload_hex: &str) -> Vec<u8> {
     let extra = if client_ip.is_empty() {
         0
     } else {
@@ -91,7 +90,12 @@ fn sign_bound(slug: &str, client_ip: &str, payload_hex: &str) -> String {
     }
     msg.push(b':');
     msg.extend_from_slice(payload_hex.as_bytes());
-    let tag = hmac::sign(&key, &msg);
+    msg
+}
+
+fn sign_bound(slug: &str, client_ip: &str, payload_hex: &str) -> String {
+    let msg = build_hmac_msg(slug, client_ip, payload_hex);
+    let tag = hmac::sign(hmac_key(), &msg);
     hex::encode(tag.as_ref())
 }
 
@@ -143,7 +147,7 @@ pub fn issue_for_client(slug: &str, client_ip: &str, now: i64, difficulty: u32) 
 
 #[derive(Default)]
 struct UsedChallenges {
-    map: HashMap<String, u64>,
+    map: HashMap<[u8; 24], u64>,
     last_prune: Option<u64>,
 }
 
@@ -204,30 +208,17 @@ fn verify_outcome_bound(
     if nonce.is_empty() || nonce.len() > 20 || !nonce.bytes().all(|b| b.is_ascii_digit()) {
         return VerifyOutcome::Invalid;
     }
-    let Ok(payload) = hex::decode(payload_hex) else {
+    let Ok(payload_vec) = hex::decode(payload_hex) else {
         return VerifyOutcome::Invalid;
     };
-    if payload.len() != 24 {
+    let Ok(payload): Result<[u8; 24], _> = payload_vec.try_into() else {
         return VerifyOutcome::Invalid;
-    }
+    };
     let Ok(signature) = hex::decode(signature_hex) else {
         return VerifyOutcome::Invalid;
     };
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret());
-    let extra = if client_ip.is_empty() {
-        0
-    } else {
-        1 + client_ip.len()
-    };
-    let mut msg = Vec::with_capacity(slug.len() + extra + 1 + payload_hex.len());
-    msg.extend_from_slice(slug.as_bytes());
-    if !client_ip.is_empty() {
-        msg.push(0);
-        msg.extend_from_slice(client_ip.as_bytes());
-    }
-    msg.push(b':');
-    msg.extend_from_slice(payload_hex.as_bytes());
-    if hmac::verify(&key, &msg, &signature).is_err() {
+    let msg = build_hmac_msg(slug, client_ip, payload_hex);
+    if hmac::verify(hmac_key(), &msg, &signature).is_err() {
         return VerifyOutcome::Invalid;
     }
     let expiry = u64::from_be_bytes(payload[..8].try_into().unwrap());
@@ -259,13 +250,13 @@ fn verify_outcome_bound(
         used.last_prune = Some(now_u64);
         used.map.retain(|_, exp| *exp > now_u64);
     }
-    if used.map.contains_key(payload_hex) {
+    if used.map.contains_key(&payload) {
         return VerifyOutcome::Invalid;
     }
     if used.map.len() >= MAX_USED_CHALLENGES {
         return VerifyOutcome::Invalid;
     }
-    used.map.insert(payload_hex.to_string(), expiry);
+    used.map.insert(payload, expiry);
     VerifyOutcome::Valid
 }
 

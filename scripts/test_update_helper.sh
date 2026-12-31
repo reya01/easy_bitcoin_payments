@@ -20,6 +20,7 @@ new_sandbox() {
   git init -q
   git config user.email t@example.com; git config user.name t
   cp "$here/scripts/update.sh" "$here/scripts/update-helper.sh" scripts/
+  cp -r "$here/scripts/lib" scripts/
   printf '#!/usr/bin/env bash\necho "start image=${EBP_IMAGE:-} require=${EBP_REQUIRE_PREBUILT:-}" >> "%s/start.log"\n[ "${FAKE_START_FAILS:-}" = 1 ] && exit 1\nexit 0\n' "$work" > scripts/start.sh
   chmod +x scripts/*.sh
   printf 'updates/\n' > .gitignore

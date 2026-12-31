@@ -65,6 +65,8 @@ button.small,a.btn.small{min-height:36px;padding:4px 10px;font-size:.85em}
 #tp-link{display:inline-block;padding:12px 0;font-weight:600}
 button:disabled{opacity:.5}
 .btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.pager{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}
+.pager .muted{font-size:14px}
 #po-kinds div{margin-top:10px}
 .secret{font:14px/1.4 ui-monospace,Menlo,Consolas,monospace;word-break:break-all;background:var(--bg);border:2px dashed var(--line);border-radius:12px;padding:10px;margin:6px 0}
 .msg{margin:10px 0;font-size:14px}

@@ -22,16 +22,8 @@ jobs:
           persist-credentials: false
       - name: Build and start the stack
         run: docker compose up -d --build
-      - name: Install the browser driver
-        run: |
-          python3 -m pip install --user playwright
-          for attempt in 1 2 3 4; do
-            sudo apt-get update -qq || true
-            python3 -m playwright install --with-deps chromium && exit 0
-            echo "browser download failed (attempt $attempt of 4); waiting before trying again"
-            sleep $((attempt * 30))
-          done
-          exit 1
+      - name: Setup Playwright Chromium
+        uses: ./.github/actions/setup-playwright
       - name: Run the smoke checks
         run: |
           rc=0

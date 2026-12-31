@@ -31,6 +31,7 @@ for _name in ("cross-origin-opener-policy", "cross-origin-resource-policy"):
         raise SystemExit("could not find %s: same-origin in src/routes/mod.rs" % _name)
     HEADERS[_name] = _h.group(1)
 _TYPES = {".js": "application/javascript", ".css": "text/css"}
+_ASSET_CACHE = {}
 
 
 def serve_asset(route, path):
@@ -40,10 +41,17 @@ def serve_asset(route, path):
         return False
     name = path[len("/assets/"):]
     ext = os.path.splitext(name)[1]
-    fn = os.path.join(ROOT, "assets", name)
-    if ext not in _TYPES or not os.path.isfile(fn):
+    if ext not in _TYPES:
         return False
-    route.fulfill(status=200, content_type=_TYPES[ext], body=open(fn, encoding="utf-8").read())
+    body = _ASSET_CACHE.get(name)
+    if body is None:
+        fn = os.path.join(ROOT, "assets", name)
+        if not os.path.isfile(fn):
+            return False
+        with open(fn, encoding="utf-8") as fh:
+            body = fh.read()
+        _ASSET_CACHE[name] = body
+    route.fulfill(status=200, content_type=_TYPES[ext], body=body)
     return True
 
 

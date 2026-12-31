@@ -7,6 +7,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/scripts" "$work/bin"
 cp "$here/scripts/start.sh" "$work/scripts/"
+cp -r "$here/scripts/lib" "$work/scripts/"
 cat > "$work/bin/docker" <<'F'
 #!/usr/bin/env bash
 if [ "$1 $2" = "compose logs" ]; then echo "SETUP CODE: ABCD-1234"; fi

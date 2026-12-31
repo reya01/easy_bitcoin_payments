@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::body::Bytes;
 use axum::extract::{Form, Path, Query, Request, State};
 use axum::http::{
-    header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS},
+    header::{CACHE_CONTROL, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS},
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
 };
 use axum::middleware::Next;
@@ -21,9 +21,7 @@ use crate::error::AppError;
 use crate::invoice::{self, NewInvoice};
 use crate::pay_links::{self, CreatePayLink, PayLink};
 use crate::routes::manual_invoices::issue_lightning;
-use crate::routes::page_assets::{
-    etag_header, etag_matches_version, if_none_match, IMMUTABLE_CACHE,
-};
+use crate::routes::page_assets::{CachedImage, IMMUTABLE_CACHE};
 use crate::routes::AppState;
 use crate::store;
 use crate::util::{new_id, now_unix};
@@ -45,45 +43,7 @@ const ADMIN_FALLBACK_IMAGE_CACHE: &str = "private, max-age=3600";
 
 /// Decoded Pay Page item photo cached in memory so `/pay/{slug}/image` serves
 /// repeat storefront visitors without acquiring the SQLite mutex or re-hashing.
-#[derive(Clone, Debug)]
-pub struct CachedPayLinkImage {
-    pub content_type: &'static str,
-    pub bytes: Bytes,
-    pub etag: HeaderValue,
-    pub version: String,
-}
-
-impl CachedPayLinkImage {
-    fn new(content_type: &'static str, bytes: Vec<u8>) -> Self {
-        let etag = etag_header(&bytes);
-        // `etag_header` is `"<24-char-hex>"` (first 12 bytes of SHA-256); its
-        // first 12 hex chars (6 bytes) match `pay_links::sanitize_item_image`.
-        let version = etag
-            .to_str()
-            .expect("hex etag is ASCII")
-            .trim_matches('"')
-            .chars()
-            .take(12)
-            .collect();
-        Self {
-            content_type,
-            bytes: Bytes::from(bytes),
-            etag,
-            version,
-        }
-    }
-
-    fn matches_version(&self, version: Option<&str>) -> bool {
-        let Some(v) = version.map(str::trim).filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        if v == self.version {
-            return true;
-        }
-        let etag_str = self.etag.to_str().unwrap_or("");
-        etag_matches_version(etag_str, Some(v))
-    }
-}
+pub type CachedPayLinkImage = CachedImage;
 
 enum ImageCacheLookup {
     Hit(Arc<CachedPayLinkImage>),
@@ -260,6 +220,16 @@ pub struct PaySubmit {
 
 const MAX_FORM_ANSWER_FIELDS: usize = 120;
 
+fn push_form_answer(answers: &mut HashMap<String, String>, k: String, v: String) {
+    if k.starts_with("q_") && k.len() <= 80 && answers.len() < MAX_FORM_ANSWER_FIELDS {
+        let cut: String = v
+            .chars()
+            .take(pay_links::MAX_QUESTION_ANSWER_LEN * 2)
+            .collect();
+        answers.insert(k, cut);
+    }
+}
+
 fn parse_pay_submit_pairs(pairs: Vec<(String, String)>) -> PaySubmit {
     let mut out = PaySubmit::default();
     for (k, v) in pairs {
@@ -273,17 +243,7 @@ fn parse_pay_submit_pairs(pairs: Vec<(String, String)>) -> PaySubmit {
             "pow_challenge" => out.pow_challenge = Some(v),
             "pow_nonce" => out.pow_nonce = Some(v),
             "q_ver" => out.q_ver = Some(v.chars().take(64).collect()),
-            _ if k.starts_with("q_")
-                && k.len() <= 80
-                && out.answers.len() < MAX_FORM_ANSWER_FIELDS =>
-            {
-                let cut: String = v
-                    .chars()
-                    .take(pay_links::MAX_QUESTION_ANSWER_LEN * 2)
-                    .collect();
-                out.answers.insert(k, cut);
-            }
-            _ => {}
+            _ => push_form_answer(&mut out.answers, k, v),
         }
     }
     out
@@ -326,17 +286,7 @@ fn parse_cart_submit_pairs(pairs: Vec<(String, String)>) -> CartSubmit {
                         .insert(slug.to_string(), v.chars().take(64).collect());
                 }
             }
-            _ if k.starts_with("q_")
-                && k.len() <= 80
-                && out.answers.len() < MAX_FORM_ANSWER_FIELDS =>
-            {
-                let cut: String = v
-                    .chars()
-                    .take(pay_links::MAX_QUESTION_ANSWER_LEN * 2)
-                    .collect();
-                out.answers.insert(k, cut);
-            }
-            _ => {}
+            _ => push_form_answer(&mut out.answers, k, v),
         }
     }
     out
@@ -551,6 +501,216 @@ fn html_no_store_response(status: StatusCode, html: String) -> Response {
         .into_response()
 }
 
+fn notice_disabled(is_test: bool, no_store: bool) -> Response {
+    let html = pay_links::render_notice_html(
+        None,
+        None,
+        "Payment pages are not enabled",
+        "This server is not accepting payments through public pay pages right now.",
+        None,
+        None,
+        is_test,
+    );
+    if no_store {
+        html_no_store_response(StatusCode::NOT_FOUND, html)
+    } else {
+        html_response(StatusCode::NOT_FOUND, html)
+    }
+}
+
+fn notice_not_ready(is_test: bool, no_store: bool) -> Response {
+    let html = pay_links::render_notice_html(
+        None,
+        None,
+        "Payment pages are not ready yet",
+        "Please check back shortly.",
+        None,
+        None,
+        is_test,
+    );
+    if no_store {
+        html_no_store_response(StatusCode::NOT_FOUND, html)
+    } else {
+        html_response(StatusCode::NOT_FOUND, html)
+    }
+}
+
+fn verify_pow_error(
+    plain_lan: bool,
+    required_bits: Option<u32>,
+    scope: &str,
+    ip: &str,
+    challenge: Option<&str>,
+    nonce: Option<&str>,
+    now: i64,
+    expired_msg: &'static str,
+) -> Option<&'static str> {
+    if plain_lan {
+        return None;
+    }
+    let req_bits = required_bits?;
+    let outcome = match (challenge, nonce) {
+        (Some(challenge), Some(nonce)) => {
+            crate::pow::verify_outcome_for_client(scope, ip, challenge, nonce, now, req_bits)
+        }
+        _ => crate::pow::VerifyOutcome::Invalid,
+    };
+    match outcome {
+        crate::pow::VerifyOutcome::Valid => None,
+        crate::pow::VerifyOutcome::Expired => Some(expired_msg),
+        crate::pow::VerifyOutcome::Invalid => Some(
+            "Please wait a moment for the quick anti-spam check below to finish, then try again.",
+        ),
+    }
+}
+
+enum CreateGateErr {
+    Busy(&'static str),
+    OpenLimit(String),
+    Pow(&'static str),
+    GlobalRate(&'static str),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn claim_create_gate(
+    state: &AppState,
+    plain_lan: bool,
+    scope: &str,
+    ip: &str,
+    confirmed_open_for_ip: usize,
+    oldest_open_exp: Option<i64>,
+    open_count: i64,
+    open_for_scope: i64,
+    challenge: Option<&str>,
+    nonce: Option<&str>,
+    now: i64,
+) -> Result<
+    (
+        tokio::sync::OwnedSemaphorePermit,
+        crate::pow::InFlightIpGuard,
+    ),
+    CreateGateErr,
+> {
+    // Acquire a creation slot BEFORE consuming the single-use PoW nonce so a
+    // busy-server 503 never wastes a legitimate buyer's solved challenge.
+    let slot = match tokio::time::timeout(
+        Duration::from_millis(500),
+        CREATE_SLOTS.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(slot)) => slot,
+        _ => {
+            return Err(CreateGateErr::Busy(
+                "The payment server is busy right now. Please try again in a moment.",
+            ));
+        }
+    };
+
+    // Atomically claim an in-flight per-IP slot AND evaluate+increment the
+    // attempt counter so concurrent bursts from one IP cannot race past
+    // `MAX_OPEN_INVOICES_PER_IP` or `IP_ATTEMPTS_BEFORE_POW`.
+    let Some((in_flight_guard, required_bits)) = state.pow.try_claim_create_turn(
+        ip,
+        confirmed_open_for_ip,
+        pay_links::MAX_OPEN_INVOICES_PER_IP,
+        open_count,
+        open_for_scope,
+        now,
+    ) else {
+        return Err(CreateGateErr::OpenLimit(open_limit_message(
+            oldest_open_exp,
+            now,
+        )));
+    };
+
+    if let Some(msg) = verify_pow_error(
+        plain_lan,
+        required_bits,
+        scope,
+        ip,
+        challenge,
+        nonce,
+        now,
+        "The quick anti-spam check expired while this page was open. Please wait a moment for the fresh check below and try again.",
+    ) {
+        return Err(CreateGateErr::Pow(msg));
+    }
+
+    // Charge the global Pay Page creation quota ONLY after valid slug/cart,
+    // contact, availability, and PoW checks succeed so junk cannot burn it.
+    if !state.pow.allow_global_create() {
+        return Err(CreateGateErr::GlobalRate(
+            "Too many payment attempts right now. Please wait a moment and try again.",
+        ));
+    }
+
+    Ok((slot, in_flight_guard))
+}
+
+fn est_usd_price_meta(state: &AppState, is_sats_only: bool) -> Option<serde_json::Value> {
+    if !is_sats_only {
+        return None;
+    }
+    state.rates.quote("USD").ok().map(|q| {
+        serde_json::json!({
+            "currency": "USD",
+            "rate": format!("{:.2}", q.fiat_per_btc),
+            "source": q.source,
+            "at": q.quoted_at,
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_pay_link_invoice(
+    state: &AppState,
+    ip: &str,
+    invoice_id: String,
+    default_label: &str,
+    ark_address: String,
+    expires_at: i64,
+    amount_sats: i64,
+    now: i64,
+    in_flight_guard: crate::pow::InFlightIpGuard,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) -> Response {
+    state.pow.commit_open_invoice(
+        in_flight_guard,
+        ip,
+        invoice_id.clone(),
+        now.saturating_add(pay_links::OPEN_SECS),
+        now,
+    );
+
+    let bolt11_desc = pay_links::bolt11_description_for_label(default_label);
+    let bolt11 = issue_lightning(
+        state,
+        &invoice_id,
+        amount_sats,
+        &bolt11_desc,
+        pay_links::OPEN_SECS,
+    )
+    .await
+    .ok()
+    .flatten();
+    drop(slot);
+
+    crate::branta::enqueue_initial_best_effort(
+        &state.db,
+        invoice_id.clone(),
+        "pay_page",
+        amount_sats,
+        Some(ark_address),
+        bolt11,
+        pay_links::OPEN_SECS,
+        expires_at,
+    )
+    .await;
+
+    Redirect::to(&format!("/i/{invoice_id}")).into_response()
+}
+
 /// `GET /pay` — public directory of active payment links for this server's store.
 pub async fn public_directory(State(state): State<AppState>) -> Result<Response, AppError> {
     let is_test = state.config.mode == "test";
@@ -572,32 +732,10 @@ pub async fn public_directory(State(state): State<AppState>) -> Result<Response,
         .await?;
 
     if !enabled {
-        return Ok(html_response(
-            StatusCode::NOT_FOUND,
-            pay_links::render_notice_html(
-                None,
-                None,
-                "Payment pages are not enabled",
-                "This server is not accepting payments through public pay pages right now.",
-                None,
-                None,
-                is_test,
-            ),
-        ));
+        return Ok(notice_disabled(is_test, false));
     }
     let Some(s) = store_opt else {
-        return Ok(html_response(
-            StatusCode::NOT_FOUND,
-            pay_links::render_notice_html(
-                None,
-                None,
-                "Payment pages are not ready yet",
-                "Please check back shortly.",
-                None,
-                None,
-                is_test,
-            ),
-        ));
+        return Ok(notice_not_ready(is_test, false));
     };
     let html = pay_links::render_directory_html_full(
         &s.name,
@@ -674,31 +812,12 @@ pub async fn public_link_image(
         }
     };
 
-    let cache_control = if cached.matches_version(q.v.as_deref()) {
-        IMMUTABLE_CACHE
-    } else {
-        FALLBACK_IMAGE_CACHE
-    };
-    let etag_str = cached.etag.to_str().unwrap_or("");
-    if if_none_match(&headers, etag_str) {
-        return Ok((
-            StatusCode::NOT_MODIFIED,
-            [
-                (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
-                (ETAG, cached.etag.clone()),
-            ],
-        )
-            .into_response());
-    }
-    Ok((
-        [
-            (CONTENT_TYPE, HeaderValue::from_static(cached.content_type)),
-            (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
-            (ETAG, cached.etag.clone()),
-        ],
-        cached.bytes.clone(),
-    )
-        .into_response())
+    Ok(cached.respond(
+        &headers,
+        q.v.as_deref(),
+        IMMUTABLE_CACHE,
+        FALLBACK_IMAGE_CACHE,
+    ))
 }
 
 fn is_private_lan_ip(raw: &str) -> bool {
@@ -925,18 +1044,7 @@ pub async fn public_link(
         .await?;
 
     if !enabled {
-        return Ok(html_response(
-            StatusCode::NOT_FOUND,
-            pay_links::render_notice_html(
-                None,
-                None,
-                "Payment pages are not enabled",
-                "This server is not accepting payments through public pay pages right now.",
-                None,
-                None,
-                is_test,
-            ),
-        ));
+        return Ok(notice_disabled(is_test, false));
     }
     let (action_href, action_label) = if has_other_active {
         (Some("/pay"), Some("Browse available items"))
@@ -1102,18 +1210,7 @@ pub async fn public_waitlist_submit(
         .await?;
 
     if !enabled {
-        return Ok(html_no_store_response(
-            StatusCode::NOT_FOUND,
-            pay_links::render_notice_html(
-                None,
-                None,
-                "Payment pages are not enabled",
-                "This server is not accepting payments through public pay pages right now.",
-                None,
-                None,
-                is_test,
-            ),
-        ));
+        return Ok(notice_disabled(is_test, true));
     }
     let (action_href, action_label) = if has_other_active {
         (Some("/pay"), Some("Browse available items"))
@@ -1261,31 +1358,18 @@ pub async fn public_waitlist_submit(
     let required_bits = state
         .pow
         .check_and_note_waitlist_attempt(&ip, wl_link, wl_total, now);
-    if !plain_lan {
-        if let Some(req_bits) = required_bits {
-            let pow_scope = format!("wl:{}", link.slug);
-            let outcome = match (form.pow_challenge.as_deref(), form.pow_nonce.as_deref()) {
-                (Some(challenge), Some(nonce)) => crate::pow::verify_outcome_for_client(
-                    &pow_scope, &ip, challenge, nonce, now, req_bits,
-                ),
-                _ => crate::pow::VerifyOutcome::Invalid,
-            };
-            match outcome {
-                crate::pow::VerifyOutcome::Valid => {}
-                crate::pow::VerifyOutcome::Expired => {
-                    return Ok(render_wl_err(
-                        StatusCode::BAD_REQUEST,
-                        "The quick anti-spam check expired while this page was open. Please wait a moment and try again.",
-                    ));
-                }
-                crate::pow::VerifyOutcome::Invalid => {
-                    return Ok(render_wl_err(
-                        StatusCode::BAD_REQUEST,
-                        "Please wait a moment for the quick anti-spam check below to finish, then try again.",
-                    ));
-                }
-            }
-        }
+    let pow_scope = format!("wl:{}", link.slug);
+    if let Some(msg) = verify_pow_error(
+        plain_lan,
+        required_bits,
+        &pow_scope,
+        &ip,
+        form.pow_challenge.as_deref(),
+        form.pow_nonce.as_deref(),
+        now,
+        "The quick anti-spam check expired while this page was open. Please wait a moment and try again.",
+    ) {
+        return Ok(render_wl_err(StatusCode::BAD_REQUEST, msg));
     }
 
     // Charge global waitlist quota ONLY after valid slug, availability, contact,
@@ -1311,18 +1395,7 @@ pub async fn public_waitlist_submit(
             };
             Ok(Redirect::to(&format!("/pay/{final_slug}?waitlist={param}")).into_response())
         }
-        pay_links::WaitlistSubmitOutcome::Disabled => Ok(html_no_store_response(
-            StatusCode::NOT_FOUND,
-            pay_links::render_notice_html(
-                None,
-                None,
-                "Payment pages are not enabled",
-                "This server is not accepting payments through public pay pages right now.",
-                None,
-                None,
-                is_test,
-            ),
-        )),
+        pay_links::WaitlistSubmitOutcome::Disabled => Ok(notice_disabled(is_test, true)),
         pay_links::WaitlistSubmitOutcome::Paused => Ok(render_wl_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "Payments are paused right now. Please try again later.",
@@ -1617,18 +1690,7 @@ pub async fn public_submit(
     }
 
     if !enabled {
-        return Ok(html_no_store_response(
-            StatusCode::NOT_FOUND,
-            pay_links::render_notice_html(
-                None,
-                None,
-                "Payment pages are not enabled",
-                "This server is not accepting payments through public pay pages right now.",
-                None,
-                None,
-                is_test,
-            ),
-        ));
+        return Ok(notice_disabled(is_test, true));
     }
     let (action_href, action_label) = if has_other_active {
         (Some("/pay"), Some("Browse available items"))
@@ -1856,91 +1918,41 @@ pub async fn public_submit(
         return Ok(render_avail_err(&link, err));
     }
 
-    // Acquire a creation slot BEFORE consuming the single-use PoW nonce so a
-    // busy-server 503 never wastes a legitimate buyer's solved challenge.
-    let _slot = match tokio::time::timeout(
-        Duration::from_millis(500),
-        CREATE_SLOTS.clone().acquire_owned(),
+    let (_slot, in_flight_guard) = match claim_create_gate(
+        &state,
+        plain_lan,
+        &link.slug,
+        &ip,
+        still_open_for_ip.len(),
+        oldest_open_exp,
+        open_count,
+        open_for_link,
+        form.pow_challenge.as_deref(),
+        form.pow_nonce.as_deref(),
+        now,
     )
     .await
     {
-        Ok(Ok(slot)) => slot,
-        _ => {
-            return Ok(render_err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "The payment server is busy right now. Please try again in a moment.",
-            ))
+        Ok(g) => g,
+        Err(CreateGateErr::Busy(msg)) => {
+            return Ok(render_err(StatusCode::SERVICE_UNAVAILABLE, msg))
+        }
+        Err(CreateGateErr::OpenLimit(msg)) => {
+            return Ok(render_err_opts(
+                &link,
+                StatusCode::TOO_MANY_REQUESTS,
+                Some(&msg),
+                true,
+            ));
+        }
+        Err(CreateGateErr::Pow(msg)) => return Ok(render_err(StatusCode::BAD_REQUEST, msg)),
+        Err(CreateGateErr::GlobalRate(msg)) => {
+            return Ok(render_err(StatusCode::TOO_MANY_REQUESTS, msg));
         }
     };
-
-    // Atomically claim an in-flight per-IP slot AND evaluate+increment the
-    // attempt counter so concurrent bursts from one IP cannot race past
-    // `MAX_OPEN_INVOICES_PER_IP` or `IP_ATTEMPTS_BEFORE_POW`.
-    let Some((in_flight_guard, required_bits)) = state.pow.try_claim_create_turn(
-        &ip,
-        still_open_for_ip.len(),
-        pay_links::MAX_OPEN_INVOICES_PER_IP,
-        open_count,
-        open_for_link,
-        now,
-    ) else {
-        let msg = open_limit_message(oldest_open_exp, now);
-        return Ok(render_err_opts(
-            &link,
-            StatusCode::TOO_MANY_REQUESTS,
-            Some(&msg),
-            true,
-        ));
-    };
-
-    if !plain_lan {
-        if let Some(req_bits) = required_bits {
-            let outcome = match (form.pow_challenge.as_deref(), form.pow_nonce.as_deref()) {
-                (Some(challenge), Some(nonce)) => crate::pow::verify_outcome_for_client(
-                    &link.slug, &ip, challenge, nonce, now, req_bits,
-                ),
-                _ => crate::pow::VerifyOutcome::Invalid,
-            };
-            match outcome {
-                crate::pow::VerifyOutcome::Valid => {}
-                crate::pow::VerifyOutcome::Expired => {
-                    return Ok(render_err(
-                        StatusCode::BAD_REQUEST,
-                        "The quick anti-spam check expired while this page was open. Please wait a moment for the fresh check below and try again.",
-                    ));
-                }
-                crate::pow::VerifyOutcome::Invalid => {
-                    return Ok(render_err(
-                        StatusCode::BAD_REQUEST,
-                        "Please wait a moment for the quick anti-spam check below to finish, then try again.",
-                    ));
-                }
-            }
-        }
-    }
-
-    // Charge the global Pay Page creation quota ONLY after valid slug, contact,
-    // availability, and PoW checks succeed so unauthenticated junk cannot burn it.
-    if !state.pow.allow_global_create() {
-        return Ok(render_err(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many payment attempts right now. Please wait a moment and try again.",
-        ));
-    }
 
     let invoice_id = new_id("inv");
-    let est_price_meta: Option<serde_json::Value> = if charge.fiat_currency.is_none() {
-        state.rates.quote("USD").ok().map(|q| {
-            serde_json::json!({
-                "currency": "USD",
-                "rate": format!("{:.2}", q.fiat_per_btc),
-                "source": q.source,
-                "at": q.quoted_at,
-            })
-        })
-    } else {
-        None
-    };
+    let est_price_meta = est_usd_price_meta(&state, charge.fiat_currency.is_none());
 
     let fresh_address = || {
         let wallet = state.wallet.clone();
@@ -2210,18 +2222,7 @@ pub async fn public_submit(
                 break;
             }
             Ok(InsertOutcome::Disabled) => {
-                return Ok(html_no_store_response(
-                    StatusCode::NOT_FOUND,
-                    pay_links::render_notice_html(
-                        None,
-                        None,
-                        "Payment pages are not enabled",
-                        "This server is not accepting payments through public pay pages right now.",
-                        None,
-                        None,
-                        is_test,
-                    ),
-                ));
+                return Ok(notice_disabled(is_test, true));
             }
             Ok(InsertOutcome::GlobalPaused) => {
                 let html = pay_links::render_link_html_with_opts(
@@ -2344,40 +2345,19 @@ pub async fn public_submit(
         ));
     };
 
-    state.pow.commit_open_invoice(
-        in_flight_guard,
-        &ip,
-        invoice_id.clone(),
-        now.saturating_add(pay_links::OPEN_SECS),
-        now,
-    );
-
-    let bolt11_desc = pay_links::bolt11_description_for_label(&default_label);
-    let bolt11 = issue_lightning(
+    Ok(finalize_pay_link_invoice(
         &state,
-        &invoice_id,
-        charge.amount_sats,
-        &bolt11_desc,
-        pay_links::OPEN_SECS,
-    )
-    .await
-    .ok()
-    .flatten();
-    drop(_slot);
-
-    crate::branta::enqueue_initial_best_effort(
-        &state.db,
-        invoice_id.clone(),
-        "pay_page",
-        charge.amount_sats,
-        Some(ark_address),
-        bolt11,
-        pay_links::OPEN_SECS,
+        &ip,
+        invoice_id,
+        &default_label,
+        ark_address,
         expires_at,
+        charge.amount_sats,
+        now,
+        in_flight_guard,
+        _slot,
     )
-    .await;
-
-    Ok(Redirect::to(&format!("/i/{invoice_id}")).into_response())
+    .await)
 }
 
 fn parse_cart_spec_lenient(raw: &str) -> (Vec<pay_links::CartItemInput>, bool) {
@@ -2800,32 +2780,10 @@ pub async fn public_cart_get(
         .await?;
 
     if !enabled {
-        return Ok(html_no_store_response(
-            StatusCode::NOT_FOUND,
-            pay_links::render_notice_html(
-                None,
-                None,
-                "Payment pages are not enabled",
-                "This server is not accepting payments through public pay pages right now.",
-                None,
-                None,
-                is_test,
-            ),
-        ));
+        return Ok(notice_disabled(is_test, true));
     }
     let Some(s) = store_opt else {
-        return Ok(html_no_store_response(
-            StatusCode::NOT_FOUND,
-            pay_links::render_notice_html(
-                None,
-                None,
-                "Payment pages are not ready yet",
-                "Please check back shortly.",
-                None,
-                None,
-                is_test,
-            ),
-        ));
+        return Ok(notice_not_ready(is_test, true));
     };
 
     let challenge = if !paused
@@ -2953,32 +2911,10 @@ pub async fn public_cart_submit(
     }
 
     if !enabled {
-        return Ok(html_no_store_response(
-            StatusCode::NOT_FOUND,
-            pay_links::render_notice_html(
-                None,
-                None,
-                "Payment pages are not enabled",
-                "This server is not accepting payments through public pay pages right now.",
-                None,
-                None,
-                is_test,
-            ),
-        ));
+        return Ok(notice_disabled(is_test, true));
     }
     let Some(s) = store_opt else {
-        return Ok(html_no_store_response(
-            StatusCode::NOT_FOUND,
-            pay_links::render_notice_html(
-                None,
-                None,
-                "Payment pages are not ready yet",
-                "Please check back shortly.",
-                None,
-                None,
-                is_test,
-            ),
-        ));
+        return Ok(notice_not_ready(is_test, true));
     };
 
     let plain_lan = is_plain_http_lan(&state.config, &headers, &ip);
@@ -3250,106 +3186,64 @@ pub async fn public_cart_submit(
         Err(e) => return Err(e),
     };
 
-    // Acquire a creation slot BEFORE consuming the single-use PoW nonce so a
-    // busy-server 503 never wastes a legitimate buyer's solved challenge.
-    let _slot = match tokio::time::timeout(
-        Duration::from_millis(500),
-        CREATE_SLOTS.clone().acquire_owned(),
+    let (_slot, in_flight_guard) = match claim_create_gate(
+        &state,
+        plain_lan,
+        "cart",
+        &ip,
+        still_open_for_ip.len(),
+        oldest_open_exp,
+        open_count,
+        eval.open_scope_count,
+        form.pow_challenge.as_deref(),
+        form.pow_nonce.as_deref(),
+        now,
     )
     .await
     {
-        Ok(Ok(slot)) => slot,
-        _ => {
+        Ok(g) => g,
+        Err(CreateGateErr::Busy(msg)) => {
             return Ok(render_cart_err(
                 &eval.review_items,
                 &eval.notices,
                 StatusCode::SERVICE_UNAVAILABLE,
-                Some("The payment server is busy right now. Please try again in a moment."),
+                Some(msg),
+                false,
+            ));
+        }
+        Err(CreateGateErr::OpenLimit(msg)) => {
+            return Ok(render_cart_err_opts(
+                &eval.review_items,
+                &eval.notices,
+                StatusCode::TOO_MANY_REQUESTS,
+                Some(&msg),
+                false,
+                eval.open_scope_count,
+                true,
+            ));
+        }
+        Err(CreateGateErr::Pow(msg)) => {
+            return Ok(render_cart_err(
+                &eval.review_items,
+                &eval.notices,
+                StatusCode::BAD_REQUEST,
+                Some(msg),
+                false,
+            ));
+        }
+        Err(CreateGateErr::GlobalRate(msg)) => {
+            return Ok(render_cart_err(
+                &eval.review_items,
+                &eval.notices,
+                StatusCode::TOO_MANY_REQUESTS,
+                Some(msg),
                 false,
             ));
         }
     };
 
-    // Atomically claim an in-flight per-IP slot AND evaluate+increment the
-    // attempt counter so concurrent cart bursts from one IP cannot race past
-    // `MAX_OPEN_INVOICES_PER_IP` or `IP_ATTEMPTS_BEFORE_POW`.
-    let Some((in_flight_guard, required_bits)) = state.pow.try_claim_create_turn(
-        &ip,
-        still_open_for_ip.len(),
-        pay_links::MAX_OPEN_INVOICES_PER_IP,
-        open_count,
-        eval.open_scope_count,
-        now,
-    ) else {
-        let msg = open_limit_message(oldest_open_exp, now);
-        return Ok(render_cart_err_opts(
-            &eval.review_items,
-            &eval.notices,
-            StatusCode::TOO_MANY_REQUESTS,
-            Some(&msg),
-            false,
-            eval.open_scope_count,
-            true,
-        ));
-    };
-
-    if !plain_lan {
-        if let Some(req_bits) = required_bits {
-            let outcome = match (form.pow_challenge.as_deref(), form.pow_nonce.as_deref()) {
-                (Some(challenge), Some(nonce)) => crate::pow::verify_outcome_for_client(
-                    "cart", &ip, challenge, nonce, now, req_bits,
-                ),
-                _ => crate::pow::VerifyOutcome::Invalid,
-            };
-            match outcome {
-                crate::pow::VerifyOutcome::Valid => {}
-                crate::pow::VerifyOutcome::Expired => {
-                    return Ok(render_cart_err(
-                        &eval.review_items,
-                        &eval.notices,
-                        StatusCode::BAD_REQUEST,
-                        Some("The quick anti-spam check expired while this page was open. Please wait a moment for the fresh check below and try again."),
-                        false,
-                    ));
-                }
-                crate::pow::VerifyOutcome::Invalid => {
-                    return Ok(render_cart_err(
-                        &eval.review_items,
-                        &eval.notices,
-                        StatusCode::BAD_REQUEST,
-                        Some("Please wait a moment for the quick anti-spam check below to finish, then try again."),
-                        false,
-                    ));
-                }
-            }
-        }
-    }
-
-    // Charge the global Pay Page creation quota ONLY after valid cart, contact,
-    // availability, and PoW checks succeed so unauthenticated junk cannot burn it.
-    if !state.pow.allow_global_create() {
-        return Ok(render_cart_err(
-            &eval.review_items,
-            &eval.notices,
-            StatusCode::TOO_MANY_REQUESTS,
-            Some("Too many payment attempts right now. Please wait a moment and try again."),
-            false,
-        ));
-    }
-
     let invoice_id = new_id("inv");
-    let est_price_meta: Option<serde_json::Value> = if charge.fiat_currency.is_none() {
-        state.rates.quote("USD").ok().map(|q| {
-            serde_json::json!({
-                "currency": "USD",
-                "rate": format!("{:.2}", q.fiat_per_btc),
-                "source": q.source,
-                "at": q.quoted_at,
-            })
-        })
-    } else {
-        None
-    };
+    let est_price_meta = est_usd_price_meta(&state, charge.fiat_currency.is_none());
 
     let fresh_address = || {
         let wallet = state.wallet.clone();
@@ -3763,18 +3657,7 @@ pub async fn public_cart_submit(
                 break;
             }
             Ok(CartInsertOutcome::Disabled) => {
-                return Ok(html_no_store_response(
-                    StatusCode::NOT_FOUND,
-                    pay_links::render_notice_html(
-                        None,
-                        None,
-                        "Payment pages are not enabled",
-                        "This server is not accepting payments through public pay pages right now.",
-                        None,
-                        None,
-                        is_test,
-                    ),
-                ));
+                return Ok(notice_disabled(is_test, true));
             }
             Ok(CartInsertOutcome::GlobalPaused) => {
                 return Ok(render_cart_err(
@@ -3881,40 +3764,19 @@ pub async fn public_cart_submit(
         ));
     };
 
-    state.pow.commit_open_invoice(
-        in_flight_guard,
-        &ip,
-        invoice_id.clone(),
-        now.saturating_add(pay_links::OPEN_SECS),
-        now,
-    );
-
-    let bolt11_desc = pay_links::bolt11_description_for_label(&default_label);
-    let bolt11 = issue_lightning(
+    Ok(finalize_pay_link_invoice(
         &state,
-        &invoice_id,
-        charge.amount_sats,
-        &bolt11_desc,
-        pay_links::OPEN_SECS,
-    )
-    .await
-    .ok()
-    .flatten();
-    drop(_slot);
-
-    crate::branta::enqueue_initial_best_effort(
-        &state.db,
-        invoice_id.clone(),
-        "pay_page",
-        charge.amount_sats,
-        Some(ark_address),
-        bolt11,
-        pay_links::OPEN_SECS,
+        &ip,
+        invoice_id,
+        &default_label,
+        ark_address,
         expires_at,
+        charge.amount_sats,
+        now,
+        in_flight_guard,
+        _slot,
     )
-    .await;
-
-    Ok(Redirect::to(&format!("/i/{invoice_id}")).into_response())
+    .await)
 }
 
 /// `GET /api/v1/admin/pay-links` — list payment links and feature toggle state.
@@ -4202,36 +4064,19 @@ pub async fn admin_get_image(
         return Ok(not_found_no_store());
     };
     let cached = CachedPayLinkImage::new(img.mime, img.bytes);
-    let cache_control = if cached.matches_version(q.v.as_deref()) {
-        ADMIN_IMMUTABLE_IMAGE_CACHE
-    } else {
-        ADMIN_FALLBACK_IMAGE_CACHE
-    };
-    let corp = HeaderName::from_static("cross-origin-resource-policy");
-    let etag_str = cached.etag.to_str().unwrap_or("");
-    if if_none_match(&headers, etag_str) {
-        return Ok((
-            StatusCode::NOT_MODIFIED,
-            [
-                (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
-                (ETAG, cached.etag),
-                (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
-                (corp, HeaderValue::from_static("same-origin")),
-            ],
-        )
-            .into_response());
-    }
-    Ok((
-        [
-            (CONTENT_TYPE, HeaderValue::from_static(cached.content_type)),
-            (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
-            (ETAG, cached.etag),
-            (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
-            (corp, HeaderValue::from_static("same-origin")),
-        ],
-        cached.bytes,
-    )
-        .into_response())
+    let mut resp = cached.respond(
+        &headers,
+        q.v.as_deref(),
+        ADMIN_IMMUTABLE_IMAGE_CACHE,
+        ADMIN_FALLBACK_IMAGE_CACHE,
+    );
+    let hdrs = resp.headers_mut();
+    hdrs.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    hdrs.insert(
+        HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    Ok(resp)
 }
 
 /// `POST /api/v1/admin/pay-links/{id}/image` — upload or replace a Pay Page item

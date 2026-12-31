@@ -67,21 +67,28 @@ impl AppState {
     }
 }
 
-/// Is this request carrying a live admin session cookie?
-async fn has_session(state: &AppState, headers: &axum::http::HeaderMap) -> bool {
-    let Some(token) = crate::admin_auth::token_from_headers(
-        headers,
-        crate::admin_auth::is_secure(&state.config.public_base_url),
-    ) else {
-        return false;
-    };
-    state
+/// Crate-private request extension stamped by `tag_brake_session` once the
+/// session cookie has been looked up in SQLite, so downstream `signed_in_only`
+/// verifies CSRF in memory without a second DB query.
+#[derive(Clone)]
+struct LookedUpSession {
+    token: String,
+    csrf: String,
+}
+
+async fn lookup_session_from_token(
+    state: &AppState,
+    token: Option<String>,
+) -> Option<(String, String)> {
+    let token = token?;
+    let t2 = token.clone();
+    let csrf = state
         .db
-        .call(move |c| crate::admin_auth::lookup_session(c, &token))
+        .call(move |c| crate::admin_auth::lookup_session(c, &t2))
         .await
         .ok()
-        .flatten()
-        .is_some()
+        .flatten()?;
+    Some((token, csrf))
 }
 
 /// The overall cap on the sign-in style routes (it does not depend on
@@ -110,8 +117,11 @@ async fn overall_brake(
     let signed_in = match request.extensions().get::<crate::ratelimit::BrakeSession>() {
         Some(s) => s.0,
         None => {
-            let headers = request.headers().clone();
-            has_session(&state, &headers).await
+            let token = crate::admin_auth::token_from_headers(
+                request.headers(),
+                crate::admin_auth::is_secure(&state.config.public_base_url),
+            );
+            lookup_session_from_token(&state, token).await.is_some()
         }
     };
     if signed_in {
@@ -148,11 +158,20 @@ async fn tag_brake_session(
         *request.method(),
         axum::http::Method::GET | axum::http::Method::HEAD
     ) {
-        let headers = request.headers().clone();
-        let signed_in = has_session(&state, &headers).await;
+        let token = crate::admin_auth::token_from_headers(
+            request.headers(),
+            crate::admin_auth::is_secure(&state.config.public_base_url),
+        );
+        let found = lookup_session_from_token(&state, token).await;
+        let signed_in = found.is_some();
         request
             .extensions_mut()
             .insert(crate::ratelimit::BrakeSession(signed_in));
+        if let Some((token, csrf)) = found {
+            request
+                .extensions_mut()
+                .insert(LookedUpSession { token, csrf });
+        }
     }
     next.run(request).await
 }
@@ -162,13 +181,41 @@ async fn tag_brake_session(
 /// buffering upload payloads in memory.
 async fn signed_in_only(
     axum::extract::State(state): axum::extract::State<AppState>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let headers = request.headers().clone();
-    match admin_session::require_session(&state, &headers).await {
-        Ok(_) => next.run(request).await,
+    let supplied_csrf = request
+        .headers()
+        .get(crate::admin_auth::CSRF_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let verified_token = if let Some(looked) = request.extensions().get::<LookedUpSession>() {
+        if crate::auth::ct_eq(&looked.csrf, &supplied_csrf) {
+            Ok(looked.token.clone())
+        } else {
+            Err(crate::error::AppError::Unauthorized)
+        }
+    } else if matches!(
+        request.extensions().get::<crate::ratelimit::BrakeSession>(),
+        Some(crate::ratelimit::BrakeSession(false))
+    ) {
+        Err(crate::error::AppError::Unauthorized)
+    } else {
+        let token = crate::admin_auth::token_from_headers(
+            request.headers(),
+            crate::admin_auth::is_secure(&state.config.public_base_url),
+        );
+        admin_session::require_session_parts(&state, token, &supplied_csrf).await
+    };
+    match verified_token {
+        Ok(token) => {
+            request
+                .extensions_mut()
+                .insert(crate::auth::VerifiedSession(token));
+            next.run(request).await
+        }
         Err(err) => err.into_response(),
     }
 }

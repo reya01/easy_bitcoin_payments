@@ -209,7 +209,7 @@ copy of the signature checker (cosign) for this and checks that copy against a
 fingerprint pinned in the script, so there is nothing to install first. If either check
 fails it stops and installs nothing.
 
-`scripts/release.sh` builds the same artifacts locally without publishing.
+`scripts/repro-build-musl.sh` builds the same reproducible musl tarball locally without publishing.
 
 **What the signed update does not protect against.** `update.sh` itself comes from `git`, not from
 the signed release: it is about 500 lines, so read it before you run it. If the GitHub account or

@@ -12,7 +12,6 @@ from page_assets import HEADERS, parse_shard, serve_asset, watch_csp
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 HTML = open(os.path.join(ROOT, "assets", "dashboard.html")).read()
-QR = open(os.path.join(ROOT, "assets", "qr.js")).read()
 ORIGIN = "http://ebp.test"
 _SHARD = {"i": 0, "ran": 0, "k": 1, "n": 1}
 
@@ -28,7 +27,19 @@ def run_case(b, name, handler_for, checks):
     errs, calls = [], []
     p.on("pageerror", lambda e: errs.append(str(e)))
     watch_csp(p, errs)
-    p.add_init_script("window.confirm = function () { window.__nativeConfirm = true; return false; };")
+    p.add_init_script("""(function(){
+      window.confirm = function () { window.__nativeConfirm = true; return false; };
+      var orig = window.fetch;
+      window.__inflight = 0; window.__totalFetches = 0; window.__settledAt = 0;
+      window.fetch = function(){
+        window.__inflight++; window.__totalFetches++; window.__settledAt = 0;
+        var done = function(){
+          window.__inflight = Math.max(0, window.__inflight - 1);
+          if (window.__inflight === 0) window.__settledAt = Date.now();
+        };
+        return orig.apply(this, arguments).then(function(r){ done(); return r; }, function(e){ done(); throw e; });
+      };
+    })();""")
     # The test address is plain http, where browsers hide passkeys; stand in for them,
     # and answer "add" the way a cancelled prompt does.
     p.add_init_script("""
@@ -51,8 +62,6 @@ def run_case(b, name, handler_for, checks):
             return route.fulfill(status=200, content_type="text/html", body=HTML, headers=HEADERS)
         if serve_asset(route, path):
             return
-        if path == "/assets/qr.js":
-            return route.fulfill(status=200, content_type="application/javascript", body=QR)
         try: body = req.post_data
         except Exception: body = None  # a picture is not text
         calls.append((req.method, path, body))
@@ -65,8 +74,14 @@ def run_case(b, name, handler_for, checks):
         return route.fulfill(status=code, content_type="application/json", body=json.dumps(body))
 
     p.route(ORIGIN + "/**", handler)
-    p.goto(ORIGIN + "/admin")
-    p.wait_for_timeout(500)
+    p.goto(ORIGIN + "/admin", wait_until="domcontentloaded")
+    p.wait_for_function(
+        "() => window.__totalFetches > 0 && window.__inflight === 0 && window.__settledAt > 0 "
+        "&& (Date.now() - window.__settledAt) >= 40 "
+        "&& (!document.getElementById('v-login').classList.contains('hidden') "
+        "|| !document.getElementById('v-home').classList.contains('hidden'))",
+        timeout=5000,
+    )
     problems = []
     try:
         checks(p, problems, calls)

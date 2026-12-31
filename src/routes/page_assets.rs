@@ -13,6 +13,7 @@
 
 use std::sync::LazyLock;
 
+use axum::body::Bytes;
 use axum::extract::Query;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -41,6 +42,85 @@ pub(crate) fn etag_matches_version(etag: &str, version: Option<&str>) -> bool {
     };
     let bare = etag.trim_matches('"');
     v == bare || v == etag
+}
+
+/// In-memory decoded image (shop logo or Pay Page item photo) with precomputed
+/// strong `ETag` and 12-char hex version prefix so repeat `GET` and `304`
+/// requests never touch SQLite or re-hash image bytes.
+#[derive(Clone, Debug)]
+pub struct CachedImage {
+    pub content_type: &'static str,
+    pub bytes: Bytes,
+    pub etag: HeaderValue,
+    /// 12-char hex SHA-256 prefix emitted in `?v=<version>` URLs.
+    pub version: String,
+}
+
+impl CachedImage {
+    pub(crate) fn new(content_type: &'static str, bytes: Vec<u8>) -> Self {
+        let etag = etag_header(&bytes);
+        // `etag_header` is `"<24-char-hex>"` (first 12 bytes of SHA-256); its
+        // first 12 hex chars (6 bytes) match `brand::logo_version` and
+        // `pay_links::sanitize_item_image`.
+        let version = etag
+            .to_str()
+            .expect("hex etag is ASCII")
+            .trim_matches('"')
+            .chars()
+            .take(12)
+            .collect();
+        Self {
+            content_type,
+            bytes: Bytes::from(bytes),
+            etag,
+            version,
+        }
+    }
+
+    pub(crate) fn matches_version(&self, version: Option<&str>) -> bool {
+        let Some(v) = version.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if v == self.version {
+            return true;
+        }
+        let etag_str = self.etag.to_str().unwrap_or("");
+        etag_matches_version(etag_str, Some(v))
+    }
+
+    pub(crate) fn respond(
+        &self,
+        headers: &HeaderMap,
+        version: Option<&str>,
+        immutable_cc: &'static str,
+        fallback_cc: &'static str,
+    ) -> Response {
+        let cache_control = if self.matches_version(version) {
+            immutable_cc
+        } else {
+            fallback_cc
+        };
+        let etag_str = self.etag.to_str().unwrap_or("");
+        if if_none_match(headers, etag_str) {
+            return (
+                StatusCode::NOT_MODIFIED,
+                [
+                    (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
+                    (ETAG, self.etag.clone()),
+                ],
+            )
+                .into_response();
+        }
+        (
+            [
+                (CONTENT_TYPE, HeaderValue::from_static(self.content_type)),
+                (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
+                (ETAG, self.etag.clone()),
+            ],
+            self.bytes.clone(),
+        )
+            .into_response()
+    }
 }
 
 /// A compiled-in static file served with a content-derived strong `ETag`

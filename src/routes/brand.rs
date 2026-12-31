@@ -218,7 +218,8 @@ mod tests {
     use crate::rates::RateService;
     use crate::wallet::StubWallet;
     use crate::webhook::WebhookEmitter;
-    use axum::http::header::IF_NONE_MATCH;
+    use axum::http::header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+    use axum::http::StatusCode;
 
     const PNG: &[u8] = &[
         0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0,

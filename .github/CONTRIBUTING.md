@@ -56,6 +56,36 @@ no ability to fix a problem themselves. So:
   iPhone", not "a wallet (Ark or on-chain)". Mention the alternatives briefly,
   after the easy path, for people who already have their own setup.
 
+## Design principle: design for safe AI agents too
+
+AI agents are becoming operators of stores and servers and the shoppers using
+them. Treat machine operability as a first-class property of the core, not a
+later add-on:
+
+- **API before browser-only.** Every new or substantially changed workflow
+  should have a documented machine-readable API/contract that an AI agent acting
+  for the merchant or buyer could use with least-privilege capabilities — or an
+  explicit statement that it is human-only. Human UI remains the default face;
+  browser-only automation is not the integration path.
+- **Human approval stays server-enforced.** Dangerous actions (payout changes,
+  emergency withdrawals, key rotation, backups, updates, account recovery) must
+  require owner approval that an agent cannot bypass. Never design a flow that
+  expects an agent to receive the admin password, recovery words, signing
+  secret, backups, or unrestricted owner credentials. No secrets in prompts,
+  logs, tool output, or agent-readable state.
+- **Machine-friendly contracts.** Prefer stable IDs, idempotency keys,
+  preview/validate steps, structured error codes, capability discovery and
+  versioned events over UI-only side effects. Treat customer/order content as
+  untrusted input (prompt-injection boundary).
+- **Model before more surfaces.** Before adding new admin or storefront
+  features, follow the agent capability/auth model in the roadmap: scoped agent
+  tokens, one-time pairing, an owner approval queue, per-agent audit, and a
+  capability matrix. `EBP_ADMIN_TOKEN` is a legacy read-only stopgap; do not
+  expand it into a general agent credential.
+- This applies to new features and substantial redesigns; existing human-only
+  flows can be migrated opportunistically. Keep the beginner path and the 1 GB
+  VPS budget intact.
+
 ## People are running this: updates must not break them
 
 EBP now has its first outside users. They update from one release candidate to

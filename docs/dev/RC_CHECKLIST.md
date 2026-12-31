@@ -9,7 +9,7 @@ Goal of every tag so far: a **release candidate** that testers can install
 (mainnet experimental with confirmation by default on fresh installs, play-money
 signet one click away) and that has a documented, short list of things it does
 not do. **Not** a "ready for production" release. The first one was `v0.1.0-rc1`;
-the latest is `v0.4.0-rc1` (28 December 2026). Sections 3 and 4 below apply to each.
+the latest is `v0.4.1-rc1` (31 December 2026). Sections 3 and 4 below apply to each.
 
 Nothing here is published until the owner publishes a release (the tag is made by it). Tags on a public
 repository cannot be taken back cleanly, so check first.

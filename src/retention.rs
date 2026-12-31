@@ -503,8 +503,8 @@ mod tests {
                 let (s, _, _) = crate::store::create(c, "Ret Shop", None)?;
                 let insert = |id: &str, created_at: i64, expires_at: i64| -> Result<(), crate::error::AppError> {
                     c.execute(
-                        "INSERT INTO invoices (id, store_id, source, status, amount_sats, paid_sats, ark_address, created_at, expires_at, metadata_json)
-                         VALUES (?1, ?2, 'pay_link', 'expired', 5000, 0, ?3, ?4, ?5, '{}')",
+                        "INSERT INTO invoices (id, store_id, source, status, amount_sats, paid_sats, ark_address, onchain_address, created_at, expires_at, metadata_json)
+                         VALUES (?1, ?2, 'pay_link', 'expired', 5000, 0, ?3, '', ?4, ?5, '{}')",
                         params![id, &s.id, format!("ark1_{id}"), created_at, expires_at],
                     )?;
                     Ok(())

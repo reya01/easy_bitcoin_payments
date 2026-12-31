@@ -3766,6 +3766,67 @@ pub fn is_invoice_oversold(
     is_oversold_by_id(conn, store_id, link_id)
 }
 
+struct SaleLinkFlags {
+    stock_limit: Option<i64>,
+    sold_count: i64,
+    kind: String,
+    req_contact: i64,
+    allow_qty: i64,
+    ship_amt: Option<String>,
+    ship_note: Option<String>,
+    custom_q: Option<String>,
+    opens_at: Option<i64>,
+    allow_wl: i64,
+}
+
+impl SaleLinkFlags {
+    fn is_oversold(&self) -> bool {
+        self.stock_limit.is_some_and(|cap| self.sold_count > cap)
+    }
+
+    fn is_store_like(&self) -> bool {
+        self.kind == KIND_STORE
+            || self.req_contact != 0
+            || self.stock_limit.is_some()
+            || self.allow_qty != 0
+            || self.ship_amt.is_some()
+            || self.ship_note.is_some()
+            || self
+                .custom_q
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty() && s.trim() != "[]")
+            || self.opens_at.is_some()
+            || self.allow_wl != 0
+    }
+}
+
+fn read_sale_link_flags(
+    conn: &Connection,
+    link_id: &str,
+    store_id: &str,
+) -> Result<SaleLinkFlags, AppError> {
+    conn.query_row(
+        "SELECT stock_limit, sold_count, kind, require_contact, allow_quantity, shipping_amount, shipping_note, custom_questions, opens_at, allow_waitlist
+         FROM pay_links WHERE id = ?1 AND store_id = ?2",
+        params![link_id, store_id],
+        |r| {
+            Ok(SaleLinkFlags {
+                stock_limit: r.get(0)?,
+                sold_count: r.get(1)?,
+                kind: r.get(2)?,
+                req_contact: r.get(3)?,
+                allow_qty: r.get(4)?,
+                ship_amt: r.get(5)?,
+                ship_note: r.get(6)?,
+                custom_q: r.get(7)?,
+                opens_at: r.get(8)?,
+                allow_wl: r.get(9)?,
+            })
+        },
+    )
+    .map_err(AppError::from)
+}
+
 /// Atomically credit a settled Pay Page invoice's units into `pay_links.sold_count`
 /// (across every item for multi-item cart invoices, or the single Pay Page for
 /// direct `/pay/{slug}` checkouts) and insert an open fulfillment row into
@@ -3809,62 +3870,11 @@ pub fn record_paid_sale_and_order(
                 params![qty, now, lid, store_id],
             )?;
             if changed > 0 {
-                let (
-                    stock_limit,
-                    sold_count,
-                    kind,
-                    req_contact,
-                    allow_qty,
-                    ship_amt,
-                    ship_note,
-                    custom_q,
-                    opens_at,
-                    allow_wl,
-                ): (
-                    Option<i64>,
-                    i64,
-                    String,
-                    i64,
-                    i64,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    Option<i64>,
-                    i64,
-                ) = conn.query_row(
-                    "SELECT stock_limit, sold_count, kind, require_contact, allow_quantity, shipping_amount, shipping_note, custom_questions, opens_at, allow_waitlist
-                     FROM pay_links WHERE id = ?1 AND store_id = ?2",
-                    params![lid, store_id],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                            r.get(7)?,
-                            r.get(8)?,
-                            r.get(9)?,
-                        ))
-                    },
-                )?;
-                if stock_limit.is_some_and(|cap| sold_count > cap) {
+                let flags = read_sale_link_flags(conn, lid, store_id)?;
+                if flags.is_oversold() {
                     oversold = true;
                 }
-                is_store_link = is_store_link
-                    || kind == KIND_STORE
-                    || req_contact != 0
-                    || stock_limit.is_some()
-                    || allow_qty != 0
-                    || ship_amt.is_some()
-                    || ship_note.is_some()
-                    || custom_q
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty() && s.trim() != "[]")
-                    || opens_at.is_some()
-                    || allow_wl != 0;
+                is_store_link = is_store_link || flags.is_store_like();
             }
         }
     } else {
@@ -3884,60 +3894,9 @@ pub fn record_paid_sale_and_order(
                 params![qty, now, lid, store_id],
             )?;
             if changed > 0 {
-                let (
-                    stock_limit,
-                    sold_count,
-                    kind,
-                    req_contact,
-                    allow_qty,
-                    ship_amt,
-                    ship_note,
-                    custom_q,
-                    opens_at,
-                    allow_wl,
-                ): (
-                    Option<i64>,
-                    i64,
-                    String,
-                    i64,
-                    i64,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    Option<i64>,
-                    i64,
-                ) = conn.query_row(
-                    "SELECT stock_limit, sold_count, kind, require_contact, allow_quantity, shipping_amount, shipping_note, custom_questions, opens_at, allow_waitlist
-                     FROM pay_links WHERE id = ?1 AND store_id = ?2",
-                    params![lid, store_id],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                            r.get(7)?,
-                            r.get(8)?,
-                            r.get(9)?,
-                        ))
-                    },
-                )?;
-                oversold = stock_limit.is_some_and(|cap| sold_count > cap);
-                is_store_link = is_store_link
-                    || kind == KIND_STORE
-                    || req_contact != 0
-                    || stock_limit.is_some()
-                    || allow_qty != 0
-                    || ship_amt.is_some()
-                    || ship_note.is_some()
-                    || custom_q
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty() && s.trim() != "[]")
-                    || opens_at.is_some()
-                    || allow_wl != 0;
+                let flags = read_sale_link_flags(conn, lid, store_id)?;
+                oversold = flags.is_oversold();
+                is_store_link = is_store_link || flags.is_store_like();
             }
         }
     }

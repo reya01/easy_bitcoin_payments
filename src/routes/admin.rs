@@ -394,11 +394,13 @@ fn pick_top_item(map: &std::collections::HashMap<String, (i64, i64)>) -> Option<
 /// pass over paid `pay_link` invoices (driving from `idx_invoices_pay_link_open`
 /// into `idx_invoice_line_items_invoice`, and guarding legacy JSON with
 /// `json_valid`).
+type TopItemsByWindow = (Option<Value>, Option<Value>, Option<Value>);
+
 fn query_top_pay_link_items(
     conn: &rusqlite::Connection,
     d7_start: i64,
     d30_start: i64,
-) -> Result<(Option<Value>, Option<Value>, Option<Value>), AppError> {
+) -> Result<TopItemsByWindow, AppError> {
     use std::collections::HashMap;
     let mut by_d7: HashMap<String, (i64, i64)> = HashMap::new();
     let mut by_d30: HashMap<String, (i64, i64)> = HashMap::new();
@@ -2170,18 +2172,18 @@ mod status_snapshot_tests {
 
     #[tokio::test]
     async fn analytics_folds_pruned_pay_links_and_survives_malformed_metadata() {
-        let db = Db::open(":memory:").unwrap();
+        let db = crate::db::Db::open(":memory:").unwrap();
         let now = 1_780_000_000_i64;
         db.call(move |c| {
             let (s, _, _) = crate::store::create(c, "Robust Shop", None)?;
             // Paid Pay Page invoice with valid metadata + another with malformed metadata_json
             c.execute(
-                "INSERT INTO invoices (id, store_id, source, status, amount_sats, paid_sats, ark_address, created_at, expires_at, paid_at, metadata_json)
+                "INSERT INTO invoices (id, store_id, source, status, amount_sats, paid_sats, ark_address, onchain_address, created_at, expires_at, paid_at, metadata_json)
                  VALUES
-                   ('p_ok', ?1, 'pay_link', 'paid', 20000, 20000, 'ark1_p_ok', ?2, ?3, ?2, '{\"pay_link_title\":\"Coffee\",\"pay_link_qty\":2}'),
-                   ('p_bad_json', ?1, 'pay_link', 'paid', 10000, 10000, 'ark1_p_bad', ?2, ?3, ?2, '{not valid json'),
-                   ('exp_10d', ?1, 'pay_link', 'expired', 10000, 0, 'ark1_exp_10d', ?4, ?5, NULL, '{}'),
-                   ('exp_40d', ?1, 'pay_link', 'expired', 10000, 0, 'ark1_exp_40d', ?6, ?7, NULL, '{}')",
+                   ('p_ok', ?1, 'pay_link', 'paid', 20000, 20000, 'ark1_p_ok', '', ?2, ?3, ?2, '{\"pay_link_title\":\"Coffee\",\"pay_link_qty\":2}'),
+                   ('p_bad_json', ?1, 'pay_link', 'paid', 10000, 10000, 'ark1_p_bad', '', ?2, ?3, ?2, '{not valid json'),
+                   ('exp_10d', ?1, 'pay_link', 'expired', 10000, 0, 'ark1_exp_10d', '', ?4, ?5, NULL, '{}'),
+                   ('exp_40d', ?1, 'pay_link', 'expired', 10000, 0, 'ark1_exp_40d', '', ?6, ?7, NULL, '{}')",
                 params![
                     &s.id,
                     now - ANALYTICS_DAY,

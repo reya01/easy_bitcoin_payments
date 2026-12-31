@@ -3926,3 +3926,212 @@ async fn rich_pay_pages_audit_regressions() {
     assert!(part_ssr.contains(&part_inv_id), "{part_ssr}");
     assert!(!part_ssr.contains("to try again"), "{part_ssr}");
 }
+
+#[tokio::test]
+async fn pre_rc_waitlist_pause_cart_pill_receipt_and_unknown_checkout_regressions() {
+    let (base, state, store_id, _key) = serve().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+
+    // Enable Pay Pages and create two buyable SATS items + one scheduled drop with waitlist.
+    let en = client
+        .post(format!("{base}/api/v1/admin/pay-links/enabled"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(en.status(), 200);
+
+    for (slug, title) in [("mug", "Coffee Mug"), ("hat", "Bitcoin Hat")] {
+        let r = client
+            .post(format!("{base}/api/v1/admin/pay-links"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&serde_json::json!({
+                "slug": slug,
+                "title": title,
+                "currency": "SATS",
+                "fixed_amount": "5000",
+                "kind": "store",
+                "show_in_directory": true,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201);
+    }
+
+    let drop_res = client
+        .post(format!("{base}/api/v1/admin/pay-links"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "slug": "drop-zine",
+            "title": "Drop Zine",
+            "currency": "SATS",
+            "fixed_amount": "8000",
+            "kind": "store",
+            "show_in_directory": true,
+            "opens_at": now_unix() + 7200,
+            "allow_waitlist": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(drop_res.status(), 201);
+
+    // 1. Invalid waitlist submission preserves the storefront cart pill & catalog nav.
+    let bad_wl = client
+        .post(format!("{base}/pay/drop-zine/waitlist"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("contact_email", "")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_wl.status(), 400);
+    let bad_wl_html = bad_wl.text().await.unwrap();
+    assert!(
+        bad_wl_html.contains("id=\"cart-header-pill\""),
+        "{bad_wl_html}"
+    );
+    assert!(bad_wl_html.contains("/assets/pay-cart.js"), "{bad_wl_html}");
+
+    // 2. Waitlist submission while store is paused renders paused alert exactly once
+    //    and hides the waitlist form.
+    let pause_r = client
+        .post(format!("{base}/admin/pause"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "paused": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_r.status(), 200);
+
+    let paused_wl = client
+        .post(format!("{base}/pay/drop-zine/waitlist"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("contact_email", "fan@example.com")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(paused_wl.status(), 503);
+    let paused_wl_html = paused_wl.text().await.unwrap();
+    assert_eq!(
+        paused_wl_html
+            .matches("Payments are paused right now.")
+            .count(),
+        1,
+        "paused waitlist response must not duplicate paused alert: {paused_wl_html}"
+    );
+    assert!(
+        !paused_wl_html.contains("class=\"waitlist-form\""),
+        "paused waitlist response must hide waitlist form: {paused_wl_html}"
+    );
+
+    let resume_r = client
+        .post(format!("{base}/admin/pause"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "paused": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_r.status(), 200);
+
+    // 3. Lenient cart spec rejects non-digit prefixes like "+2".
+    let cart_plus = client
+        .get(format!("{base}/pay/cart?items=mug:%2B2"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cart_plus.status(), 200);
+    let cart_plus_html = cart_plus.text().await.unwrap();
+    assert!(
+        !cart_plus_html.contains("Coffee Mug"),
+        "cart spec '+2' must be ignored: {cart_plus_html}"
+    );
+
+    // 4. Unknown /i/{id} serves versioned checkout assets.
+    let unknown_inv = client
+        .get(format!("{base}/i/inv_does_not_exist_pre_rc"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_inv.status(), 200);
+    let unknown_inv_html = unknown_inv.text().await.unwrap();
+    assert!(
+        unknown_inv_html.contains("/assets/checkout.js?v="),
+        "{unknown_inv_html}"
+    );
+
+    // 5. Receipt shows "← Back to store" while Pay Pages are enabled & visible,
+    //    and hides it once Pay Pages are disabled.
+    let sid = store_id.clone();
+    let token = state
+        .db
+        .call(move |c| {
+            let now = now_unix();
+            c.execute(
+                "INSERT INTO invoices (id, store_id, status, amount_sats, paid_sats, ark_address, onchain_address, expires_at, created_at, paid_at, source, metadata_json)
+                 VALUES ('inv_rcpt_store_link', ?1, 'paid', 5000, 5000, 'tark1rcptlink', '', ?2, ?3, ?3, 'pay_link', ?4)",
+                rusqlite::params![
+                    sid,
+                    now + 900,
+                    now,
+                    r#"{"pay_link_slug":"mug","pay_link_title":"Coffee Mug","pay_link_track_order":true}"#
+                ],
+            )?;
+            let paid = invoice::get(c, &sid, "inv_rcpt_store_link")?.unwrap();
+            Ok(easy_bitcoin_payments::receipts::get_or_create_for_paid(c, &paid)?.unwrap())
+        })
+        .await
+        .unwrap();
+
+    let rcpt_on = client
+        .get(format!("{base}/r/{token}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(rcpt_on.contains("← Back to store"), "{rcpt_on}");
+
+    let dis = client
+        .post(format!("{base}/api/v1/admin/pay-links/enabled"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dis.status(), 200);
+
+    let rcpt_off = client
+        .get(format!("{base}/r/{token}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!rcpt_off.contains("← Back to store"), "{rcpt_off}");
+}

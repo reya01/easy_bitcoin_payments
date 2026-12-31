@@ -5664,3 +5664,171 @@ async fn customer_ux_drop_availability_preview_directory_gallery_and_cart_questi
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn pre_rc_storefront_visibility_cart_guard_and_waitlist_privacy() {
+    let db = Db::open(":memory:").unwrap();
+    let now = 1_770_000_000;
+
+    db.call(move |conn| {
+        let (s, _, _) = store::create(conn, "Pre-RC Store", None)?;
+        assert!(!has_any_visible_public(conn, &s.id, now)?);
+
+        // 1. Unlisted and closed items do not make /pay visibly populated, and
+        //    unlisted items never render "Add to cart" even if cart_enabled=true.
+        let unlisted = create(
+            conn,
+            &s.id,
+            CreatePayLink {
+                slug: "secret-item".into(),
+                title: "Secret Item".into(),
+                currency: "SATS".into(),
+                fixed_amount: Some("5000".into()),
+                show_in_directory: false,
+                kind: KIND_STORE.into(),
+                ..Default::default()
+            },
+            now,
+        )?;
+        assert!(!has_any_visible_public(conn, &s.id, now)?);
+        let unlisted_html = render_link_html_with_opts(
+            "Pre-RC Store",
+            None,
+            &unlisted,
+            RenderLinkOpts {
+                now: Some(now),
+                cart_enabled: true,
+                storefront_cart_enabled: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !unlisted_html.contains("id=\"item-add-cart-btn\""),
+            "unlisted item must never show Add to cart: {unlisted_html}"
+        );
+
+        let _closed = create(
+            conn,
+            &s.id,
+            CreatePayLink {
+                slug: "past-event".into(),
+                title: "Past Event".into(),
+                currency: "SATS".into(),
+                fixed_amount: Some("5000".into()),
+                closes_at: Some(now - 60),
+                show_in_directory: true,
+                kind: KIND_STORE.into(),
+                ..Default::default()
+            },
+            now,
+        )?;
+        assert!(!has_any_visible_public(conn, &s.id, now)?);
+
+        // 2. A scheduled public drop makes /pay visible (even while not yet buyable),
+        //    and its footer uses waitlist privacy copy rather than checkout order copy.
+        let drop_link = create(
+            conn,
+            &s.id,
+            CreatePayLink {
+                slug: "soon-drop".into(),
+                title: "Soon Drop".into(),
+                currency: "SATS".into(),
+                fixed_amount: Some("8000".into()),
+                opens_at: Some(now + 3600),
+                allow_waitlist: true,
+                require_contact: true,
+                show_in_directory: true,
+                kind: KIND_STORE.into(),
+                ..Default::default()
+            },
+            now,
+        )?;
+        assert!(has_any_visible_public(conn, &s.id, now)?);
+        assert!(!has_any_available_public(conn, &s.id, now)?);
+
+        let drop_html = render_link_html_with_opts(
+            "Pre-RC Store",
+            None,
+            &drop_link,
+            RenderLinkOpts {
+                now: Some(now),
+                ..Default::default()
+            },
+        );
+        assert!(
+            drop_html.contains("Waitlist contact is used only for this item."),
+            "{drop_html}"
+        );
+        assert!(
+            !drop_html.contains("Contact info is used only to fulfill your order."),
+            "{drop_html}"
+        );
+
+        // 3. storefront_sibling_flags keeps cart chrome accurate for buyable,
+        //    scheduled, and unlisted items.
+        let item_a = create(
+            conn,
+            &s.id,
+            CreatePayLink {
+                slug: "item-a".into(),
+                title: "Item A".into(),
+                currency: "SATS".into(),
+                fixed_amount: Some("5000".into()),
+                show_in_directory: true,
+                kind: KIND_STORE.into(),
+                ..Default::default()
+            },
+            now,
+        )?;
+        let item_b = create(
+            conn,
+            &s.id,
+            CreatePayLink {
+                slug: "item-b".into(),
+                title: "Item B".into(),
+                currency: "SATS".into(),
+                fixed_amount: Some("6000".into()),
+                show_in_directory: true,
+                kind: KIND_STORE.into(),
+                ..Default::default()
+            },
+            now,
+        )?;
+        assert_eq!(
+            storefront_sibling_flags(conn, &s.id, &drop_link, now, 10_000_000)?,
+            SiblingNavFlags {
+                has_other_active: true,
+                cart_enabled: false,
+                storefront_cart: true,
+            }
+        );
+        assert_eq!(
+            storefront_sibling_flags(conn, &s.id, &item_a, now, 10_000_000)?,
+            SiblingNavFlags {
+                has_other_active: true,
+                cart_enabled: true,
+                storefront_cart: true,
+            }
+        );
+        assert_eq!(
+            storefront_sibling_flags(conn, &s.id, &item_b, now, 10_000_000)?,
+            SiblingNavFlags {
+                has_other_active: true,
+                cart_enabled: true,
+                storefront_cart: true,
+            }
+        );
+        assert_eq!(
+            storefront_sibling_flags(conn, &s.id, &unlisted, now, 10_000_000)?,
+            SiblingNavFlags {
+                has_other_active: false,
+                cart_enabled: false,
+                storefront_cart: false,
+            }
+        );
+
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

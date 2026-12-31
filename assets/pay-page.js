@@ -18,21 +18,37 @@
 
     var total = thumbs.length;
     var current = 0;
+    var lastGoodIdx = 0;
     var lastGoodSrc = hero.getAttribute("src") || "";
 
     if (prevBtn) prevBtn.classList.remove("hidden");
     if (nextBtn) nextBtn.classList.remove("hidden");
 
+    function syncActiveUi(idx) {
+      for (var i = 0; i < total; i++) {
+        var active = i === idx;
+        thumbs[i].classList.toggle("is-active", active);
+        if (active) thumbs[i].setAttribute("aria-current", "true");
+        else thumbs[i].removeAttribute("aria-current");
+      }
+      if (countEl) {
+        countEl.textContent = String(idx + 1) + " / " + String(total);
+      }
+    }
+
     hero.addEventListener("load", function () {
       var cur = hero.getAttribute("src") || "";
       if (cur && cur.charAt(0) === "/" && cur.indexOf("//") !== 0) {
         lastGoodSrc = cur;
+        lastGoodIdx = current;
       }
       hero.classList.remove("is-broken");
     });
     hero.addEventListener("error", function () {
       hero.classList.add("is-broken");
       if (lastGoodSrc && hero.getAttribute("src") !== lastGoodSrc) {
+        current = lastGoodIdx;
+        syncActiveUi(current);
         hero.setAttribute("src", lastGoodSrc);
       }
     });
@@ -45,15 +61,7 @@
       if (!src || src.charAt(0) !== "/" || src.indexOf("//") === 0) return;
       current = next;
       hero.setAttribute("src", src);
-      for (var i = 0; i < total; i++) {
-        var active = i === current;
-        thumbs[i].classList.toggle("is-active", active);
-        if (active) thumbs[i].setAttribute("aria-current", "true");
-        else thumbs[i].removeAttribute("aria-current");
-      }
-      if (countEl) {
-        countEl.textContent = String(current + 1) + " / " + String(total);
-      }
+      syncActiveUi(current);
       if (focusThumb && typeof target.focus === "function") {
         target.focus();
       }
@@ -184,6 +192,11 @@
       if (rem <= 0) {
         if (countEl) countEl.textContent = "Drop is live now!";
         if (readyEl) readyEl.classList.remove("hidden");
+        var wlForm = document.querySelector(".waitlist-form");
+        if (wlForm) {
+          var wlBox = (wlForm.closest && wlForm.closest(".waitlist-box")) || wlForm;
+          wlBox.classList.add("hidden");
+        }
         stopTimer();
         return;
       }

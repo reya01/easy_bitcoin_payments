@@ -727,6 +727,29 @@ pub fn has_any_available_public(
     Ok(exists != 0)
 }
 
+/// Lightweight check for whether `/pay` currently displays at least one public
+/// item (including scheduled drops or non-hidden sold-out items), so permanent
+/// buyer receipts only show `"← Back to store"` when `/pay` is non-empty.
+pub fn has_any_visible_public(
+    conn: &Connection,
+    store_id: &str,
+    now: i64,
+) -> Result<bool, AppError> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM pay_links
+             WHERE store_id = ?1
+               AND active = 1
+               AND show_in_directory = 1
+               AND (closes_at IS NULL OR closes_at > ?2)
+               AND (hide_when_sold_out = 0 OR stock_limit IS NULL OR sold_count < stock_limit)
+         )",
+        params![store_id, now],
+        |r| r.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
 /// Navigation and cart-chrome flags for a single `/pay/{slug}` page, computed
 /// from sibling public storefront rows without loading descriptions, images,
 /// gallery photos, or custom-question JSON.
@@ -954,20 +977,10 @@ pub fn get_by_ids(
     }
     let json_ids = serde_json::to_string(ids)
         .map_err(|e| AppError::Internal(format!("json encode failed: {e}")))?;
-    let mut stmt = conn.prepare(
-        "SELECT p.id, p.store_id, p.slug, p.title, p.description, p.currency, p.fixed_amount,
-                p.presets_json, p.allow_custom, p.min_sats, p.max_sats, p.allow_note,
-                p.active, p.created_at, p.updated_at, p.return_url,
-                p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
-                p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
-                img.version, p.require_contact, p.kind, p.shipping_amount, p.shipping_note,
-                p.custom_questions, p.opens_at, p.allow_waitlist,
-                0
-         FROM pay_links p
-         LEFT JOIN pay_link_images img ON img.link_id = p.id
-         WHERE p.store_id = ?1
-           AND p.id IN (SELECT value FROM json_each(?2))",
-    )?;
+    let mut stmt = conn.prepare(pay_link_select!(
+        "0",
+        "WHERE p.store_id = ?1 AND p.id IN (SELECT value FROM json_each(?2))"
+    ))?;
     let rows = stmt.query_map(params![store_id, json_ids], row_to_link)?;
     let mut map = HashMap::with_capacity(ids.len());
     for row in rows {
@@ -1161,7 +1174,7 @@ pub fn update(
             let k = validate_kind(&raw)?;
             if k == KIND_SIMPLE && has_store_features {
                 return Err(AppError::BadRequest(
-                    "Turn off buyer contact, stock limit, quantity selection, shipping, custom questions, scheduled drop, and waitlist before switching to a simple pay page."
+                    "Simple pay pages cannot use buyer contact, stock limit, quantity selection, shipping, custom questions, scheduled drops, or waitlist. Switch Pay page type to One-page store or turn those options off."
                         .into(),
                 ));
             }

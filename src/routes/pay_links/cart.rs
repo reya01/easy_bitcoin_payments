@@ -35,9 +35,9 @@ fn parse_cart_spec_lenient(raw: &str) -> (Vec<pay_links::CartItemInput>, bool) {
             skipped = true;
             continue;
         };
-        let Some(qty) = raw_qty
-            .parse::<u32>()
-            .ok()
+        let Some(qty) = (!raw_qty.is_empty() && raw_qty.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| raw_qty.parse::<u32>().ok())
+            .flatten()
             .filter(|q| (1..=pay_links::MAX_QUANTITY_HARD_CAP).contains(q))
         else {
             skipped = true;
@@ -315,10 +315,14 @@ pub(super) fn evaluate_cart_inputs(
                         strict_error.get_or_insert_with(|| {
                             (
                                 StatusCode::BAD_REQUEST,
-                                format!(
-                                    "{} allows a quantity between 1 and {max_qty}.",
-                                    link.title
-                                ),
+                                if max_qty == 1 {
+                                    format!("{} is limited to 1 per order.", link.title)
+                                } else {
+                                    format!(
+                                        "{} allows a quantity between 1 and {max_qty}.",
+                                        link.title
+                                    )
+                                },
                             )
                         });
                     }
@@ -765,14 +769,22 @@ pub async fn public_cart_submit(
         if let Some(submitted_ver) = form.q_vers.get(&it.link.slug) {
             let expected_ver = pay_links::questions_fingerprint(&it.link.custom_questions);
             if submitted_ver.trim() != expected_ver {
+                let msg = if it.link.custom_questions.is_empty() {
+                    format!(
+                        "The checkout questions for {} were removed — please review your cart below and try again.",
+                        it.link.title
+                    )
+                } else {
+                    format!(
+                        "The checkout questions for {} were updated — please review and answer them below.",
+                        it.link.title
+                    )
+                };
                 return Ok(render_cart_err(
                     &eval.review_items,
                     &eval.notices,
                     StatusCode::CONFLICT,
-                    Some(&format!(
-                        "The checkout questions for {} were updated — please review and answer them below.",
-                        it.link.title
-                    )),
+                    Some(&msg),
                     false,
                 ));
             }
@@ -1085,11 +1097,19 @@ pub async fn public_cart_submit(
                             tx_now,
                             max_sats,
                         )?;
-                        return Ok(CartInsertOutcome::CartChanged(
+                        let msg = if fresh.custom_questions.is_empty() {
+                            format!(
+                                "The checkout questions for {} were removed while you were checking out — please review your cart below and try again.",
+                                fresh.title
+                            )
+                        } else {
                             format!(
                                 "The checkout questions for {} were updated while you were checking out — please review and answer them below.",
                                 fresh.title
-                            ),
+                            )
+                        };
+                        return Ok(CartInsertOutcome::CartChanged(
+                            msg,
                             updated.review_items,
                             updated.notices,
                             updated.open_scope_count,
@@ -1425,7 +1445,6 @@ pub async fn public_cart_submit(
         ark_address,
         expires_at,
         charge.amount_sats,
-        now,
         in_flight_guard,
         _slot,
     )

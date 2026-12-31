@@ -278,7 +278,18 @@ pub async fn public_waitlist_submit(
         return Ok(cross_site_forbidden_response(&path, is_test));
     }
     let now = now_unix();
-    let (enabled, store_opt, link_opt, brand, paused, has_other_active, wl_link, wl_total) = state
+    let max_sats = state.config.max_invoice_sats;
+    let (
+        enabled,
+        store_opt,
+        link_opt,
+        brand,
+        paused,
+        has_other_active,
+        storefront_cart_enabled,
+        wl_link,
+        wl_total,
+    ) = state
         .db
         .call(move |conn| {
             let enabled = pay_links::is_enabled(conn)?;
@@ -288,6 +299,7 @@ pub async fn public_waitlist_submit(
                     None,
                     None,
                     serde_json::Value::Null,
+                    false,
                     false,
                     false,
                     0,
@@ -303,11 +315,28 @@ pub async fn public_waitlist_submit(
             let paused = crate::shopkey::is_paused(conn)?;
             let (wl_link, wl_total) =
                 pay_links::count_waitlist_counts(conn, link.as_ref().map(|l| l.id.as_str()))?;
-            let other_avail = match (&s, paused) {
-                (Some(st), false) => pay_links::has_any_available_public(conn, &st.id, now)?,
-                _ => false,
+            let (other_avail, storefront_cart) = match (&s, &link, paused) {
+                (Some(st), Some(l), false) => {
+                    let nav = pay_links::storefront_sibling_flags(conn, &st.id, l, now, max_sats)?;
+                    (nav.has_other_active, nav.storefront_cart)
+                }
+                (Some(st), None, false) => (
+                    pay_links::has_any_available_public(conn, &st.id, now)?,
+                    false,
+                ),
+                _ => (false, false),
             };
-            Ok((true, s, link, brand, paused, other_avail, wl_link, wl_total))
+            Ok((
+                true,
+                s,
+                link,
+                brand,
+                paused,
+                other_avail,
+                storefront_cart,
+                wl_link,
+                wl_total,
+            ))
         })
         .await?;
 
@@ -370,63 +399,69 @@ pub async fn public_waitlist_submit(
     }
 
     let plain_lan = is_plain_http_lan(&state.config, &headers, &ip);
-    let render_wl_err_for = |current: &PayLink, status: StatusCode, msg: &str| {
-        let eval_now = now_unix();
-        let challenge = if !paused
-            && current.allow_waitlist
-            && matches!(
-                pay_links::availability(current, eval_now),
-                pay_links::LinkAvailability::Scheduled { .. }
-                    | pay_links::LinkAvailability::SoldOut
-            )
-            && !plain_lan
-        {
-            state
-                .pow
-                .difficulty_for_waitlist(&ip, wl_link, wl_total, eval_now)
-                .map(|bits| {
-                    crate::pow::issue_for_client(
-                        &format!("wl:{}", current.slug),
-                        &ip,
-                        eval_now,
-                        bits,
-                    )
-                })
-        } else {
-            None
-        };
-        let html = pay_links::render_link_html_with_opts(
-            &s.name,
-            brand["logo"].as_str(),
-            current,
-            pay_links::RenderLinkOpts {
-                is_test_mode: is_test,
-                paused,
-                error_msg: Some(msg),
-                pow: challenge.as_ref(),
-                now: Some(eval_now),
-                contact_email: form.contact_email.as_deref(),
-                contact_handle: form.contact_handle.as_deref(),
-                server_max_sats: Some(state.config.max_invoice_sats),
-                storefront_href: has_other_active.then_some("/pay"),
-                ..Default::default()
-            },
-        );
-        let mut resp = html_no_store_response(status, html);
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            resp.headers_mut().insert(
-                axum::http::header::RETRY_AFTER,
-                HeaderValue::from_static("60"),
+    let render_wl_err_for =
+        |current: &PayLink, status: StatusCode, msg: Option<&str>, override_paused: bool| {
+            let eff_paused = paused || override_paused;
+            let eval_now = now_unix();
+            let challenge = if !eff_paused
+                && current.allow_waitlist
+                && matches!(
+                    pay_links::availability(current, eval_now),
+                    pay_links::LinkAvailability::Scheduled { .. }
+                        | pay_links::LinkAvailability::SoldOut
+                )
+                && !plain_lan
+            {
+                state
+                    .pow
+                    .difficulty_for_waitlist(&ip, wl_link, wl_total, eval_now)
+                    .map(|bits| {
+                        crate::pow::issue_for_client(
+                            &format!("wl:{}", current.slug),
+                            &ip,
+                            eval_now,
+                            bits,
+                        )
+                    })
+            } else {
+                None
+            };
+            let html = pay_links::render_link_html_with_opts(
+                &s.name,
+                brand["logo"].as_str(),
+                current,
+                pay_links::RenderLinkOpts {
+                    is_test_mode: is_test,
+                    paused: eff_paused,
+                    error_msg: msg,
+                    pow: challenge.as_ref(),
+                    now: Some(eval_now),
+                    contact_email: form.contact_email.as_deref(),
+                    contact_handle: form.contact_handle.as_deref(),
+                    server_max_sats: Some(state.config.max_invoice_sats),
+                    storefront_href: (!eff_paused && has_other_active).then_some("/pay"),
+                    storefront_cart_enabled: !eff_paused && storefront_cart_enabled,
+                    ..Default::default()
+                },
             );
-        }
-        resp
-    };
-    let render_wl_err = |status: StatusCode, msg: &str| render_wl_err_for(&link, status, msg);
+            let mut resp = html_no_store_response(status, html);
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                resp.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    HeaderValue::from_static("60"),
+                );
+            }
+            resp
+        };
+    let render_wl_err =
+        |status: StatusCode, msg: &str| render_wl_err_for(&link, status, Some(msg), false);
 
     if paused {
-        return Ok(render_wl_err(
+        return Ok(render_wl_err_for(
+            &link,
             StatusCode::SERVICE_UNAVAILABLE,
-            "Payments are paused right now. Please try again later.",
+            None,
+            true,
         ));
     }
     if !link.allow_waitlist
@@ -497,9 +532,11 @@ pub async fn public_waitlist_submit(
             Ok(Redirect::to(&format!("/pay/{final_slug}?waitlist={param}")).into_response())
         }
         pay_links::WaitlistSubmitOutcome::Disabled => Ok(notice_disabled(is_test, true)),
-        pay_links::WaitlistSubmitOutcome::Paused => Ok(render_wl_err(
+        pay_links::WaitlistSubmitOutcome::Paused => Ok(render_wl_err_for(
+            &link,
             StatusCode::SERVICE_UNAVAILABLE,
-            "Payments are paused right now. Please try again later.",
+            None,
+            true,
         )),
         pay_links::WaitlistSubmitOutcome::NotFound => Ok(html_no_store_response(
             StatusCode::NOT_FOUND,
@@ -523,7 +560,8 @@ pub async fn public_waitlist_submit(
                 Ok(render_wl_err_for(
                     &fresh_link,
                     StatusCode::CONFLICT,
-                    "The waitlist is not open for this item right now.",
+                    Some("The waitlist is not open for this item right now."),
+                    false,
                 ))
             }
         }
@@ -835,10 +873,12 @@ pub async fn public_submit(
     if let Some(ref submitted_ver) = form.q_ver {
         let expected_ver = pay_links::questions_fingerprint(&link.custom_questions);
         if submitted_ver.trim() != expected_ver {
-            return Ok(render_err(
-                StatusCode::CONFLICT,
-                "The checkout questions for this item were updated — please review and answer them below.",
-            ));
+            let msg = if link.custom_questions.is_empty() {
+                "The checkout questions for this item were removed — please review the form below and try again."
+            } else {
+                "The checkout questions for this item were updated — please review and answer them below."
+            };
+            return Ok(render_err(StatusCode::CONFLICT, msg));
         }
     }
     if let Err(err) = pay_links::validate_question_answers(&link, &form.answers, false) {
@@ -1029,10 +1069,14 @@ pub async fn public_submit(
                     return Ok(InsertOutcome::ContactRequired(Box::new(fresh)));
                 }
                 if fresh.custom_questions != expected_questions_for_tx {
+                    let msg = if fresh.custom_questions.is_empty() {
+                        "The checkout questions for this item were removed while you were checking out — please review the form below and try again."
+                    } else {
+                        "The checkout questions for this item were updated while you were checking out — please review and answer them below."
+                    };
                     return Ok(InsertOutcome::QuestionsChanged(
                         Box::new(fresh),
-                        "The checkout questions for this item were updated while you were checking out — please review and answer them below."
-                            .to_string(),
+                        msg.to_string(),
                     ));
                 }
                 let fresh_answers =
@@ -1317,7 +1361,6 @@ pub async fn public_submit(
         ark_address,
         expires_at,
         charge.amount_sats,
-        now,
         in_flight_guard,
         _slot,
     )

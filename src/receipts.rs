@@ -403,6 +403,18 @@ pub fn render_receipt_html(
     test_mode: bool,
     logo_url: Option<&str>,
 ) -> String {
+    render_receipt_html_with_store_link(v, test_mode, logo_url, v.is_pay_link)
+}
+
+/// Like [`render_receipt_html`], allowing the caller to suppress the
+/// `"← Back to store"` link when Pay Pages are disabled or `/pay` has no
+/// visible public items.
+pub fn render_receipt_html_with_store_link(
+    v: &BuyerReceiptView,
+    test_mode: bool,
+    logo_url: Option<&str>,
+    show_store_link: bool,
+) -> String {
     let safe_store = escape_html(&v.store_name);
     let safe_ref = escape_html(&v.reference);
     let safe_amt = escape_html(&amount_label(v));
@@ -443,7 +455,7 @@ pub fn render_receipt_html(
     };
     let shipping_row = match v.shipping_display.as_deref().filter(|s| !s.is_empty()) {
         Some(ship) => {
-            let lbl = if v.line_items.is_empty() {
+            let lbl = if v.line_items.len() <= 1 {
                 "Flat shipping (included)"
             } else {
                 "Flat shipping"
@@ -479,7 +491,7 @@ pub fn render_receipt_html(
         ),
         (_, false) => "<strong>Payment complete.</strong> Thank you!".to_string(),
     };
-    let noprint_back = if v.is_pay_link {
+    let noprint_back = if show_store_link {
         "<br><a class=\"noprint-back\" href=\"/pay\">← Back to store</a>"
     } else {
         ""
@@ -1009,6 +1021,66 @@ mod tests {
             );
             assert!(!html.contains("buyer@example.com"));
             assert!(!html.contains("123 Private St"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn single_item_cart_shipping_label_and_store_link_toggle() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Bean Roasters", None)?;
+            let inv = sample_invoice(
+                &s.id,
+                "inv_single_cart_ship",
+                r#"{"pay_link_title":"Espresso Bag","pay_link_qty":1,"pay_link_track_order":true,"pay_link_shipping_amount":"5.00","pay_link_shipping_currency":"USD"}"#,
+            );
+            insert(conn, &inv)?;
+            conn.execute(
+                "UPDATE invoices SET source = 'pay_link', status = 'paid', paid_sats = 30000, paid_at = 1764000000 WHERE id = 'inv_single_cart_ship'",
+                [],
+            )?;
+            crate::pay_links::store_invoice_line_items(
+                conn,
+                &s.id,
+                "inv_single_cart_ship",
+                &[crate::pay_links::StoredLineItem {
+                    pay_link_id: None,
+                    slug: "espresso".into(),
+                    title: "Espresso Bag".into(),
+                    currency: "USD".into(),
+                    unit_amount: "20.00".into(),
+                    unit_amount_minor: 2000,
+                    quantity: 1,
+                    line_total_display: "USD 20.00".into(),
+                }],
+            )?;
+
+            let paid = crate::invoice::get(conn, &s.id, "inv_single_cart_ship")?.unwrap();
+            let token = get_or_create_for_paid(conn, &paid)?.unwrap();
+            let view = lookup_by_token(conn, &token)?.unwrap();
+            assert_eq!(view.line_items.len(), 1);
+            assert_eq!(view.shipping_display.as_deref(), Some("USD 5.00"));
+
+            let html_with_store = render_receipt_html_with_store_link(&view, false, None, true);
+            assert!(
+                html_with_store.contains(
+                    "<div class=\"row\"><span>Flat shipping (included)</span><strong>USD 5.00</strong></div>"
+                ),
+                "{html_with_store}"
+            );
+            assert!(
+                html_with_store.contains("href=\"/pay\">← Back to store</a>"),
+                "{html_with_store}"
+            );
+
+            let html_no_store = render_receipt_html_with_store_link(&view, false, None, false);
+            assert!(
+                !html_no_store.contains("← Back to store"),
+                "{html_no_store}"
+            );
             Ok(())
         })
         .await

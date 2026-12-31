@@ -62,6 +62,41 @@ static CHECKOUT_HTML_VERSIONED: LazyLock<String> = LazyLock::new(|| {
         )
 });
 
+static CHECKOUT_HTML_VERSIONED_ETAG: LazyLock<HeaderValue> =
+    LazyLock::new(|| etag_header(CHECKOUT_HTML_VERSIONED.as_bytes()));
+
+fn respond_versioned_checkout_html(headers: &HeaderMap) -> Response {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    let etag: &HeaderValue = &CHECKOUT_HTML_VERSIONED_ETAG;
+    let etag_str = etag.to_str().expect("hex etag is ASCII");
+    if if_none_match(headers, etag_str) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                (ETAG, etag.clone()),
+            ],
+            (),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (ETAG, etag.clone()),
+        ],
+        CHECKOUT_HTML_VERSIONED.as_str(),
+    )
+        .into_response()
+}
+
 pub(crate) fn qr_js_etag_hex() -> &'static str {
     QR_JS.etag_hex()
 }
@@ -451,7 +486,7 @@ pub async fn page(
         cart_retry_spec,
     )) = found
     else {
-        return CHECKOUT_HTML.respond(&headers);
+        return respond_versioned_checkout_html(&headers);
     };
     let meta = parse_checkout_meta(&inv, is_pay_link, db_has_contact, cart_retry_spec);
 
@@ -1333,17 +1368,30 @@ pub async fn receipt(
                 return Ok(None);
             };
             let brand = crate::brand::view(c)?;
-            Ok(Some((view, brand)))
+            let show_store_link = if view.is_pay_link && crate::pay_links::is_enabled(c)? {
+                match crate::store::first(c)? {
+                    Some(st) => crate::pay_links::has_any_visible_public(
+                        c,
+                        &st.id,
+                        crate::util::now_unix(),
+                    )?,
+                    None => false,
+                }
+            } else {
+                false
+            };
+            Ok(Some((view, brand, show_store_link)))
         })
         .await?;
-    let Some((view, brand)) = found else {
+    let Some((view, brand, show_store_link)) = found else {
         return Ok(receipt_unavailable_response());
     };
 
-    let html = crate::receipts::render_receipt_html(
+    let html = crate::receipts::render_receipt_html_with_store_link(
         &view,
         app.config.mode == "test",
         brand["logo"].as_str(),
+        show_store_link,
     );
     Ok((
         StatusCode::OK,

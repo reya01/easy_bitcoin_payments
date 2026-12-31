@@ -810,7 +810,11 @@ pub fn render_link_html_with_opts(
             avail,
             LinkAvailability::Scheduled { .. } | LinkAvailability::SoldOut
         );
-    let cart_max_qty = if opts.cart_enabled && is_available && link.fixed_amount.is_some() {
+    let cart_max_qty = if opts.cart_enabled
+        && link.show_in_directory
+        && is_available
+        && link.fixed_amount.is_some()
+    {
         effective_cart_max_quantity(link, clock, opts.server_max_sats)
     } else {
         0
@@ -1292,10 +1296,10 @@ pub fn render_link_html_with_opts(
     } else {
         String::new()
     };
-    let footer_privacy = if link.require_contact {
-        "Bitcoin payments cannot be reversed. Contact info is used only to fulfill your order."
-    } else if waitlist_active {
+    let footer_privacy = if waitlist_active {
         "Bitcoin payments cannot be reversed. Waitlist contact is used only for this item."
+    } else if link.require_contact && is_available {
+        "Bitcoin payments cannot be reversed. Contact info is used only to fulfill your order."
     } else {
         "Bitcoin payments cannot be reversed. No account or tracking."
     };

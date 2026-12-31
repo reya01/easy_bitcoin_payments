@@ -44,21 +44,28 @@ class EBP_Watch {
 
 	/** Orders that chose Bitcoin in the last 7 days, and how many of them are paid. */
 	public static function order_stats( $now ) {
-		$ids = wc_get_orders(
+		$since = '>' . ( $now - 7 * DAY_IN_SECONDS );
+		$ids   = wc_get_orders(
 			array(
 				'limit'          => self::MAX_ORDERS,
 				'return'         => 'ids',
 				'payment_method' => 'ebp_bitcoin',
-				'date_created'   => '>' . ( $now - 7 * DAY_IN_SECONDS ),
+				'date_created'   => $since,
 				'status'         => array_keys( wc_get_order_statuses() ),
 			)
 		);
-		$paid = 0;
-		foreach ( $ids as $id ) {
-			$order = wc_get_order( $id );
-			if ( $order && $order->is_paid() ) {
-				++$paid;
-			}
+		$paid  = 0;
+		if ( ! empty( $ids ) ) {
+			$paid_ids = wc_get_orders(
+				array(
+					'limit'          => self::MAX_ORDERS,
+					'return'         => 'ids',
+					'payment_method' => 'ebp_bitcoin',
+					'date_created'   => $since,
+					'status'         => wc_get_is_paid_statuses(),
+				)
+			);
+			$paid     = min( count( $paid_ids ), count( $ids ) );
 		}
 		return array(
 			'created_7d' => count( $ids ),

@@ -38,6 +38,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0029_branta_upgrade_and_cart_slug.sql"),
     include_str!("../migrations/0030_pay_link_shipping.sql"),
     include_str!("../migrations/0031_pay_link_questions_drops_gallery.sql"),
+    include_str!("../migrations/0032_drop_redundant_indexes.sql"),
 ];
 
 /// The newest schema version this build understands (what `PRAGMA user_version`
@@ -829,6 +830,68 @@ mod tests {
                 [],
             );
             assert!(bad_pos.is_err(), "gallery position > 4 must fail CHECK");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_0031_to_0032_drops_redundant_indexes_safely() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for (idx, sql) in MIGRATIONS.iter().take(31).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (idx + 1) as i64)
+                .unwrap();
+        }
+        let has_index = |c: &Connection, name: &str| -> bool {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                [name],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+                != 0
+        };
+        for old_idx in [
+            "idx_invoices_store_status",
+            "idx_invoices_onchain_address",
+            "idx_invoices_expires_at",
+            "idx_audit_log_store",
+        ] {
+            assert!(
+                has_index(&conn, old_idx),
+                "pre-0032 DB should have legacy index {old_idx}"
+            );
+        }
+
+        let db = Db::from_connection(conn).unwrap();
+        db.call(move |c| {
+            let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            assert_eq!(version, MIGRATIONS.len() as i64);
+            for old_idx in [
+                "idx_invoices_store_status",
+                "idx_invoices_onchain_address",
+                "idx_invoices_expires_at",
+                "idx_audit_log_store",
+            ] {
+                assert!(
+                    !has_index(c, old_idx),
+                    "0032 must drop redundant index {old_idx}"
+                );
+            }
+            for replacement in [
+                "idx_invoices_store_status_created",
+                "idx_invoices_onchain_address_nonempty",
+                "idx_invoices_status_expires",
+                "idx_audit_log_store_created_id",
+            ] {
+                assert!(
+                    has_index(c, replacement),
+                    "0032 must preserve covering replacement index {replacement}"
+                );
+            }
             Ok(())
         })
         .await

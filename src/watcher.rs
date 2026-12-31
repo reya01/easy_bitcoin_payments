@@ -199,11 +199,6 @@ pub fn save_trouble_showing(conn: &Connection, now: i64) -> bool {
 pub struct PollingWatcher {
     wallet: Arc<dyn WalletAdapter>,
     db: Db,
-    /// Unused since the durable outbox (webhook_outbox.rs) took over
-    /// delivery; kept so `PollingWatcher::new`'s signature (used by many
-    /// tests) stays stable.
-    #[allow(dead_code)]
-    webhooks: Arc<WebhookEmitter>,
     interval: Duration,
     cursor: Mutex<i64>,
     /// Renewal lead time in seconds; each expiry-queue row's `renew_by` is
@@ -277,14 +272,13 @@ impl PollingWatcher {
     pub fn new(
         wallet: Arc<dyn WalletAdapter>,
         db: Db,
-        webhooks: Arc<WebhookEmitter>,
+        _webhooks: Arc<WebhookEmitter>,
         interval: Duration,
         renewal_lead_secs: i64,
     ) -> Self {
         Self {
             wallet,
             db,
-            webhooks,
             interval,
             cursor: Mutex::new(0),
             renewal_lead_secs,

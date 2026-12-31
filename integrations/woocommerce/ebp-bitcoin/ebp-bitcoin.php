@@ -57,16 +57,25 @@ add_action(
 				return $gateways;
 			}
 		);
+		$get_gateway = function () {
+			if ( function_exists( 'WC' ) && WC()->payment_gateways() ) {
+				$gateways = WC()->payment_gateways()->payment_gateways();
+				if ( isset( $gateways['ebp_bitcoin'] ) && $gateways['ebp_bitcoin'] instanceof EBP_Gateway ) {
+					return $gateways['ebp_bitcoin'];
+				}
+			}
+			return new EBP_Gateway();
+		};
 		add_action(
 			'woocommerce_thankyou_ebp_bitcoin',
-			function ( $order_id ) {
-				( new EBP_Gateway() )->maybe_show_pay_link( $order_id );
+			function ( $order_id ) use ( $get_gateway ) {
+				$get_gateway()->maybe_show_pay_link( $order_id );
 			}
 		);
 		add_action(
 			'woocommerce_view_order',
-			function ( $order_id ) {
-				( new EBP_Gateway() )->maybe_show_pay_link( $order_id );
+			function ( $order_id ) use ( $get_gateway ) {
+				$get_gateway()->maybe_show_pay_link( $order_id );
 			}
 		);
 	},

@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rand::RngCore;
 use ring::hmac;
 use sha2::{Digest, Sha256};
 
@@ -72,7 +71,7 @@ fn secret() -> &'static [u8; 32] {
     static KEY: OnceLock<[u8; 32]> = OnceLock::new();
     KEY.get_or_init(|| {
         let mut key = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut key);
+        crate::util::fill_random(&mut key);
         key
     })
 }
@@ -102,7 +101,7 @@ fn issue_bound_at(slug: &str, client_ip: &str, now: i64, difficulty: u32) -> Pow
     payload.extend_from_slice(&expiry.to_be_bytes());
     payload.extend_from_slice(&(difficulty as u16).to_be_bytes());
     let mut random = [0u8; 14];
-    rand::rngs::OsRng.fill_bytes(&mut random);
+    crate::util::fill_random(&mut random);
     payload.extend_from_slice(&random);
     let payload_hex = hex::encode(&payload);
     let signature = sign_bound(slug, client_ip, &payload_hex);

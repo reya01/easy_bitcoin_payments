@@ -24,7 +24,6 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use rand::RngCore;
 use zeroize::Zeroize;
 
 use crate::error::AppError;
@@ -58,7 +57,7 @@ impl SecretBox {
     /// Encrypt `plaintext`, binding `aad` (the owning row id).
     pub fn encrypt(&self, plaintext: &str, aad: &str) -> Result<String, AppError> {
         let mut nonce = [0u8; NONCE_LEN];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        crate::util::fill_random(&mut nonce);
         let ct = crate::aead::seal(&self.key, &nonce, aad.as_bytes(), plaintext.as_bytes());
         Ok(format!("{PREFIX}{}{}", hex::encode(nonce), hex::encode(ct)))
     }
@@ -154,7 +153,7 @@ pub fn load_or_create_key_file(path: &Path) -> Result<([u8; 32], bool), String> 
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut key = [0u8; 32];
-            rand::rngs::OsRng.fill_bytes(&mut key);
+            crate::util::fill_random(&mut key);
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| {
                     format!(
@@ -221,7 +220,7 @@ pub fn init(configured_key: Option<&str>, database_path: &str) -> Result<(), Str
 pub fn get() -> &'static SecretBox {
     BOX.get_or_init(|| {
         let mut key = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut key);
+        crate::util::fill_random(&mut key);
         SecretBox::from_key_bytes(key)
     })
 }

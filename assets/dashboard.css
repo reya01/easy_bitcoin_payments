@@ -14,7 +14,7 @@ h1{font-size:20px;line-height:1.2;margin:0;font-weight:800;letter-spacing:-.01em
 .hd-sub{font-size:13px;color:var(--muted);line-height:1.3;margin-top:2px}
 h2{font-size:18px;margin:24px 0 8px;font-weight:700}
 .hidden{display:none!important}
-.card{background:var(--card);border:2px solid var(--line);border-radius:var(--radius);box-shadow:0 4px 0 var(--shadow);padding:16px;margin:12px 0}
+.card{background:var(--card);border:2px solid var(--line);border-radius:var(--radius);box-shadow:0 4px 0 var(--shadow);padding:16px;margin:12px 0;overflow-wrap:anywhere}
 #health:has(.check>.ok):not(:has(.warn)):not(:has(.bad)){background:var(--ok-bg)}
 .row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1.5px solid var(--soft)}
 .row>*{min-width:0;overflow-wrap:anywhere}
@@ -22,7 +22,6 @@ h2{font-size:18px;margin:24px 0 8px;font-weight:700}
 .attn-txt{display:flex;flex-direction:column;gap:2px}
 .attn-sub{font-size:13px;line-height:1.35}
 .attn-num{flex:none;white-space:nowrap;font-variant-numeric:tabular-nums}
-.card{overflow-wrap:anywhere}
 .row:last-child{border-bottom:0}
 /* A passkey line: the text gets the full width and the Remove button sits under it, never squeezed beside it. */
 .pkrow{flex-direction:column;align-items:flex-start;gap:10px;padding:12px 0}.pkrow button{white-space:nowrap;flex:none}
@@ -62,7 +61,7 @@ button.ghost:hover{border-color:var(--line);background:var(--bg)}
 .notice.warn strong{color:var(--warn)}
 .notice.ok{background:var(--ok-bg);color:var(--fg)}
 .notice.ok strong{color:var(--ok)}
-button.small,a.btn.small{min-height:36px;padding:0 12px;font-size:14px}
+button.small,a.btn.small{min-height:36px;padding:4px 10px;font-size:.85em}
 #tp-link{display:inline-block;padding:12px 0;font-weight:600}
 button:disabled{opacity:.5}
 .btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
@@ -91,7 +90,6 @@ nav button.on{background:var(--tab-on);color:var(--fg);border-color:var(--line);
 .pill{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;border:1.5px solid var(--line);color:var(--muted)}
 .codes{white-space:pre-line;font-size:14px}
 .qrbox img{width:200px;height:200px;max-width:100%;background:#fff;border-radius:12px;border:2px solid var(--line)}
-.warnbox{border:2px solid var(--line);border-radius:12px;background:var(--warn-bg);padding:10px;margin-top:10px}
 .badge{background:var(--bad);color:var(--on-bad);border-radius:999px;font-size:11px;font-weight:700;padding:1px 6px;margin-left:4px}
 /* Moved from style="" attributes so the page needs no inline styles (strict CSP). */
 #logout{margin-left:auto;flex:none;white-space:nowrap}
@@ -115,10 +113,8 @@ details.updfold>summary{cursor:pointer;color:var(--muted);font-size:.95em;paddin
 
 .cheer{display:flex;align-items:center;gap:14px;background:var(--ok-bg);color:var(--ok)}.cheer-pic{width:96px;height:96px;flex:none;transform-origin:50% 92%;animation:cheer-lift 1.2s ease-in-out 4}.cheer-text{min-width:0}.cheer-h{font-weight:800;font-size:18px}
 @keyframes cheer-lift{0%,100%{transform:translateY(0) scale(1,1)}30%{transform:translateY(2%) scale(1.04,.95)}55%{transform:translateY(-10%) scale(.98,1.05) rotate(-2deg)}}
-@media(prefers-reduced-motion:reduce){.cheer-pic{animation:none}}
 
-/* Invoices tab (in testing) */
-.testtag{display:inline-block;vertical-align:middle;background:var(--warn-bg);color:var(--warn);border:2px solid var(--line);border-radius:999px;padding:0 10px;font-size:12px;font-weight:700}
+/* Invoices tab */
 .amtrow{display:flex;gap:8px}.amtrow input{flex:1;min-width:0}.amtrow select{width:auto;flex:none}
 .inv-text{white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;line-height:1.45;background:var(--soft);border-radius:14px;padding:12px;margin:8px 0}
 .inv-pic{display:block;width:100%;height:auto;border-radius:14px;margin:10px 0;border:2px solid var(--line)}
@@ -231,7 +227,6 @@ details.more>summary::-webkit-details-marker{display:none}details.more>summary::
 .po-step{display:flex;align-items:center;gap:10px;font-size:16px;margin:22px 0 8px;padding-top:16px;border-top:1.5px solid var(--soft)}
 .po-n{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;background:var(--accent);color:var(--on-accent);font-size:14px;font-weight:800;flex:none}
 .po-kinds{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-@media (max-width:480px){.po-kinds{grid-template-columns:1fr}}
 .po-kind{display:block;text-align:left;white-space:normal;height:auto;min-height:0;padding:12px;border:2px solid var(--line);border-radius:14px;background:var(--card);color:var(--fg);font-weight:400;cursor:pointer}
 .po-kind.on{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent)}
 .pk-title{display:flex;align-items:center;gap:8px;font-weight:800;font-size:16px}
@@ -254,22 +249,18 @@ details.more>summary::-webkit-details-marker{display:none}details.more>summary::
 .odrow+.odrow{border-top:1px solid var(--soft)}
 .odk{min-width:7.5em;color:var(--muted);font-size:.9em}
 .odv{flex:1;word-break:break-all}
-button.small,a.btn.small{padding:4px 10px;font-size:.85em}
 .cheer{position:relative;overflow:hidden}.coins{position:absolute;inset:0;pointer-events:none}.coins i{position:absolute;bottom:-14px;width:14px;height:14px;border-radius:50%;background:var(--accent);border:2px solid var(--line);animation:coin-up 1.6s ease-out forwards}
 @keyframes coin-up{to{transform:translateY(-140px);opacity:0}}
-@media(prefers-reduced-motion:reduce){.coins{display:none}}
 button.linkish{background:none;border:none;box-shadow:none;padding:4px 0;color:var(--muted);text-decoration:underline;font-size:.9rem;min-height:auto}
 .milestone{position:relative;overflow:hidden}.milestone .ms-h{font-size:1.25rem;font-weight:700}.milestone .cheer-text{flex:1;min-width:0}.milestone .ms-close{white-space:nowrap}
 .confetti{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:50}.confetti i{position:absolute;top:-12px;width:8px;height:14px;border-radius:2px;opacity:.9;animation:confetti-fall linear forwards}
 @keyframes confetti-fall{to{transform:translateY(105vh) rotate(720deg)}}
-@media(prefers-reduced-motion:reduce){.confetti{display:none}}
 
 /* Pay Pages & Get Paid tab */
 #v-inv.single-view>details.fold{margin-top:0}
 #v-inv.single-view>details.fold>summary{display:none}
 .pl-url{font:14px/1.4 ui-monospace,Menlo,Consolas,monospace;word-break:break-all;background:var(--bg);border:1.5px solid var(--soft);border-radius:10px;padding:8px 10px;margin:6px 0}
 .pl-tpls{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0 6px}
-@media(max-width:480px){.pl-tpls{grid-template-columns:1fr}}
 .pl-tpl{display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-start;text-align:left;gap:3px;height:auto;min-height:0;padding:10px 12px;border:2px solid var(--line);border-radius:14px;background:var(--bg);color:var(--fg);font-weight:400;cursor:pointer}
 .pl-tpl.on{background:var(--tab-on);border-color:var(--line);box-shadow:0 2px 0 var(--shadow)}
 .pl-tpl strong{font-size:15px;font-weight:700}
@@ -284,7 +275,6 @@ button.linkish{background:none;border:none;box-shadow:none;padding:4px 0;color:v
 .pl-btn-box,.pl-edit-box{margin-top:10px;padding:12px;border:1.5px solid var(--soft);border-radius:12px;background:var(--bg);display:flex;flex-direction:column;gap:8px}
 .pl-edit-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .pl-edit-full{grid-column:1/-1}
-@media(max-width:520px){.pl-edit-grid{grid-template-columns:1fr}}
 .pl-edit-box label{margin-top:2px}
 .pl-edit-box input:not([type="checkbox"]),.pl-edit-box select{font-size:16px;margin-top:4px;max-width:100%}
 .pl-edit-box input[type="file"],#pl-create-card input[type="file"]{width:100%;max-width:100%}
@@ -317,7 +307,6 @@ button.linkish{background:none;border:none;box-shadow:none;padding:4px 0;color:v
 
 /* Fun task celebrations (pure delight, non-blocking, respects prefers-reduced-motion) */
 .fun-stage{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:60;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;padding:16px 14px calc(82px + env(safe-area-inset-bottom))}
-.fun-stage.hidden{display:none}
 .fun-toast{position:relative;pointer-events:auto;display:flex;align-items:center;gap:14px;max-width:440px;width:100%;padding:12px 14px;border:2.5px solid var(--line);border-radius:18px;background:var(--card);color:var(--fg);box-shadow:0 6px 0 var(--shadow);cursor:pointer;animation:fun-toast-in .45s cubic-bezier(.22,1.25,.36,1) both}
 .fun-toast.fun-out{animation:fun-toast-out .35s ease-in forwards}
 .fun-art{position:relative;width:104px;height:104px;flex:none;display:flex;align-items:center;justify-content:center;overflow:visible}
@@ -369,7 +358,6 @@ button.linkish{background:none;border:none;box-shadow:none;padding:4px 0;color:v
 @keyframes fun-satoshi-strut{0%{transform:translate(0,0) rotate(-4deg);opacity:0}8%{opacity:1}25%{transform:translate(28vw,-10px) rotate(4deg)}50%{transform:translate(56vw,0) rotate(-4deg)}75%{transform:translate(84vw,-10px) rotate(4deg)}92%{opacity:1}100%{transform:translate(118vw,0) rotate(-3deg);opacity:0}}
 @keyframes fun-satoshi-bob{0%,100%{transform:translateY(0) rotate(-3deg)}50%{transform:translateY(-6px) rotate(3deg)}}
 @keyframes fun-spark-pop{0%{transform:translateY(0) scale(.5);opacity:0}25%{opacity:1}100%{transform:translateY(-36px) scale(1.2);opacity:0}}
-@media(prefers-reduced-motion:reduce){.fun-flyer,.fun-streak,.fun-btc-coin,.fun-puff,.fun-ring,.fun-smoke,.fun-spark{display:none!important}.fun-toast,.fun-art img{animation:none!important}}
 
 /* Connect tab fold icons and custom webhook option checkboxes */
 #fold-woo-shop{--ic:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 9l1.5-5h15L21 9'/%3E%3Cpath d='M3 9a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0'/%3E%3Cpath d='M5 12v8h14v-8'/%3E%3Cpath d='M10 20v-5h4v5'/%3E%3C/svg%3E")}
@@ -410,13 +398,14 @@ button.linkish{background:none;border:none;box-shadow:none;padding:4px 0;color:v
 .pl-opt-group .ack{margin:0}
 .pl-opt-sub{margin:3px 0 0 36px;font-size:13px;color:var(--muted);line-height:1.4}
 .pl-opt-body{margin:8px 0 4px 36px;padding:10px 12px;border-left:3px solid var(--soft);background:var(--bg);border-radius:0 10px 10px 0}
-@media(max-width:520px){.pl-opt-sub{margin-left:0}.pl-opt-body{margin-left:0}}
 .pl-q-row{display:flex;flex-direction:column;gap:6px;padding:10px;border:1.5px solid var(--soft);border-radius:10px;background:var(--card)}
 .pl-q-row-top{display:grid;grid-template-columns:minmax(0,1fr) 170px;gap:8px}
-@media(max-width:520px){.pl-q-row-top{grid-template-columns:1fr}}
 .pl-q-row-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .pl-wl-box{margin-top:10px;padding:12px;border:1.5px solid var(--soft);border-radius:12px;background:var(--bg);display:flex;flex-direction:column;gap:8px}
 .pl-wl-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 0;border-top:1px solid var(--soft)}
 .pl-wl-row:first-of-type{border-top:0;padding-top:2px}
 .pl-wl-contact{display:flex;flex-direction:column;gap:2px;min-width:0;overflow-wrap:anywhere;font-size:14px}
 .pl-wl-acts{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+@media(max-width:520px){.pl-edit-grid,.pl-q-row-top{grid-template-columns:1fr}.pl-opt-sub,.pl-opt-body{margin-left:0}}
+@media(max-width:480px){.po-kinds,.pl-tpls{grid-template-columns:1fr}}
+@media(prefers-reduced-motion:reduce){.cheer-pic{animation:none}.coins,.confetti{display:none}.fun-flyer,.fun-streak,.fun-btc-coin,.fun-puff,.fun-ring,.fun-smoke,.fun-spark{display:none!important}.fun-toast,.fun-art img{animation:none!important}}

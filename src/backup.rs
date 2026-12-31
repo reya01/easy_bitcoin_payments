@@ -26,7 +26,6 @@
 
 use std::path::{Path, PathBuf};
 
-use rand::RngCore;
 use zeroize::Zeroize;
 
 use crate::error::AppError;
@@ -310,8 +309,8 @@ pub fn seal(entries: &[Entry], password: &str) -> Result<Vec<u8>, AppError> {
 pub fn seal_with(entries: &[Entry], password: &str, iterations: u32) -> Result<Vec<u8>, AppError> {
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
-    rand::rngs::OsRng.fill_bytes(&mut salt);
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    crate::util::fill_random(&mut salt);
+    crate::util::fill_random(&mut nonce);
     seal_with_params(entries, password, iterations, salt, nonce)
 }
 
@@ -428,8 +427,8 @@ pub(crate) fn seal_items_with(
 ) -> Result<Vec<u8>, AppError> {
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
-    rand::rngs::OsRng.fill_bytes(&mut salt);
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    crate::util::fill_random(&mut salt);
+    crate::util::fill_random(&mut nonce);
     seal_items_with_params(items, password, iterations, salt, nonce)
 }
 
@@ -499,8 +498,14 @@ pub fn open_in_place(bytes: &mut [u8], password: &str) -> Result<Vec<Entry>, App
     decode(plain.0)
 }
 
-/// Check the header and decrypt in place; returns the plaintext subslice.
-fn decrypt_in_place<'a>(bytes: &'a mut [u8], password: &str) -> Result<&'a mut [u8], AppError> {
+struct BackupHeader {
+    header: [u8; HEADER_LEN],
+    nonce: [u8; 12],
+    key: zeroize::Zeroizing<[u8; 32]>,
+}
+
+/// Validate the 40-byte backup header and derive the AEAD key from `password`.
+fn parse_and_derive_key(bytes: &[u8], password: &str) -> Result<BackupHeader, AppError> {
     if bytes.len() < HEADER_LEN + crate::aead::TAG_LEN || &bytes[..8] != MAGIC {
         return Err(AppError::BadRequest(
             "this is not an Easy Bitcoin Payments backup file".into(),
@@ -515,36 +520,27 @@ fn decrypt_in_place<'a>(bytes: &'a mut [u8], password: &str) -> Result<&'a mut [
     let salt = &header[12..28];
     let nonce: [u8; 12] = header[28..40].try_into().map_err(|_| corrupt())?;
     let key = zeroize::Zeroizing::new(derive_key(password, salt, iterations));
-    let opened = crate::aead::open_in_place(&key, &nonce, &header, &mut bytes[HEADER_LEN..]);
-    opened.ok_or_else(|| {
-        AppError::BadRequest(
-            "could not open the backup: wrong backup password, or the file is damaged".into(),
-        )
-    })
+    Ok(BackupHeader { header, nonce, key })
+}
+
+fn decrypt_failed() -> AppError {
+    AppError::BadRequest(
+        "could not open the backup: wrong backup password, or the file is damaged".into(),
+    )
+}
+
+/// Check the header and decrypt in place; returns the plaintext subslice.
+fn decrypt_in_place<'a>(bytes: &'a mut [u8], password: &str) -> Result<&'a mut [u8], AppError> {
+    let hdr = parse_and_derive_key(bytes, password)?;
+    crate::aead::open_in_place(&hdr.key, &hdr.nonce, &hdr.header, &mut bytes[HEADER_LEN..])
+        .ok_or_else(decrypt_failed)
 }
 
 /// Check the header and decrypt; the plaintext is the encoded entry list.
 fn decrypt(bytes: &[u8], password: &str) -> Result<Vec<u8>, AppError> {
-    if bytes.len() < HEADER_LEN + crate::aead::TAG_LEN || &bytes[..8] != MAGIC {
-        return Err(AppError::BadRequest(
-            "this is not an Easy Bitcoin Payments backup file".into(),
-        ));
-    }
-    let iterations = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
-    if !(MIN_ITERATIONS..=MAX_ITERATIONS).contains(&iterations) {
-        return Err(corrupt());
-    }
-    let salt = &bytes[12..28];
-    let nonce = &bytes[28..40];
-    let nonce: [u8; 12] = nonce.try_into().map_err(|_| corrupt())?;
-    let key = zeroize::Zeroizing::new(derive_key(password, salt, iterations));
-    let opened = crate::aead::open(&key, &nonce, &bytes[..HEADER_LEN], &bytes[HEADER_LEN..]);
-    let plain = opened.ok_or_else(|| {
-        AppError::BadRequest(
-            "could not open the backup: wrong backup password, or the file is damaged".into(),
-        )
-    })?;
-    Ok(plain)
+    let hdr = parse_and_derive_key(bytes, password)?;
+    crate::aead::open(&hdr.key, &hdr.nonce, &hdr.header, &bytes[HEADER_LEN..])
+        .ok_or_else(decrypt_failed)
 }
 
 fn inspect_plain(buf: &[u8]) -> Result<Vec<(String, usize)>, AppError> {
@@ -998,15 +994,47 @@ pub fn data_dir_of(database_path: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Open database bytes read-only and say what is inside. Refuses a file that
-/// is damaged, is not an EBP database, or was written by a newer version.
-fn check_database(bytes: &[u8], scratch_dir: &Path) -> Result<Staged, AppError> {
+/// Open a database file on disk and verify its integrity, schema version, and
+/// core tables. Refuses a file that is damaged, is not an EBP database, or was
+/// written by a newer version.
+fn check_database_file(path: &Path) -> Result<Staged, AppError> {
     let not_ours = || {
         AppError::BadRequest(
             "that backup does not hold an Easy Bitcoin Payments database; nothing was changed"
                 .into(),
         )
     };
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|_| not_ours())?;
+    let check: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .map_err(|_| not_ours())?;
+    if check != "ok" {
+        return Err(AppError::BadRequest(
+            "the database inside that backup is damaged; nothing was changed".into(),
+        ));
+    }
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|_| not_ours())?;
+    if version > crate::db::schema_version() {
+        return Err(AppError::BadRequest(
+            "that backup was made by a NEWER version of Easy Bitcoin Payments than this server runs. Update this server first, then try again; nothing was changed".into(),
+        ));
+    }
+    let count = |table: &str| -> Result<i64, AppError> {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .map_err(|_| not_ours())
+    };
+    Ok(Staged {
+        stores: count("stores")?,
+        orders: count("invoices")?,
+    })
+}
+
+/// Write database bytes to a private temporary file and verify via [`check_database_file`].
+fn check_database(bytes: &[u8], scratch_dir: &Path) -> Result<Staged, AppError> {
     let tmp = scratch_dir.join(format!(
         ".ebp-restore-check-{}.tmp",
         crate::util::random_hex(8)
@@ -1014,35 +1042,7 @@ fn check_database(bytes: &[u8], scratch_dir: &Path) -> Result<Staged, AppError> 
     let result = (|| -> Result<Staged, AppError> {
         write_private(&tmp, bytes)
             .map_err(|e| AppError::Internal(format!("could not check the backup: {e}")))?;
-        let conn = rusqlite::Connection::open_with_flags(
-            &tmp,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )
-        .map_err(|_| not_ours())?;
-        let check: String = conn
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-            .map_err(|_| not_ours())?;
-        if check != "ok" {
-            return Err(AppError::BadRequest(
-                "the database inside that backup is damaged; nothing was changed".into(),
-            ));
-        }
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(|_| not_ours())?;
-        if version > crate::db::schema_version() {
-            return Err(AppError::BadRequest(
-                "that backup was made by a NEWER version of Easy Bitcoin Payments than this server runs. Update this server first, then try again; nothing was changed".into(),
-            ));
-        }
-        let count = |table: &str| -> Result<i64, AppError> {
-            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-                .map_err(|_| not_ours())
-        };
-        Ok(Staged {
-            stores: count("stores")?,
-            orders: count("invoices")?,
-        })
+        check_database_file(&tmp)
     })();
     // Our private copy (never the real database), with any side files SQLite
     // made while looking at it.
@@ -1149,12 +1149,9 @@ pub fn apply_pending_restore(database_path: &str) -> Result<Option<String>, Stri
     if !pending.join(READY_MARKER).is_file() || !staged_db.is_file() || !staged_key.is_file() {
         return refuse("the staged files were incomplete".into());
     }
-    let db_bytes = std::fs::read(&staged_db)
-        .map_err(|e| format!("could not read the staged database: {e}"))?;
-    if let Err(e) = check_database(&db_bytes, &dir) {
+    if let Err(e) = check_database_file(&staged_db) {
         return refuse(format!("the staged database failed its check: {e}"));
     }
-    drop(db_bytes);
 
     // The network chosen on the setup page (with the restored words) must
     // agree with the server the backup came from; an older backup that does

@@ -43,11 +43,21 @@ const SETUP_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 /// a 31-symbol alphabet, about 59 bits), easy to read off a screen and type
 /// on a phone. Generated per boot, never stored.
 pub fn generate_setup_code() -> String {
-    use rand::Rng;
-    let mut rng = rand::rngs::OsRng;
-    let chars: Vec<char> = (0..12)
-        .map(|_| SETUP_CODE_ALPHABET[rng.gen_range(0..SETUP_CODE_ALPHABET.len())] as char)
-        .collect();
+    let alphabet_len = SETUP_CODE_ALPHABET.len();
+    let limit = (256 / alphabet_len) * alphabet_len;
+    let mut chars = Vec::with_capacity(12);
+    let mut buf = [0u8; 32];
+    while chars.len() < 12 {
+        crate::util::fill_random(&mut buf);
+        for &b in &buf {
+            if (b as usize) < limit {
+                chars.push(SETUP_CODE_ALPHABET[(b as usize) % alphabet_len] as char);
+                if chars.len() == 12 {
+                    break;
+                }
+            }
+        }
+    }
     chars
         .chunks(4)
         .map(|c| c.iter().collect::<String>())

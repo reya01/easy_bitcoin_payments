@@ -12494,7 +12494,7 @@ mod tests {
                 &partial_drop,
                 RenderLinkOpts {
                     now: Some(now),
-                    storefront_url: Some("/pay"),
+                    storefront_href: Some("/pay"),
                     storefront_cart_enabled: true,
                     ..Default::default()
                 },

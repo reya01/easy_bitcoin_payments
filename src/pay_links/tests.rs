@@ -7,10 +7,7 @@ use crate::error::AppError;
 use crate::rates::RateQuote;
 
 use super::render::{format_display_amount, safe_image_src};
-use super::store::row_to_link;
-use super::validate::{
-    is_valid_question_id, strip_thousands_commas, valid_ascii_domain, MAX_SCALED_FIAT_MINOR,
-};
+use super::validate::{is_valid_question_id, strip_thousands_commas, valid_ascii_domain};
 use super::*;
 use crate::db::Db;
 use crate::store;

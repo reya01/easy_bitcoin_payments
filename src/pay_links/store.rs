@@ -237,7 +237,7 @@ pub fn finish_new_invoice(
     Ok(())
 }
 
-pub(super) fn row_to_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<PayLink> {
+fn row_to_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<PayLink> {
     let presets_raw: String = r.get(7)?;
     let presets: Vec<String> = serde_json::from_str(&presets_raw).unwrap_or_default();
     let max_quantity = u32::try_from(r.get::<_, i64>(17)?)

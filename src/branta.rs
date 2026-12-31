@@ -2174,20 +2174,12 @@ mod tests {
             let now = now_unix();
             db.call(move |c| {
                 // Enabled without a saved API key must report `on_problem`, never `on_production`.
-                c.execute(
-                    "INSERT INTO settings (key, value) VALUES (?1, '1')
-                     ON CONFLICT(key) DO UPDATE SET value = '1'",
-                    params![KEY_ENABLED],
-                )?;
+                settings::set(c, KEY_ENABLED, "1")?;
                 assert_eq!(home_summary(c, "live"), "on_problem");
 
                 // Save a corrupted encrypted key -> process_once_with_cache must persist KEY_ERROR
                 // so Home flips to `on_problem` instead of silently returning Err.
-                c.execute(
-                    "INSERT INTO settings (key, value) VALUES (?1, 'enc:v1:corrupted')
-                     ON CONFLICT(key) DO UPDATE SET value = 'enc:v1:corrupted'",
-                    params![KEY_API_KEY_ENC],
-                )?;
+                settings::set(c, KEY_API_KEY_ENC, "enc:v1:corrupted")?;
                 Ok::<_, AppError>(())
             })
             .await

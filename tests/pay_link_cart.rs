@@ -2711,7 +2711,7 @@ async fn pay_link_scheduled_drop_and_encrypted_waitlist_http_flow() {
         .await
         .unwrap();
     assert_eq!(wl_json["count"], 1);
-    assert_eq!(wl_json["entries"][0]["email"], "Fan@Example.com");
+    assert_eq!(wl_json["entries"][0]["email"], "Fan@example.com");
 
     let wl_csv_resp = client
         .get(format!(
@@ -2725,7 +2725,7 @@ async fn pay_link_scheduled_drop_and_encrypted_waitlist_http_flow() {
     assert_eq!(wl_csv_resp.status(), 200);
     assert_eq!(wl_csv_resp.headers()["cache-control"], "no-store");
     let wl_csv = wl_csv_resp.text().await.unwrap();
-    assert!(wl_csv.contains("Fan@Example.com"), "{wl_csv}");
+    assert!(wl_csv.contains("Fan@example.com"), "{wl_csv}");
 
     let clear_resp: serde_json::Value = client
         .delete(format!("{base}/api/v1/admin/pay-links/{drop_id}/waitlist"))

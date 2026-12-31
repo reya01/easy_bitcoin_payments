@@ -1166,7 +1166,7 @@ async fn emergency_withdrawal_needs_a_session_the_tick_box_an_onchain_address_an
 
 #[test]
 fn the_settings_page_folds_the_emergency_withdrawal_away_behind_a_warning() {
-    let page = include_str!("../assets/dashboard.html");
+    let page = include_str!("../../assets/dashboard.html");
     let i = page
         .find("<details class=\"fold\" id=\"ex-box\">")
         .expect("folded away");

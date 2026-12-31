@@ -1,8 +1,6 @@
 use crate::common::{create, owner_session, serve, serve_with};
 use easy_bitcoin_payments::config::Config;
 use easy_bitcoin_payments::util::now_unix;
-use std::sync::Arc;
-use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn every_response_carries_browser_hardening_headers() {
@@ -245,9 +243,9 @@ async fn pages_carry_no_inline_code_and_the_csp_allows_none() {
     // style="" attributes, no inline event handlers, and every <script> loads
     // a file from this server.
     let pages = [
-        ("checkout", include_str!("../assets/checkout.html")),
-        ("dashboard", include_str!("../assets/dashboard.html")),
-        ("setup", include_str!("../assets/setup.html")),
+        ("checkout", include_str!("../../assets/checkout.html")),
+        ("dashboard", include_str!("../../assets/dashboard.html")),
+        ("setup", include_str!("../../assets/setup.html")),
     ];
     for (page, html) in pages {
         assert!(!html.contains("<style"), "{page}: inline <style>");

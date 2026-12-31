@@ -2632,19 +2632,6 @@ pub fn finish_new_invoice(
     Ok(())
 }
 
-/// True when the invoice was NOT created by a WooCommerce/API shop (i.e. it is
-/// a manual invoice or a payment-link invoice, so no shop webhook should fire).
-pub fn is_non_shop_invoice(conn: &Connection, invoice_id: &str) -> Result<bool, AppError> {
-    let src: Option<String> = conn
-        .query_row(
-            "SELECT source FROM invoices WHERE id = ?1",
-            params![invoice_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(matches!(src.as_deref(), Some("manual") | Some("pay_link")))
-}
-
 fn row_to_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<PayLink> {
     let presets_raw: String = r.get(7)?;
     let presets: Vec<String> = serde_json::from_str(&presets_raw).unwrap_or_default();
@@ -6036,33 +6023,6 @@ pub fn render_link_html(
             paused,
             error_msg,
             pow: None,
-            now: None,
-            ..Default::default()
-        },
-    )
-}
-
-/// Same page, with a progressive proof-of-work challenge (loads the
-/// self-hosted browser WebCrypto solver). Used only when the pool is under pressure
-/// or the client has already created several invoices.
-pub fn render_link_html_with_pow(
-    store_name: &str,
-    logo_url: Option<&str>,
-    link: &PayLink,
-    is_test_mode: bool,
-    paused: bool,
-    error_msg: Option<&str>,
-    pow: Option<&crate::pow::PowChallenge>,
-) -> String {
-    render_link_html_with_opts(
-        store_name,
-        logo_url,
-        link,
-        RenderLinkOpts {
-            is_test_mode,
-            paused,
-            error_msg,
-            pow,
             now: None,
             ..Default::default()
         },

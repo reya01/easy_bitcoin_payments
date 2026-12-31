@@ -20,7 +20,6 @@
 use std::net::IpAddr;
 use std::sync::Mutex;
 
-use rand::RngCore;
 use ring::digest;
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -662,7 +661,7 @@ impl Challenges {
         now: i64,
     ) -> Vec<u8> {
         let mut challenge = vec![0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut challenge);
+        crate::util::fill_random(&mut challenge);
         let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         p.retain(|x| now - x.made_at <= CHALLENGE_SECS);
         if let Some(ip) = client_ip {
@@ -899,7 +898,7 @@ pub fn user_handle(conn: &Connection) -> Result<String, AppError> {
         }
     }
     let mut raw = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut raw);
+    crate::util::fill_random(&mut raw);
     let handle = b64url_encode(&raw);
     crate::settings::set(conn, USER_HANDLE_KEY, &handle)?;
     Ok(handle)

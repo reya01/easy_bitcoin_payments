@@ -1,4 +1,4 @@
-use rand::RngCore;
+use ring::rand::{SecureRandom, SystemRandom};
 
 /// Current UNIX time in whole seconds.
 pub fn now_unix() -> i64 {
@@ -8,11 +8,18 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Fill `buf` with cryptographically random bytes from the OS CSPRNG.
+pub fn fill_random(buf: &mut [u8]) {
+    SystemRandom::new()
+        .fill(buf)
+        .expect("OS CSPRNG unavailable");
+}
+
 /// Cryptographically random lowercase hex string of `bytes` bytes, from the
 /// OS CSPRNG (used for tokens and IDs).
 pub fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
+    fill_random(&mut buf);
     hex::encode(buf)
 }
 
@@ -45,6 +52,16 @@ mod tests {
     fn rfc3339_roundtrip() {
         assert_eq!(to_rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(to_rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn fill_random_produces_distinct_nonzero_bytes() {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        fill_random(&mut a);
+        fill_random(&mut b);
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(a, b);
     }
 
     #[test]

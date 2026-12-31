@@ -16,3 +16,13 @@ backups
 docs
 README.md
 LICENSE
+CHANGELOG.md
+AGENTS.md
+tests
+scripts
+integrations
+deploy
+docker
+.cargo
+docker-compose.yml
+render.yaml

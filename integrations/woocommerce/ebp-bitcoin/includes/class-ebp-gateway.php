@@ -445,24 +445,10 @@ class EBP_Gateway extends WC_Payment_Gateway {
 			$this->reply( 503, 'could not confirm with the payment server' );
 		}
 
-		$order_ids = wc_get_orders(
-			array(
-				'limit'      => 1,
-				'return'     => 'ids',
-				'meta_key'   => '_ebp_invoice_id', // phpcs:ignore WordPress.DB.SlowDBQuery
-				'meta_value' => $invoice_id, // phpcs:ignore WordPress.DB.SlowDBQuery
-			)
-		);
-		$order_id  = ! empty( $order_ids ) ? (int) $order_ids[0] : 0;
-		$earlier   = false;
-		if ( 0 === $order_id ) {
-			// Not the order's newest invoice: the server makes a new one when an
-			// order's amount changes, and an older one can still be paid. Find the
-			// order by the reference on the server's own record of the invoice
-			// (the amounts are still checked before anything is marked paid).
-			$order_id = EBP_Core::order_id_from_ref( isset( $invoice['order_id'] ) ? $invoice['order_id'] : '' );
-			$earlier  = true;
-		}
+		// Resolve directly from the server's signed order reference (avoids a slow
+		// full-table meta scan on _ebp_invoice_id). The lock callback below verifies
+		// the order's payment method and reference match before applying anything.
+		$order_id = EBP_Core::order_id_from_ref( isset( $invoice['order_id'] ) ? $invoice['order_id'] : '' );
 		if ( $order_id <= 0 ) {
 			$this->log( 'warning', 'Payment notice for invoice ' . $invoice_id . ' ignored: no order here has that invoice.' );
 			$this->reply( 200, 'unknown invoice' );
@@ -470,7 +456,7 @@ class EBP_Gateway extends WC_Payment_Gateway {
 
 		$outcome = $this->with_order_lock(
 			$order_id,
-			function () use ( $order_id, $invoice_id, $invoice, $earlier ) {
+			function () use ( $order_id, $invoice_id, $invoice ) {
 				$order = wc_get_order( $order_id );
 				if ( ! $order || $this->id !== $order->get_payment_method() ) {
 					return array( 'ignored' => 'unknown invoice' );
@@ -481,7 +467,8 @@ class EBP_Gateway extends WC_Payment_Gateway {
 						'ref'     => isset( $invoice['order_id'] ) ? (string) $invoice['order_id'] : '',
 					);
 				}
-				if ( $earlier ) {
+				$current_invoice_id = (string) $order->get_meta( '_ebp_invoice_id' );
+				if ( '' !== $current_invoice_id && $current_invoice_id !== $invoice_id ) {
 					$this->log( 'info', 'Payment notice for an earlier invoice (' . $invoice_id . ') of order ' . $order->get_id() . '.' );
 				}
 				$status = $this->apply_invoice( $order, $invoice_id, $invoice );

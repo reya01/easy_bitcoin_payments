@@ -15,7 +15,6 @@
 //! approve a second one. HMAC-SHA1 is what the standard specifies for this use;
 //! it is not used for anything else.
 
-use rand::RngCore;
 use ring::hmac;
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -222,7 +221,7 @@ pub fn begin_setup(conn: &Connection) -> Result<String, AppError> {
         ));
     }
     let mut secret = [0u8; SECRET_LEN];
-    rand::rngs::OsRng.fill_bytes(&mut secret);
+    crate::util::fill_random(&mut secret);
     let b32 = base32_encode(&secret);
     let enc = crate::secrets::get().encrypt(&b32, AAD)?;
     conn.execute(
@@ -342,7 +341,7 @@ fn generate_recovery_codes(conn: &Connection) -> Result<Vec<String>, AppError> {
     let mut codes = Vec::new();
     for _ in 0..RECOVERY_CODES {
         let mut raw = [0u8; RECOVERY_SECRET_LEN];
-        rand::rngs::OsRng.fill_bytes(&mut raw);
+        crate::util::fill_random(&mut raw);
         let mut s = base32_encode(&raw).to_ascii_lowercase();
         zeroize::Zeroize::zeroize(&mut raw);
         debug_assert_eq!(s.len(), RECOVERY_NORM_LEN_V2);

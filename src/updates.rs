@@ -369,9 +369,8 @@ pub const HELPER_VERIFY_VERSION: i64 = 2;
 /// temporary file and renamed, so the helper never sees half a request.
 /// Returns the request id.
 pub fn write_request(action: &str, version: &str, digest: Option<&str>) -> std::io::Result<String> {
-    use rand::RngCore;
     let mut raw = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut raw);
+    crate::util::fill_random(&mut raw);
     let id = hex::encode(raw);
     let mut body = serde_json::json!({ "action": action, "version": version, "id": id });
     if let Some(d) = digest {

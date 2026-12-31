@@ -1084,15 +1084,7 @@ impl SettlementEngine {
         if let Some(reason) = refused {
             tracing::error!(%reason, "sweep refused");
             report.sweep_refused = Some(reason.clone());
-            let already = {
-                let mut last = self.last_refusal.lock().unwrap_or_else(|e| e.into_inner());
-                let same = last.as_deref() == Some(reason.as_str());
-                if !same {
-                    *last = Some(reason.clone());
-                }
-                same
-            };
-            if !already {
+            if !self.remember_refusal(&reason) {
                 let dest = destination.clone();
                 self.db
                     .call(move |conn| {
@@ -1118,10 +1110,14 @@ impl SettlementEngine {
         // 3. On-chain fee limit. An automatic on-chain withdrawal waits for
         //    cheap fees; Ark sweeps (almost free) and manual sweeps do not.
         //    If the fee rate cannot be read we postpone: never overpay blind.
+        let mut fetched_fee_rate: Option<u64> = None;
         if !ark && !manual {
             let max = self.config.onchain_sweep_max_fee_sat_vb;
             let waiting = match self.client.onchain_fee_rates().await {
-                Ok(r) if r.regular_sat_per_vb <= max => None,
+                Ok(r) if r.regular_sat_per_vb <= max => {
+                    fetched_fee_rate = Some(r.regular_sat_per_vb);
+                    None
+                }
                 Ok(_) => Some(format!(
                     "waiting for on-chain fees to drop to {max} sat/vB or less"
                 )),
@@ -1133,15 +1129,7 @@ impl SettlementEngine {
             if let Some(reason) = waiting {
                 tracing::info!(%reason, "on-chain sweep postponed");
                 report.sweep_refused = Some(reason.clone());
-                let already = {
-                    let mut last = self.last_refusal.lock().unwrap_or_else(|e| e.into_inner());
-                    let same = last.as_deref() == Some(reason.as_str());
-                    if !same {
-                        *last = Some(reason.clone());
-                    }
-                    same
-                };
-                if !already {
+                if !self.remember_refusal(&reason) {
                     let dest = destination.clone();
                     self.db
                         .call(move |conn| {
@@ -1180,9 +1168,12 @@ impl SettlementEngine {
             }
             // Net-amount check: never send an amount the network fee would eat
             // (or leave as a dust coin). Held back, nothing leaves the till.
-            let fee_rate = match self.client.onchain_fee_rates().await {
-                Ok(r) => r.regular_sat_per_vb,
-                Err(_) => UNREADABLE_FEE_GUESS_SAT_VB,
+            let fee_rate = match fetched_fee_rate {
+                Some(r) => r,
+                None => match self.client.onchain_fee_rates().await {
+                    Ok(r) => r.regular_sat_per_vb,
+                    Err(_) => UNREADABLE_FEE_GUESS_SAT_VB,
+                },
             };
             if let Some(reason) = onchain_arrival_problem(total, fee_rate) {
                 return self
@@ -1428,6 +1419,18 @@ impl SettlementEngine {
         Ok(false)
     }
 
+    /// Remember `reason` as the latest refusal/postponement and return `true`
+    /// if the exact same reason was already recorded (so we don't spam the
+    /// `settlements` table on every tick).
+    fn remember_refusal(&self, reason: &str) -> bool {
+        let mut last = self.last_refusal.lock().unwrap_or_else(|e| e.into_inner());
+        let same = last.as_deref() == Some(reason);
+        if !same {
+            *last = Some(reason.to_string());
+        }
+        same
+    }
+
     /// A send that is held back on purpose (too small to be worth it): shown as
     /// the sweep's plain-words note, and written once as a "waiting" line, not
     /// once per check. Nothing leaves the till.
@@ -1441,15 +1444,7 @@ impl SettlementEngine {
     ) -> Result<TickReport, AppError> {
         tracing::info!(%reason, kind, "sweep held back");
         report.sweep_refused = Some(reason.clone());
-        let already = {
-            let mut last = self.last_refusal.lock().unwrap_or_else(|e| e.into_inner());
-            let same = last.as_deref() == Some(reason.as_str());
-            if !same {
-                *last = Some(reason.clone());
-            }
-            same
-        };
-        if !already {
+        if !self.remember_refusal(&reason) {
             let dest = destination.to_string();
             self.db
                 .call(move |conn| record(conn, kind, amount, &dest, "waiting", Some(&reason)))
@@ -1554,7 +1549,14 @@ fn record_id(
 }
 
 fn delete_setting(conn: &Connection, key: &str) -> Result<(), AppError> {
-    conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+    let exists: Option<i64> = conn
+        .query_row("SELECT 1 FROM settings WHERE key = ?1", params![key], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if exists.is_some() {
+        conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+    }
     Ok(())
 }
 

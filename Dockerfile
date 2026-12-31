@@ -64,7 +64,8 @@ WORKDIR /home/ebp
 
 ENV EBP_BIND_ADDR=0.0.0.0:8080 \
     EBP_DATABASE_PATH=/data/ebp.sqlite3 \
-    EBP_LOG_LEVEL=info,tower_http=info
+    EBP_LOG_LEVEL=info,tower_http=info \
+    MALLOC_ARENA_MAX=2
 
 VOLUME ["/data"]
 EXPOSE 8080
@@ -82,12 +83,10 @@ CMD ["serve"]
 # barkd itself (EBP_MANAGED_BARKD=true), so no token copying, .env editing or
 # terminal commands are needed during setup. barkd is the SAME checksum-pinned
 # release binary as docker/barkd.Dockerfile — keep the two pins identical.
-FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS managed
+FROM runtime AS managed
 ARG TARGETARCH
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl \
- && rm -rf /var/lib/apt/lists/* \
- && case "$TARGETARCH" in \
+USER root
+RUN case "$TARGETARCH" in \
       amd64) BARK_ARCH=x86_64; BARK_SHA=f9a7d2eebae3cfdd83c8b2d8bfafea7825c794ec322ca9406a91cf64af676102 ;; \
       arm64) BARK_ARCH=arm64; BARK_SHA=2083303bccaf842b0e30695ae8a2bdada179d87d3178533a6d48117078bce766 ;; \
       *) echo "unsupported arch: $TARGETARCH" && exit 1 ;; \
@@ -95,20 +94,8 @@ RUN apt-get update \
  && curl -fsSL "https://gitlab.com/api/v4/projects/ark-bitcoin%2Fbark/packages/generic/release-assets/bark-0.9.3/barkd-0.9.3-linux-${BARK_ARCH}" \
       -o /usr/local/bin/barkd \
  && echo "${BARK_SHA}  /usr/local/bin/barkd" | sha256sum -c - \
- && chmod +x /usr/local/bin/barkd \
- && useradd --system --uid 10001 --create-home --home-dir /home/ebp ebp \
- && mkdir -p /data \
- && chown ebp:ebp /data
-COPY --from=builder /src/target/release/ebp /usr/local/bin/ebp
+ && chmod +x /usr/local/bin/barkd
 USER ebp
-WORKDIR /home/ebp
-ENV EBP_BIND_ADDR=0.0.0.0:8080 \
-    EBP_DATABASE_PATH=/data/ebp.sqlite3 \
-    EBP_MANAGED_BARKD=true \
-    EBP_LOG_LEVEL=info,tower_http=info
-VOLUME ["/data"]
-EXPOSE 8080
+ENV EBP_MANAGED_BARKD=true
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD curl -fsS http://127.0.0.1:8080/api/v1/health || exit 1
-ENTRYPOINT ["ebp"]
-CMD ["serve"]

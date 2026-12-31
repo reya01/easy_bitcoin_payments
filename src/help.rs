@@ -1133,7 +1133,7 @@ pub const TOPICS: &[Topic] = &[
             step(SERVER, "If you get a 'Branta paused for this hour' phone alert, normal Bitcoin payments keep working and Branta resumes automatically as the rolling hour clears. Open Settings → Safety → Wallet checkmark (Branta) to see hourly and monthly usage, or Settings → Safety → Pause new payments if you think you are seeing bot traffic."),
         ],
         existing_action: Some("On your payment server: Settings → Safety → Wallet checkmark (Branta)."),
-        details: "Branta is a paid third-party service (around $0.02 per payment code registered on their Trial tier) and runs strictly in the background after an invoice is created, so it can never slow down or break checkout. To avoid paying twice per web order, shop checkouts and opt-in Pay Pages register only the Lightning code up front (or Ark if Lightning is off) and register Ark only if the customer actually switches to Ark on checkout. Manual Invoices from the Get Paid tab register both Lightning and Ark up front (2 codes) because they can be shared directly as text, PNG, or PDF without opening checkout. Payments below your minimum sats threshold (default 10,000 sats, toggleable) skip Branta automatically. On top of your monthly cap, an automatic rolling hourly safety cap (60 codes/hour at the default 500/month cap, scaling to 10% of higher monthly caps up to 500/hour) pauses Branta during unusual spikes and resumes automatically once older codes age past an hour; opt-in Pay Pages are further limited to 20% of your monthly cap and at most 20 codes/hour. Play-money servers use Branta's staging sandbox. Only zero-knowledge encrypted Ark/Lightning destinations and a numeric expiry time are sent — never customer names, order IDs, amounts, or notes. Your checkout page stays unchanged.",
+        details: "Branta is a paid third-party service (around $0.02 per payment code registered on their Trial tier) and runs strictly in the background after an invoice is created, so it can never slow down or break checkout. To avoid paying twice per web order, shop checkouts and opt-in Pay Pages register only the Lightning code up front (or Ark if Lightning is off) and register Ark lazily only if the customer actually switches to Ark on checkout (which takes about 1–2 seconds in the background before a wallet scan sees the checkmark). Manual Invoices from the Get Paid tab register both Lightning and Ark up front (2 codes) because they can be shared directly as text, PNG, or PDF without opening checkout. Payments below your minimum sats threshold (default 10,000 sats, toggleable) skip Branta automatically. On top of your monthly cap, an automatic rolling hourly safety cap (60 codes/hour at the default 500/month cap, scaling to 10% of higher monthly caps up to 500/hour) pauses Branta during unusual spikes and resumes automatically once older codes age past an hour; opt-in Pay Pages are further limited to 20% of your monthly cap and at most 20 codes/hour. Play-money servers use Branta's staging sandbox. Only zero-knowledge encrypted Ark/Lightning destinations and a numeric expiry time are sent — never customer names, order IDs, amounts, or notes. Your checkout page stays unchanged.",
         related: &["shop-brand", "invoices"],
         source: "EBP guide: docs/dev/BRANTA.md",
     },
@@ -1197,7 +1197,7 @@ pub const TOPICS: &[Topic] = &[
             "privacy", "connections", "outside services", "tracking", "telemetry",
             "outbound", "what does it connect to", "data leaves",
         ],
-        cause: "EBP has no telemetry or analytics and loads no outside scripts, fonts or images. The only outside services it may contact are the Bitcoin price sources you choose, the update check (if on), your phone-alert service (if on), Branta (if on), your shop's notification address, and any custom webhook addresses you add for Pay Pages or invoices. It never sends your passwords, API keys or recovery words. Custom webhook addresses you add receive the signed payment event details you subscribed to (amounts, Pay Page title, slug, quantity, oversold status, any optional note, and any buyer contact collected on that Pay Page unless cleared).",
+        cause: "EBP has no telemetry or analytics and loads no outside scripts, fonts or images. The only outside services it may contact are the Bitcoin price sources you choose, the update check (if on), your phone-alert service (if on), Branta (if on), your shop's notification address, and any custom webhook addresses you add for Pay Pages or invoices. It never sends your passwords, API keys or recovery words. Custom webhook addresses you add receive the signed payment event details you subscribed to (amounts, Pay Page title, slug, quantity, cart items, flat shipping, custom checkout answers, oversold status, any optional note, and any buyer contact collected on that Pay Page unless cleared).",
         steps: &[
             step(SERVER, "Open Settings → Get help and press Make the report."),
             step(SERVER, "Look at the Connections and privacy section: it lists the price sources, update check, phone alerts, Branta, shop notices, and custom payment notifications (on/off with the count of active endpoints), and says when each is off."),
@@ -1272,8 +1272,33 @@ pub const TOPICS: &[Topic] = &[
         ],
         existing_action: Some("On your payment server: Get Paid → Pay Pages → Orders to fulfill and Edit / Restock."),
         details: "All cart totals, quantity multiplication, custom question validation, scheduled-drop timing, flat-rate shipping (once per order; highest flat fee when combining items in one cart), contact validation, stock checks, and order tracking happen on the server in Rust (the cart uses browser sessionStorage with zero cookies or buyer accounts, and checks out into one standard Lightning/Ark invoice). Both buyer contacts and waitlist contacts are encrypted at rest (never exposed in plaintext on public receipts, Doctor reports, phone alerts, or bookkeeping CSVs; custom checkout answers also stay off public /r/ receipts and appear only to the signed-in owner in Orders to fulfill, Payments, Orders CSV, and custom webhooks), and auto-delete after 90 days. Custom webhook subscribers for pay_link.paid and pay_link.overpaid receive live pay_link.quantity, pay_link.oversold, pay_link.items (for cart checkouts), pay_link.shipping (when flat shipping applies), pay_link.answers (when custom questions were answered), and pay_link.contact (hydrated at delivery time and omitted on resend once cleared).",
-        related: &["invoices", "website-button", "phone-alerts", "custom-webhooks", "payments-needing-you"],
+        related: &["invoices", "website-button", "phone-alerts", "custom-webhooks", "payments-needing-you", "business-snapshot"],
         source: "EBP guide: docs/dev/COMMERCE.md",
+    },
+    Topic {
+        id: "business-snapshot",
+        title: "How does the Business snapshot on Home work?",
+        questions: &[
+            "What is the Business snapshot card on Home?",
+            "How is Checkout rate calculated?",
+            "Does Business snapshot send analytics data anywhere?",
+            "Why does Business snapshot show Top item or Channels?",
+        ],
+        keywords: &[
+            "business snapshot", "analytics", "sales", "paid orders", "checkout rate",
+            "conversion", "trend", "top item", "channels", "7d", "30d", "sparkline", "stats",
+        ],
+        cause: "Business snapshot gives you a quick, local summary of your sales right below your balance on Home once your server has payment activity. Everything is computed directly from your server's own local database with zero outside trackers or scripts.",
+        steps: &[
+            step(SERVER, "Open Home and switch between 7d, 30d, and All on the Business snapshot card to compare recent sales, paid order counts, average order size, and daily activity over the last 7 days."),
+            step(SERVER, "Check the trend badge next to Sales (on 7d and 30d) to see how sales compare with the previous 7 or 30 days."),
+            step(SERVER, "Look at Checkout rate to see how many finished checkouts were paid (open checkouts still waiting for payment are excluded so they never drag the percentage down)."),
+            step(SERVER, "Press View payments to jump straight to your Recent payments list and bookkeeping CSV downloads on the Payments tab."),
+        ],
+        existing_action: Some("On your payment server: Home → Business snapshot."),
+        details: "Sales totals include paid and overpaid invoices across WooCommerce/API shop orders, Pay Pages, and Manual Invoices. When Pay Page items have sold in the selected window, the fourth tile highlights your Top item (combining multi-item cart line items and single-item Pay Pages without double-counting); otherwise it shows a breakdown by Channels (Shop, Pay Pages, Invoices). Abandoned unpaid expired Pay Page checkouts that are pruned after 7 days still count accurately in your historical Checkout rate.",
+        related: &["bookkeeping", "rich-pay-pages", "connections-privacy"],
+        source: "EBP guide: docs/dev/TECHNICAL.md",
     },
 ];
 
@@ -1299,7 +1324,7 @@ pub const AI_PROMPTS: &[(&str, &[AiPrompt])] = &[
         &[
             ai_prompt(
                 "Connect pay_link.paid to Zapier, Make, or n8n (no code)",
-                "I want to connect Easy Bitcoin Payments' custom webhook to [Zapier / Make / n8n / Pipedream] so that whenever someone pays my Pay Page, it automatically [emails a download link / adds a row to Google Sheets / sends a message to Discord or Slack].\n\nEBP sends an HTTPS POST with:\n- Header X-EBP-Signature: t=<unix_seconds>, v1=<hex HMAC-SHA256(secret, \"<t>.<raw_body>\")>\n- JSON body: { \"event\": \"pay_link.paid\", \"invoice_id\", \"store_id\", \"status\", \"amount_sats\", \"paid_sats\", \"fiat_currency\", \"fiat_amount\", \"paid_at\", \"pay_link\": { \"id\", \"slug\", \"title\", \"quantity\", \"oversold\", \"contact\": { \"email\", \"handle\" } }, \"note\" }\n\nWalk me click-by-click through:\n1. Creating the HTTPS webhook trigger URL to paste into EBP (Connect → Paid notifications for your own tools).\n2. Testing it with EBP's Test button (event \"webhook.test\") and then a real payment.\n3. Storing my EBP webhook signing secret safely in my tool's environment/credentials (do not ask me to paste my real secret here) and deduplicating by invoice_id.",
+                "I want to connect Easy Bitcoin Payments' custom webhook to [Zapier / Make / n8n / Pipedream] so that whenever someone pays my Pay Page, it automatically [emails a download link / adds a row to Google Sheets / sends a message to Discord or Slack].\n\nEBP sends an HTTPS POST with:\n- Header X-EBP-Signature: t=<unix_seconds>, v1=<hex HMAC-SHA256(secret, \"<t>.<raw_body>\")>\n- JSON body: { \"event\": \"pay_link.paid\", \"invoice_id\", \"store_id\", \"status\", \"amount_sats\", \"paid_sats\", \"fiat_currency\", \"fiat_amount\", \"paid_at\", \"pay_link\": { \"id\", \"slug\", \"title\", \"quantity\", \"oversold\", \"items\": [{ \"slug\", \"title\", \"quantity\", \"unit_amount\", \"currency\" }], \"shipping\": { \"amount\", \"currency\" }, \"answers\": [{ \"question\", \"answer\", \"item_title\" }], \"contact\": { \"email\", \"handle\" } }, \"note\" }\n\nWalk me click-by-click through:\n1. Creating the HTTPS webhook trigger URL to paste into EBP (Connect → Paid notifications for your own tools).\n2. Testing it with EBP's Test button (event \"webhook.test\") and then a real payment.\n3. Storing my EBP webhook signing secret safely in my tool's environment/credentials (do not ask me to paste my real secret here) and deduplicating by invoice_id.",
             ),
             ai_prompt(
                 "Write a verified X-EBP-Signature webhook receiver (Node.js, Python, or worker)",

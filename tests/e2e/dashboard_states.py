@@ -3660,12 +3660,14 @@ def main():
             want(pr, "Business snapshot title shown", txt30, "Business snapshot")
             want(pr, "30d sales sats shown", txt30, "180,500 sats")
             want(pr, "30d sales fiat shown", txt30, "$180.50")
-            want(pr, "30d trend badge shown", txt30, "+100%")
+            want(pr, "30d trend badge shown", txt30, "+100% vs prior 30d")
             want(pr, "30d checkout rate shown", txt30, "80%")
             want(pr, "30d channel fallback shown when top_item is null", txt30, "Shop 2")
             want(pr, "30d secondary channel shown", txt30, "Invoices 2")
             if p.locator("#home-analytics .an-bar").count() != 7:
                 pr.append(f"expected 7 daily sparkline bars, got {p.locator('#home-analytics .an-bar').count()}")
+            sp_aria = p.get_attribute("#home-analytics .an-spark", "aria-label") or ""
+            want(pr, "sparkline aria-label summarizes 7d sats", sp_aria, "sats across")
             # Switching to 7d and All updates immediately with zero extra /api/v1/admin/status calls.
             before_calls = count(calls, "GET", "/api/v1/admin/status")
             p.click('#home-analytics [data-an-win="d7"]'); p.wait_for_timeout(100)
@@ -3871,8 +3873,23 @@ def main():
             edit_txt = p.inner_text('[data-pl-edit-box="drop-tee"]')
             want(pr, "Edit drawer shows beginner subtitle for scheduled drops", edit_txt, "Hold sales until a future date and time")
             want(pr, "Edit drawer shows beginner subtitle for custom questions", edit_txt, "Ask buyers for extra details before paying")
+            # Switching Store -> Simple -> Store in Edit must snapshot & restore custom questions and drop date.
+            p.select_option('[data-pl-edit-kind="drop-tee"]', "simple"); p.wait_for_timeout(80)
+            if p.locator('[data-pl-q-editor="drop-tee"] [data-pl-q-row]').count() != 0:
+                pr.append("switching Edit to Simple must clear custom questions temporarily")
+            p.select_option('[data-pl-edit-kind="drop-tee"]', "store"); p.wait_for_timeout(80)
+            if p.locator('[data-pl-q-editor="drop-tee"] [data-pl-q-row]').count() != 2 or not p.is_checked('[data-pl-edit-enable-drop="drop-tee"]'):
+                pr.append("switching Edit back to One-page store must restore snapshotted questions and drop schedule")
             if p.locator('[data-pl-gallery-strip="drop-tee"] [data-pl-gallery-slot]').count() != 3:
                 pr.append("Edit / Restock gallery strip must show 3 photo slots")
+            # Remove all photos must ask for confirmation (canceling keeps all 3 photos).
+            p.click('[data-pl-edit-box="drop-tee"] button:text-is("Remove all photos")'); p.wait_for_timeout(120)
+            if not p.is_visible("#dlg-back"):
+                pr.append("Remove all photos must show a confirmation dialog")
+            else:
+                p.click('#dlg-back button:text-is("Keep photos")'); p.wait_for_timeout(100)
+            if p.locator('[data-pl-gallery-strip="drop-tee"] [data-pl-gallery-slot]').count() != 3:
+                pr.append("canceling Remove all photos must preserve all 3 photos")
             p.click('[data-pl-gallery-strip="drop-tee"] [data-pl-make-cover="2"]'); p.wait_for_timeout(250)
             if qdg["reorders"] != [[2, 0, 1]]:
                 pr.append(f"Make cover on slot 2 must POST order=[2, 0, 1], got {qdg['reorders']!r}")
@@ -3913,7 +3930,10 @@ def main():
             p.check("#pl-enable-questions"); p.wait_for_timeout(80)
             if not p.is_visible("#pl-questions-panel"):
                 pr.append("Checking #pl-enable-questions must reveal #pl-questions-panel")
-            p.click('[data-pl-q-add="create"]'); p.wait_for_timeout(100)
+            if p.locator('[data-pl-q-editor="create"] [data-pl-q-row]').count() != 1:
+                pr.append("Checking #pl-enable-questions must auto-add 1 blank question row")
+            if p.get_attribute('[data-pl-q-editor="create"] [data-pl-q-label]', "aria-label") != "Question 1 label":
+                pr.append("Question 1 label input must carry aria-label='Question 1 label'")
             p.fill('[data-pl-q-editor="create"] [data-pl-q-label]', "Session track")
             p.select_option('[data-pl-q-editor="create"] [data-pl-q-kind]', "select")
             p.fill('[data-pl-q-editor="create"] [data-pl-q-options]', "OnlyOne")
@@ -3921,6 +3941,22 @@ def main():
             want(pr, "dropdown with <2 options rejected client-side", p.inner_text("#pl-form-msg"), "at least 2 comma-separated choices")
             p.fill('[data-pl-q-editor="create"] [data-pl-q-options]', "Morning, Afternoon")
             p.check('[data-pl-q-editor="create"] [data-pl-q-req]')
+            # Switching Create to Simple clears store-only options, and switching back restores them!
+            p.click('#pl-create-card [data-pl-kind="simple"]'); p.wait_for_timeout(80)
+            if p.is_checked("#pl-enable-questions") or p.is_checked("#pl-enable-drop") or p.is_checked("#pl-allow-waitlist"):
+                pr.append("switching Create to Simple must clear store-only checkboxes")
+            p.click('#pl-create-card [data-pl-kind="store"]'); p.wait_for_timeout(80)
+            if not p.is_checked("#pl-enable-questions") or not p.is_checked("#pl-enable-drop") or not p.is_checked("#pl-allow-waitlist") or p.input_value('[data-pl-q-editor="create"] [data-pl-q-label]') != "Session track":
+                pr.append("switching Create back to One-page store must restore stashed questions, drop, and waitlist")
+            p.set_input_files("#pl-photo", [
+                {"name": "p1.png", "mimeType": "image/png", "buffer": PNG_BYTES},
+                {"name": "p2.png", "mimeType": "image/png", "buffer": PNG_BYTES},
+            ])
+            if not p.is_visible("#pl-photo-clear"):
+                pr.append("selecting Create photos must reveal #pl-photo-clear button")
+            p.click("#pl-photo-clear"); p.wait_for_timeout(60)
+            if p.is_visible("#pl-photo-clear"):
+                pr.append("clicking #pl-photo-clear must reset selection and hide itself")
             p.set_input_files("#pl-photo", [
                 {"name": "p1.png", "mimeType": "image/png", "buffer": PNG_BYTES},
                 {"name": "p2.png", "mimeType": "image/png", "buffer": PNG_BYTES},

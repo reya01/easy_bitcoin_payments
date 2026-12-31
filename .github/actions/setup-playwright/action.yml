@@ -1,0 +1,48 @@
+name: Setup Playwright Chromium
+description: Install Python Playwright (and optional extra packages) with cached Chromium binary and retry fallback.
+inputs:
+  extra-packages:
+    description: Optional space-separated extra Python packages to install alongside playwright (e.g. jsonschema).
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Install Playwright Python package
+      id: pw-pkg
+      shell: bash
+      env:
+        EXTRA_PACKAGES: ${{ inputs.extra-packages }}
+      run: |
+        set -euo pipefail
+        pkgs=(playwright)
+        if [ -n "$EXTRA_PACKAGES" ]; then
+          read -r -a extra <<< "$EXTRA_PACKAGES"
+          pkgs+=("${extra[@]}")
+        fi
+        python3 -m pip install --user "${pkgs[@]}"
+        ver=$(python3 -m pip show playwright | awk '/^Version:/{print $2}')
+        test -n "$ver"
+        echo "ver=$ver" >> "$GITHUB_OUTPUT"
+        echo "ImageOS=${ImageOS:-${RUNNER_OS:-linux}}" >> "$GITHUB_ENV"
+    - name: Cache Playwright Chromium
+      id: pw-cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/ms-playwright
+        key: playwright-chromium-${{ env.ImageOS }}-${{ runner.arch }}-${{ steps.pw-pkg.outputs.ver }}
+    - name: Install Playwright Chromium and OS deps
+      shell: bash
+      run: |
+        if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ] \
+           && python3 -c "from playwright.sync_api import sync_playwright; pw = sync_playwright().start(); b = pw.chromium.launch(); b.close(); pw.stop()" 2>/dev/null; then
+          echo "Playwright Chromium cache hit and launchable; skipping apt-get install-deps."
+          exit 0
+        fi
+        for attempt in 1 2 3 4; do
+          sudo apt-get update -qq || true
+          python3 -m playwright install --with-deps chromium && exit 0
+          echo "browser download failed (attempt $attempt of 4); waiting before trying again"
+          sleep $((attempt * 30))
+        done
+        exit 1

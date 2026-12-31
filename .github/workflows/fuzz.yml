@@ -93,6 +93,9 @@ jobs:
           # the action otherwise reads the stable toolchain file at the repo root.
           toolchain: nightly-2026-11-15
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: "tests/fuzz -> target"
+          shared-key: "libfuzzer-nightly"
       - name: Expose runner image OS
         run: echo "ImageOS=${ImageOS:-${RUNNER_OS:-linux}}" >> "$GITHUB_ENV"
       - name: Cache cargo-fuzz binary

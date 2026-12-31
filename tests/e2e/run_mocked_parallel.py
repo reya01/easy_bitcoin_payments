@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run all mocked browser UI suites in parallel across worker processes.
 
-Preserves 100% of test coverage from the 10 mocked Playwright scripts while
+Preserves 100% of test coverage from the 16 mocked Playwright scripts while
 cutting wall time from ~7-8 minutes serial down to ~2 minutes on a 4-vCPU host.
 For sharded scripts (`dashboard_states.py`, `checkout_states.py`), verifies
 that the sum of cases executed across all shards equals the exact total case

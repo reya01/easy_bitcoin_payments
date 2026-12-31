@@ -5,11 +5,11 @@
 //! formatting) in one Rust module covered by `cargo test` instead of
 //! duplicating business rules in browser JavaScript.
 
-/// Format a satoshi amount with thousands separators (e.g. `"1,500 sats"`).
-pub fn format_sats(n: i64) -> String {
+/// Format an integer with ASCII thousands commas (e.g. `"1,500"`, `"-50,000"`).
+pub fn format_commas(n: i64) -> String {
     let neg = n < 0;
     let abs = n.unsigned_abs().to_string();
-    let mut out = String::with_capacity(abs.len() + abs.len() / 3 + 6);
+    let mut out = String::with_capacity(abs.len() + abs.len() / 3 + usize::from(neg));
     if neg {
         out.push('-');
     }
@@ -19,7 +19,30 @@ pub fn format_sats(n: i64) -> String {
         }
         out.push(ch);
     }
+    out
+}
+
+/// Format a satoshi amount with thousands separators (e.g. `"1,500 sats"`).
+pub fn format_sats(n: i64) -> String {
+    let mut out = format_commas(n);
     out.push_str(" sats");
+    out
+}
+
+/// Escape `&`, `<`, `>`, `"`, and `'` for safe inclusion in HTML text or
+/// double/single-quoted attributes.
+pub fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
     out
 }
 
@@ -132,11 +155,23 @@ mod tests {
 
     #[test]
     fn formats_sats_with_commas() {
+        assert_eq!(format_commas(0), "0");
+        assert_eq!(format_commas(1_500), "1,500");
+        assert_eq!(format_commas(-50_000), "-50,000");
         assert_eq!(format_sats(0), "0 sats");
         assert_eq!(format_sats(420), "420 sats");
         assert_eq!(format_sats(1_500), "1,500 sats");
         assert_eq!(format_sats(1_234_567), "1,234,567 sats");
         assert_eq!(format_sats(-50_000), "-50,000 sats");
+    }
+
+    #[test]
+    fn escapes_html_special_characters() {
+        assert_eq!(
+            escape_html(r#"<a href="x" title='y'>a & b</a>"#),
+            "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;a &amp; b&lt;/a&gt;"
+        );
+        assert_eq!(escape_html("plain text 123"), "plain text 123");
     }
 
     #[test]

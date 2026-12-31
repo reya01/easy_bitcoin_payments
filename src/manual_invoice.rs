@@ -415,24 +415,7 @@ pub fn bolt11_expires_at(bolt11: &str) -> Option<i64> {
     created.checked_add(expiry)
 }
 
-/// Format a satoshi amount with thousands separators (never the ₿ symbol).
-pub fn format_sats(n: i64) -> String {
-    let neg = n < 0;
-    let digits = n.unsigned_abs().to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 6);
-    if neg {
-        out.push('-');
-    }
-    let len = digits.len();
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out.push_str(" sats");
-    out
-}
+pub use crate::display::{escape_html, format_sats};
 
 /// Amount line for an invoice or receipt (sats, plus exact fiat if priced in a currency).
 pub fn amount_label(m: &ManualInvoice) -> String {
@@ -488,22 +471,6 @@ pub fn receipt_text(
     lines.push(String::new());
     lines.push("Thank you!".into());
     Some(lines.join("\n"))
-}
-
-/// Escape text for safe HTML output.
-pub fn escape_html(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 /// Self-contained printable HTML (for Print / Save as PDF in the browser).

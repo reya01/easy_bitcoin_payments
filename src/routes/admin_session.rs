@@ -478,26 +478,36 @@ pub async fn login_passkey_finish(
     ))
 }
 
-/// Require a live session AND the CSRF header; returns the session token.
-pub(crate) async fn require_session(
+/// Verify a pre-extracted session token and CSRF header value; returns the session token.
+pub(crate) async fn require_session_parts(
     state: &AppState,
-    headers: &HeaderMap,
+    token: Option<String>,
+    supplied_csrf: &str,
 ) -> Result<String, AppError> {
-    let token = aa::token_from_headers(headers, secure(state)).ok_or(AppError::Unauthorized)?;
+    let token = token.ok_or(AppError::Unauthorized)?;
     let t2 = token.clone();
     let csrf = state
         .db
         .call(move |c| aa::lookup_session(c, &t2))
         .await?
         .ok_or(AppError::Unauthorized)?;
+    if !crate::auth::ct_eq(&csrf, supplied_csrf) {
+        return Err(AppError::Unauthorized);
+    }
+    Ok(token)
+}
+
+/// Require a live session AND the CSRF header; returns the session token.
+pub(crate) async fn require_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<String, AppError> {
+    let token = aa::token_from_headers(headers, secure(state));
     let supplied = headers
         .get(aa::CSRF_HEADER)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if !crate::auth::ct_eq(&csrf, supplied) {
-        return Err(AppError::Unauthorized);
-    }
-    Ok(token)
+    require_session_parts(state, token, supplied).await
 }
 
 /// `POST /admin/logout`

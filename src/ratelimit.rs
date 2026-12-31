@@ -27,7 +27,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use governor::{DefaultKeyedRateLimiter, Quota};
+use governor::{DefaultDirectRateLimiter, DefaultKeyedRateLimiter, Quota};
 
 use crate::util::now_unix;
 
@@ -94,6 +94,8 @@ pub struct RateLimiter {
     /// One shared bucket for every client (a brake that does not depend on
     /// trusting any client address).
     global: bool,
+    /// Direct single-slot state when `global` is true (zero HashMap/String allocations).
+    global_slot: Mutex<(i64, u32)>,
     /// Per-process OS-seeded hash state so an attacker cannot predict which
     /// overflow shard a legitimate visitor or the shop owner maps to.
     hash_state: RandomState,
@@ -108,6 +110,7 @@ impl RateLimiter {
             window_secs: WINDOW_SECS,
             trust_proxy_headers,
             global: false,
+            global_slot: Mutex::new((i64::MIN, 0)),
             hash_state: RandomState::new(),
             last_prune: std::sync::atomic::AtomicI64::new(i64::MIN),
             hits: Mutex::new(HashMap::new()),
@@ -132,9 +135,50 @@ impl RateLimiter {
         }
     }
 
+    fn maybe_prune(&self, hits: &mut HashMap<String, (i64, u32)>, now: i64) {
+        if hits.len() > PRUNE_ABOVE {
+            use std::sync::atomic::Ordering;
+            let prev = self.last_prune.load(Ordering::Relaxed);
+            let interval = self.window_secs.clamp(1, PRUNE_INTERVAL_SECS);
+            if prev == i64::MIN || now < prev || now.saturating_sub(prev) >= interval {
+                self.last_prune.store(now, Ordering::Relaxed);
+                hits.retain(|_, (start, _)| now.saturating_sub(*start) < self.window_secs);
+            }
+        }
+    }
+
+    fn bump_slot(&self, entry: &mut (i64, u32), now: i64) -> (bool, i64) {
+        if entry.0 == i64::MIN || now.saturating_sub(entry.0) >= self.window_secs {
+            *entry = (now, 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+        (entry.1 <= self.per_minute, entry.0)
+    }
+
     /// Record one request from `key` at `now`; false means "over the limit".
     pub fn allow(&self, key: &str, now: i64) -> bool {
-        self.take(key, now).0
+        if self.per_minute == 0 {
+            return true;
+        }
+        if self.global {
+            let mut slot = self.global_slot.lock().unwrap_or_else(|e| e.into_inner());
+            return self.bump_slot(&mut slot, now).0;
+        }
+        let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        self.maybe_prune(&mut hits, now);
+        if let Some(entry) = hits.get_mut(key) {
+            return self.bump_slot(entry, now).0;
+        }
+        // Still too many live keys (e.g. a botnet rotating many source IPs):
+        // route unknown keys across `OVERFLOW_SHARDS` keyed-hash buckets rather
+        // than growing the map unboundedly or collapsing everyone into one bucket.
+        let bucket = if hits.len() > PRUNE_ABOVE {
+            overflow_shard_key(&self.hash_state, key)
+        } else {
+            key.to_string()
+        };
+        let entry = hits.entry(bucket).or_insert((now, 0));
+        self.bump_slot(entry, now).0
     }
 
     /// Like [`allow`](Self::allow), and also returns the actual bucket key
@@ -145,36 +189,38 @@ impl RateLimiter {
         if self.per_minute == 0 {
             return (true, String::new(), now);
         }
-        let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
-        if hits.len() > PRUNE_ABOVE {
-            use std::sync::atomic::Ordering;
-            let prev = self.last_prune.load(Ordering::Relaxed);
-            let interval = self.window_secs.clamp(1, PRUNE_INTERVAL_SECS);
-            if prev == i64::MIN || now < prev || now.saturating_sub(prev) >= interval {
-                self.last_prune.store(now, Ordering::Relaxed);
-                hits.retain(|_, (start, _)| now.saturating_sub(*start) < self.window_secs);
-            }
+        if self.global {
+            let mut slot = self.global_slot.lock().unwrap_or_else(|e| e.into_inner());
+            let (ok, start) = self.bump_slot(&mut slot, now);
+            return (ok, String::new(), start);
         }
-        // Still too many live keys (e.g. a botnet rotating many source IPs):
-        // route unknown keys across `OVERFLOW_SHARDS` keyed-hash buckets rather
-        // than growing the map unboundedly or collapsing everyone into one bucket.
-        let bucket = if hits.len() > PRUNE_ABOVE && !hits.contains_key(key) {
+        let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        self.maybe_prune(&mut hits, now);
+        if let Some(entry) = hits.get_mut(key) {
+            let (ok, start) = self.bump_slot(entry, now);
+            return (ok, key.to_string(), start);
+        }
+        let bucket = if hits.len() > PRUNE_ABOVE {
             overflow_shard_key(&self.hash_state, key)
         } else {
             key.to_string()
         };
         let entry = hits.entry(bucket.clone()).or_insert((now, 0));
-        if now.saturating_sub(entry.0) >= self.window_secs {
-            *entry = (now, 0);
-        }
-        entry.1 = entry.1.saturating_add(1);
-        (entry.1 <= self.per_minute, bucket, entry.0)
+        let (ok, start) = self.bump_slot(entry, now);
+        (ok, bucket, start)
     }
 
     /// Give back one request counted in `bucket` during the window that began
     /// at `window_start`. Does nothing if that window is over.
     fn refund(&self, bucket: &str, window_start: i64) {
         if self.per_minute == 0 {
+            return;
+        }
+        if self.global {
+            let mut slot = self.global_slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.0 == window_start && slot.1 > 0 {
+                slot.1 -= 1;
+            }
             return;
         }
         let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
@@ -190,6 +236,12 @@ impl RateLimiter {
     pub fn is_exhausted(&self, key: &str, now: i64) -> bool {
         if self.per_minute == 0 {
             return false;
+        }
+        if self.global {
+            let slot = self.global_slot.lock().unwrap_or_else(|e| e.into_inner());
+            return slot.0 != i64::MIN
+                && now.saturating_sub(slot.0) < self.window_secs
+                && slot.1 >= self.per_minute;
         }
         let hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
         let lookup = if let Some(entry) = hits.get(key) {
@@ -213,24 +265,30 @@ impl RateLimiter {
     }
 }
 
-/// Canonicalize an IP string without `/56` prefix truncation: strips IPv6
-/// brackets and unwraps IPv4-mapped IPv6 (`::ffff:203.0.113.9` -> `203.0.113.9`)
-/// while preserving full IPv6 host addresses for exact allowlist matching.
-fn normalize_exact_ip(raw: &str) -> String {
+/// Strip optional IPv6 brackets, parse as an `IpAddr`, and unwrap IPv4-mapped
+/// IPv6 (`::ffff:203.0.113.9` -> `203.0.113.9`).
+fn parse_unwrapped_ip(raw: &str) -> Option<std::net::IpAddr> {
     let trimmed = raw.trim();
     let bare = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.to_string(),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.to_string();
-            }
-            v6.to_string()
-        }
-        Err(_) => trimmed.to_string(),
+    bare.parse::<std::net::IpAddr>().ok().map(|ip| match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        v4 => v4,
+    })
+}
+
+/// Canonicalize an IP string without `/56` prefix truncation: strips IPv6
+/// brackets and unwraps IPv4-mapped IPv6 (`::ffff:203.0.113.9` -> `203.0.113.9`)
+/// while preserving full IPv6 host addresses for exact allowlist matching.
+fn normalize_exact_ip(raw: &str) -> String {
+    match parse_unwrapped_ip(raw) {
+        Some(ip) => ip.to_string(),
+        None => raw.trim().to_string(),
     }
 }
 
@@ -239,17 +297,9 @@ fn normalize_exact_ip(raw: &str) -> String {
 /// a residential or VPS IPv6 allocation cannot rotate `/64` subnets to bypass
 /// per-IP rate limits or poison overflow shards.
 fn normalize_ip(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let bare = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.to_string(),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.to_string();
-            }
+    match parse_unwrapped_ip(raw) {
+        Some(std::net::IpAddr::V4(v4)) => v4.to_string(),
+        Some(std::net::IpAddr::V6(v6)) => {
             let seg = v6.segments();
             format!(
                 "{:x}:{:x}:{:x}:{:x}::/56",
@@ -259,7 +309,7 @@ fn normalize_ip(raw: &str) -> String {
                 seg[3] & 0xff00
             )
         }
-        Err(_) => trimmed.to_string(),
+        None => raw.trim().to_string(),
     }
 }
 
@@ -288,7 +338,7 @@ fn raw_client_ip(
         .map(|ci| ci.0.ip().to_string())
 }
 
-/// The address a request came from, collapsed to `/64` for IPv6 rate-limiting.
+/// The address a request came from, collapsed to `/56` for IPv6 rate-limiting.
 /// With `trust_proxy_headers` the RIGHTMOST `X-Forwarded-For` entry is used:
 /// it is the one our own proxy appended (the address it actually saw).
 pub fn client_ip(
@@ -301,7 +351,7 @@ pub fn client_ip(
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// The exact client IP (unwrapping IPv4-mapped IPv6, without `/64` truncation),
+/// The exact client IP (unwrapping IPv4-mapped IPv6, without `/56` truncation),
 /// used for exact IP/CIDR allowlist checks (`shopkey::ip_allowed`) so IPv6
 /// shops match their configured address.
 pub fn exact_client_ip(
@@ -320,6 +370,11 @@ pub fn exact_client_ip(
 #[derive(Debug, Clone, Copy)]
 pub struct BrakeSession(pub bool);
 
+enum SmoothInner {
+    Direct(DefaultDirectRateLimiter),
+    Keyed(DefaultKeyedRateLimiter<String>),
+}
+
 /// Smooth token-bucket/quota limiter (GCRA via `governor`) for non-refundable
 /// public limits. It still allows a full burst up to the configured quota, but
 /// replenishes steadily instead of letting a fixed window admit another full
@@ -327,21 +382,16 @@ pub struct BrakeSession(pub bool);
 /// and routed to keyed overflow shards above `PRUNE_ABOVE` so memory and CPU
 /// stay strictly bounded under distributed-IP floods.
 pub struct SmoothLimiter {
-    limiter: DefaultKeyedRateLimiter<String>,
+    limiter: SmoothInner,
     hash_state: RandomState,
     last_prune: std::sync::atomic::AtomicI64,
     trust_proxy_headers: bool,
-    global: bool,
     disabled: bool,
     retry_after_secs: u64,
 }
 
 impl SmoothLimiter {
-    pub fn new(per_minute: u32, trust_proxy_headers: bool) -> Self {
-        Self::with_window(per_minute, WINDOW_SECS as u64, trust_proxy_headers)
-    }
-
-    pub fn with_window(allowed: u32, window_secs: u64, trust_proxy_headers: bool) -> Self {
+    fn build(allowed: u32, window_secs: u64, trust_proxy_headers: bool, global: bool) -> Self {
         let disabled = allowed == 0;
         let allowed = allowed.max(1);
         let window_secs = window_secs.max(1);
@@ -350,21 +400,31 @@ impl SmoothLimiter {
         let quota = Quota::with_period(period)
             .expect("non-zero period")
             .allow_burst(NonZeroU32::new(allowed).expect("non-zero burst"));
+        let limiter = if global {
+            SmoothInner::Direct(DefaultDirectRateLimiter::direct(quota))
+        } else {
+            SmoothInner::Keyed(DefaultKeyedRateLimiter::keyed(quota))
+        };
         Self {
-            limiter: DefaultKeyedRateLimiter::keyed(quota),
+            limiter,
             hash_state: RandomState::new(),
             last_prune: std::sync::atomic::AtomicI64::new(0),
             trust_proxy_headers,
-            global: false,
             disabled,
             retry_after_secs: window_secs.div_ceil(u64::from(allowed)).max(1),
         }
     }
 
+    pub fn new(per_minute: u32, trust_proxy_headers: bool) -> Self {
+        Self::with_window(per_minute, WINDOW_SECS as u64, trust_proxy_headers)
+    }
+
+    pub fn with_window(allowed: u32, window_secs: u64, trust_proxy_headers: bool) -> Self {
+        Self::build(allowed, window_secs, trust_proxy_headers, false)
+    }
+
     pub fn new_global(per_minute: u32) -> Self {
-        let mut limiter = Self::with_window(per_minute, WINDOW_SECS as u64, false);
-        limiter.global = true;
-        limiter
+        Self::build(per_minute, WINDOW_SECS as u64, false, true)
     }
 
     pub fn allow(&self, key: &str) -> bool {
@@ -372,34 +432,41 @@ impl SmoothLimiter {
         if self.disabled {
             return true;
         }
-        if self.global {
-            return self.limiter.check_key(&"global".to_string()).is_ok();
-        }
-        if self.limiter.len() > PRUNE_ABOVE {
-            let now = now_unix();
-            let prev = self.last_prune.load(Ordering::Relaxed);
-            if now.saturating_sub(prev) >= 10
-                && self
-                    .last_prune
-                    .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-            {
-                self.limiter.retain_recent();
+        match &self.limiter {
+            SmoothInner::Direct(direct) => direct.check().is_ok(),
+            SmoothInner::Keyed(keyed) => {
+                if keyed.len() > PRUNE_ABOVE {
+                    let now = now_unix();
+                    let prev = self.last_prune.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 10
+                        && self
+                            .last_prune
+                            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        keyed.retain_recent();
+                    }
+                }
+                let bucket = if keyed.len() > PRUNE_ABOVE {
+                    overflow_shard_key(&self.hash_state, key)
+                } else {
+                    key.to_string()
+                };
+                keyed.check_key(&bucket).is_ok()
             }
         }
-        let bucket = if self.limiter.len() > PRUNE_ABOVE {
-            overflow_shard_key(&self.hash_state, key)
-        } else {
-            key.to_string()
-        };
-        self.limiter.check_key(&bucket).is_ok()
     }
 
-    fn client_key(&self, req: &Request) -> String {
-        if self.global {
-            "global".to_string()
-        } else {
-            client_ip(req.headers(), req.extensions(), self.trust_proxy_headers)
+    fn allow_request(&self, req: &Request) -> bool {
+        if self.disabled {
+            return true;
+        }
+        match &self.limiter {
+            SmoothInner::Direct(direct) => direct.check().is_ok(),
+            SmoothInner::Keyed(_) => {
+                let key = client_ip(req.headers(), req.extensions(), self.trust_proxy_headers);
+                self.allow(&key)
+            }
         }
     }
 }
@@ -550,8 +617,7 @@ pub async fn limit_smooth(
     req: Request,
     next: Next,
 ) -> Response {
-    let key = limiter.client_key(&req);
-    if limiter.allow(&key) {
+    if limiter.allow_request(&req) {
         next.run(req).await
     } else if prefers_html(req.headers()) {
         let wait = limiter.retry_after_secs;
@@ -584,8 +650,7 @@ pub async fn limit_smooth_html(
     req: Request,
     next: Next,
 ) -> Response {
-    let key = limiter.client_key(&req);
-    if limiter.allow(&key) {
+    if limiter.allow_request(&req) {
         next.run(req).await
     } else {
         let wait = limiter.retry_after_secs;
@@ -633,7 +698,14 @@ pub fn allow_keyed(limit: u32, key: &str, now: i64) -> bool {
             hits.retain(|_, (start, _)| now.saturating_sub(*start) < WINDOW_SECS);
         }
     }
-    let bucket = if hits.len() > PRUNE_ABOVE && !hits.contains_key(key) {
+    if let Some(entry) = hits.get_mut(key) {
+        if now.saturating_sub(entry.0) >= WINDOW_SECS {
+            *entry = (now, 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+        return entry.1 <= limit;
+    }
+    let bucket = if hits.len() > PRUNE_ABOVE {
         overflow_shard_key(HASH_STATE.get_or_init(RandomState::new), key)
     } else {
         key.to_string()
@@ -650,8 +722,13 @@ pub fn allow_keyed(limit: u32, key: &str, now: i64) -> bool {
 /// Returns a styled HTML wait page for browser navigations and plain text for
 /// JSON/API callers.
 pub async fn limit(State(limiter): State<Arc<RateLimiter>>, req: Request, next: Next) -> Response {
-    let key = limiter.client_key(&req);
-    if limiter.allow(&key, now_unix()) {
+    let allowed = if limiter.global {
+        limiter.allow("", now_unix())
+    } else {
+        let key = limiter.client_key(&req);
+        limiter.allow(&key, now_unix())
+    };
+    if allowed {
         next.run(req).await
     } else if prefers_html(req.headers()) {
         let wait = u64::try_from(limiter.window_secs.max(1)).unwrap_or(60);

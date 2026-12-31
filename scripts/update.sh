@@ -34,6 +34,28 @@
 set -euo pipefail
 export LC_ALL=C
 
+_script_dir="$(cd -P "$(dirname "$0")" && pwd -P)"
+_host_lib_dir="$_script_dir/lib"
+_host_lib="$_host_lib_dir/host-common.sh"
+if [ "$(id -u)" = 0 ]; then
+  _ebp_uid="${EBP_CONTAINER_UID:-10001}"
+  for _p in "$_host_lib_dir" "$_host_lib"; do
+    [ ! -L "$_p" ] || { printf 'Stopped: refusing symlink %s\nNothing was changed.\n' "$_p" >&2; exit 1; }
+    _uid="$(stat -c %u "$_p" 2>/dev/null || echo "$_ebp_uid")"
+    [ "$_uid" != "$_ebp_uid" ] || { printf 'Stopped: refusing container-owned %s\nNothing was changed.\n' "$_p" >&2; exit 1; }
+    _mode="$(stat -c %a "$_p" 2>/dev/null || echo 777)"
+    if [ "$_uid" = 0 ]; then
+      (( (8#$_mode & 8#022) == 0 )) || { printf 'Stopped: %s must not be group/world-writable\nNothing was changed.\n' "$_p" >&2; exit 1; }
+    else
+      (( (8#$_mode & 8#002) == 0 )) || { printf 'Stopped: %s must not be world-writable\nNothing was changed.\n' "$_p" >&2; exit 1; }
+    fi
+  done
+  unset _ebp_uid _p _uid _mode
+fi
+# shellcheck source=scripts/lib/host-common.sh
+source "$_host_lib"
+unset _script_dir _host_lib_dir _host_lib
+
 REPO="reya01/easy_bitcoin_payments"
 IMAGE_REPO="ghcr.io/${REPO}"
 OIDC_ISSUER="https://token.actions.githubusercontent.com"
@@ -137,20 +159,7 @@ current_git_ref() {
 # Write or replace KEY=VALUE in .env atomically (0600, symlink-safe; M5).
 set_env() {
   [ ! -L .env ] || die ".env is a symlink; refusing to modify it" bad_env
-  local tmp rc=0
-  tmp="$(umask 077 && mktemp .env.XXXXXX)"
-  if [ -f .env ]; then
-    grep -v "^$1=" .env > "$tmp" || rc=$?
-    if [ "$rc" -gt 1 ]; then
-      rm -f "$tmp"
-      return 1
-    fi
-    chmod --reference=.env "$tmp" 2>/dev/null || chmod 0600 "$tmp"
-  else
-    chmod 0600 "$tmp"
-  fi
-  printf '%s=%s\n' "$1" "$2" >> "$tmp"
-  mv -f -T "$tmp" .env
+  host_set_env "$@"
 }
 unset_env() {
   [ ! -L .env ] || die ".env is a symlink; refusing to modify it" bad_env

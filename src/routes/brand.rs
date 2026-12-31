@@ -10,8 +10,8 @@ use std::sync::{Arc, RwLock};
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
@@ -20,9 +20,7 @@ use serde_json::Value;
 use crate::brand;
 use crate::error::AppError;
 use crate::routes::admin_session::require_session;
-use crate::routes::page_assets::{
-    etag_header, etag_matches_version, if_none_match, VersionQuery, IMMUTABLE_CACHE,
-};
+use crate::routes::page_assets::{CachedImage, VersionQuery, IMMUTABLE_CACHE};
 use crate::routes::AppState;
 
 const FALLBACK_LOGO_CACHE: &str = "public, max-age=86400";
@@ -30,46 +28,7 @@ const FALLBACK_LOGO_CACHE: &str = "public, max-age=86400";
 /// Decoded shop logo cached in memory so `GET /brand/logo` never acquires the
 /// SQLite mutex, hex-decodes up to 1 MB, or SHA-256 hashes 500 KB per request
 /// (including `304 Not Modified` and absent-logo `404` responses).
-#[derive(Clone, Debug)]
-pub struct CachedLogo {
-    pub content_type: &'static str,
-    pub bytes: Bytes,
-    pub etag: HeaderValue,
-    /// 12-char hex SHA-256 prefix emitted by `brand::logo_version` (`/brand/logo?v=<version>`).
-    pub version: String,
-}
-
-impl CachedLogo {
-    pub(crate) fn new(content_type: &'static str, bytes: Vec<u8>) -> Self {
-        let etag = etag_header(&bytes);
-        // `etag_header` is `"<24-char-hex>"` (first 12 bytes of SHA-256); its
-        // first 12 hex chars (6 bytes) are identical to `brand::logo_version`.
-        let version = etag
-            .to_str()
-            .expect("hex etag is ASCII")
-            .trim_matches('"')
-            .chars()
-            .take(12)
-            .collect();
-        Self {
-            content_type,
-            bytes: Bytes::from(bytes),
-            etag,
-            version,
-        }
-    }
-
-    fn matches_version(&self, version: Option<&str>) -> bool {
-        let Some(v) = version.map(str::trim).filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        if v == self.version {
-            return true;
-        }
-        let etag_str = self.etag.to_str().unwrap_or("");
-        etag_matches_version(etag_str, Some(v))
-    }
-}
+pub type CachedLogo = CachedImage;
 
 #[derive(Default)]
 struct LogoCacheInner {
@@ -150,31 +109,12 @@ pub async fn logo(
         return Ok(resp);
     };
 
-    let cache_control = if cached.matches_version(q.v.as_deref()) {
-        IMMUTABLE_CACHE
-    } else {
-        FALLBACK_LOGO_CACHE
-    };
-    let etag_str = cached.etag.to_str().unwrap_or("");
-    if if_none_match(&headers, etag_str) {
-        return Ok((
-            StatusCode::NOT_MODIFIED,
-            [
-                (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
-                (ETAG, cached.etag.clone()),
-            ],
-        )
-            .into_response());
-    }
-    Ok((
-        [
-            (CONTENT_TYPE, HeaderValue::from_static(cached.content_type)),
-            (CACHE_CONTROL, HeaderValue::from_static(cache_control)),
-            (ETAG, cached.etag.clone()),
-        ],
-        cached.bytes.clone(),
-    )
-        .into_response())
+    Ok(cached.respond(
+        &headers,
+        q.v.as_deref(),
+        IMMUTABLE_CACHE,
+        FALLBACK_LOGO_CACHE,
+    ))
 }
 
 pub async fn get(
@@ -278,7 +218,8 @@ mod tests {
     use crate::rates::RateService;
     use crate::wallet::StubWallet;
     use crate::webhook::WebhookEmitter;
-    use axum::http::header::IF_NONE_MATCH;
+    use axum::http::header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+    use axum::http::StatusCode;
 
     const PNG: &[u8] = &[
         0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0,

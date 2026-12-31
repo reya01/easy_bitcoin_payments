@@ -13,10 +13,22 @@ from page_assets import HEADERS, parse_shard, serve_asset, watch_csp
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 HTML = open(os.path.join(ROOT, "assets", "checkout.html")).read()
-QR = open(os.path.join(ROOT, "assets", "qr.js")).read()
+_MASCOT_CACHE = {}
 ORIGIN = "http://ebp.test"
 X = "<img src=x onerror=window.__xss=1>"
 _SHARD = {"i": 0, "ran": 0, "k": 1, "n": 1}
+
+
+def _mascot_bytes(filename):
+    data = _MASCOT_CACHE.get(filename)
+    if data is None:
+        fn = os.path.join(ROOT, "assets", "mascot", filename)
+        if not os.path.isfile(fn):
+            return None
+        with open(fn, "rb") as fh:
+            data = fh.read()
+        _MASCOT_CACHE[filename] = data
+    return data
 
 
 def invoice(**kw):
@@ -46,17 +58,15 @@ def run_case(b, name, json_resp, statuses, checks, width=360, json_delay_ms=0, i
         path = route.request.url[len(ORIGIN):].split("?")[0]
         if serve_asset(route, path):
             return
-        if path == "/assets/qr.js":
-            return route.fulfill(status=200, content_type="application/javascript", body=QR)
         if path.startswith("/assets/mascot/"):
-            fn = os.path.join(ROOT, "assets", "mascot", os.path.basename(path))
-            if os.path.isfile(fn):
-                return route.fulfill(status=200, content_type="image/png", body=open(fn, "rb").read())
+            data = _mascot_bytes(os.path.basename(path))
+            if data is not None:
+                return route.fulfill(status=200, content_type="image/png", body=data)
             return route.fulfill(status=404, body="")
         if path == "/brand/logo":
             if "v=missing" in route.request.url:
                 return route.fulfill(status=404, body="")
-            return route.fulfill(status=200, content_type="image/png", body=open(os.path.join(ROOT, "assets", "mascot", "lifter.png"), "rb").read())
+            return route.fulfill(status=200, content_type="image/png", body=_mascot_bytes("lifter.png"))
         if path.endswith("/qr/ln.svg") or path.endswith("/qr/ark.svg"):
             return route.fulfill(
                 status=200,
@@ -89,6 +99,21 @@ def run_case(b, name, json_resp, statuses, checks, width=360, json_delay_ms=0, i
             return route.fulfill(status=200, content_type="application/json", body=json.dumps(r))
         return route.fulfill(status=200, content_type="text/html", body=HTML, headers=HEADERS)
 
+    p.add_init_script("""(function(){
+      var orig = window.fetch;
+      window.__inflight = 0; window.__jsonDone = 0; window.__statusDone = 0; window.__settledAt = 0;
+      window.fetch = function(u){
+        var url = String(u);
+        window.__inflight++; window.__settledAt = 0;
+        var done = function(){
+          if (/\\/json(\\?|$)/.test(url)) window.__jsonDone++;
+          if (/\\/status(\\?|$)/.test(url)) window.__statusDone++;
+          window.__inflight = Math.max(0, window.__inflight - 1);
+          if (window.__inflight === 0) window.__settledAt = Date.now();
+        };
+        return orig.apply(this, arguments).then(function(r){ done(); return r; }, function(e){ done(); throw e; });
+      };
+    })();""")
     if json_delay_ms:
         # Hold only the payment-details answer inside the page, so the status answer lands first.
         p.add_init_script("""(function(){var f=window.fetch;window.fetch=function(u){
@@ -98,8 +123,17 @@ def run_case(b, name, json_resp, statuses, checks, width=360, json_delay_ms=0, i
     if init_js:
         p.add_init_script(init_js)
     p.route(ORIGIN + "/**", handler)
-    p.goto(ORIGIN + "/i/" + inv_id)
-    p.wait_for_timeout(1500)
+    p.goto(ORIGIN + "/i/" + inv_id, wait_until="domcontentloaded")
+    if json_delay_ms:
+        p.wait_for_timeout(json_delay_ms + 400)
+    else:
+        p.wait_for_function(
+            "() => window.__jsonDone >= 1 && window.__statusDone >= 1 "
+            "&& window.__inflight === 0 && window.__settledAt > 0 "
+            "&& (Date.now() - window.__settledAt) >= 40 "
+            "&& Array.from(document.querySelectorAll('img')).every(i => i.complete)",
+            timeout=5000,
+        )
     api = {
         "status": lambda: p.inner_text("#status"),
         "card": lambda: p.is_visible("#pay-card"),
@@ -299,6 +333,13 @@ def main():
             if not a["card"](): pr.append("pay details stay visible during a top-up")
             has(a, pr, "headline shows only what is missing", "900 sats to go", pg.inner_text("#amount"))
             has(a, pr, "received line", "600 sats of 1,500 sats received", pg.inner_text("#sats"))
+            try:
+                pg.wait_for_function(
+                    "() => ((document.getElementById('countdown') || {}).textContent || '').includes('Time left')",
+                    timeout=2500,
+                )
+            except Exception:
+                pass
             has(a, pr, "countdown is the top-up window", "Time left to send the rest", pg.inner_text("#countdown"))
             if pg.is_visible("#ark-choice"): pr.append("a Lightning invoice carries the full amount, so the choices are hidden during a top-up")
             if pg.is_visible("#open-wallet"): pr.append("no Lightning link during a top-up")
@@ -315,7 +356,14 @@ def main():
             has(a, pr, "headline back to the total", "1,500 sats", a["page"].inner_text("#amount") + " " + a["page"].inner_text("#sats"))
 
         def c_offline_expired(a, pr):
-            a["page"].wait_for_timeout(3500)
+            pg = a["page"]
+            try:
+                pg.wait_for_function(
+                    "() => (document.body.innerText || '').includes(\"Don't send money to it\")",
+                    timeout=5500,
+                )
+            except Exception:
+                pass
             has(a, pr, "expired while offline", "Don't send money to it")
             if a["card"](): pr.append("a dead QR must not stay payable when we cannot reach the server")
 
@@ -657,7 +705,7 @@ def main():
 
         def c_429_load_recovers(a, pr):
             pg = a["page"]
-            pg.wait_for_timeout(1500)
+            pg.wait_for_function("() => window.__jsonDone >= 2 && window.__inflight === 0", timeout=5000)
             has(a, pr, "recovers from initial 429 to pending", "Waiting for your payment")
             if not a["card"]():
                 pr.append("payment card must show after 429 retry recovers")
@@ -760,7 +808,8 @@ def main():
         )
 
         def c_429_load_recovers_preserves_underpaid(a, pr):
-            pg = a["page"]; pg.wait_for_timeout(1800)
+            pg = a["page"]
+            pg.wait_for_function("() => window.__jsonDone >= 2 && window.__inflight === 0", timeout=5000)
             has(a, pr, "underpaid banner survives 429 recovery", "Part paid: 1,000 sats to go")
             if not a["card"]():
                 pr.append("pay card must stay visible for open underpaid invoice")

@@ -11,6 +11,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/repo/scripts" "$work/repo/updates/inbox" "$work/repo/updates/status" "$work/bin"
 cp "$here/scripts/address-helper.sh" "$work/repo/scripts/"
+cp -r "$here/scripts/lib" "$work/repo/scripts/"
 cat > "$work/bin/docker" <<F
 #!/usr/bin/env bash
 echo "\$*" >> "$work/docker.log"

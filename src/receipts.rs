@@ -378,32 +378,7 @@ pub fn lookup_by_token(
     }))
 }
 
-fn escape_html(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-fn format_sats(n: i64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 && ch != '-' {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    format!("{} sats", out.chars().rev().collect::<String>())
-}
+use crate::display::{escape_html, format_sats};
 
 fn format_human_ts(ts: i64) -> String {
     chrono::DateTime::from_timestamp(ts, 0)

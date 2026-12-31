@@ -208,9 +208,9 @@ dependencies = [
 
 [[package]]
 name = "branta"
-version = "4.8.0"
+version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07b08e1f66ffec790e1aa572491548ec420a055f832e807eb03c3870cea613e5"
+checksum = "e018753ba72b82602f748652119ca4ad096137d701a2f3a4bf8a3cee23855376"
 dependencies = [
  "aes-gcm",
  "async-trait",

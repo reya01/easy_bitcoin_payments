@@ -181,11 +181,12 @@ are in [RECIPE_BACKUP.md](RECIPE_BACKUP.md) and [RESTORE_DRILL.md](RESTORE_DRILL
 Copying the volume by hand is possible, but stop the server first
 (`docker compose stop ebp`; the wallet program runs inside it) and treat it as unrehearsed.
 
-## 9. Connect your shop
+## 9. Connect your shop (or custom app)
 
-Same as for every host: [WOOCOMMERCE.md](WOOCOMMERCE.md). The server must be
-reachable from your shop over https. EBP refuses to send notices to a shop on a
-private address.
+For WooCommerce, same as for every host: [WOOCOMMERCE.md](WOOCOMMERCE.md). For a
+custom website or backend using EBP's REST API and signed webhooks directly, see
+[API_QUICKSTART.md](API_QUICKSTART.md). The server must be reachable from your
+shop or app over https. EBP refuses to send notices to a private address.
 
 ## If something goes wrong
 

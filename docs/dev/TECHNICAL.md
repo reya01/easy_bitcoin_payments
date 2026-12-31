@@ -168,6 +168,8 @@ endpoint) with a persisted cursor, and the settlement engine sends the whole bal
 
 ## API
 
+For a concise 5-minute integration walkthrough (`curl`, Node.js, and Python copy-paste examples plus webhook signature verification), see [docs/API_QUICKSTART.md](../API_QUICKSTART.md).
+
 Shop API routes authenticate with `Authorization: Bearer <api key>`; `/api/v1/health` is public. Owner/admin routes use the admin session cookie (plus CSRF header for writes), or a static `EBP_ADMIN_TOKEN` bearer where the row says so.
 
 | Method | Path | Purpose |

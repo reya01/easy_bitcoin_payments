@@ -37,7 +37,7 @@
     reloadBtn.className = "btn pow-reload-btn";
     reloadBtn.textContent = "Reload page";
     reloadBtn.addEventListener("click", function () {
-      window.location.reload();
+      window.location.assign(window.location.href);
     });
     status.appendChild(reloadBtn);
   }

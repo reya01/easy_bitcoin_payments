@@ -324,6 +324,7 @@ pub fn router(state: AppState) -> Router {
         .route("/pay", get(pay_links::public_directory))
         .route("/pay/cart", get(pay_links::public_cart_get))
         .route("/pay/{slug}", get(pay_links::public_link))
+        .route("/pay/{slug}/waitlist", get(pay_links::public_waitlist_get))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             pay_links::stamp_client_ip,

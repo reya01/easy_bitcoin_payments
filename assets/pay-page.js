@@ -18,11 +18,26 @@
 
     var total = thumbs.length;
     var current = 0;
+    var lastGoodSrc = hero.getAttribute("src") || "";
 
     if (prevBtn) prevBtn.classList.remove("hidden");
     if (nextBtn) nextBtn.classList.remove("hidden");
 
-    function show(idx) {
+    hero.addEventListener("load", function () {
+      var cur = hero.getAttribute("src") || "";
+      if (cur && cur.charAt(0) === "/" && cur.indexOf("//") !== 0) {
+        lastGoodSrc = cur;
+      }
+      hero.classList.remove("is-broken");
+    });
+    hero.addEventListener("error", function () {
+      hero.classList.add("is-broken");
+      if (lastGoodSrc && hero.getAttribute("src") !== lastGoodSrc) {
+        hero.setAttribute("src", lastGoodSrc);
+      }
+    });
+
+    function show(idx, focusThumb) {
       var next = ((idx % total) + total) % total;
       var target = thumbs[next];
       if (!target) return;
@@ -39,35 +54,37 @@
       if (countEl) {
         countEl.textContent = String(current + 1) + " / " + String(total);
       }
+      if (focusThumb && typeof target.focus === "function") {
+        target.focus();
+      }
     }
 
     for (var i = 0; i < total; i++) {
       (function (idx) {
         thumbs[idx].addEventListener("click", function (e) {
           e.preventDefault();
-          show(idx);
+          show(idx, false);
         });
       })(i);
     }
 
     if (prevBtn) {
       prevBtn.addEventListener("click", function () {
-        show(current - 1);
+        show(current - 1, false);
       });
     }
     if (nextBtn) {
       nextBtn.addEventListener("click", function () {
-        show(current + 1);
+        show(current + 1, false);
       });
     }
 
     root.addEventListener("keydown", function (e) {
-      if (e.key === "ArrowLeft") {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
         e.preventDefault();
-        show(current - 1);
-      } else if (e.key === "ArrowRight") {
-        e.preventDefault();
-        show(current + 1);
+        var activeEl = document.activeElement;
+        var thumbFocused = !!(activeEl && activeEl.hasAttribute && activeEl.hasAttribute("data-gallery-thumb"));
+        show(e.key === "ArrowLeft" ? current - 1 : current + 1, thumbFocused);
       }
     });
   }
@@ -84,6 +101,19 @@
       }
     } catch (e) {}
     return d.toLocaleString();
+  }
+
+  function formatLocalDropDate(unixSec) {
+    var d = new Date(unixSec * 1000);
+    if (isNaN(d.getTime())) return null;
+    try {
+      if (typeof Intl !== "undefined" && Intl.DateTimeFormat) {
+        return new Intl.DateTimeFormat(undefined, {
+          dateStyle: "medium"
+        }).format(d);
+      }
+    } catch (e) {}
+    return d.toLocaleDateString();
   }
 
   function formatCountdown(remSec) {
@@ -104,11 +134,34 @@
     return "Opens in " + secs + "s";
   }
 
+  function initDropDates() {
+    var pills = document.querySelectorAll("[data-drop-date]");
+    for (var i = 0; i < pills.length; i++) {
+      var ts = parseInt(pills[i].getAttribute("data-drop-date") || "", 10);
+      if (!isFinite(ts) || ts <= 0) continue;
+      var local = formatLocalDropDate(ts);
+      if (local) {
+        pills[i].textContent = "Drops " + local;
+      }
+    }
+  }
+
   function initDropCountdown() {
     var box = document.querySelector("[data-drop-at]");
     if (!box) return;
     var dropAt = parseInt(box.getAttribute("data-drop-at") || "", 10);
     if (!isFinite(dropAt) || dropAt <= 0) return;
+
+    // Anchor countdown to server clock when provided so device clock skew
+    // never reveals "Drop is live — reload to buy" early or lags behind.
+    var serverNow = parseInt(box.getAttribute("data-server-now") || "", 10);
+    var loadedClientSec = Math.floor(Date.now() / 1000);
+    var clockOffsetSec = (isFinite(serverNow) && serverNow > 0)
+      ? (serverNow - loadedClientSec)
+      : 0;
+    function syncedNowSec() {
+      return Math.floor(Date.now() / 1000) + clockOffsetSec;
+    }
 
     var timeEl = box.querySelector("[data-drop-time]");
     var countEl = box.querySelector("[data-drop-countdown]");
@@ -120,33 +173,38 @@
     }
 
     var timer = null;
+    function stopTimer() {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    }
     function tick() {
-      var nowSec = Math.floor(Date.now() / 1000);
-      var rem = dropAt - nowSec;
+      var rem = dropAt - syncedNowSec();
       if (rem <= 0) {
         if (countEl) countEl.textContent = "Drop is live now!";
         if (readyEl) readyEl.classList.remove("hidden");
-        if (timer !== null) {
-          clearInterval(timer);
-          timer = null;
-        }
+        stopTimer();
         return;
       }
       if (countEl) countEl.textContent = formatCountdown(rem);
     }
-
-    tick();
-    if (dropAt > Math.floor(Date.now() / 1000)) {
-      timer = window.setInterval(tick, 1000);
-      window.addEventListener("pagehide", function () {
-        if (timer !== null) {
-          clearInterval(timer);
-          timer = null;
-        }
-      });
+    function startTimer() {
+      stopTimer();
+      tick();
+      if (dropAt > syncedNowSec()) {
+        timer = window.setInterval(tick, 1000);
+      }
     }
+
+    startTimer();
+    window.addEventListener("pagehide", stopTimer);
+    window.addEventListener("pageshow", function () {
+      startTimer();
+    });
   }
 
   initGallery();
+  initDropDates();
   initDropCountdown();
 })();

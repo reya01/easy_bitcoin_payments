@@ -467,10 +467,17 @@ pub fn render_receipt_html(
         }
     };
     let shipping_row = match v.shipping_display.as_deref().filter(|s| !s.is_empty()) {
-        Some(ship) => format!(
-            "<div class=\"row\"><span>Flat shipping</span><strong>{}</strong></div>",
-            escape_html(ship)
-        ),
+        Some(ship) => {
+            let lbl = if v.line_items.is_empty() {
+                "Flat shipping (included)"
+            } else {
+                "Flat shipping"
+            };
+            format!(
+                "<div class=\"row\"><span>{lbl}</span><strong>{}</strong></div>",
+                escape_html(ship)
+            )
+        }
         None => String::new(),
     };
     let paid_ts = v.paid_at.unwrap_or(v.created_at);
@@ -1019,7 +1026,7 @@ mod tests {
 
             let html = render_receipt_html(&view, false, None);
             assert!(
-                html.contains("<div class=\"row\"><span>Flat shipping</span><strong>USD 5.00</strong></div>"),
+                html.contains("<div class=\"row\"><span>Flat shipping (included)</span><strong>USD 5.00</strong></div>"),
                 "{html}"
             );
             assert!(!html.contains("buyer@example.com"));

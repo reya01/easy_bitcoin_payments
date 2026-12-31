@@ -521,7 +521,10 @@ function loadInvoice() {
         $("pay-card").classList.remove("hidden");
         if (s.loadBusy) {
           s.loadBusy = false;
-          if (!s.pollBusy) setStatus(WAITING, "");
+          if (!s.pollBusy) {
+            if (s.part && s.last && s.last.status === "underpaid") showPart(s.last);
+            else setStatus(WAITING, "");
+          }
         }
         if (s.pollBusy) showBusy();
       } else if (!open) {
@@ -533,6 +536,7 @@ function loadInvoice() {
       }
     })
     .catch(function (err) {
+      if (s.done) return;
       var isBusy = !!(err && err.busy);
       var retryMs = (err && err.retryAfterMs) || 5000;
       var hasSsrCard = !$("pay-card").classList.contains("hidden") && !!$("qr").querySelector("img");
@@ -557,6 +561,7 @@ function loadInvoice() {
         els.st.appendChild(retryNow);
         s.loadRetryTimer = setTimeout(function () {
           s.loadRetryTimer = null;
+          if (s.done && hasSsrCard) return;
           if (!hasSsrCard) { s.done = false; poll(); }
           loadInvoice();
         }, retryMs);
@@ -616,6 +621,16 @@ function expiredOffline() {
   s.offExp = true;
   clearLastOpenInvoice();
   $("pay-card").classList.add("hidden"); els.cd.textContent = "";
+  if (s.part) {
+    setStatusRich(
+      "The top-up window appears to have ended while offline.",
+      " Don't send more money here \u2014 reconnect or contact the store and quote reference " + id + " about what you already sent.",
+      "",
+      "warn"
+    );
+    applyBackForState("underpaid");
+    return;
+  }
   var retry = s.data ? safeRetryUrl(s.data.retry_url) : "";
   var tail = isCartRetryUrl(retry)
     ? " Don't send money to it: anything sent now won't pay this order. Go back to your cart to start a new one."
@@ -628,13 +643,13 @@ function expiredOffline() {
 setInterval(function () {
   if (s.done || !s.deadline) return;
   var nowMs = Date.now();
+  var end = s.topupDeadline || s.deadline;
   // Past the deadline and the server has not answered for a while: never leave a
   // dead QR payable. If a later answer says the request is still open, it wins.
   // (A status request the server is holding open counts as an answer for 30 s.)
   var held = s.inflight && nowMs - s.inflightAt < 30000;
-  if (!s.offExp && !held && nowMs / 1000 > s.deadline + 5 && nowMs - s.lastOk > Math.max(3000, 2 * s.delay + 1000)) { expiredOffline(); return; }
+  if (!s.offExp && !held && nowMs / 1000 > end + 5 && nowMs - s.lastOk > Math.max(3000, 2 * s.delay + 1000)) { expiredOffline(); return; }
   if (s.offExp) return;
-  var end = s.topupDeadline || s.deadline;
   var left = Math.max(0, end - Math.floor(nowMs / 1000));
   els.cd.textContent = left > 0 ? (s.topupDeadline ? "Time left to send the rest: " : "Price held for ") + Math.floor(left / 60) + ":" + ("0" + (left % 60)).slice(-2) : "";
 }, 1000);
@@ -642,7 +657,11 @@ setInterval(function () {
 // invoice changes (up to 25 s), so a payment shows at once; when an answer comes back quickly
 // with nothing new (an older server), ask again after ~1 s, backing off (x2, cap 30 s) after
 // 5 minutes.
-function stop() { s.done = true; if (s.poll) { clearTimeout(s.poll); s.poll = null; } }
+function stop() {
+  s.done = true;
+  if (s.poll) { clearTimeout(s.poll); s.poll = null; }
+  if (s.loadRetryTimer) { clearTimeout(s.loadRetryTimer); s.loadRetryTimer = null; }
+}
 function again() {
   if (s.done) return;
   if (Date.now() - s.t0 > 300000) s.delay = Math.min(s.delay * 2, 30000);

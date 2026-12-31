@@ -397,7 +397,7 @@ class CartServer:
 <button type="button" class="gallery-nav gallery-next hidden" data-gallery-next aria-label="Next photo">›</button>
 <span class="gallery-count" id="gallery-count" aria-live="polite">1 / 3</span>
 </div>
-<div class="gallery-thumbs" role="list">
+<div class="gallery-thumbs" role="group" aria-label="Product photos">
 <a class="gallery-thumb is-active" href="/pay/jacket/image?n=0&amp;v=aaa" data-gallery-thumb="0" data-src="/pay/jacket/image?n=0&amp;v=aaa" aria-label="Photo 1 of 3" aria-current="true"><img src="/pay/jacket/image?n=0&amp;v=aaa" alt="" loading="lazy"></a>
 <a class="gallery-thumb" href="/pay/jacket/image?n=1&amp;v=bbb" data-gallery-thumb="1" data-src="/pay/jacket/image?n=1&amp;v=bbb" aria-label="Photo 2 of 3"><img src="/pay/jacket/image?n=1&amp;v=bbb" alt="" loading="lazy"></a>
 <a class="gallery-thumb" href="/pay/jacket/image?n=2&amp;v=ccc" data-gallery-thumb="2" data-src="/pay/jacket/image?n=2&amp;v=ccc" aria-label="Photo 3 of 3"><img src="/pay/jacket/image?n=2&amp;v=ccc" alt="" loading="lazy"></a>
@@ -408,7 +408,7 @@ class CartServer:
 <div class="amt-box"><div class="amt-lbl">Amount</div><div class="amt">USD 85.00</div></div>
 <fieldset class="questions-box">
 <legend class="contact-legend">Order details</legend>
-<label class="lbl" for="q_q1">T-shirt size</label>
+<label class="lbl" for="q_q1">T-shirt size<span class="req-mark" aria-hidden="true"> *</span></label>
 <select id="q_q1" name="q_q1" required><option value="">Choose an option…</option><option value="Small">Small</option><option value="Large">Large</option></select>
 <label class="lbl" for="q_q2">Engraving text (optional)</label>
 <input id="q_q2" name="q_q2" type="text" maxlength="160" placeholder="Optional">
@@ -420,8 +420,15 @@ class CartServer:
 <script src="/assets/pay-page.js" defer></script>
 </body></html>"""
                     return self.send_with_headers(200, "text/html; charset=utf-8", html.encode("utf-8"))
-                if path in ("/pay/drop", "/pay/drop-live"):
-                    drop_at = 4102444800 if path == "/pay/drop" else 1700000000
+                if path in ("/pay/drop", "/pay/drop-live", "/pay/drop-skewed"):
+                    if path == "/pay/drop":
+                        drop_at, server_now = 4102444800, 1770000000
+                    elif path == "/pay/drop-skewed":
+                        # Even though drop_at is in the past relative to wall clock,
+                        # server_now is 3600s earlier, so pay-page.js must NOT reveal "Drop is live".
+                        drop_at, server_now = 1700003600, 1700000000
+                    else:
+                        drop_at, server_now = 1700000000, 1700001000
                     html = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -435,7 +442,7 @@ class CartServer:
 <header><div class="brand"><span class="dot" aria-hidden="true"></span><div><h1>Roast &amp; Press</h1><div class="sub">Bitcoin checkout</div></div></div></header>
 <h2 class="title">Limited Print</h2>
 <div class="amt-box"><div class="amt-lbl">Drop price</div><div class="amt">USD 40.00</div></div>
-<div class="drop-box" data-drop-at="{drop_at}" role="status">
+<div class="drop-box" data-drop-at="{drop_at}" data-server-now="{server_now}" role="status">
 <div class="drop-title">Scheduled drop</div>
 <div class="drop-time">Opens <strong data-drop-time>2100-01-01 00:00 UTC</strong></div>
 <div class="drop-countdown muted" data-drop-countdown aria-live="polite"></div>
@@ -450,6 +457,28 @@ class CartServer:
 <button class="btn primary" type="submit">Notify me</button>
 </form>
 <footer><span>Bitcoin payments cannot be reversed.</span><span>Easy Bitcoin Payments</span></footer>
+</article></main>
+<script src="/assets/pay-page.js" defer></script>
+</body></html>"""
+                    return self.send_with_headers(200, "text/html; charset=utf-8", html.encode("utf-8"))
+                if path == "/pay/dir-drop":
+                    html = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pay Roast &amp; Press</title>
+<link rel="stylesheet" href="/assets/pay.css">
+</head>
+<body>
+<main class="store-main"><article class="sheet">
+<header><div class="brand"><span class="dot" aria-hidden="true"></span><div><h1>Roast &amp; Press</h1><div class="sub">Pay with Bitcoin</div></div></div></header>
+<div class="catalog-grid">
+<article class="catalog-card catalog-card-rich">
+  <a class="card-link" href="/pay/drop"><div class="card-body"><strong>Limited Print</strong><div class="card-meta"><span class="pill">USD 40.00</span><span class="pill pill-drop" data-drop-date="4102444800">Drops 2100-01-01 UTC</span></div></div></a>
+</article>
+</div>
+<footer><span>Bitcoin payments cannot be reversed.</span><span>Powered by Easy Bitcoin Payments</span></footer>
 </article></main>
 <script src="/assets/pay-page.js" defer></script>
 </body></html>"""
@@ -478,10 +507,10 @@ class CartServer:
 <div class="cart-row-total" data-cart-line-total>USD 19.99</div>
 <button type="button" class="cart-remove-btn hidden" data-cart-remove aria-label="Remove Coffee Beans">Remove</button>
 </div>
-<div class="cart-row-questions" data-cart-row-questions>
-<label class="lbl" for="q_coffee__q1">Grind</label>
+<fieldset class="cart-row-questions" data-cart-row-questions><legend class="sr-only">Coffee Beans details</legend>
+<label class="lbl" for="q_coffee__q1">Grind<span class="req-mark" aria-hidden="true"> *</span></label>
 <select id="q_coffee__q1" name="q_coffee__q1" required><option value="">Choose an option…</option><option value="Whole bean">Whole bean</option><option value="Espresso">Espresso</option></select>
-</div>
+</fieldset>
 </div>
 <div class="cart-row" data-cart-row data-slug="mug" data-title="Bitcoin Mug" data-unit="15.01" data-currency="USD" data-qty="1" data-max-qty="5" data-require-contact="1" data-allow-note="0">
 <div class="cart-row-info"><a class="cart-row-title" href="/pay/mug">Bitcoin Mug</a><div class="cart-row-meta">USD 15.01 each</div></div>
@@ -490,10 +519,10 @@ class CartServer:
 <div class="cart-row-total" data-cart-line-total>USD 15.01</div>
 <button type="button" class="cart-remove-btn hidden" data-cart-remove aria-label="Remove Bitcoin Mug">Remove</button>
 </div>
-<div class="cart-row-questions" data-cart-row-questions>
+<fieldset class="cart-row-questions" data-cart-row-questions><legend class="sr-only">Bitcoin Mug details</legend>
 <label class="lbl" for="q_mug__q2">Engraving text (optional)</label>
 <input id="q_mug__q2" name="q_mug__q2" type="text" maxlength="160" placeholder="Optional">
-</div>
+</fieldset>
 </div>
 </div>
 <div class="amt-box cart-total-box" aria-live="polite" aria-atomic="true">
@@ -1066,6 +1095,15 @@ def main():
             pgp.wait_for_timeout(80)
             if pgp.inner_text("#gallery-count").strip() != "2 / 3":
                 pr.append(f"expected gallery count '2 / 3' after ArrowLeft, got {pgp.inner_text('#gallery-count')!r}")
+            # Focusing a thumbnail and pressing ArrowRight must move keyboard focus to the new active thumb.
+            pgp.focus('[data-gallery-thumb="1"]')
+            pgp.keyboard.press("ArrowRight")
+            pgp.wait_for_timeout(80)
+            if pgp.inner_text("#gallery-count").strip() != "3 / 3":
+                pr.append(f"expected gallery count '3 / 3' after thumb ArrowRight, got {pgp.inner_text('#gallery-count')!r}")
+            focused_thumb = pgp.evaluate("document.activeElement && document.activeElement.getAttribute('data-gallery-thumb')")
+            if focused_thumb != "2":
+                pr.append(f"expected keyboard focus to follow active thumb '2', got {focused_thumb!r}")
             if not pgp.is_visible('select[name="q_q1"]') or not pgp.is_visible('input[name="q_q2"]'):
                 pr.append("custom checkout questions must be visible on /pay/jacket")
             pr.extend(overflow_problem(pgp, "/pay/jacket"))
@@ -1080,6 +1118,20 @@ def main():
             if not pgp.is_visible(".waitlist-form input[name='waitlist_contact']"):
                 pr.append("waitlist contact input must be visible on /pay/drop")
             pr.extend(overflow_problem(pgp, "/pay/drop"))
+
+            pgp.goto(srv.origin + "/pay/drop-skewed")
+            pgp.wait_for_timeout(150)
+            skew_txt = pgp.inner_text("[data-drop-countdown]").strip()
+            if "Opens in " not in skew_txt:
+                pr.append(f"data-server-now clock skew must keep countdown active, got {skew_txt!r}")
+            if pgp.is_visible("[data-drop-ready]"):
+                pr.append("[data-drop-ready] must stay hidden when server_now < drop_at despite fast client clock")
+
+            pgp.goto(srv.origin + "/pay/dir-drop")
+            pgp.wait_for_timeout(150)
+            pill_txt = pgp.inner_text("[data-drop-date]").strip()
+            if not pill_txt.startswith("Drops ") or "UTC" in pill_txt:
+                pr.append(f"expected /pay drop pill to localize away from UTC, got {pill_txt!r}")
 
             pgp.goto(srv.origin + "/pay/drop-live")
             pgp.wait_for_timeout(150)

@@ -1433,8 +1433,13 @@ pub fn validate_question_answers(
             continue;
         }
         if q.kind == "select" && !q.options.iter().any(|opt| opt == &cleaned) {
+            let suffix = if include_item_prefix {
+                format!(" for {}", link.title)
+            } else {
+                String::new()
+            };
             return Err(AppError::BadRequest(format!(
-                "Choose one of the listed options for \"{}\".",
+                "Choose one of the listed options for \"{}\"{suffix}.",
                 q.label
             )));
         }
@@ -1579,19 +1584,24 @@ pub fn availability(link: &PayLink, now: i64) -> LinkAvailability {
     if link.closes_at.is_some_and(|t| now >= t) {
         return LinkAvailability::Closed;
     }
-    if let Some(opens_at) = link.opens_at {
-        if now > 0 && now < opens_at {
-            return LinkAvailability::Scheduled { opens_at };
-        }
-    }
     if let Some(limit) = link.stock_limit {
         let rem = limit.saturating_sub(link.sold_count);
         if rem <= 0 {
             return LinkAvailability::SoldOut;
         }
+        if let Some(opens_at) = link.opens_at {
+            if now > 0 && now < opens_at {
+                return LinkAvailability::Scheduled { opens_at };
+            }
+        }
         return LinkAvailability::Available {
             remaining: Some(rem),
         };
+    }
+    if let Some(opens_at) = link.opens_at {
+        if now > 0 && now < opens_at {
+            return LinkAvailability::Scheduled { opens_at };
+        }
     }
     LinkAvailability::Available { remaining: None }
 }
@@ -5353,7 +5363,7 @@ fn render_gallery_html(srcs: &[String]) -> String {
 <button type=\"button\" class=\"gallery-nav gallery-next hidden\" data-gallery-next aria-label=\"Next photo\">›</button>\n\
 <span class=\"gallery-count\" id=\"gallery-count\" aria-live=\"polite\">1 / {total}</span>\n\
 </div>\n\
-<div class=\"gallery-thumbs\" role=\"list\">\n",
+<div class=\"gallery-thumbs\" role=\"group\" aria-label=\"Product photos\">\n",
         srcs[0]
     );
     for (idx, src) in srcs.iter().enumerate() {
@@ -5398,14 +5408,18 @@ fn render_questions_fields(
         };
         let safe_label = escape_html(&q.label);
         let req_attr = if q.required { " required" } else { "" };
-        let opt_tag = if q.required { "" } else { " (optional)" };
+        let req_marker = if q.required {
+            "<span class=\"req-mark\" aria-hidden=\"true\"> *</span>"
+        } else {
+            " (optional)"
+        };
         let prev_val = saved
             .and_then(|map| map.get(&field_name))
             .map(String::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
         out.push_str(&format!(
-            "<label class=\"lbl\" for=\"{field_name}\">{safe_label}{opt_tag}</label>\n"
+            "<label class=\"lbl\" for=\"{field_name}\">{safe_label}{req_marker}</label>\n"
         ));
         if q.kind == "select" {
             out.push_str(&format!(
@@ -5671,7 +5685,7 @@ pub fn render_directory_html_full(
                     let drop_date = crate::util::to_rfc3339(opens_at);
                     let short = drop_date.get(..10).unwrap_or(&drop_date);
                     format!(
-                        "{price_pill}<span class=\"pill pill-drop\">Drops {}</span>",
+                        "{price_pill}<span class=\"pill pill-drop\" data-drop-date=\"{opens_at}\">Drops {} UTC</span>",
                         escape_html(short)
                     )
                 }
@@ -5741,6 +5755,14 @@ pub fn render_directory_html_full(
         buf
     };
 
+    let has_scheduled_drop = links
+        .iter()
+        .any(|l| matches!(availability(l, clock), LinkAvailability::Scheduled { .. }));
+    let drop_date_script = if has_scheduled_drop {
+        "<script src=\"/assets/pay-page.js\" defer></script>\n"
+    } else {
+        ""
+    };
     let cart_bar_and_script = if cart_enabled {
         "<div id=\"cart-bar\" class=\"cart-bar hidden\" role=\"region\" aria-label=\"Shopping cart\">\n\
 <div class=\"cart-bar-inner\">\n\
@@ -5775,6 +5797,7 @@ pub fn render_directory_html_full(
 <footer><span>Bitcoin payments cannot be reversed.</span><span>Powered by Easy Bitcoin Payments</span></footer>\n\
 </article>\n\
 </main>\n\
+{drop_date_script}\
 {cart_bar_and_script}\
 </body>\n\
 </html>"
@@ -5930,9 +5953,16 @@ pub fn render_link_html_with_opts(
         0
     };
     let show_item_cart = cart_max_qty > 0;
-    let show_cart_pill =
-        is_available && link.show_in_directory && (show_item_cart || opts.storefront_cart_enabled);
-    let back_catalog_html = if is_available && link.show_in_directory {
+    let show_dir_top_nav = !opts.paused
+        && link.show_in_directory
+        && matches!(
+            avail,
+            LinkAvailability::Available { .. }
+                | LinkAvailability::Scheduled { .. }
+                | LinkAvailability::SoldOut
+        );
+    let show_cart_pill = show_dir_top_nav && (show_item_cart || opts.storefront_cart_enabled);
+    let back_catalog_html = if show_dir_top_nav {
         match safe_storefront {
             Some(href) if show_cart_pill => format!(
                 "<div class=\"back-catalog-wrap cart-top-row\"><a class=\"back-catalog\" href=\"{}\">← All items</a><a id=\"cart-header-pill\" class=\"cart-pill hidden\" href=\"/pay/cart\">Cart (0)</a></div>\n",
@@ -5942,6 +5972,10 @@ pub fn render_link_html_with_opts(
                 "<p class=\"back-catalog-wrap\"><a class=\"back-catalog\" href=\"{}\">← All items</a></p>\n",
                 escape_html(href)
             ),
+            None if show_cart_pill => {
+                "<div class=\"back-catalog-wrap cart-top-row\"><a id=\"cart-header-pill\" class=\"cart-pill hidden\" href=\"/pay/cart\">Cart (0)</a></div>\n"
+                    .to_string()
+            }
             None => String::new(),
         }
     } else {
@@ -5994,21 +6028,38 @@ pub fn render_link_html_with_opts(
                     ),
                     None => String::new(),
                 };
-                let stock_line = match link.stock_limit {
-                    Some(cap) => {
-                        format!("<div class=\"stock-note\">Limited release: {cap} available</div>")
-                    }
+                let ship_reqs = match link
+                    .shipping_note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(note) => format!(
+                        "<div class=\"ship-reqs\"><p>{}</p></div>",
+                        escape_html(note)
+                    ),
                     None => String::new(),
                 };
+                let stock_line = match link.remaining_stock() {
+                    Some(rem) if rem > 0 => {
+                        format!("<div class=\"stock-note\">Limited release: {rem} available</div>")
+                    }
+                    _ => String::new(),
+                };
                 format!(
-                    "<div class=\"amt-box\"><div class=\"amt-lbl\">Drop price</div><div class=\"amt\">{amt_label}</div>{ship_line}{stock_line}</div>\n"
+                    "<div class=\"amt-box\"><div class=\"amt-lbl\">Drop price</div><div class=\"amt\">{amt_label}</div>{ship_line}{ship_reqs}{stock_line}</div>\n"
                 )
             }
             None => String::new(),
         };
         let utc_str = escape_html(&format_utc_timestamp(opens_at));
+        let server_now_attr = if clock > 0 {
+            format!(" data-server-now=\"{clock}\"")
+        } else {
+            String::new()
+        };
         let drop_box = format!(
-            "<div class=\"drop-box\" data-drop-at=\"{opens_at}\" role=\"status\">\n\
+            "<div class=\"drop-box\" data-drop-at=\"{opens_at}\"{server_now_attr} role=\"status\">\n\
 <div class=\"drop-title\">Scheduled drop</div>\n\
 <div class=\"drop-time\">Opens <strong data-drop-time>{utc_str}</strong></div>\n\
 <div class=\"drop-countdown muted\" data-drop-countdown aria-live=\"polite\"></div>\n\
@@ -6639,7 +6690,7 @@ pub fn render_cart_html(
                 String::new()
             } else {
                 format!(
-                    "<div class=\"cart-row-questions\" data-cart-row-questions>\n{}</div>\n",
+                    "<fieldset class=\"cart-row-questions\" data-cart-row-questions><legend class=\"sr-only\">{safe_title} details</legend>\n{}</fieldset>\n",
                     render_questions_fields(
                         &it.link.custom_questions,
                         Some(&it.link.slug),
@@ -12372,6 +12423,182 @@ mod tests {
             cur = delete_image_slot(conn, &s.id, &link.id, ImageDeleteTarget::All, now)?.unwrap();
             assert!(cur.image_versions.is_empty());
             assert_eq!(cur.image_version, None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn customer_ux_drop_availability_preview_directory_gallery_and_cart_questions() {
+        let db = Db::open(":memory:").unwrap();
+        let now = 1_770_000_000;
+        let imgs: Vec<PayLinkImage> = (0..2)
+            .map(|i| sanitize_item_image(&png_of_exact_size(100 + i * 10)).unwrap())
+            .collect();
+
+        db.call(move |conn| {
+            let (s, _, _) = store::create(conn, "Drop & Craft", None)?;
+
+            // 1. Exhausted stock takes priority over a future opens_at drop timestamp.
+            let mut sold_drop = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "sold-drop".into(),
+                    title: "Sold Drop".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("30.00".into()),
+                    stock_limit: Some(5),
+                    opens_at: Some(now + 3600),
+                    allow_waitlist: true,
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            sold_drop.sold_count = 5;
+            assert_eq!(availability(&sold_drop, now), LinkAvailability::SoldOut);
+
+            // 2. Partial pre-sales on a scheduled drop show remaining stock, shipping note,
+            //    data-server-now, and top-level directory nav + cart pill.
+            let mut partial_drop = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "print-drop".into(),
+                    title: "Numbered Print".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("45.00".into()),
+                    shipping_amount: Some("6.00".into()),
+                    shipping_note: Some("Ships in rigid mailer — US only.".into()),
+                    stock_limit: Some(10),
+                    opens_at: Some(now + 7200),
+                    allow_waitlist: true,
+                    show_in_directory: true,
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            partial_drop.sold_count = 3;
+            assert_eq!(
+                availability(&partial_drop, now),
+                LinkAvailability::Scheduled {
+                    opens_at: now + 7200
+                }
+            );
+            let drop_html = render_link_html_with_opts(
+                "Drop & Craft",
+                None,
+                &partial_drop,
+                RenderLinkOpts {
+                    now: Some(now),
+                    storefront_href: Some("/pay"),
+                    storefront_cart_enabled: true,
+                    ..Default::default()
+                },
+            );
+            assert!(drop_html.contains("Limited release: 7 available"));
+            assert!(drop_html.contains("Ships in rigid mailer — US only."));
+            assert!(drop_html.contains(&format!("data-server-now=\"{now}\"")));
+            assert!(drop_html.contains("href=\"/pay\">← All items</a>"));
+            assert!(drop_html.contains("id=\"cart-header-pill\""));
+            assert!(drop_html.contains("/assets/pay-cart.js"));
+
+            // 3. Directory /pay emits data-drop-date + UTC fallback and loads pay-page.js.
+            let dir_html = render_directory_html_full(
+                "Drop & Craft",
+                None,
+                &[partial_drop.clone()],
+                false,
+                false,
+                Some(now),
+                None,
+            );
+            assert!(dir_html.contains(&format!("data-drop-date=\"{}\"", now + 7200)));
+            assert!(dir_html.contains("UTC</span>"));
+            assert!(dir_html.contains("/assets/pay-page.js"));
+
+            // 4. Multi-photo gallery uses role="group", required questions emit .req-mark,
+            //    cart questions use <fieldset><legend class="sr-only">, and cart dropdown
+            //    validation errors name the item.
+            let mut jacket = create(
+                conn,
+                &s.id,
+                CreatePayLink {
+                    slug: "craft-jacket".into(),
+                    title: "Craft Jacket".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("90.00".into()),
+                    kind: KIND_STORE.into(),
+                    custom_questions: vec![CustomQuestion {
+                        id: String::new(),
+                        label: "Size".into(),
+                        kind: "select".into(),
+                        options: vec!["Small".into(), "Large".into()],
+                        required: true,
+                    }],
+                    ..Default::default()
+                },
+                now,
+            )?;
+            for img in &imgs {
+                jacket = store_sanitized_image_slot(
+                    conn,
+                    &s.id,
+                    &jacket.id,
+                    ImageSlotTarget::Append,
+                    img,
+                    now,
+                )?
+                .unwrap();
+            }
+            let jacket_html = render_link_html_with_opts(
+                "Drop & Craft",
+                None,
+                &jacket,
+                RenderLinkOpts {
+                    now: Some(now),
+                    ..Default::default()
+                },
+            );
+            assert!(jacket_html.contains("role=\"group\" aria-label=\"Product photos\""));
+            assert!(!jacket_html.contains("role=\"list\""));
+            assert!(jacket_html.contains("class=\"req-mark\" aria-hidden=\"true\"> *</span>"));
+
+            let cart_html = render_cart_html(
+                "Drop & Craft",
+                None,
+                &[CartReviewItem {
+                    link: jacket.clone(),
+                    quantity: 1,
+                    max_quantity: 5,
+                    unit_display: "USD 90.00".into(),
+                    line_total_display: "USD 90.00".into(),
+                    unit_minor: 9000,
+                    shipping_minor: 0,
+                    shipping_display: None,
+                }],
+                &[],
+                RenderCartOpts::default(),
+            );
+            assert!(cart_html.contains(
+                "<fieldset class=\"cart-row-questions\" data-cart-row-questions><legend class=\"sr-only\">Craft Jacket details</legend>"
+            ));
+
+            let mut bad_fields = HashMap::new();
+            bad_fields.insert(
+                format!("q_craft-jacket__{}", jacket.custom_questions[0].id),
+                "XXL".into(),
+            );
+            let err = validate_question_answers(&jacket, &bad_fields, true)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Choose one of the listed options for \"Size\" for Craft Jacket."),
+                "unexpected error: {err}"
+            );
             Ok(())
         })
         .await

@@ -534,6 +534,20 @@ pub fn release_unused(
     Ok(changed > 0)
 }
 
+/// Lightweight check for the Home status poll: promotes any due pending batch
+/// and returns the earliest pending batch's `effective_at` timestamp (if any)
+/// without decrypting or counting active pool addresses.
+pub fn pending_effective_at(conn: &Connection, mode: &str) -> Result<Option<i64>, AppError> {
+    let now = now_unix();
+    promote_due(conn, now, mode)?;
+    let ts: Option<i64> = conn.query_row(
+        "SELECT MIN(effective_at) FROM payout_address_pool WHERE state = 'pending'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(ts)
+}
+
 /// Snapshot of the pool for `GET /api/v1/payout`.
 pub fn status(conn: &Connection, mode: &str) -> Result<PoolStatus, AppError> {
     let now = now_unix();

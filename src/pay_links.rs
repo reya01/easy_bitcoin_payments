@@ -3133,6 +3133,132 @@ pub fn has_any_available_public(
     Ok(exists != 0)
 }
 
+/// Navigation and cart-chrome flags for a single `/pay/{slug}` page, computed
+/// from sibling public storefront rows without loading descriptions, images,
+/// gallery photos, or custom-question JSON.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SiblingNavFlags {
+    pub has_other_active: bool,
+    pub cart_enabled: bool,
+    pub storefront_cart: bool,
+}
+
+/// Compute `has_other_active`, `cart_enabled`, and `storefront_cart` for `link`
+/// using a narrow column projection over public storefront rows (zero image
+/// joins, zero gallery hydration, zero JSON parsing).
+pub fn storefront_sibling_flags(
+    conn: &Connection,
+    store_id: &str,
+    link: &PayLink,
+    now: i64,
+    max_sats: i64,
+) -> Result<SiblingNavFlags, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, currency, fixed_amount, max_sats, allow_quantity, max_quantity,
+                stock_limit, sold_count, opens_at, closes_at, shipping_amount
+         FROM pay_links
+         WHERE store_id = ?1
+           AND active = 1
+           AND show_in_directory = 1
+           AND NOT (hide_when_sold_out = 1 AND stock_limit IS NOT NULL AND sold_count >= stock_limit)",
+    )?;
+    let rows = stmt.query_map(params![store_id], |r| {
+        let max_quantity = u32::try_from(r.get::<_, i64>(5)?)
+            .unwrap_or(DEFAULT_MAX_QUANTITY)
+            .clamp(1, MAX_QUANTITY_HARD_CAP);
+        Ok(PayLink {
+            id: r.get(0)?,
+            store_id: String::new(),
+            slug: String::new(),
+            title: String::new(),
+            description: String::new(),
+            currency: r.get(1)?,
+            fixed_amount: r.get(2)?,
+            presets: Vec::new(),
+            allow_custom: false,
+            min_sats: None,
+            max_sats: r.get(3)?,
+            allow_note: false,
+            active: true,
+            created_at: 0,
+            updated_at: 0,
+            return_url: None,
+            allow_quantity: r.get::<_, i64>(4)? != 0,
+            max_quantity,
+            stock_limit: r.get(6)?,
+            sold_count: r.get(7)?,
+            closes_at: r.get(9)?,
+            show_in_directory: true,
+            hide_when_sold_out: false,
+            sort_order: 0,
+            image_version: None,
+            image_versions: Vec::new(),
+            require_contact: false,
+            kind: String::new(),
+            shipping_amount: r.get(10)?,
+            shipping_note: None,
+            custom_questions: Vec::new(),
+            opens_at: r.get(8)?,
+            allow_waitlist: false,
+            waitlist_count: 0,
+        })
+    })?;
+
+    let mut other_avail = false;
+    let mut other_cart_eligible = false;
+    let mut cur_counts: HashMap<String, usize> = HashMap::new();
+    let mut storefront_cart_any = false;
+
+    for row in rows {
+        let other = row?;
+        let cart_ok = is_cart_eligible(&other, now)
+            && effective_cart_max_quantity(&other, now, Some(max_sats)) > 0;
+        if cart_ok && !storefront_cart_any {
+            let entry = cur_counts
+                .entry(other.currency.to_ascii_uppercase())
+                .or_insert(0);
+            *entry += 1;
+            if *entry >= 2 {
+                storefront_cart_any = true;
+            }
+        }
+        if other.id != link.id {
+            if !other_avail
+                && matches!(
+                    availability(&other, now),
+                    LinkAvailability::Available { .. } | LinkAvailability::Scheduled { .. }
+                )
+            {
+                other_avail = true;
+            }
+            if !other_cart_eligible
+                && cart_ok
+                && other.currency.eq_ignore_ascii_case(&link.currency)
+            {
+                other_cart_eligible = true;
+            }
+        }
+    }
+
+    let has_other_active =
+        if !link.active || !matches!(availability(link, now), LinkAvailability::Available { .. }) {
+            other_avail
+        } else {
+            link.show_in_directory && other_avail
+        };
+    let cart_enabled = link.show_in_directory
+        && is_cart_eligible(link, now)
+        && effective_cart_max_quantity(link, now, Some(max_sats)) > 0
+        && other_cart_eligible;
+    let storefront_cart = link.show_in_directory && storefront_cart_any;
+
+    Ok(SiblingNavFlags {
+        has_other_active,
+        cart_enabled,
+        storefront_cart,
+    })
+}
+
 /// Count Pay Pages for `store_id` whose `sold_count` currently exceeds their
 /// configured `stock_limit`.
 pub fn count_oversold(conn: &Connection, store_id: &str) -> Result<i64, AppError> {
@@ -3246,6 +3372,42 @@ pub fn get_by_id(conn: &Connection, store_id: &str, id: &str) -> Result<Option<P
         hydrate_gallery_versions_one(conn, link)?;
     }
     Ok(row)
+}
+
+/// Batch-fetch payment links for `store_id` by ID in a single SQLite query
+/// without waitlist subqueries or gallery hydration (used inside the atomic
+/// `POST /pay/cart` write transaction to avoid 2N queries per cart checkout).
+pub fn get_by_ids(
+    conn: &Connection,
+    store_id: &str,
+    ids: &[&str],
+) -> Result<HashMap<String, PayLink>, AppError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let json_ids = serde_json::to_string(ids)
+        .map_err(|e| AppError::Internal(format!("json encode failed: {e}")))?;
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.store_id, p.slug, p.title, p.description, p.currency, p.fixed_amount,
+                p.presets_json, p.allow_custom, p.min_sats, p.max_sats, p.allow_note,
+                p.active, p.created_at, p.updated_at, p.return_url,
+                p.allow_quantity, p.max_quantity, p.stock_limit, p.sold_count,
+                p.closes_at, p.show_in_directory, p.hide_when_sold_out, p.sort_order,
+                img.version, p.require_contact, p.kind, p.shipping_amount, p.shipping_note,
+                p.custom_questions, p.opens_at, p.allow_waitlist,
+                0
+         FROM pay_links p
+         LEFT JOIN pay_link_images img ON img.link_id = p.id
+         WHERE p.store_id = ?1
+           AND p.id IN (SELECT value FROM json_each(?2))",
+    )?;
+    let rows = stmt.query_map(params![store_id, json_ids], row_to_link)?;
+    let mut map = HashMap::with_capacity(ids.len());
+    for row in rows {
+        let link = row?;
+        map.insert(link.id.clone(), link);
+    }
+    Ok(map)
 }
 
 /// Apply an owner partial update to an existing Pay Page (copy, price, flat
@@ -5758,21 +5920,28 @@ pub fn render_directory_html_full(
     let has_scheduled_drop = links
         .iter()
         .any(|l| matches!(availability(l, clock), LinkAvailability::Scheduled { .. }));
+    let pay_css_v = crate::routes::page_assets::pay_css_etag_hex();
     let drop_date_script = if has_scheduled_drop {
-        "<script src=\"/assets/pay-page.js\" defer></script>\n"
+        format!(
+            "<script src=\"/assets/pay-page.js?v={}\" defer></script>\n",
+            crate::routes::page_assets::pay_page_js_etag_hex()
+        )
     } else {
-        ""
+        String::new()
     };
     let cart_bar_and_script = if cart_enabled {
-        "<div id=\"cart-bar\" class=\"cart-bar hidden\" role=\"region\" aria-label=\"Shopping cart\">\n\
+        format!(
+            "<div id=\"cart-bar\" class=\"cart-bar hidden\" role=\"region\" aria-label=\"Shopping cart\">\n\
 <div class=\"cart-bar-inner\">\n\
 <div class=\"cart-bar-summary\" aria-live=\"polite\" aria-atomic=\"true\"><strong id=\"cart-bar-count\">0 items</strong><span id=\"cart-bar-total\" class=\"cart-bar-total\"></span></div>\n\
 <div class=\"cart-bar-actions\"><button type=\"button\" id=\"cart-bar-clear\" class=\"cart-clear-link\">Clear</button><a id=\"cart-bar-go\" class=\"btn primary cart-go-btn\" href=\"/pay/cart\">Review &amp; pay →</a></div>\n\
 </div>\n\
 </div>\n\
-<script src=\"/assets/pay-cart.js\" defer></script>\n"
+<script src=\"/assets/pay-cart.js?v={}\" defer></script>\n",
+            crate::routes::page_assets::pay_cart_js_etag_hex()
+        )
     } else {
-        ""
+        String::new()
     };
 
     format!(
@@ -5784,7 +5953,7 @@ pub fn render_directory_html_full(
 <meta name=\"color-scheme\" content=\"light dark\">\n\
 <meta name=\"robots\" content=\"noindex, nofollow\">\n\
 <title>Pay {safe_store}</title>\n\
-<link rel=\"stylesheet\" href=\"/assets/pay.css\">\n\
+<link rel=\"stylesheet\" href=\"/assets/pay.css?v={pay_css_v}\">\n\
 </head>\n\
 <body>\n\
 {main_open}\n\
@@ -6395,27 +6564,40 @@ pub fn render_link_html_with_opts(
         body
     };
 
+    let pay_css_v = crate::routes::page_assets::pay_css_etag_hex();
     let page_script = if image_srcs.len() > 1 || is_scheduled {
-        "<script src=\"/assets/pay-page.js\" defer></script>\n"
+        format!(
+            "<script src=\"/assets/pay-page.js?v={}\" defer></script>\n",
+            crate::routes::page_assets::pay_page_js_etag_hex()
+        )
     } else {
-        ""
+        String::new()
     };
     let qty_script = if load_qty_script {
-        "<script src=\"/assets/pay-qty.js\" defer></script>\n"
+        format!(
+            "<script src=\"/assets/pay-qty.js?v={}\" defer></script>\n",
+            crate::routes::page_assets::pay_qty_js_etag_hex()
+        )
     } else {
-        ""
+        String::new()
     };
     let cart_script = if show_item_cart || show_cart_pill || opts.open_limit_hit {
-        "<script src=\"/assets/pay-cart.js\" defer></script>\n"
+        format!(
+            "<script src=\"/assets/pay-cart.js?v={}\" defer></script>\n",
+            crate::routes::page_assets::pay_cart_js_etag_hex()
+        )
     } else {
-        ""
+        String::new()
     };
     let pow_script = if (is_available || (waitlist_active && opts.waitlist_status.is_none()))
         && opts.pow.is_some()
     {
-        "<script src=\"/assets/pay-pow.js\" defer></script>\n"
+        format!(
+            "<script src=\"/assets/pay-pow.js?v={}\" defer></script>\n",
+            crate::routes::page_assets::pay_pow_js_etag_hex()
+        )
     } else {
-        ""
+        String::new()
     };
     let footer_privacy = if link.require_contact {
         "Bitcoin payments cannot be reversed. Contact info is used only to fulfill your order."
@@ -6433,7 +6615,7 @@ pub fn render_link_html_with_opts(
 <meta name=\"color-scheme\" content=\"light dark\">\n\
 <meta name=\"robots\" content=\"noindex, nofollow\">\n\
 <title>{safe_title} — {safe_store}</title>\n\
-<link rel=\"stylesheet\" href=\"/assets/pay.css\">\n\
+<link rel=\"stylesheet\" href=\"/assets/pay.css?v={pay_css_v}\">\n\
 </head>\n\
 <body>\n\
 <main>\n\
@@ -6832,10 +7014,15 @@ pub fn render_cart_html(
 </div>\n"
     );
 
+    let pay_css_v = crate::routes::page_assets::pay_css_etag_hex();
+    let pay_cart_v = crate::routes::page_assets::pay_cart_js_etag_hex();
     let pow_script = if !opts.paused && !items.is_empty() && opts.pow.is_some() {
-        "<script src=\"/assets/pay-pow.js\" defer></script>\n"
+        format!(
+            "<script src=\"/assets/pay-pow.js?v={}\" defer></script>\n",
+            crate::routes::page_assets::pay_pow_js_etag_hex()
+        )
     } else {
-        ""
+        String::new()
     };
     let footer_privacy = if require_contact {
         "Bitcoin payments cannot be reversed. Contact info is used only to fulfill your order."
@@ -6852,7 +7039,7 @@ pub fn render_cart_html(
 <meta name=\"color-scheme\" content=\"light dark\">\n\
 <meta name=\"robots\" content=\"noindex, nofollow\">\n\
 <title>Your cart — {safe_store}</title>\n\
-<link rel=\"stylesheet\" href=\"/assets/pay.css\">\n\
+<link rel=\"stylesheet\" href=\"/assets/pay.css?v={pay_css_v}\">\n\
 </head>\n\
 <body>\n\
 <main data-cart-page=\"1\" data-had-query=\"{had_query_attr}\" data-paused=\"{paused_attr}\" data-currency=\"{safe_currency}\" data-max-items=\"{MAX_CART_ITEMS}\" data-max-units=\"{MAX_CART_TOTAL_UNITS}\">\n\
@@ -6869,7 +7056,7 @@ pub fn render_cart_html(
 <footer><span>{footer_privacy}</span><span>Easy Bitcoin Payments</span></footer>\n\
 </article>\n\
 </main>\n\
-<script src=\"/assets/pay-cart.js\" defer></script>\n\
+<script src=\"/assets/pay-cart.js?v={pay_cart_v}\" defer></script>\n\
 {pow_script}\
 </body>\n\
 </html>"
@@ -6906,6 +7093,7 @@ pub fn render_notice_html(
         }
         _ => String::new(),
     };
+    let pay_css_v = crate::routes::page_assets::pay_css_etag_hex();
     format!(
         "<!doctype html>\n\
 <html lang=\"en\">\n\
@@ -6915,7 +7103,7 @@ pub fn render_notice_html(
 <meta name=\"color-scheme\" content=\"light dark\">\n\
 <meta name=\"robots\" content=\"noindex, nofollow\">\n\
 <title>{safe_heading} — {safe_store}</title>\n\
-<link rel=\"stylesheet\" href=\"/assets/pay.css\">\n\
+<link rel=\"stylesheet\" href=\"/assets/pay.css?v={pay_css_v}\">\n\
 </head>\n\
 <body>\n\
 <main>\n\
@@ -8620,7 +8808,11 @@ mod tests {
         assert!(html.contains("data-unit=\"15.50\" data-currency=\"USD\""));
         assert!(html.contains("id=\"qty-total\""));
         assert!(html.contains("id=\"pay-submit-btn\""));
-        assert!(html.contains("<script src=\"/assets/pay-qty.js\" defer></script>"));
+        let qty_script = format!(
+            "<script src=\"/assets/pay-qty.js?v={}\" defer></script>",
+            crate::routes::page_assets::pay_qty_js_etag_hex()
+        );
+        assert!(html.contains(&qty_script));
         assert!(!html.contains("style=\""));
         assert!(!html.contains("<style>"));
 
@@ -8662,6 +8854,10 @@ mod tests {
     fn fuzz_render_rich_image_and_directory_xss() {
         use crate::fuzz::{cases, Rng};
 
+        let expected_qty_script = format!(
+            "<script src=\"/assets/pay-qty.js?v={}\" defer></script>",
+            crate::routes::page_assets::pay_qty_js_etag_hex()
+        );
         let payloads = [
             "\" onerror=\"alert(1)",
             "javascript:alert(1)",
@@ -8727,9 +8923,7 @@ mod tests {
                 for (idx, _) in lower.match_indices("<script") {
                     let tail = &doc[idx..];
                     assert!(
-                        kind == "page"
-                            && tail
-                                .starts_with("<script src=\"/assets/pay-qty.js\" defer></script>"),
+                        kind == "page" && tail.starts_with(&expected_qty_script),
                         "{kind} case {case}: unexpected <script tag: {tail:?}"
                     );
                 }
@@ -10382,7 +10576,15 @@ mod tests {
         assert!(!dir_two.contains("data-slug=\"tip\""));
         assert!(dir_two.contains("id=\"cart-bar\""));
         assert!(dir_two.contains("class=\"cart-bar-summary\" aria-live=\"polite\""));
-        assert!(dir_two.contains("<script src=\"/assets/pay-cart.js\" defer></script>"));
+        let expected_cart_script = format!(
+            "<script src=\"/assets/pay-cart.js?v={}\" defer></script>",
+            crate::routes::page_assets::pay_cart_js_etag_hex()
+        );
+        let expected_pow_script = format!(
+            "<script src=\"/assets/pay-pow.js?v={}\" defer></script>",
+            crate::routes::page_assets::pay_pow_js_etag_hex()
+        );
+        assert!(dir_two.contains(&expected_cart_script));
         assert!(!dir_two.contains("style=\""));
 
         // Paused storefront suppresses cart chrome even with 2 fixed items.
@@ -10425,7 +10627,7 @@ mod tests {
         assert!(page_on.contains("id=\"cart-header-pill\""));
         assert!(page_on.contains("id=\"item-cart-box\""));
         assert!(page_on.contains("id=\"item-add-cart-btn\""));
-        assert!(page_on.contains("<script src=\"/assets/pay-cart.js\" defer></script>"));
+        assert!(page_on.contains(&expected_cart_script));
 
         // Cart review page renders escaped items, hidden spec, notices, PoW, contact, note, zero inline style.
         let pow = crate::pow::issue("cart", 1_700_000_000);
@@ -10479,8 +10681,8 @@ mod tests {
         assert!(cart_html.contains("value=\"buyer@example.com\""));
         assert!(cart_html.contains("value=\"Leave at door\""));
         assert!(cart_html.contains("name=\"pow_challenge\""));
-        assert!(cart_html.contains("<script src=\"/assets/pay-cart.js\" defer></script>"));
-        assert!(cart_html.contains("<script src=\"/assets/pay-pow.js\" defer></script>"));
+        assert!(cart_html.contains(&expected_cart_script));
+        assert!(cart_html.contains(&expected_pow_script));
         assert!(!cart_html.contains("style=\""));
         assert!(!cart_html.contains("<style>"));
 

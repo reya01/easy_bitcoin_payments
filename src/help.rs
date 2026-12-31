@@ -1684,30 +1684,17 @@ fn phrase_hit(phrase: &str, text: &str) -> bool {
     phrase.len() >= 4 && text.contains(phrase)
 }
 
-/// Deterministic plain-language search over the answer book.
-///
-/// All words that exist in the answer book must match somewhere (so a topic
-/// matching more of the query ranks first); unknown words are ignored. A full
-/// phrase match in a title, question or keyword gets a strong bonus. Empty or
-/// stop-word-only queries return every topic in curated order.
-pub fn search(query: &str) -> Vec<&'static Topic> {
-    let tokens = content_tokens(query);
-    if tokens.is_empty() {
-        return TOPICS.iter().collect();
-    }
-    let phrase = normalize(query);
-    let phrase = phrase.trim();
+struct Hay {
+    title: String,
+    questions: Vec<String>,
+    keywords: Vec<String>,
+    cause: String,
+    details: String,
+    steps: String,
+}
 
-    // Precompute each topic's normalized haystacks once.
-    struct Hay {
-        title: String,
-        questions: Vec<String>,
-        keywords: Vec<String>,
-        cause: String,
-        details: String,
-        steps: String,
-    }
-    let hays: Vec<Hay> = TOPICS
+static SEARCH_HAYS: std::sync::LazyLock<Vec<Hay>> = std::sync::LazyLock::new(|| {
+    TOPICS
         .iter()
         .map(|t| Hay {
             title: normalize(t.title),
@@ -1723,7 +1710,24 @@ pub fn search(query: &str) -> Vec<&'static Topic> {
                     .join(" "),
             ),
         })
-        .collect();
+        .collect()
+});
+
+/// Deterministic plain-language search over the answer book.
+///
+/// All words that exist in the answer book must match somewhere (so a topic
+/// matching more of the query ranks first); unknown words are ignored. A full
+/// phrase match in a title, question or keyword gets a strong bonus. Empty or
+/// stop-word-only queries return every topic in curated order.
+pub fn search(query: &str) -> Vec<&'static Topic> {
+    let tokens = content_tokens(query);
+    if tokens.is_empty() {
+        return TOPICS.iter().collect();
+    }
+    let phrase = normalize(query);
+    let phrase = phrase.trim();
+
+    let hays = &*SEARCH_HAYS;
 
     let score_token = |hay: &Hay, tok: &str| -> i64 {
         let mut score = 0i64;

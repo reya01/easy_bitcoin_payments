@@ -571,13 +571,13 @@ function show(name) {
   if (name === "hooks") { PAGE.deliveries = 0; loadDeliveries(); loadKeylock(); loadCustomWebhooks(); }
   // The emergency answer is fetched ahead, so the section is usually ready when it is opened.
   if (name === "set") {
-    PAGE.audit = 0; loadAudit(); loadPayout(); loadExit();
+    PAGE.audit = 0; loadAudit(); loadPayout(); loadExit(true);
     if (OD.st && OD_BUSY.indexOf(OD.st.step) >= 0) loadAddress();
     else staleLoad("address", loadAddress);
     staleLoad("brand", loadBrand); staleLoad("branta", loadBranta);
     if ($("tf-codes")) openFold("tf-codes");
   } else odStopPoll();
-  if (name === "home" || name === "set" || name === "alerts") {
+  if (name === "home" || name === "alerts") {
     if (FRESH.phone && (Date.now() - FRESH.phone) < TAB_FRESH_MS && LAST_PHONE) {
       applyPhone(LAST_PHONE, false);
     } else {
@@ -621,6 +621,9 @@ function signedOut() {
   if (typeof odStopPoll === "function") odStopPoll();
   if (typeof invStopWatch === "function") invStopWatch();
   if (typeof exTimer !== "undefined" && exTimer) { clearInterval(exTimer); exTimer = null; }
+  if (typeof exInflight !== "undefined") exInflight = false;
+  if (typeof exLastAt !== "undefined") exLastAt = 0;
+  if (typeof TEST_PROMPT_PAID !== "undefined") TEST_PROMPT_PAID = false;
   LAST_PHONE = null; LAST_VERSION = null;
   if (typeof HOME_AN !== "undefined") { HOME_AN.win = "d30"; HOME_AN.data = null; }
   Object.keys(GEN).forEach(function (k) { GEN[k]++; });
@@ -645,7 +648,25 @@ function signedOut() {
   $("login-pk").classList.add("hidden"); $("login-pk-moved").classList.add("hidden"); $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden");
   applyLoginPasskeyFirst(); show("login");
 }
-function signedIn(token) { clearFresh(); csrf = token; staleLoad("twofa", loadTwofa); staleLoad("invSettings", loadInvSettings); staleLoad("payLinks", loadPayLinks); renderSoundCard(); $("tabs").classList.remove("hidden"); $("logout").classList.remove("hidden"); $("base").textContent = location.origin; show(location.hash === "#test" ? "orders" : "home"); if (location.hash === "#test") { try { $("tp-sats").focus(); } catch (e) {} } }
+function signedIn(token, session) {
+  clearFresh();
+  csrf = token;
+  if (session) {
+    FRESH.twofa = Date.now();
+    renderPause();
+    renderPrompt();
+  } else {
+    staleLoad("twofa", loadTwofa);
+  }
+  staleLoad("invSettings", loadInvSettings);
+  staleLoad("payLinks", loadPayLinks);
+  renderSoundCard();
+  $("tabs").classList.remove("hidden");
+  $("logout").classList.remove("hidden");
+  $("base").textContent = location.origin;
+  show(location.hash === "#test" ? "orders" : "home");
+  if (location.hash === "#test") { try { $("tp-sats").focus(); } catch (e) {} }
+}
 
 function boot() {
   fetch("/admin/session", { credentials: "same-origin" }).then(function (r) { return r.json(); }).then(function (s) {
@@ -654,7 +675,7 @@ function boot() {
       twofaOn = !!s.twofa; twofaDeclined = !!s.twofa_declined; paused = !!s.paused; passkeysOn = !!s.passkeys; passkeyFirstOn = !!s.passkey_first;
       applyTwofa(twofaOn, twofaDeclined);
       decoratePasskeyInputs();
-      return signedIn(s.csrf);
+      return signedIn(s.csrf, s);
     }
     $("nopw").classList.toggle("hidden", !!s.password_set);
     applyLoginPasskeyFirst();
@@ -1548,13 +1569,18 @@ var KIND = { sweep: "Transfer to your wallet", sweep_ark: "Transfer to your wall
 // Optional first-payment check on Home: shown until one payment has been paid
 // or the owner skips it. Never blocks anything. "Skip" is remembered only in this browser.
 var TEST_SKIP_KEY = "ebp_test_payment_skipped";
+var TEST_PROMPT_PAID = false;
 function testSkipped() { try { return localStorage.getItem(TEST_SKIP_KEY) === "1"; } catch (e) { return false; } }
-function loadTestPrompt() {
+function loadTestPrompt(paymentsCounted) {
   var c = $("test-prompt");
-  if (testSkipped()) { c.classList.add("hidden"); return; }
+  if (testSkipped() || TEST_PROMPT_PAID || Number(paymentsCounted || 0) > 0) {
+    if (Number(paymentsCounted || 0) > 0) TEST_PROMPT_PAID = true;
+    c.classList.add("hidden");
+    return;
+  }
   Promise.all([api("GET", "/api/v1/invoices?status=paid&limit=1"), api("GET", "/api/v1/invoices?status=overpaid&limit=1")]).then(function (r) {
     clear(c);
-    if (r[0].length || r[1].length) { c.classList.add("hidden"); return; }
+    if (r[0].length || r[1].length) { TEST_PROMPT_PAID = true; c.classList.add("hidden"); return; }
     c.appendChild(el("h3", "Test payment: not done yet (optional)"));
     c.appendChild(el("p", "Pay yourself 1,000 sats over Lightning to check that your server really receives money. It takes about a minute. You need a Lightning wallet with a few spare sats for the network fee.", "muted"));
     c.appendChild(el("p", EBP_MODE === "live" ? "This server uses real money. The 1,000 sats are a real payment: they land on your server like any other sale and are paid out to your own wallet later." : "This is a test server, so the coins are play money.", "muted"));
@@ -2041,7 +2067,7 @@ function loadHome() {
     if (document.activeElement !== $("cur-select")) renderCurrency();
     if (!$("fold-sources") || !$("fold-sources").open || !$("src-card").contains(document.activeElement)) renderPriceSources();
     tpPreview();
-    loadTestPrompt();
+    loadTestPrompt(Number((s.counters || {}).payments_counted || 0));
     var conn = s.connections || {};
     updateConnectSubtitles(
       typeof conn.shop_notifications === "boolean" ? conn.shop_notifications : null,
@@ -3588,7 +3614,7 @@ function loadTwofa() {
     passkeysOn = !!s.passkeys; passkeyFirstOn = !!s.passkey_first; passkeyFirstLogin = !!s.passkey_first_login; decoratePasskeyInputs();
     if (clicksAtStart === pauseClicks) { paused = !!s.paused; renderPause(); }
     renderPrompt();
-    if (!twofaBusy) renderTwofaCard();
+    if (!twofaBusy && !$("v-set").classList.contains("hidden")) renderTwofaCard();
   }).catch(function () { if (g === GEN.twofa) delete FRESH.twofa; });
 }
 var twofaBusy = false;
@@ -4154,7 +4180,7 @@ function loadAudit() {
 }
 
 // ---- Emergency withdrawal (Settings). Folded away; nothing starts on its own.
-var exState = null, exTimer = null, exAddrShown = "", exAddrBusy = false;
+var exState = null, exTimer = null, exAddrShown = "", exAddrBusy = false, exInflight = false, exLastAt = 0;
 
 // A quick look at the address while typing. It cannot check the ending of an address
 // (the server does that when you press Start, before anything is spent), but it
@@ -4238,8 +4264,12 @@ function syncStartFold(opted, running) {
 // The status answer comes from the wallet and can take a few seconds. Until the first answer the
 // section says so, instead of showing only the warning box.
 function exLoaded() { var l = $("ex-loading"); if (l) l.classList.add("hidden"); }
-function loadExit() {
+function loadExit(force) {
+  if (!force && (exInflight || (exLastAt && Date.now() - exLastAt < 10000))) return;
+  exInflight = true;
   api("POST", "/admin/exit/status", {}).then(function (s) {
+    exInflight = false;
+    exLastAt = Date.now();
     exLoaded();
     exState = s;
     var f = $("ex-facts"); clear(f);
@@ -4287,7 +4317,7 @@ function loadExit() {
     r.title = s.unpriceable ? "Coins that arrived over Lightning cannot be priced for an emergency withdrawal until a refresh turns them into standard coins. A refresh costs at most a few hundred sats and nothing leaves your server." : "";
     if (s.unpriceable && !running && !exPrepared && !s.preparing_since) {
       exPrepared = true;
-      api("POST", "/admin/exit/prepare", {}).then(function () { setTimeout(loadExit, 3000); }).catch(function () {});
+      api("POST", "/admin/exit/prepare", {}).then(function () { setTimeout(function () { loadExit(true); }, 3000); }).catch(function () {});
     }
     var canGo = !running && s.allowed && s.two_step_on;
     // Fee money can be set aside ahead of time, even when a withdrawal is not
@@ -4376,11 +4406,14 @@ function loadExit() {
     else { nx.textContent = "You are set. Nothing more to do now. If you ever need it, open \u201CStart an emergency withdrawal\u201D at the bottom."; nx.className = "msg ok"; }
     syncStartFold(opted, running);
     exReady();
-  }).catch(function (e) { exLoaded(); say("exo-msg", e.message, true); });
+  }).catch(function (e) { exInflight = false; exLoaded(); say("exo-msg", e.message, true); });
 }
 $("ex-box").addEventListener("toggle", function () {
   if (exTimer) { clearInterval(exTimer); exTimer = null; }
-  if ($("ex-box").open) { loadExit(); exTimer = setInterval(loadExit, 60000); }
+  if ($("ex-box").open) {
+    loadExit(false);
+    exTimer = setInterval(function () { if (!document.hidden && $("ex-box").open) loadExit(true); }, 60000);
+  }
 });
 ["ex-ok", "ex-pw", "ex-code", "ex-dest"].forEach(function (id) { $(id).addEventListener("input", exReady); $(id).addEventListener("change", exReady); });
 $("ex-get-addr").addEventListener("click", exFetchAddr);
@@ -4392,7 +4425,7 @@ function exAction(path, extra, button, pre) {
   return api("POST", path, body).then(function (r) {
     $(pre + "-pw").value = ""; $(pre + "-code").value = "";
     say(pre === "ex" ? "ex-msg" : "exl-msg", r.message || "Done.");
-    loadExit();
+    loadExit(true);
   }).catch(function (e) { say(pre === "ex" ? "ex-msg" : "exl-msg", e.message, true); }).then(function () { button.disabled = false; exReady(); });
 }
 $("ex-start").addEventListener("click", function () { exAction("/admin/exit/start", { understood: $("ex-ok").checked }, $("ex-start")); });
@@ -4408,7 +4441,7 @@ function exOptIn(on, pwId, codeId, btn) {
   api("POST", "/admin/exit/optin", { on: on, admin_password: $(pwId).value, code: $(codeId).value.trim() }).then(function (r) {
     $(pwId).value = ""; $(codeId).value = "";
     say("exo-msg", r.message || "Done.");
-    loadExit(); loadPayout();
+    loadExit(true); loadPayout();
   }).catch(function (e) { say("exo-msg", e.message, true); }).then(function () { btn.disabled = false; });
 }
 $("exo-on").addEventListener("click", function () { exOptIn(true, "exo-pw", "exo-code", $("exo-on")); });

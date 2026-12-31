@@ -518,6 +518,7 @@ pub fn render_receipt_html(
         String::new()
     };
 
+    let print_css_v = crate::routes::page_assets::invoice_print_css_etag_hex();
     format!(
         "<!doctype html>\n\
 <html lang=\"en\">\n\
@@ -526,7 +527,7 @@ pub fn render_receipt_html(
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <meta name=\"robots\" content=\"noindex, nofollow\">\n\
 <title>Payment receipt — {safe_store}</title>\n\
-<link rel=\"stylesheet\" href=\"/assets/invoice-print.css\">\n\
+<link rel=\"stylesheet\" href=\"/assets/invoice-print.css?v={print_css_v}\">\n\
 </head>\n\
 <body>\n\
 <main>\n\
@@ -557,14 +558,16 @@ pub fn render_receipt_html(
 /// whether a receipt exists, and carries zero user data, scripts, or external
 /// assets.
 pub fn render_receipt_unavailable_html() -> String {
-    "<!doctype html>\n\
+    let print_css_v = crate::routes::page_assets::invoice_print_css_etag_hex();
+    format!(
+        "<!doctype html>\n\
 <html lang=\"en\">\n\
 <head>\n\
 <meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <meta name=\"robots\" content=\"noindex, nofollow\">\n\
 <title>Receipt not available</title>\n\
-<link rel=\"stylesheet\" href=\"/assets/invoice-print.css\">\n\
+<link rel=\"stylesheet\" href=\"/assets/invoice-print.css?v={print_css_v}\">\n\
 </head>\n\
 <body>\n\
 <main>\n\
@@ -576,7 +579,7 @@ pub fn render_receipt_unavailable_html() -> String {
 </main>\n\
 </body>\n\
 </html>"
-        .to_string()
+    )
 }
 
 #[cfg(test)]

@@ -167,6 +167,10 @@ pub async fn save(
         })
         .await?;
 
+    if enabled {
+        br::wake_worker();
+    }
+
     view(&state).await
 }
 

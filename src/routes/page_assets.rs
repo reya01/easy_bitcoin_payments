@@ -67,6 +67,10 @@ impl StaticAsset {
         }
     }
 
+    pub(crate) fn body(&'static self) -> &'static [u8] {
+        self.body
+    }
+
     pub(crate) fn etag_hex(&'static self) -> &'static str {
         self.etag
             .to_str()
@@ -133,15 +137,16 @@ pub(crate) fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
 
 macro_rules! static_asset {
     ($name:ident, $ct:expr, $cc:expr, $bytes:expr) => {
-        static $name: StaticAsset = {
+        static $name: $crate::routes::page_assets::StaticAsset = {
             const BODY: &[u8] = $bytes;
-            fn etag() -> HeaderValue {
-                etag_header(BODY)
+            fn etag() -> axum::http::HeaderValue {
+                $crate::routes::page_assets::etag_header(BODY)
             }
-            StaticAsset::new($ct, $cc, BODY, etag)
+            $crate::routes::page_assets::StaticAsset::new($ct, $cc, BODY, etag)
         };
     };
 }
+pub(crate) use static_asset;
 
 static_asset!(
     CHECKOUT_JS,
@@ -228,6 +233,46 @@ pub(crate) fn checkout_js_etag_hex() -> &'static str {
 
 pub(crate) fn checkout_css_etag_hex() -> &'static str {
     CHECKOUT_CSS.etag_hex()
+}
+
+pub(crate) fn dashboard_js_etag_hex() -> &'static str {
+    DASHBOARD_JS.etag_hex()
+}
+
+pub(crate) fn dashboard_css_etag_hex() -> &'static str {
+    DASHBOARD_CSS.etag_hex()
+}
+
+pub(crate) fn setup_js_etag_hex() -> &'static str {
+    SETUP_JS.etag_hex()
+}
+
+pub(crate) fn setup_css_etag_hex() -> &'static str {
+    SETUP_CSS.etag_hex()
+}
+
+pub(crate) fn invoice_print_css_etag_hex() -> &'static str {
+    INVOICE_PRINT_CSS.etag_hex()
+}
+
+pub(crate) fn pay_css_etag_hex() -> &'static str {
+    PAY_CSS.etag_hex()
+}
+
+pub(crate) fn pay_pow_js_etag_hex() -> &'static str {
+    PAY_POW_JS.etag_hex()
+}
+
+pub(crate) fn pay_qty_js_etag_hex() -> &'static str {
+    PAY_QTY_JS.etag_hex()
+}
+
+pub(crate) fn pay_cart_js_etag_hex() -> &'static str {
+    PAY_CART_JS.etag_hex()
+}
+
+pub(crate) fn pay_page_js_etag_hex() -> &'static str {
+    PAY_PAGE_JS.etag_hex()
 }
 
 pub async fn checkout_js(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Response {

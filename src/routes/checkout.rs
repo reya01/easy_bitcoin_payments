@@ -3,10 +3,11 @@
 //! Bitcoin payments and shows no combined "one code" link.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue},
     response::Response,
@@ -19,156 +20,167 @@ use crate::{
     invoice,
     routes::{
         page_assets::{
-            checkout_css_etag_hex, checkout_js_etag_hex, etag_header, if_none_match, StaticAsset,
-            VersionQuery,
+            checkout_css_etag_hex, checkout_js_etag_hex, etag_header, if_none_match, static_asset,
+            StaticAsset, VersionQuery,
         },
         AppState,
     },
 };
 
-macro_rules! checkout_asset {
-    ($name:ident, $ct:expr, $cc:expr, $bytes:expr) => {
-        static $name: StaticAsset = {
-            const BODY: &[u8] = $bytes;
-            fn etag() -> HeaderValue {
-                etag_header(BODY)
-            }
-            StaticAsset::new($ct, $cc, BODY, etag)
-        };
-    };
-}
-
 const PNG: &str = "image/png";
 const WEBP: &str = "image/webp";
 const MASCOT_CACHE: &str = "public, max-age=86400";
 
-checkout_asset!(
+static_asset!(
     QR_JS,
     "application/javascript; charset=utf-8",
     "public, max-age=3600",
     include_bytes!("../../assets/qr.js")
 );
-checkout_asset!(
+static_asset!(
     CHECKOUT_HTML,
     "text/html; charset=utf-8",
     "no-cache",
     include_bytes!("../../assets/checkout.html")
 );
-checkout_asset!(
+
+static CHECKOUT_HTML_VERSIONED: LazyLock<String> = LazyLock::new(|| {
+    std::str::from_utf8(CHECKOUT_HTML.body())
+        .expect("checkout.html is valid UTF-8")
+        .replacen(
+            "href=\"/assets/checkout.css\"",
+            &format!(
+                "href=\"/assets/checkout.css?v={}\"",
+                checkout_css_etag_hex()
+            ),
+            1,
+        )
+        .replacen(
+            "src=\"/assets/checkout.js\"",
+            &format!("src=\"/assets/checkout.js?v={}\"", checkout_js_etag_hex()),
+            1,
+        )
+});
+
+pub(crate) fn qr_js_etag_hex() -> &'static str {
+    QR_JS.etag_hex()
+}
+
+static_asset!(
     MASCOT_SIR_BODY,
     PNG,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/sir-body.png")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_SIR_ARM,
     PNG,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/sir-arm.png")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_UFO_TOP,
     PNG,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/ufo-top.png")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_UFO_BEAM,
     PNG,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/ufo-beam.png")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_FANCY_BODY,
     PNG,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/fancy-body.png")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_FANCY_HAT,
     PNG,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/fancy-hat.png")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_ACRO,
     PNG,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/acro.png")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_SURFER,
     PNG,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/surfer.png")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_LIFTER,
     PNG,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/lifter.png")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_DJ,
     PNG,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/dj.png")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_COZY,
     PNG,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/cozy.png")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_DRUMS,
     PNG,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/drums.png")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_PLANET,
     PNG,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/planet.png")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_EBP_SURFER,
     WEBP,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/ebp-surfer.webp")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_EBP_COOL,
     WEBP,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/ebp-cool.webp")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_REGISTER_CAT,
     WEBP,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/register-cat.webp")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_DA_BOY_BITCOIN,
     WEBP,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/da-boy-bitcoin.webp")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_JUDGE,
     WEBP,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/judge.webp")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_DAD,
     WEBP,
     MASCOT_CACHE,
     include_bytes!("../../assets/mascot/dad.webp")
 );
-checkout_asset!(
+static_asset!(
     MASCOT_SATOSHI,
     WEBP,
     MASCOT_CACHE,
@@ -412,21 +424,6 @@ fn parse_checkout_meta(
     }
 }
 
-fn invoice_checkout_flags(
-    conn: &rusqlite::Connection,
-    invoice_id: &str,
-    store_id: &str,
-) -> rusqlite::Result<(bool, bool)> {
-    conn.query_row(
-        "SELECT COALESCE(i.source, '') = 'pay_link',
-                EXISTS(SELECT 1 FROM invoice_contacts WHERE invoice_id = i.id AND store_id = i.store_id)
-         FROM invoices i
-         WHERE i.id = ?1 AND i.store_id = ?2",
-        rusqlite::params![invoice_id, store_id],
-        |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? != 0)),
-    )
-}
-
 /// Server-rendered checkout page (`/i/{id}`): hydrates the initial store name,
 /// amount, sats, test/real banner, address, and pure-Rust QR `<img src="/i/{id}/qr/...">`
 /// directly in Rust on first paint (still works with JS off), while keeping ETag/304
@@ -441,10 +438,10 @@ pub async fn page(
     let found = app
         .db
         .call(move |c| {
-            let Some((inv, store_name)) = invoice::get_public(c, &lookup_id)? else {
+            let Some(pub_inv) = invoice::get_public_with_flags(c, &lookup_id)? else {
                 return Ok(None);
             };
-            let inv = invoice::with_display_expiry(inv, now);
+            let inv = invoice::with_display_expiry(pub_inv.invoice, now);
             let bolt11 = ln_bolt11(c, &inv.id)?;
             let topup_open = if inv.status == crate::models::InvoiceStatus::Underpaid {
                 invoice::topup_closes_at(c, &inv)?.is_some_and(|t| now <= t)
@@ -452,16 +449,16 @@ pub async fn page(
                 false
             };
             let receipt_url = best_effort_receipt_url(c, &inv);
-            let (is_pay_link, has_contact) = invoice_checkout_flags(c, &inv.id, &inv.store_id)?;
+            let is_pay_link = pub_inv.source == "pay_link";
             let cart_retry_spec = load_cart_retry_spec(c, &inv, is_pay_link);
             Ok(Some((
                 inv,
-                store_name,
+                pub_inv.store_name,
                 bolt11,
                 topup_open,
                 receipt_url,
                 is_pay_link,
-                has_contact,
+                pub_inv.has_contact,
                 cart_retry_spec,
             )))
         })
@@ -483,20 +480,7 @@ pub async fn page(
     };
     let meta = parse_checkout_meta(&inv, is_pay_link, db_has_contact, cart_retry_spec);
 
-    let mut html = include_str!("../../assets/checkout.html").to_string();
-    html = html.replacen(
-        "href=\"/assets/checkout.css\"",
-        &format!(
-            "href=\"/assets/checkout.css?v={}\"",
-            checkout_css_etag_hex()
-        ),
-        1,
-    );
-    html = html.replacen(
-        "src=\"/assets/checkout.js\"",
-        &format!("src=\"/assets/checkout.js?v={}\"", checkout_js_etag_hex()),
-        1,
-    );
+    let mut html = CHECKOUT_HTML_VERSIONED.clone();
     let banner_html = if app.config.mode == "test" {
         "<div class=\"test-banner\" id=\"test-banner\" role=\"note\" title=\"Signet is a practice version of Bitcoin whose coins have no value.\">TEST MODE: play money (signet). Nothing here is real.</div>"
     } else {
@@ -818,12 +802,12 @@ pub async fn page(
 }
 
 /// Bounded cache of generated QR SVGs keyed by the exact payload string.
-/// Stores `Arc<str>` + precomputed `ETag` so cache hits neither clone SVG
-/// strings nor re-hash them, and cache misses generate off the async worker
-/// pool via `spawn_blocking`.
+/// Stores `Bytes` + precomputed `ETag` so cache hits neither copy SVG bytes
+/// nor re-hash them, and cache misses generate off the async worker pool via
+/// `spawn_blocking`.
 struct CachedQr {
     at: Instant,
-    svg: Arc<str>,
+    svg: Bytes,
     etag: HeaderValue,
 }
 
@@ -832,12 +816,12 @@ const QR_CACHE_TTL: Duration = Duration::from_secs(300);
 static QR_CACHE: LazyLock<Mutex<HashMap<String, CachedQr>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-async fn qr_svg_cached(payload: String) -> Result<(Arc<str>, HeaderValue), AppError> {
+async fn qr_svg_cached(payload: String) -> Result<(Bytes, HeaderValue), AppError> {
     {
         let cache = QR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = cache.get(payload.as_str()) {
             if entry.at.elapsed() < QR_CACHE_TTL {
-                return Ok((Arc::clone(&entry.svg), entry.etag.clone()));
+                return Ok((entry.svg.clone(), entry.etag.clone()));
             }
         }
     }
@@ -845,7 +829,7 @@ async fn qr_svg_cached(payload: String) -> Result<(Arc<str>, HeaderValue), AppEr
     let (svg, etag) = tokio::task::spawn_blocking(move || {
         let svg = crate::qr::svg(&payload_for_task)?;
         let etag = etag_header(svg.as_bytes());
-        Ok::<_, &'static str>((Arc::<str>::from(svg), etag))
+        Ok::<_, &'static str>((Bytes::from(svg.into_bytes()), etag))
     })
     .await
     .map_err(|e| AppError::Internal(format!("qr task failed: {e}")))?
@@ -859,7 +843,7 @@ async fn qr_svg_cached(payload: String) -> Result<(Arc<str>, HeaderValue), AppEr
         payload,
         CachedQr {
             at: Instant::now(),
-            svg: Arc::clone(&svg),
+            svg: svg.clone(),
             etag: etag.clone(),
         },
     );
@@ -904,10 +888,10 @@ pub async fn qr_svg(
     let found = app
         .db
         .call(move |c| {
-            let Some((inv, _store_name)) = invoice::get_public(c, &lookup_id)? else {
+            let Some(pub_inv) = invoice::get_public_with_flags(c, &lookup_id)? else {
                 return Ok(None);
             };
-            let inv = invoice::with_display_expiry(inv, now);
+            let inv = invoice::with_display_expiry(pub_inv.invoice, now);
             let is_underpaid = inv.status == crate::models::InvoiceStatus::Underpaid;
             let topup_closes = if is_underpaid {
                 invoice::topup_closes_at(c, &inv)?
@@ -926,23 +910,14 @@ pub async fn qr_svg(
             // register BOLT11 at creation, so viewing the Ark QR registers the
             // Ark address on demand (deduped in `branta_outbox`, pure SQLite,
             // zero network I/O, never fails QR rendering). Skip on `HEAD` probes
-            // and skip the extra source lookup completely when Branta is off.
+            // and skip when Branta is off.
             if allow_lazy_branta
                 && payable
                 && rail_for_db == "ark.svg"
                 && !inv.ark_address.is_empty()
                 && crate::branta::is_enabled(c).unwrap_or(false)
             {
-                let raw_source: Option<String> = c
-                    .query_row(
-                        "SELECT source FROM invoices WHERE id = ?1",
-                        rusqlite::params![&inv.id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let branta_source = crate::branta::source_for_invoice_source(
-                    raw_source.as_deref().unwrap_or("shop"),
-                );
+                let branta_source = crate::branta::source_for_invoice_source(&pub_inv.source);
                 let ark_exp = if is_underpaid {
                     topup_closes.unwrap_or(inv.expires_at).min(inv.expires_at)
                 } else {
@@ -1007,7 +982,7 @@ pub async fn qr_svg(
             (CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
             (ETAG, etag),
         ],
-        svg.as_bytes().to_vec(),
+        svg,
     )
         .into_response())
 }
@@ -1044,10 +1019,10 @@ pub async fn invoice_json(
     ) = app
         .db
         .call(move |c| {
-            let Some((inv, store_name)) = invoice::get_public(c, &id)? else {
+            let Some(pub_inv) = invoice::get_public_with_flags(c, &id)? else {
                 return Ok(None);
             };
-            let inv = invoice::with_display_expiry(inv, now);
+            let inv = invoice::with_display_expiry(pub_inv.invoice, now);
             let bolt11 = ln_bolt11(c, &inv.id)?;
             let topup_open = if inv.status == crate::models::InvoiceStatus::Underpaid {
                 invoice::topup_closes_at(c, &inv)?.is_some_and(|t| now <= t)
@@ -1056,17 +1031,17 @@ pub async fn invoice_json(
             };
             let brand = crate::brand::view(c)?;
             let receipt_url = best_effort_receipt_url(c, &inv);
-            let (is_pay_link, has_contact) = invoice_checkout_flags(c, &inv.id, &inv.store_id)?;
+            let is_pay_link = pub_inv.source == "pay_link";
             let cart_retry_spec = load_cart_retry_spec(c, &inv, is_pay_link);
             Ok(Some((
                 inv,
-                store_name,
+                pub_inv.store_name,
                 bolt11,
                 topup_open,
                 brand,
                 receipt_url,
                 is_pay_link,
-                has_contact,
+                pub_inv.has_contact,
                 cart_retry_spec,
             )))
         })
@@ -1104,7 +1079,7 @@ pub async fn invoice_json(
                 Some(serde_json::json!({
                     "bolt11": b,
                     "fee_estimate_sat": meta.fee,
-                    "qr_svg": qr_svg.as_deref(),
+                    "qr_svg": qr_svg.as_deref().and_then(|s| std::str::from_utf8(s).ok()),
                 }))
             }
             None => None,
@@ -1126,7 +1101,7 @@ pub async fn invoice_json(
             "store_name": store_name, "status": inv.status.as_str(), "amount_sats": inv.amount_sats,
             "fiat_currency": inv.fiat_currency, "fiat_amount": inv.fiat_amount,
             "ark_address": ark_address,
-            "ark_qr_svg": ark_qr_svg.as_deref(),
+            "ark_qr_svg": ark_qr_svg.as_deref().and_then(|s| std::str::from_utf8(s).ok()),
             "expires_at_unix": inv.expires_at,
             "lightning": lightning,
             "test_mode": app.config.mode == "test",
@@ -1312,7 +1287,7 @@ pub async fn status(
 
 async fn status_body(app: &AppState, id: String) -> Result<serde_json::Value, AppError> {
     let now = crate::util::now_unix();
-    let (inv, receipt_url) = app
+    let (inv, receipt_url, topup_closes_at) = app
         .db
         .call(move |c| {
             let Some(inv) = invoice::get_by_id(c, &id)? else {
@@ -1320,7 +1295,12 @@ async fn status_body(app: &AppState, id: String) -> Result<serde_json::Value, Ap
             };
             let inv = invoice::with_display_expiry(inv, now);
             let receipt_url = best_effort_receipt_url(c, &inv);
-            Ok(Some((inv, receipt_url)))
+            let topup_closes_at = if inv.status == crate::models::InvoiceStatus::Underpaid {
+                invoice::topup_closes_at(c, &inv)?
+            } else {
+                None
+            };
+            Ok(Some((inv, receipt_url, topup_closes_at)))
         })
         .await?
         .ok_or(AppError::NotFound)?;
@@ -1328,14 +1308,6 @@ async fn status_body(app: &AppState, id: String) -> Result<serde_json::Value, Ap
     // whether a top-up is still accepted, so the page can say so honestly.
     // Additive: older pages ignore these fields.
     let underpaid = inv.status == crate::models::InvoiceStatus::Underpaid;
-    let topup_closes_at = if underpaid {
-        let inv_for_window = inv.clone();
-        app.db
-            .call(move |c| invoice::topup_closes_at(c, &inv_for_window))
-            .await?
-    } else {
-        None
-    };
     let now = crate::util::now_unix();
     Ok(serde_json::json!({
         "status": inv.status.as_str(),
@@ -1463,6 +1435,8 @@ fn ln_bolt11(conn: &rusqlite::Connection, invoice_id: &str) -> Result<Option<Str
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::config::Config;
     use crate::db::Db;
@@ -1480,16 +1454,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn qr_svg_cached_reuses_arc_str_and_etag_on_hit() {
+    async fn qr_svg_cached_reuses_bytes_and_etag_on_hit() {
         let payload = "ark1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqcachetest".to_string();
         let (svg1, etag1) = qr_svg_cached(payload.clone()).await.unwrap();
         let (svg2, etag2) = qr_svg_cached(payload).await.unwrap();
-        assert!(
-            Arc::ptr_eq(&svg1, &svg2),
-            "cache hit must share the Arc<str> without cloning the SVG buffer"
+        assert_eq!(
+            svg1.as_ptr(),
+            svg2.as_ptr(),
+            "cache hit must share the Bytes buffer without copying the SVG"
         );
         assert_eq!(etag1, etag2);
-        assert!(svg1.starts_with("<svg "));
+        assert!(svg1.starts_with(b"<svg "));
     }
 
     #[tokio::test]

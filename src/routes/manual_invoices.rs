@@ -289,13 +289,13 @@ pub(crate) async fn issue_lightning(
     amount_sats: i64,
     label: &str,
     seconds_left: i64,
-) -> Result<(), AppError> {
+) -> Result<Option<String>, AppError> {
     if !state.config.lightning_receive_enabled {
-        return Ok(());
+        return Ok(None);
     }
     let Some(fee) = fetch_lightning_fee_estimate(&state.config, amount_sats).await else {
         tracing::warn!("lightning receive fee unknown; this invoice offers Ark only for now");
-        return Ok(());
+        return Ok(None);
     };
     let Some(ln_amount) =
         crate::routes::invoices::checked_lightning_amount(amount_sats, fee.max(0))
@@ -305,7 +305,7 @@ pub(crate) async fn issue_lightning(
             fee,
             "lightning receive fee out of bounds; this invoice offers Ark only for now"
         );
-        return Ok(());
+        return Ok(None);
     };
     // EBP asks for as long as the invoice is open; the Ark server shortens it
     // to its own limit, and the real time is read back from the invoice.
@@ -335,7 +335,7 @@ pub(crate) async fn issue_lightning(
                         .optional()?;
                     if !matches!(still_open, Some((ref st, exp)) if st == "pending" && exp > check_now)
                     {
-                        return Ok(());
+                        return Ok(None);
                     }
                     invoice::set_lightning_invoice(&tx, &id, &ln.bolt11, ln.identifier.as_deref())?;
                     // Remember the fee shown, like checkout does. Keep the largest
@@ -352,13 +352,13 @@ pub(crate) async fn issue_lightning(
                         rusqlite::params![id, fee],
                     )?;
                     tx.commit()?;
-                    Ok(())
+                    Ok(Some(ln.bolt11))
                 })
                 .await
         }
         Err(err) => {
             tracing::warn!(error = %err, "lightning invoice unavailable; this invoice offers Ark only for now");
-            Ok(())
+            Ok(None)
         }
     }
 }
@@ -557,7 +557,7 @@ pub async fn create(
         ));
     }
 
-    issue_lightning(
+    let _ = issue_lightning(
         &state,
         &invoice_id,
         amount_sats,
@@ -654,7 +654,7 @@ pub async fn fresh_lightning(
         ));
     }
     let label = format!("Invoice {}", m.invoice_number.as_deref().unwrap_or(""));
-    issue_lightning(
+    let _ = issue_lightning(
         &state,
         &m.invoice.id,
         m.invoice.amount_sats,

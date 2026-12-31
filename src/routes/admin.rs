@@ -461,7 +461,23 @@ fn query_top_pay_link_items(
     ))
 }
 
+#[derive(Default)]
+struct PendingInvoiceCounts {
+    total: i64,
+    shop: i64,
+    manual: i64,
+    pay_link: i64,
+}
+
+#[cfg(test)]
 fn read_home_analytics(conn: &rusqlite::Connection, now: i64) -> Result<Value, AppError> {
+    read_home_analytics_and_pending(conn, now).map(|(analytics, _)| analytics)
+}
+
+fn read_home_analytics_and_pending(
+    conn: &rusqlite::Connection,
+    now: i64,
+) -> Result<(Value, PendingInvoiceCounts), AppError> {
     let d7_start = now.saturating_sub(7 * ANALYTICS_DAY);
     let d14_start = now.saturating_sub(14 * ANALYTICS_DAY);
     let d30_start = now.saturating_sub(30 * ANALYTICS_DAY);
@@ -470,6 +486,7 @@ fn read_home_analytics(conn: &rusqlite::Connection, now: i64) -> Result<Value, A
     let mut d7 = AnalyticsWindow::default();
     let mut d30 = AnalyticsWindow::default();
     let mut all = AnalyticsWindow::default();
+    let mut pending = PendingInvoiceCounts::default();
     let mut prev_7d_sales: i64 = 0;
     let mut prev_30d_sales: i64 = 0;
     let mut daily_sats = [0i64; 7];
@@ -493,6 +510,15 @@ fn read_home_analytics(conn: &rusqlite::Connection, now: i64) -> Result<Value, A
         for row in rows {
             let (status, source, cnt, paid_sats) = row?;
             match status.as_str() {
+                "pending" => {
+                    pending.total = pending.total.saturating_add(cnt);
+                    match source.as_str() {
+                        "shop" => pending.shop = pending.shop.saturating_add(cnt),
+                        "manual" => pending.manual = pending.manual.saturating_add(cnt),
+                        "pay_link" => pending.pay_link = pending.pay_link.saturating_add(cnt),
+                        _ => {}
+                    }
+                }
                 "paid" | "overpaid" => {
                     all.sales_sats = all.sales_sats.saturating_add(paid_sats);
                     all.paid_count = all.paid_count.saturating_add(cnt);
@@ -632,13 +658,16 @@ fn read_home_analytics(conn: &rusqlite::Connection, now: i64) -> Result<Value, A
         })
         .collect();
 
-    Ok(json!({
-        "has_activity": has_activity,
-        "d7": d7.to_json(Some(prev_7d_sales), top_d7),
-        "d30": d30.to_json(Some(prev_30d_sales), top_d30),
-        "all": all.to_json(None, top_all),
-        "daily_7d": daily_7d,
-    }))
+    Ok((
+        json!({
+            "has_activity": has_activity,
+            "d7": d7.to_json(Some(prev_7d_sales), top_d7),
+            "d30": d30.to_json(Some(prev_30d_sales), top_d30),
+            "all": all.to_json(None, top_all),
+            "daily_7d": daily_7d,
+        }),
+        pending,
+    ))
 }
 
 fn read_status_snapshot(
@@ -663,15 +692,17 @@ fn read_status_snapshot(
     let milestone_sats = crate::milestones::reached(received_sats_total);
     let milestone_label =
         (milestone_sats > 0).then(|| crate::display::milestone_label(milestone_sats));
-    let primary_store_id = crate::store::first(conn)?.map(|s| s.id);
+    let primary_store = crate::store::first(conn)?;
     let (
         webhooks_pending,
         shop_webhooks_failed,
         custom_webhooks_failed,
         oversold_pay_links,
         pay_link_orders_open,
-    ) = match primary_store_id {
-        Some(ref sid) => {
+        custom_webhooks_active,
+    ) = match primary_store.as_ref() {
+        Some(store) => {
+            let sid = store.id.as_str();
             let pending: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM webhook_deliveries WHERE store_id = ?1 AND status = 'pending'",
                 params![sid],
@@ -694,28 +725,25 @@ fn read_status_snapshot(
             )?;
             let oversold = crate::pay_links::count_oversold(conn, sid)?;
             let open_orders = crate::pay_links::count_open_orders(conn, sid)?;
-            (pending, shop_failed, custom_failed, oversold, open_orders)
+            let active_custom = crate::webhook_endpoints::count_active_for_store(conn, sid)?;
+            (
+                pending,
+                shop_failed,
+                custom_failed,
+                oversold,
+                open_orders,
+                active_custom,
+            )
         }
-        None => (0, 0, 0, 0, 0),
+        None => (0, 0, 0, 0, 0, 0),
     };
     let webhooks_failed = shop_webhooks_failed + custom_webhooks_failed;
-    let (pending_total, pending_shop, pending_manual, pending_pay_link): (i64, i64, i64, i64) =
-        conn.query_row(
-            "SELECT
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN source = 'shop' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN source = 'manual' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN source = 'pay_link' THEN 1 ELSE 0 END), 0)
-             FROM invoices
-             WHERE status = 'pending'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
+    let (analytics, pending) = read_home_analytics_and_pending(conn, now)?;
     let counters = json!({
-        "invoices_pending": pending_total,
-        "invoices_pending_shop": pending_shop,
-        "invoices_pending_manual": pending_manual,
-        "invoices_pending_pay_link": pending_pay_link,
+        "invoices_pending": pending.total,
+        "invoices_pending_shop": pending.shop,
+        "invoices_pending_manual": pending.manual,
+        "invoices_pending_pay_link": pending.pay_link,
         "unmatched_payments_open":
             count("SELECT COUNT(*) FROM unmatched_payments WHERE resolved_at IS NULL")?,
         "oversold_pay_links": oversold_pay_links,
@@ -757,11 +785,6 @@ fn read_status_snapshot(
     let webhook_configured =
         count("SELECT COUNT(*) FROM stores WHERE webhook_url IS NOT NULL AND webhook_url <> ''")?
             > 0;
-    // v1.0 is single-store; count custom webhook endpoints for this server's store only.
-    let custom_webhooks_active = match crate::store::first(conn)? {
-        Some(store) => crate::webhook_endpoints::count_active_for_store(conn, &store.id)?,
-        None => 0,
-    };
     // The newest withdrawal, looked up on its own: many renewals since
     // must not push a failed withdrawal out of sight.
     let newest_withdrawal: Vec<Value> = conn
@@ -789,8 +812,9 @@ fn read_status_snapshot(
             "choices": crate::rates::CURRENCIES,
         })
     });
-    let brand = crate::brand::admin_view(conn)
-        .unwrap_or_else(|_| json!({"accent": null, "logo": null, "store_name": null}));
+    let brand =
+        crate::brand::admin_view_for_store(conn, primary_store.as_ref().map(|s| s.name.as_str()))
+            .unwrap_or_else(|_| json!({"accent": null, "logo": null, "store_name": null}));
     // How old the last downloaded backup is (Settings, Download a backup writes it to the log).
     let backup_downloaded_at = conn.query_row(
         "SELECT MAX(created_at) FROM audit_log WHERE action = 'admin.backup_downloaded'",
@@ -811,11 +835,9 @@ fn read_status_snapshot(
         _ => (None, false),
     };
     let payout = crate::payout::status(conn, settlement_destination, mode).ok();
-    let payout_pool_pending_at = crate::payout_pool::status(conn, mode).ok().and_then(|ps| {
-        (ps.pending_count > 0)
-            .then_some(ps.pending_effective_at)
-            .flatten()
-    });
+    let payout_pool_pending_at = crate::payout_pool::pending_effective_at(conn, mode)
+        .ok()
+        .flatten();
     let plugin_seen = crate::settings::get(conn, crate::shop_plugin::KEY)
         .ok()
         .flatten();
@@ -834,7 +856,6 @@ fn read_status_snapshot(
     let branta = crate::branta::home_summary(conn, mode);
     let get_paid_active = crate::pay_links::is_enabled(conn).unwrap_or(false)
         || crate::manual_invoice::is_enabled(conn).unwrap_or(false);
-    let analytics = read_home_analytics(conn, now)?;
     Ok(StatusSnapshot {
         counters,
         recent_settlements,

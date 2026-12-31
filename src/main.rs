@@ -9,24 +9,38 @@ use easy_bitcoin_payments::wallet::StubWallet;
 use easy_bitcoin_payments::watcher::PollingWatcher;
 use easy_bitcoin_payments::webhook::WebhookEmitter;
 
-#[tokio::main]
-async fn main() {
+fn build_runtime() -> Result<tokio::runtime::Runtime, Box<dyn std::error::Error>> {
+    // Keep thread counts bounded for 1 GB RAM droplets (which share `pids_limit: 512`
+    // with `barkd`): 2–4 async workers and at most 32 blocking threads (plenty for
+    // the single SQLite mutex, 2 Argon2 slots, and concurrent wallet/QR tasks).
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4);
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(32)
+        .enable_all()
+        .build()?)
+}
+
+fn main() {
     // Print a problem in plain words (not Rust's "Error: Invalid { key: ... }"
     // debug form) and exit with a failure code.
-    if let Err(e) = run().await {
+    if let Err(e) = run() {
         eprintln!("Error: {e}");
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("serve");
 
     match command {
-        "serve" => serve().await,
-        "store" => store_command(&args[1..]).await,
-        "admin" => admin_command(&args[1..]).await,
+        "serve" => build_runtime()?.block_on(serve()),
+        "store" => build_runtime()?.block_on(store_command(&args[1..])),
+        "admin" => build_runtime()?.block_on(admin_command(&args[1..])),
         "backup" => backup_command(&args[1..]),
         "host-helper" => easy_bitcoin_payments::host_helper::cli(&args[1..]).map_err(|e| e.into()),
         "help" | "--help" | "-h" => {

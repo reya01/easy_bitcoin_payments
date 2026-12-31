@@ -266,6 +266,42 @@ pub fn get_public(conn: &Connection, id: &str) -> Result<Option<(Invoice, String
     .map_err(Into::into)
 }
 
+/// Public checkout row with its store name, invoice source, and whether any
+/// buyer contact row is attached — fetched in a single query.
+pub struct PublicInvoice {
+    pub invoice: Invoice,
+    pub store_name: String,
+    pub source: String,
+    pub has_contact: bool,
+}
+
+/// Single-query public lookup for checkout SSR, `/i/{id}/json`, and `/i/{id}/qr/...`.
+pub fn get_public_with_flags(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<PublicInvoice>, AppError> {
+    conn.query_row(
+        "SELECT i.*, s.name AS store_name, COALESCE(i.source, 'shop') AS inv_source,
+                EXISTS(
+                    SELECT 1 FROM invoice_contacts ic
+                    WHERE ic.invoice_id = i.id AND ic.store_id = i.store_id
+                ) AS has_contact
+         FROM invoices i JOIN stores s ON s.id = i.store_id
+         WHERE i.id = ?1",
+        params![id],
+        |row| {
+            Ok(PublicInvoice {
+                invoice: row_to_invoice(row)?,
+                store_name: row.get("store_name")?,
+                source: row.get("inv_source")?,
+                has_contact: row.get::<_, i64>("has_contact")? != 0,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 pub fn list(
     conn: &Connection,
     store_id: &str,

@@ -60,7 +60,7 @@
 //!   before the wizard ran (the first-boot window in the threat model)
 //!   and is treated as compromised, not adopted.
 
-use std::sync::{OnceLock, RwLock};
+use std::sync::{LazyLock, OnceLock, RwLock};
 
 /// Settings key: this wizard has asked barkd to make the wallet at least once.
 const WALLET_CREATE_TRIED_KEY: &str = "setup_wallet_create_tried";
@@ -68,6 +68,26 @@ const WALLET_CREATE_TRIED_KEY: &str = "setup_wallet_create_tried";
 pub const WALLET_NOT_OURS: &str = "The wallet service already holds a wallet that this setup did not make, so it was not used: someone else may have its recovery words. Set up a fresh server (an empty wallet folder) and run setup there.";
 
 const SETUP_HTML: &str = include_str!("../../assets/setup.html");
+
+static VERSIONED_SETUP_HTML: LazyLock<String> = LazyLock::new(|| {
+    SETUP_HTML
+        .replacen(
+            "href=\"/assets/setup.css\"",
+            &format!(
+                "href=\"/assets/setup.css?v={}\"",
+                crate::routes::page_assets::setup_css_etag_hex()
+            ),
+            1,
+        )
+        .replacen(
+            "src=\"/assets/setup.js\"",
+            &format!(
+                "src=\"/assets/setup.js?v={}\"",
+                crate::routes::page_assets::setup_js_etag_hex()
+            ),
+            1,
+        )
+});
 use std::time::Duration;
 
 use axum::extract::State;
@@ -275,7 +295,7 @@ pub struct SetupStatus {
 
 /// GET /setup — the mobile-first wizard page.
 pub async fn page() -> Html<&'static str> {
-    Html(SETUP_HTML)
+    Html(VERSIONED_SETUP_HTML.as_str())
 }
 
 pub async fn status(State(state): State<AppState>) -> Result<Json<SetupStatus>, AppError> {

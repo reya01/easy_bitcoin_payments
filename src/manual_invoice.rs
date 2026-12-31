@@ -604,6 +604,7 @@ pub fn render_printable_html(
         String::new()
     };
 
+    let print_css_v = crate::routes::page_assets::invoice_print_css_etag_hex();
     format!(
         "<!doctype html>\n\
 <html lang=\"en\">\n\
@@ -612,7 +613,7 @@ pub fn render_printable_html(
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <meta name=\"robots\" content=\"noindex, nofollow\">\n\
 <title>{doc_kind} {safe_num} — {safe_store}</title>\n\
-<link rel=\"stylesheet\" href=\"/assets/invoice-print.css\">\n\
+<link rel=\"stylesheet\" href=\"/assets/invoice-print.css?v={print_css_v}\">\n\
 </head>\n\
 <body>\n\
 <main>\n\

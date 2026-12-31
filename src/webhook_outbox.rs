@@ -756,20 +756,24 @@ pub async fn dispatch_due(
         .delivered)
 }
 
-/// Run the dispatcher forever: wakes every 5 s or immediately when an event is
-/// queued, and drains consecutive full batches without sleeping between them
-/// until the due queue is caught up. Each pass runs in its own task so a panic
-/// is logged and the loop continues.
+/// Return the earliest `next_attempt_at` among pending deliveries (using
+/// `idx_webhook_deliveries_due`), or `None` when the outbox is completely empty.
+fn next_pending_attempt_at(conn: &Connection) -> Result<Option<i64>, AppError> {
+    let ts: Option<i64> = conn.query_row(
+        "SELECT MIN(next_attempt_at) FROM webhook_deliveries WHERE status = 'pending'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(ts)
+}
+
+/// Run the dispatcher forever: wakes immediately when an event is queued or
+/// retried, drains consecutive full batches without sleeping between them, and
+/// sleeps adaptively up to 60 s when idle (or until the next retry backoff) to
+/// avoid unnecessary SQLite polling on 1-vCPU droplets. Each pass runs in its
+/// own task so a panic is logged and the loop continues.
 pub async fn run(db: Db, emitter: Arc<WebhookEmitter>, allow_private_targets: bool) {
-    let mut ticker = tokio::time::interval(Duration::from_secs(5));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        // The timer, or a payment just credited (`crate::wake::invoice_changed`).
-        tokio::select! {
-            _ = ticker.tick() => {}
-            _ = crate::wake::outbox().notified() => {}
-        }
-        let mut drained_more = false;
         loop {
             let (db, emitter) = (db.clone(), Arc::clone(&emitter));
             match tokio::spawn(async move {
@@ -782,7 +786,6 @@ pub async fn run(db: Db, emitter: Arc<WebhookEmitter>, allow_private_targets: bo
                         tracing::info!(delivered = stats.delivered, "webhooks delivered");
                     }
                     if should_continue_draining(&stats) {
-                        drained_more = true;
                         tokio::task::yield_now().await;
                         continue;
                     }
@@ -798,8 +801,16 @@ pub async fn run(db: Db, emitter: Arc<WebhookEmitter>, allow_private_targets: bo
                 }
             }
         }
-        if drained_more {
-            ticker.reset();
+        let sleep_secs = match db.call(|c| next_pending_attempt_at(c)).await {
+            Ok(Some(next_at)) => next_at.saturating_sub(now_unix()).clamp(1, 60) as u64,
+            Ok(None) => 60,
+            Err(_) => 5,
+        };
+        // Wait for the next scheduled retry/safety tick, or wake immediately
+        // when a payment or manual retry queues work (`crate::wake::outbox`).
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
+            _ = crate::wake::outbox().notified() => {}
         }
     }
 }

@@ -731,9 +731,6 @@ pub fn set_store_name(conn: &Connection, raw: &str) -> Result<String, AppError> 
 
 /// What the Settings tab is told (adds contrast info and the shop's name for the live preview).
 pub fn admin_view(conn: &Connection) -> Result<Value, AppError> {
-    let acc = accent(conn)?;
-    let logo = logo_url(conn)?;
-    let eff = acc.as_deref().unwrap_or("#ff8a00");
     let store_name: Option<String> = conn
         .query_row(
             "SELECT name FROM stores ORDER BY created_at LIMIT 1",
@@ -741,6 +738,17 @@ pub fn admin_view(conn: &Connection) -> Result<Value, AppError> {
             |r| r.get(0),
         )
         .ok();
+    admin_view_for_store(conn, store_name.as_deref())
+}
+
+/// Same as [`admin_view`], reusing an already-loaded primary store name.
+pub fn admin_view_for_store(
+    conn: &Connection,
+    store_name: Option<&str>,
+) -> Result<Value, AppError> {
+    let acc = accent(conn)?;
+    let logo = logo_url(conn)?;
+    let eff = acc.as_deref().unwrap_or("#ff8a00");
     Ok(json!({
         "accent": acc,
         "logo": logo,

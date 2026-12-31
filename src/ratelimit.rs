@@ -502,13 +502,14 @@ fn html_wait_response_href(
     href: &str,
     action_label: &str,
 ) -> Response {
+    let pay_css_v = crate::routes::page_assets::pay_css_etag_hex();
     let safe_html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
          <meta name=\"color-scheme\" content=\"light dark\">\
          <meta name=\"robots\" content=\"noindex, nofollow\">\
          <title>Please wait a moment</title>\
-         <link rel=\"stylesheet\" href=\"/assets/pay.css\"></head>\
+         <link rel=\"stylesheet\" href=\"/assets/pay.css?v={pay_css_v}\"></head>\
          <body><main><article class=\"sheet\">\
          <h2 class=\"title\">{title}</h2>\
          <p class=\"desc\">{body}</p>\

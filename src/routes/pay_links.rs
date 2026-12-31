@@ -818,24 +818,6 @@ fn is_plain_http_lan(config: &crate::config::Config, headers: &HeaderMap, ip: &s
     is_lan_hostname(host) && is_private_lan_ip(ip)
 }
 
-fn storefront_has_cart(pub_links: &[PayLink], now: i64, max_sats: i64) -> bool {
-    let mut cur_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for l in pub_links {
-        if pay_links::is_cart_eligible(l, now)
-            && pay_links::effective_cart_max_quantity(l, now, Some(max_sats)) > 0
-        {
-            let entry = cur_counts
-                .entry(l.currency.to_ascii_uppercase())
-                .or_insert(0);
-            *entry += 1;
-            if *entry >= 2 {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn open_limit_message(oldest_exp: Option<i64>, now: i64) -> String {
     let wait_mins = oldest_exp
         .map(|exp| (exp.saturating_sub(now).max(60) + 59) / 60)
@@ -914,41 +896,13 @@ pub async fn public_link(
                         false,
                     ),
                     (Some(st), Some(l)) => {
-                        let pub_links = pay_links::list_active_public(conn, &st.id)?;
-                        let other_avail = pub_links.iter().any(|other| {
-                            other.id != l.id
-                                && matches!(
-                                    pay_links::availability(other, now),
-                                    pay_links::LinkAvailability::Available { .. }
-                                        | pay_links::LinkAvailability::Scheduled { .. }
-                                )
-                        });
-                        let other_cart_eligible = pub_links.iter().any(|other| {
-                            other.id != l.id
-                                && other.currency.eq_ignore_ascii_case(&l.currency)
-                                && pay_links::is_cart_eligible(other, now)
-                                && pay_links::effective_cart_max_quantity(
-                                    other,
-                                    now,
-                                    Some(max_sats),
-                                ) > 0
-                        });
-                        let has_other = if !l.active
-                            || !matches!(
-                                pay_links::availability(l, now),
-                                pay_links::LinkAvailability::Available { .. }
-                            ) {
-                            other_avail
-                        } else {
-                            l.show_in_directory && other_avail
-                        };
-                        let cart_on = l.show_in_directory
-                            && pay_links::is_cart_eligible(l, now)
-                            && pay_links::effective_cart_max_quantity(l, now, Some(max_sats)) > 0
-                            && other_cart_eligible;
-                        let sf_cart =
-                            l.show_in_directory && storefront_has_cart(&pub_links, now, max_sats);
-                        (has_other, cart_on, sf_cart)
+                        let flags =
+                            pay_links::storefront_sibling_flags(conn, &st.id, l, now, max_sats)?;
+                        (
+                            flags.has_other_active,
+                            flags.cart_enabled,
+                            flags.storefront_cart,
+                        )
                     }
                     _ => (false, false, false),
                 }
@@ -1628,41 +1582,13 @@ pub async fn public_submit(
                         false,
                     ),
                     (Some(st), Some(l)) => {
-                        let pub_links = pay_links::list_active_public(conn, &st.id)?;
-                        let other_avail = pub_links.iter().any(|other| {
-                            other.id != l.id
-                                && matches!(
-                                    pay_links::availability(other, now),
-                                    pay_links::LinkAvailability::Available { .. }
-                                        | pay_links::LinkAvailability::Scheduled { .. }
-                                )
-                        });
-                        let other_cart_eligible = pub_links.iter().any(|other| {
-                            other.id != l.id
-                                && other.currency.eq_ignore_ascii_case(&l.currency)
-                                && pay_links::is_cart_eligible(other, now)
-                                && pay_links::effective_cart_max_quantity(
-                                    other,
-                                    now,
-                                    Some(max_sats),
-                                ) > 0
-                        });
-                        let has_other = if !l.active
-                            || !matches!(
-                                pay_links::availability(l, now),
-                                pay_links::LinkAvailability::Available { .. }
-                            ) {
-                            other_avail
-                        } else {
-                            l.show_in_directory && other_avail
-                        };
-                        let cart_on = l.show_in_directory
-                            && pay_links::is_cart_eligible(l, now)
-                            && pay_links::effective_cart_max_quantity(l, now, Some(max_sats)) > 0
-                            && other_cart_eligible;
-                        let sf_cart =
-                            l.show_in_directory && storefront_has_cart(&pub_links, now, max_sats);
-                        (has_other, cart_on, sf_cart)
+                        let flags =
+                            pay_links::storefront_sibling_flags(conn, &st.id, l, now, max_sats)?;
+                        (
+                            flags.has_other_active,
+                            flags.cart_enabled,
+                            flags.storefront_cart,
+                        )
                     }
                     _ => (false, false, false),
                 }
@@ -2028,7 +1954,11 @@ pub async fn public_submit(
     };
 
     enum InsertOutcome {
-        Created(String),
+        Created {
+            label: String,
+            ark_address: String,
+            expires_at: i64,
+        },
         AddressInUse,
         Disabled,
         GlobalPaused,
@@ -2046,7 +1976,7 @@ pub async fn public_submit(
     // policy, availability, open caps, address uniqueness, insert, and source
     // tagging inside one SQLite transaction. Retry once if an address collides
     // concurrently.
-    let mut created_label: Option<String> = None;
+    let mut created: Option<(String, String, i64)> = None;
     let public_base_trimmed = state
         .config
         .public_base_url
@@ -2262,13 +2192,21 @@ pub async fn public_submit(
                     }
                 }
                 tx.commit()?;
-                Ok(InsertOutcome::Created(default_label))
+                Ok(InsertOutcome::Created {
+                    label: default_label,
+                    ark_address: new_invoice.ark_address,
+                    expires_at: new_invoice.expires_at,
+                })
             })
             .await;
 
         match res {
-            Ok(InsertOutcome::Created(label)) => {
-                created_label = Some(label);
+            Ok(InsertOutcome::Created {
+                label,
+                ark_address,
+                expires_at,
+            }) => {
+                created = Some((label, ark_address, expires_at));
                 break;
             }
             Ok(InsertOutcome::Disabled) => {
@@ -2399,7 +2337,7 @@ pub async fn public_submit(
             }
         }
     }
-    let Some(default_label) = created_label else {
+    let Some((default_label, ark_address, expires_at)) = created else {
         return Ok(render_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "The wallet could not give a new payment address just now. Please try again in a moment.",
@@ -2415,39 +2353,29 @@ pub async fn public_submit(
     );
 
     let bolt11_desc = pay_links::bolt11_description_for_label(&default_label);
-    let _ = issue_lightning(
+    let bolt11 = issue_lightning(
         &state,
         &invoice_id,
         charge.amount_sats,
         &bolt11_desc,
         pay_links::OPEN_SECS,
     )
-    .await;
+    .await
+    .ok()
+    .flatten();
     drop(_slot);
 
-    let inv_id_for_branta = invoice_id.clone();
-    let store_id_for_branta = s.id.clone();
-    if let Ok(Some((ark, bolt11, exp))) = state
-        .db
-        .call(move |conn| {
-            let inv = invoice::get(conn, &store_id_for_branta, &inv_id_for_branta)?;
-            let ln = invoice::get_lightning_invoice(conn, &inv_id_for_branta)?;
-            Ok(inv.map(|i| (i.ark_address, ln, i.expires_at)))
-        })
-        .await
-    {
-        crate::branta::enqueue_initial_best_effort(
-            &state.db,
-            invoice_id.clone(),
-            "pay_page",
-            charge.amount_sats,
-            Some(ark),
-            bolt11,
-            pay_links::OPEN_SECS,
-            exp,
-        )
-        .await;
-    }
+    crate::branta::enqueue_initial_best_effort(
+        &state.db,
+        invoice_id.clone(),
+        "pay_page",
+        charge.amount_sats,
+        Some(ark_address),
+        bolt11,
+        pay_links::OPEN_SECS,
+        expires_at,
+    )
+    .await;
 
     Ok(Redirect::to(&format!("/i/{invoice_id}")).into_response())
 }
@@ -3462,7 +3390,11 @@ pub async fn public_cart_submit(
         .collect();
 
     enum CartInsertOutcome {
-        Created(String),
+        Created {
+            label: String,
+            ark_address: String,
+            expires_at: i64,
+        },
         AddressInUse,
         Disabled,
         GlobalPaused,
@@ -3471,7 +3403,7 @@ pub async fn public_cart_submit(
         CartChanged(String, Vec<pay_links::CartReviewItem>, Vec<String>, i64),
     }
 
-    let mut created_label: Option<String> = None;
+    let mut created: Option<(String, String, i64)> = None;
     let public_base_trimmed = state
         .config
         .public_base_url
@@ -3537,8 +3469,12 @@ pub async fn public_cart_submit(
                 let mut any_fresh_note = false;
                 let mut any_fresh_store = expected_for_tx.len() > 1;
 
+                let expected_ids: Vec<&str> =
+                    expected_for_tx.iter().map(|e| e.link_id.as_str()).collect();
+                let mut fresh_by_id = pay_links::get_by_ids(&tx, &store_id, &expected_ids)?;
+
                 for exp in &expected_for_tx {
-                    let Some(fresh) = pay_links::get_by_id(&tx, &store_id, &exp.link_id)? else {
+                    let Some(fresh) = fresh_by_id.remove(&exp.link_id) else {
                         let updated = evaluate_cart_inputs(&tx, &store_id, &parsed_for_tx, tx_now, max_sats)?;
                         return Ok(CartInsertOutcome::CartChanged(
                             "One or more items in your cart are no longer available. Review your updated cart below."
@@ -3809,13 +3745,21 @@ pub async fn public_cart_submit(
                     )?;
                 }
                 tx.commit()?;
-                Ok(CartInsertOutcome::Created(default_label))
+                Ok(CartInsertOutcome::Created {
+                    label: default_label,
+                    ark_address: new_invoice.ark_address,
+                    expires_at: new_invoice.expires_at,
+                })
             })
             .await;
 
         match res {
-            Ok(CartInsertOutcome::Created(label)) => {
-                created_label = Some(label);
+            Ok(CartInsertOutcome::Created {
+                label,
+                ark_address,
+                expires_at,
+            }) => {
+                created = Some((label, ark_address, expires_at));
                 break;
             }
             Ok(CartInsertOutcome::Disabled) => {
@@ -3927,7 +3871,7 @@ pub async fn public_cart_submit(
         }
     }
 
-    let Some(default_label) = created_label else {
+    let Some((default_label, ark_address, expires_at)) = created else {
         return Ok(render_cart_err(
             &eval.review_items,
             &eval.notices,
@@ -3946,39 +3890,29 @@ pub async fn public_cart_submit(
     );
 
     let bolt11_desc = pay_links::bolt11_description_for_label(&default_label);
-    let _ = issue_lightning(
+    let bolt11 = issue_lightning(
         &state,
         &invoice_id,
         charge.amount_sats,
         &bolt11_desc,
         pay_links::OPEN_SECS,
     )
-    .await;
+    .await
+    .ok()
+    .flatten();
     drop(_slot);
 
-    let inv_id_for_branta = invoice_id.clone();
-    let store_id_for_branta = s.id.clone();
-    if let Ok(Some((ark, bolt11, exp))) = state
-        .db
-        .call(move |conn| {
-            let inv = invoice::get(conn, &store_id_for_branta, &inv_id_for_branta)?;
-            let ln = invoice::get_lightning_invoice(conn, &inv_id_for_branta)?;
-            Ok(inv.map(|i| (i.ark_address, ln, i.expires_at)))
-        })
-        .await
-    {
-        crate::branta::enqueue_initial_best_effort(
-            &state.db,
-            invoice_id.clone(),
-            "pay_page",
-            charge.amount_sats,
-            Some(ark),
-            bolt11,
-            pay_links::OPEN_SECS,
-            exp,
-        )
-        .await;
-    }
+    crate::branta::enqueue_initial_best_effort(
+        &state.db,
+        invoice_id.clone(),
+        "pay_page",
+        charge.amount_sats,
+        Some(ark_address),
+        bolt11,
+        pay_links::OPEN_SECS,
+        expires_at,
+    )
+    .await;
 
     Ok(Redirect::to(&format!("/i/{invoice_id}")).into_response())
 }

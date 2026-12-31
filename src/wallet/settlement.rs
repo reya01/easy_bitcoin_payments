@@ -1110,7 +1110,7 @@ impl SettlementEngine {
         // 3. On-chain fee limit. An automatic on-chain withdrawal waits for
         //    cheap fees; Ark sweeps (almost free) and manual sweeps do not.
         //    If the fee rate cannot be read we postpone: never overpay blind.
-        let mut fetched_fee_rate: Option<u64> = None;
+        let mut fetched_fee_rate: Option<i64> = None;
         if !ark && !manual {
             let max = self.config.onchain_sweep_max_fee_sat_vb;
             let waiting = match self.client.onchain_fee_rates().await {

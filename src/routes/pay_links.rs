@@ -549,7 +549,6 @@ async fn finalize_pay_link_invoice(
     ark_address: String,
     expires_at: i64,
     amount_sats: i64,
-    now: i64,
     in_flight_guard: crate::pow::InFlightIpGuard,
     slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Response {
@@ -557,12 +556,12 @@ async fn finalize_pay_link_invoice(
         in_flight_guard,
         ip,
         invoice_id.clone(),
-        now.saturating_add(pay_links::OPEN_SECS),
-        now,
+        expires_at,
+        crate::util::now_unix(),
     );
 
     let bolt11_desc = pay_links::bolt11_description_for_label(default_label);
-    let bolt11 = issue_lightning(
+    let bolt11 = match issue_lightning(
         state,
         &invoice_id,
         amount_sats,
@@ -570,8 +569,17 @@ async fn finalize_pay_link_invoice(
         pay_links::OPEN_SECS,
     )
     .await
-    .ok()
-    .flatten();
+    {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(
+                invoice_id = %invoice_id,
+                error = %err,
+                "could not issue Lightning invoice for pay page; falling back to Ark"
+            );
+            None
+        }
+    };
     drop(slot);
 
     crate::branta::enqueue_initial_best_effort(

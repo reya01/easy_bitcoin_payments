@@ -13,6 +13,7 @@
   var submitting = false;
   window.addEventListener("pageshow", function (e) {
     if (e && e.persisted) {
+      if (window.__ebpCartReplacing) return;
       window.location.replace(window.location.href);
       return;
     }

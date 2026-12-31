@@ -603,11 +603,15 @@
         return;
       }
       var nextQty = Math.min(capForThis, curQty + desired);
+      var clamped = nextQty < curQty + desired;
       if (idx >= 0) cart.items[idx].qty = nextQty;
       else cart.items.push({ slug: slug, qty: nextQty });
       cart.currency = currency;
       saveCart(cart);
-      syncView(true, "\u2713 Added to cart");
+      var addedNote = clamped
+        ? ("\u2713 Added \u2014 cart capped at " + String(nextQty) + " (maximum available)")
+        : "\u2713 Added to cart";
+      syncView(true, addedNote);
     });
 
     window.addEventListener("pageshow", function () { syncView(false); });
@@ -653,6 +657,9 @@
       var latest = loadCart(maxItems, maxUnits);
       var curSpec = itemsInput ? (itemsInput.value || "") : "";
       if (encodeSpec(latest.items) !== curSpec) {
+        // Coordinate with pay-pow.js so its pageshow reload of window.location.href
+        // does not override this redirect and resurrect an already-paid ?i=... cart.
+        window.__ebpCartReplacing = true;
         window.location.replace(cartHref(latest.items));
       }
     });

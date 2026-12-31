@@ -158,6 +158,7 @@ impl StaticAsset {
             .trim_matches('"')
     }
 
+    #[cfg(test)]
     pub(crate) fn respond(&'static self, headers: &HeaderMap) -> Response {
         self.respond_versioned(headers, None)
     }

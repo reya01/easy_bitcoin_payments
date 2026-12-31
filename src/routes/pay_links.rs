@@ -15,6 +15,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
+use crate::error::AppError;
 use crate::pay_links::{self, PayLink};
 use crate::routes::manual_invoices::issue_lightning;
 use crate::routes::AppState;

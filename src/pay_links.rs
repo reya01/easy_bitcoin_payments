@@ -3176,7 +3176,7 @@ pub fn storefront_sibling_flags(
             fixed_amount: r.get(2)?,
             presets: Vec::new(),
             allow_custom: false,
-            min_sats: None,
+            min_sats: 0,
             max_sats: r.get(3)?,
             allow_note: false,
             active: true,

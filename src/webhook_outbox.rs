@@ -801,7 +801,7 @@ pub async fn run(db: Db, emitter: Arc<WebhookEmitter>, allow_private_targets: bo
                 }
             }
         }
-        let sleep_secs = match db.call(next_pending_attempt_at).await {
+        let sleep_secs = match db.call(|c| next_pending_attempt_at(c)).await {
             Ok(Some(next_at)) => next_at.saturating_sub(now_unix()).clamp(1, 60) as u64,
             Ok(None) => 60,
             Err(_) => 5,

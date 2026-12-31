@@ -312,6 +312,268 @@ struct StatusSnapshot {
     phone_alerts: &'static str,
     branta: &'static str,
     get_paid_active: bool,
+    analytics: Value,
+}
+
+const ANALYTICS_DAY: i64 = 86_400;
+
+fn calc_trend_pct(current: i64, previous: i64) -> Option<i64> {
+    if previous <= 0 {
+        return None;
+    }
+    let delta = i128::from(current) - i128::from(previous);
+    let pct = (delta * 100) / i128::from(previous);
+    Some(pct.clamp(-999, 999) as i64)
+}
+
+fn calc_conversion_pct(paid: i64, finished: i64) -> Option<i64> {
+    if finished <= 0 {
+        return None;
+    }
+    Some(((i128::from(paid) * 100) / i128::from(finished)).clamp(0, 100) as i64)
+}
+
+#[derive(Default)]
+struct AnalyticsWindow {
+    sales_sats: i64,
+    paid_count: i64,
+    finished_count: i64,
+    paid_created_count: i64,
+    shop_paid: i64,
+    pay_link_paid: i64,
+    manual_paid: i64,
+}
+
+impl AnalyticsWindow {
+    fn to_json(&self, prev_sales_sats: Option<i64>, top_item: Option<Value>) -> Value {
+        let avg_order_sats = if self.paid_count > 0 {
+            self.sales_sats / self.paid_count
+        } else {
+            0
+        };
+        let trend_pct = prev_sales_sats.and_then(|p| calc_trend_pct(self.sales_sats, p));
+        let conversion_pct = calc_conversion_pct(self.paid_created_count, self.finished_count);
+        json!({
+            "sales_sats": self.sales_sats,
+            "paid_count": self.paid_count,
+            "avg_order_sats": avg_order_sats,
+            "trend_pct": trend_pct,
+            "finished_count": self.finished_count,
+            "paid_created_count": self.paid_created_count,
+            "conversion_pct": conversion_pct,
+            "by_source": {
+                "shop": self.shop_paid,
+                "pay_link": self.pay_link_paid,
+                "manual": self.manual_paid,
+            },
+            "top_item": top_item,
+        })
+    }
+}
+
+fn query_top_pay_link_item(
+    conn: &rusqlite::Connection,
+    since: Option<i64>,
+) -> Result<Option<Value>, AppError> {
+    let row: Option<(String, i64, i64)> = conn
+        .query_row(
+            "SELECT title, SUM(units) AS total_units, COUNT(DISTINCT inv_id) AS order_count
+             FROM (
+                 SELECT li.invoice_id AS inv_id, li.title_snapshot AS title, li.quantity AS units
+                 FROM invoice_line_items li
+                 JOIN invoices i ON i.id = li.invoice_id
+                 WHERE i.source = 'pay_link'
+                   AND i.status IN ('paid', 'overpaid')
+                   AND (?1 IS NULL OR COALESCE(i.paid_at, i.created_at) >= ?1)
+                 UNION ALL
+                 SELECT i.id AS inv_id,
+                        TRIM(json_extract(i.metadata_json, '$.pay_link_title')) AS title,
+                        MAX(1, COALESCE(CAST(json_extract(i.metadata_json, '$.pay_link_qty') AS INTEGER), 1)) AS units
+                 FROM invoices i
+                 WHERE i.source = 'pay_link'
+                   AND i.status IN ('paid', 'overpaid')
+                   AND (?1 IS NULL OR COALESCE(i.paid_at, i.created_at) >= ?1)
+                   AND NOT EXISTS (SELECT 1 FROM invoice_line_items li WHERE li.invoice_id = i.id)
+                   AND json_type(i.metadata_json, '$.pay_link_title') = 'text'
+                   AND TRIM(json_extract(i.metadata_json, '$.pay_link_title')) <> ''
+             )
+             GROUP BY title
+             ORDER BY total_units DESC, order_count DESC, title ASC
+             LIMIT 1",
+            params![since],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(title, units, orders)| {
+        json!({
+            "title": title,
+            "units": units,
+            "orders": orders,
+        })
+    }))
+}
+
+fn read_home_analytics(conn: &rusqlite::Connection, now: i64) -> Result<Value, AppError> {
+    let d7_start = now.saturating_sub(7 * ANALYTICS_DAY);
+    let d14_start = now.saturating_sub(14 * ANALYTICS_DAY);
+    let d30_start = now.saturating_sub(30 * ANALYTICS_DAY);
+    let d60_start = now.saturating_sub(60 * ANALYTICS_DAY);
+
+    let mut d7 = AnalyticsWindow::default();
+    let mut d30 = AnalyticsWindow::default();
+    let mut all = AnalyticsWindow::default();
+    let mut prev_7d_sales: i64 = 0;
+    let mut prev_30d_sales: i64 = 0;
+    let mut daily_sats = [0i64; 7];
+    let mut daily_counts = [0i64; 7];
+
+    // 1. All-time totals grouped by status and source (small cardinality).
+    {
+        let mut stmt = conn.prepare(
+            "SELECT status, source, COUNT(*), COALESCE(SUM(paid_sats), 0)
+             FROM invoices
+             GROUP BY status, source",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (status, source, cnt, paid_sats) = row?;
+            match status.as_str() {
+                "paid" | "overpaid" => {
+                    all.sales_sats = all.sales_sats.saturating_add(paid_sats);
+                    all.paid_count = all.paid_count.saturating_add(cnt);
+                    all.finished_count = all.finished_count.saturating_add(cnt);
+                    all.paid_created_count = all.paid_created_count.saturating_add(cnt);
+                    match source.as_str() {
+                        "pay_link" => all.pay_link_paid = all.pay_link_paid.saturating_add(cnt),
+                        "manual" => all.manual_paid = all.manual_paid.saturating_add(cnt),
+                        _ => all.shop_paid = all.shop_paid.saturating_add(cnt),
+                    }
+                }
+                "expired" | "cancelled" => {
+                    all.finished_count = all.finished_count.saturating_add(cnt);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let has_activity = all.paid_count > 0 || all.finished_count > 0;
+    if has_activity {
+        // 2. Paid/overpaid invoices in the last 60 days (covers 7d, prior 7d,
+        //    30d, prior 30d, and the 7-day sparkline buckets in one indexed scan).
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(paid_at, created_at), paid_sats, source
+             FROM invoices
+             WHERE status IN ('paid', 'overpaid')
+               AND COALESCE(paid_at, created_at) >= ?1",
+        )?;
+        let rows = stmt.query_map(params![d60_start], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (ts, sats, source) = row?;
+            if ts >= d30_start {
+                d30.sales_sats = d30.sales_sats.saturating_add(sats);
+                d30.paid_count = d30.paid_count.saturating_add(1);
+                match source.as_str() {
+                    "pay_link" => d30.pay_link_paid += 1,
+                    "manual" => d30.manual_paid += 1,
+                    _ => d30.shop_paid += 1,
+                }
+            } else {
+                prev_30d_sales = prev_30d_sales.saturating_add(sats);
+            }
+            if ts >= d7_start {
+                d7.sales_sats = d7.sales_sats.saturating_add(sats);
+                d7.paid_count = d7.paid_count.saturating_add(1);
+                match source.as_str() {
+                    "pay_link" => d7.pay_link_paid += 1,
+                    "manual" => d7.manual_paid += 1,
+                    _ => d7.shop_paid += 1,
+                }
+                let idx = ((ts - d7_start) / ANALYTICS_DAY).clamp(0, 6) as usize;
+                daily_sats[idx] = daily_sats[idx].saturating_add(sats);
+                daily_counts[idx] = daily_counts[idx].saturating_add(1);
+            } else if ts >= d14_start {
+                prev_7d_sales = prev_7d_sales.saturating_add(sats);
+            }
+        }
+
+        // 3. Checkout conversion for invoices created in the last 30d / 7d
+        //    (uses idx_invoices_created; excludes currently open checkouts).
+        let (f7, p7, f30, p30): (i64, i64, i64, i64) = conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN created_at >= ?1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN created_at >= ?1 AND status IN ('paid', 'overpaid') THEN 1 ELSE 0 END), 0),
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN status IN ('paid', 'overpaid') THEN 1 ELSE 0 END), 0)
+             FROM invoices
+             WHERE created_at >= ?2
+               AND status IN ('paid', 'overpaid', 'expired', 'cancelled')",
+            params![d7_start, d30_start],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        d7.finished_count = f7;
+        d7.paid_created_count = p7;
+        d30.finished_count = f30;
+        d30.paid_created_count = p30;
+    }
+
+    let top_d7 = if d7.pay_link_paid > 0 {
+        query_top_pay_link_item(conn, Some(d7_start))?
+    } else {
+        None
+    };
+    let top_d30 = if d30.pay_link_paid > 0 {
+        query_top_pay_link_item(conn, Some(d30_start))?
+    } else {
+        None
+    };
+    let top_all = if all.pay_link_paid > 0 {
+        query_top_pay_link_item(conn, None)?
+    } else {
+        None
+    };
+
+    let max_day_sats = daily_sats.iter().copied().max().unwrap_or(0);
+    let daily_7d: Vec<Value> = daily_sats
+        .iter()
+        .zip(daily_counts.iter())
+        .enumerate()
+        .map(|(i, (&sats, &paid_count))| {
+            let level = if sats <= 0 || max_day_sats <= 0 {
+                0
+            } else {
+                ((i128::from(sats) * 10 + i128::from(max_day_sats) - 1) / i128::from(max_day_sats))
+                    .clamp(1, 10) as i64
+            };
+            json!({
+                "days_ago": (6 - i) as i64,
+                "sales_sats": sats,
+                "paid_count": paid_count,
+                "level": level,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "has_activity": has_activity,
+        "d7": d7.to_json(Some(prev_7d_sales), top_d7),
+        "d30": d30.to_json(Some(prev_30d_sales), top_d30),
+        "all": all.to_json(None, top_all),
+        "daily_7d": daily_7d,
+    }))
 }
 
 fn read_status_snapshot(
@@ -507,6 +769,7 @@ fn read_status_snapshot(
     let branta = crate::branta::home_summary(conn, mode);
     let get_paid_active = crate::pay_links::is_enabled(conn).unwrap_or(false)
         || crate::manual_invoice::is_enabled(conn).unwrap_or(false);
+    let analytics = read_home_analytics(conn, now)?;
     Ok(StatusSnapshot {
         counters,
         recent_settlements,
@@ -529,6 +792,7 @@ fn read_status_snapshot(
         phone_alerts,
         branta,
         get_paid_active,
+        analytics,
     })
 }
 
@@ -1041,6 +1305,8 @@ pub async fn status(
         "price_sources_config": snap.price_sources_config,
         // Read-only summary of every outside service EBP may contact (additive).
         "connections": connections,
+        // Read-only server-computed sales & checkout snapshot for the Home tab (additive).
+        "analytics": snap.analytics,
     })))
 }
 
@@ -1648,5 +1914,194 @@ mod status_snapshot_tests {
             accepted.load(Ordering::SeqCst) > hits_after_first,
             "invalidation must trigger a fresh probe"
         );
+    }
+
+    #[tokio::test]
+    async fn home_analytics_computes_windows_trends_conversion_top_item_and_sparkline() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        let (store, _, _) = db
+            .call(|c| crate::store::create(c, "Test Shop", None))
+            .await
+            .unwrap();
+        let now: i64 = 1_770_000_000;
+
+        // 1. Brand-new empty store reports has_activity = false and zeroed windows.
+        let empty = db.call(move |c| read_home_analytics(c, now)).await.unwrap();
+        assert_eq!(empty["has_activity"], false);
+        assert_eq!(empty["d30"]["sales_sats"], 0);
+        assert_eq!(empty["d30"]["conversion_pct"], Value::Null);
+        assert_eq!(empty["d30"]["trend_pct"], Value::Null);
+        assert_eq!(empty["daily_7d"].as_array().unwrap().len(), 7);
+
+        // 2. Populate realistic multi-window, multi-channel invoices + cart line items.
+        let sid = store.id.clone();
+        db.call(move |c| {
+            let insert_inv = |id: &str,
+                              source: &str,
+                              status: &str,
+                              sats: i64,
+                              paid_sats: i64,
+                              created_at: i64,
+                              paid_at: Option<i64>,
+                              meta: &str| {
+                c.execute(
+                    "INSERT INTO invoices (
+                        id, store_id, status, amount_sats, ark_address, onchain_address,
+                        expires_at, paid_at, paid_sats, metadata_json, created_at, source
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        id,
+                        &sid,
+                        status,
+                        sats,
+                        format!("tark1{id}"),
+                        created_at + 900,
+                        paid_at,
+                        paid_sats,
+                        meta,
+                        created_at,
+                        source
+                    ],
+                )
+                .unwrap();
+            };
+
+            // Inside last 7 days:
+            // - Paid cart Pay Page invoice (2 Zines + 1 Mug, 50,000 sats) 2 hours ago
+            insert_inv(
+                "inv_cart",
+                "pay_link",
+                "paid",
+                50_000,
+                50_000,
+                now - 7_200,
+                Some(now - 7_100),
+                r#"{"pay_link_title":"Cart order","pay_link_qty":3}"#,
+            );
+            c.execute(
+                "INSERT INTO invoice_line_items (
+                    invoice_id, store_id, pay_link_id, pay_link_slug, title_snapshot,
+                    currency, unit_amount_str, unit_amount_minor, quantity, position
+                 ) VALUES
+                    ('inv_cart', ?1, NULL, 'zine', 'Bitcoin Zine', 'SATS', '20000', 20000, 2, 0),
+                    ('inv_cart', ?1, NULL, 'mug', 'Coffee Mug', 'SATS', '10000', 10000, 1, 1)",
+                params![&sid],
+            )
+            .unwrap();
+            // - Single-item Pay Page overpaid (2 more Zines, 40,500 sats) 3 days ago
+            insert_inv(
+                "inv_single",
+                "pay_link",
+                "overpaid",
+                40_000,
+                40_500,
+                now - 3 * ANALYTICS_DAY,
+                Some(now - 3 * ANALYTICS_DAY + 60),
+                r#"{"pay_link_title":"Bitcoin Zine","pay_link_qty":2}"#,
+            );
+            // - Shop paid order (30,000 sats) 2 days ago
+            insert_inv(
+                "inv_shop_7d",
+                "shop",
+                "paid",
+                30_000,
+                30_000,
+                now - 2 * ANALYTICS_DAY,
+                Some(now - 2 * ANALYTICS_DAY + 30),
+                "{}",
+            );
+            // - Expired checkout 1 day ago (counts in finished_count)
+            insert_inv(
+                "inv_exp_7d",
+                "shop",
+                "expired",
+                10_000,
+                0,
+                now - ANALYTICS_DAY,
+                None,
+                "{}",
+            );
+            // - Currently pending checkout (must NOT lower conversion rate)
+            insert_inv(
+                "inv_pend_now",
+                "shop",
+                "pending",
+                10_000,
+                0,
+                now - 60,
+                None,
+                "{}",
+            );
+
+            // Prior 7d window (10 days ago, still inside 30d): manual invoice 60,000 sats
+            insert_inv(
+                "inv_man_10d",
+                "manual",
+                "paid",
+                60_000,
+                60_000,
+                now - 10 * ANALYTICS_DAY,
+                Some(now - 10 * ANALYTICS_DAY + 100),
+                "{}",
+            );
+            // Prior 30d window (40 days ago): shop invoice 90,000 sats
+            insert_inv(
+                "inv_shop_40d",
+                "shop",
+                "paid",
+                90_000,
+                90_000,
+                now - 40 * ANALYTICS_DAY,
+                Some(now - 40 * ANALYTICS_DAY + 100),
+                "{}",
+            );
+            Ok::<_, AppError>(())
+        })
+        .await
+        .unwrap();
+
+        let an = db.call(move |c| read_home_analytics(c, now)).await.unwrap();
+        assert_eq!(an["has_activity"], true);
+
+        // 7d: 50,000 + 40,500 + 30,000 = 120,500 sats across 3 paid (avg 40,166); prev 7d = 60,000 -> +100%
+        // conversion: 3 paid out of 4 finished (pending excluded) = 75%
+        assert_eq!(an["d7"]["sales_sats"], 120_500);
+        assert_eq!(an["d7"]["paid_count"], 3);
+        assert_eq!(an["d7"]["avg_order_sats"], 40_166);
+        assert_eq!(an["d7"]["trend_pct"], 100);
+        assert_eq!(an["d7"]["finished_count"], 4);
+        assert_eq!(an["d7"]["paid_created_count"], 3);
+        assert_eq!(an["d7"]["conversion_pct"], 75);
+        assert_eq!(an["d7"]["by_source"]["pay_link"], 2);
+        assert_eq!(an["d7"]["by_source"]["shop"], 1);
+        assert_eq!(an["d7"]["by_source"]["manual"], 0);
+        // Top item combines cart line item (2) + single-item metadata (2) = 4 units across 2 orders (no double-count of 'Cart order').
+        assert_eq!(an["d7"]["top_item"]["title"], "Bitcoin Zine");
+        assert_eq!(an["d7"]["top_item"]["units"], 4);
+        assert_eq!(an["d7"]["top_item"]["orders"], 2);
+
+        // 30d: 120,500 + 60,000 = 180,500 sats across 4 paid; prev 30d = 90,000 -> +100%
+        // conversion: 4 paid out of 5 finished = 80%
+        assert_eq!(an["d30"]["sales_sats"], 180_500);
+        assert_eq!(an["d30"]["paid_count"], 4);
+        assert_eq!(an["d30"]["trend_pct"], 100);
+        assert_eq!(an["d30"]["conversion_pct"], 80);
+        assert_eq!(an["d30"]["by_source"]["manual"], 1);
+
+        // All time: 180,500 + 90,000 = 270,500 across 5 paid (6 finished -> 83%), trend_pct is null.
+        assert_eq!(an["all"]["sales_sats"], 270_500);
+        assert_eq!(an["all"]["paid_count"], 5);
+        assert_eq!(an["all"]["finished_count"], 6);
+        assert_eq!(an["all"]["conversion_pct"], 83);
+        assert_eq!(an["all"]["trend_pct"], Value::Null);
+
+        // Sparkline: bucket 6 (days_ago=0) has peak 50,000 sats -> level 10; empty buckets -> level 0.
+        let bars = an["daily_7d"].as_array().unwrap();
+        assert_eq!(bars.len(), 7);
+        assert_eq!(bars[6]["days_ago"], 0);
+        assert_eq!(bars[6]["sales_sats"], 50_000);
+        assert_eq!(bars[6]["level"], 10);
+        assert_eq!(bars[0]["sales_sats"], 0);
+        assert_eq!(bars[0]["level"], 0);
     }
 }

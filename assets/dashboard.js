@@ -4576,6 +4576,29 @@ function plRenderAnswersBlock(answers, cls, showItemTitle) {
   });
   return count ? box : null;
 }
+function plBuildOptionalToggle(opts) {
+  var group = el("div", "", "pl-opt-group");
+  var lab = el("label", "", "ack");
+  var chk = document.createElement("input");
+  chk.type = "checkbox";
+  chk.checked = !!opts.checked;
+  if (opts.id) chk.id = opts.id;
+  if (opts.dataAttr) chk.setAttribute(opts.dataAttr, opts.dataVal || "1");
+  lab.appendChild(chk);
+  lab.appendChild(el("span", opts.label));
+  group.appendChild(lab);
+  if (opts.subtitle) {
+    group.appendChild(el("div", opts.subtitle, "pl-opt-sub"));
+  }
+  var body = null;
+  if (opts.withBody) {
+    body = el("div", "", "pl-opt-body" + (chk.checked ? "" : " hidden"));
+    if (opts.bodyId) body.id = opts.bodyId;
+    if (opts.bodyAttr) body.setAttribute(opts.bodyAttr, opts.dataVal || "1");
+    group.appendChild(body);
+  }
+  return { group: group, chk: chk, body: body };
+}
 function plBuildQuestionsEditor(initialQuestions, scopeKey, onChange) {
   var wrap = el("div", "", "pl-q-editor");
   wrap.setAttribute("data-pl-q-editor", scopeKey || "create");
@@ -5898,15 +5921,6 @@ function renderPayLinksList() {
           eAllowQty.addEventListener("change", syncEditQty);
         }
 
-        var eOpen = el("input"); eOpen.type = "datetime-local";
-        var initialOpenVal = plEpochToLocalInput(l.opens_at);
-        eOpen.value = initialOpenVal;
-        eOpen.setAttribute("data-pl-edit-opens", l.slug);
-        var eOpenWrap = el("div", "", "pl-edit-full");
-        var eOpenL = el("label", "Opens at (optional \u2014 schedule a drop)"); eOpenL.appendChild(eOpen); eOpenWrap.appendChild(eOpenL);
-        eOpenWrap.appendChild(el("div", "Leave blank to stay live now. Before this time buyers see a countdown (and waitlist if enabled). Uses your device\u2019s local time.", "muted"));
-        eGrid.appendChild(eOpenWrap);
-
         var eClose = el("input"); eClose.type = "datetime-local";
         var initialCloseVal = plEpochToLocalInput(l.closes_at);
         eClose.value = initialCloseVal;
@@ -5917,14 +5931,46 @@ function renderPayLinksList() {
         eGrid.appendChild(eCloseWrap);
         ebox.appendChild(eGrid);
 
-        var eWaitlistWrap = el("label", "", "ack");
-        var eWaitlist = el("input"); eWaitlist.type = "checkbox"; eWaitlist.checked = !!l.allow_waitlist;
-        eWaitlist.setAttribute("data-pl-edit-waitlist", l.slug);
-        eWaitlistWrap.appendChild(eWaitlist); eWaitlistWrap.appendChild(el("span", "Allow waitlist signup when sold out or before a scheduled drop"));
-        ebox.appendChild(eWaitlistWrap);
+        var eOpen = el("input"); eOpen.type = "datetime-local";
+        var initialOpenVal = plEpochToLocalInput(l.opens_at);
+        eOpen.value = initialOpenVal;
+        eOpen.setAttribute("data-pl-edit-opens", l.slug);
+        var eDropToggle = plBuildOptionalToggle({
+          checked: !!l.opens_at,
+          dataAttr: "data-pl-edit-enable-drop",
+          dataVal: l.slug,
+          bodyAttr: "data-pl-edit-drop-panel",
+          label: "Schedule a timed drop (optional)",
+          subtitle: "Off by default. Hold sales until a future date and time (great for limited drops or event tickets) \u2014 visitors see a countdown until it opens.",
+          withBody: true
+        });
+        var eEnableDrop = eDropToggle.chk;
+        var eOpenL = el("label", "Opens at"); eOpenL.appendChild(eOpen);
+        eDropToggle.body.appendChild(eOpenL);
+        eDropToggle.body.appendChild(el("div", "Before this date and time, buyers see a countdown instead of the Pay button. Uses your device\u2019s local time.", "muted"));
+        ebox.appendChild(eDropToggle.group);
 
-        var eQTitle = el("label", "Custom checkout questions (optional, up to 5)");
-        ebox.appendChild(eQTitle);
+        var eWaitlistToggle = plBuildOptionalToggle({
+          checked: !!l.allow_waitlist,
+          dataAttr: "data-pl-edit-waitlist",
+          dataVal: l.slug,
+          label: "Allow waitlist signup (optional)",
+          subtitle: "Off by default. Lets visitors leave an email, Nostr npub, or X @handle when this item is sold out or before a scheduled drop opens.",
+          withBody: false
+        });
+        var eWaitlist = eWaitlistToggle.chk;
+        ebox.appendChild(eWaitlistToggle.group);
+
+        var eQToggle = plBuildOptionalToggle({
+          checked: !!(l.custom_questions && l.custom_questions.length),
+          dataAttr: "data-pl-edit-enable-questions",
+          dataVal: l.slug,
+          bodyAttr: "data-pl-edit-questions-panel",
+          label: "Ask custom checkout questions (optional)",
+          subtitle: "Off by default. Ask buyers for extra details before paying \u2014 like T-shirt size, engraving text, attendee name, or local pickup day (up to 5 questions).",
+          withBody: true
+        });
+        var eEnableQ = eQToggle.chk;
         var eQEd = null;
         var autoClearedForSimple = false;
         function syncEditKindHint() {
@@ -5941,9 +5987,9 @@ function renderPayLinksList() {
             || !!(eShipNote && eShipNote.value.trim())
             || eStock.value.trim() !== ""
             || !!(eAllowQty && eAllowQty.checked)
-            || eOpen.value.trim() !== ""
+            || (eEnableDrop.checked && eOpen.value.trim() !== "")
             || eWaitlist.checked
-            || !!(eQEd && eQEd.hasAny());
+            || !!(eEnableQ.checked && eQEd && eQEd.hasAny());
           if (hasStoreFlags) {
             autoClearedForSimple = false;
             eKindHint.textContent = "Note: turning off buyer contact, shipping, stock limit, and quantity below is required for this page to act as a Simple pay page.";
@@ -5956,7 +6002,16 @@ function renderPayLinksList() {
           }
         }
         eQEd = plBuildQuestionsEditor(l.custom_questions || [], l.slug, syncEditKindHint);
-        ebox.appendChild(eQEd.el);
+        eQToggle.body.appendChild(eQEd.el);
+        ebox.appendChild(eQToggle.group);
+
+        function syncEditOptPanels() {
+          eDropToggle.body.classList.toggle("hidden", !eEnableDrop.checked);
+          eQToggle.body.classList.toggle("hidden", !eEnableQ.checked);
+          syncEditKindHint();
+        }
+        eEnableDrop.addEventListener("change", syncEditOptPanels);
+        eEnableQ.addEventListener("change", syncEditOptPanels);
 
         eKind.addEventListener("change", function () {
           if (eKind.value === "store") {
@@ -5967,22 +6022,24 @@ function renderPayLinksList() {
               || !!(eShipNote && eShipNote.value.trim())
               || eStock.value.trim() !== ""
               || !!(eAllowQty && eAllowQty.checked)
-              || eOpen.value.trim() !== ""
+              || eEnableDrop.checked
               || eWaitlist.checked
-              || eQEd.hasAny();
+              || eEnableQ.checked;
             if (hadStoreFlags) {
               eReqContact.checked = false;
               if (eShip) eShip.value = "";
               if (eShipNote) eShipNote.value = "";
               eStock.value = "";
               if (eAllowQty) { eAllowQty.checked = false; if (syncEditQty) syncEditQty(); }
+              eEnableDrop.checked = false;
               eOpen.value = "";
               eWaitlist.checked = false;
+              eEnableQ.checked = false;
               eQEd.clearAll();
               autoClearedForSimple = true;
             }
           }
-          syncEditKindHint();
+          syncEditOptPanels();
         });
         eReqContact.addEventListener("change", syncEditKindHint);
         if (eShip) eShip.addEventListener("input", syncEditKindHint);
@@ -5991,7 +6048,7 @@ function renderPayLinksList() {
         if (eAllowQty) eAllowQty.addEventListener("change", syncEditKindHint);
         eOpen.addEventListener("input", syncEditKindHint);
         eWaitlist.addEventListener("change", syncEditKindHint);
-        syncEditKindHint();
+        syncEditOptPanels();
 
         var eShowWrap = el("label", "", "ack");
         var eShow = el("input"); eShow.type = "checkbox"; eShow.checked = l.show_in_directory !== false;
@@ -6194,14 +6251,21 @@ function renderPayLinksList() {
             return;
           }
           var nowCheck = Math.floor(Date.now() / 1000);
-          var opensVal = plParseCloseInput(eOpen, initialOpenVal, l.opens_at);
-          if (typeof opensVal === "number" && isNaN(opensVal)) {
-            showEditMsg("Enter a valid open date and time, or leave it blank.", true);
-            return;
-          }
-          if (opensVal !== null && eOpen.value !== initialOpenVal && opensVal <= nowCheck) {
-            showEditMsg("Open date is in the past. Pick a future date and time, or leave it blank.", true);
-            return;
+          var opensVal = null;
+          if (eEnableDrop.checked) {
+            opensVal = plParseCloseInput(eOpen, initialOpenVal, l.opens_at);
+            if (typeof opensVal === "number" && isNaN(opensVal)) {
+              showEditMsg("Enter a valid open date and time, or turn off Schedule a timed drop.", true);
+              return;
+            }
+            if (opensVal === null) {
+              showEditMsg("Pick a future date and time for your scheduled drop, or turn off Schedule a timed drop.", true);
+              return;
+            }
+            if (eOpen.value !== initialOpenVal && opensVal <= nowCheck) {
+              showEditMsg("Open date is in the past. Pick a future date and time, or turn off Schedule a timed drop.", true);
+              return;
+            }
           }
           var closesVal = plParseCloseInput(eClose, initialCloseVal, l.closes_at);
           if (typeof closesVal === "number" && isNaN(closesVal)) {
@@ -6216,7 +6280,7 @@ function renderPayLinksList() {
             showEditMsg("Close date must be after the open date.", true);
             return;
           }
-          var qRes = eQEd.read();
+          var qRes = eEnableQ.checked ? eQEd.read() : { ok: true, questions: [] };
           if (!qRes.ok) {
             showEditMsg(qRes.error, true);
             return;
@@ -6613,9 +6677,11 @@ function renderPayLinks() {
     var storeOpts = null;
     var fAllowQty = null;
     var fStock = null;
+    var fEnableDrop = null;
     var fOpens = null;
     var fCloses = null;
     var fWaitlist = null;
+    var fEnableQ = null;
     var fQEd = null;
     var fPhoto = null;
     var fShowDir = null;
@@ -6627,9 +6693,11 @@ function renderPayLinks() {
     function isStoreOptsUntouched() {
       return (!fAllowQty || !fAllowQty.dataset.edited)
         && (!fStock || !fStock.value.trim())
+        && (!fEnableDrop || !fEnableDrop.checked)
         && (!fOpens || !fOpens.value.trim())
         && (!fCloses || !fCloses.value.trim())
         && (!fWaitlist || !fWaitlist.checked)
+        && (!fEnableQ || !fEnableQ.checked)
         && (!fQEd || !fQEd.hasAny())
         && (!fPhoto || !(fPhoto.files && fPhoto.files.length))
         && (!fShowDir || fShowDir.checked)
@@ -6861,11 +6929,47 @@ function renderPayLinks() {
     fStock = el("input"); fStock.type = "number"; fStock.id = "pl-stock-limit"; fStock.min = "1"; fStock.max = "1000000"; fStock.step = "1"; fStock.placeholder = "Unlimited";
     fOpens = el("input"); fOpens.type = "datetime-local"; fOpens.id = "pl-opens-at";
     fCloses = el("input"); fCloses.type = "datetime-local"; fCloses.id = "pl-closes-at";
-    var fWaitlistWrap = el("label", "", "ack");
-    fWaitlist = el("input"); fWaitlist.type = "checkbox"; fWaitlist.id = "pl-allow-waitlist"; fWaitlist.checked = false;
-    fWaitlistWrap.appendChild(fWaitlist);
-    fWaitlistWrap.appendChild(el("span", "Allow waitlist signup when sold out or before a scheduled drop"));
+    var fQToggle = plBuildOptionalToggle({
+      checked: false,
+      id: "pl-enable-questions",
+      bodyId: "pl-questions-panel",
+      label: "Ask custom checkout questions (optional)",
+      subtitle: "Off by default. Ask buyers for extra details before paying \u2014 like T-shirt size, engraving text, attendee name, or local pickup day (up to 5 questions).",
+      withBody: true
+    });
+    fEnableQ = fQToggle.chk;
     fQEd = plBuildQuestionsEditor([], "create");
+    fQToggle.body.appendChild(fQEd.el);
+    fEnableQ.addEventListener("change", function () {
+      fQToggle.body.classList.toggle("hidden", !fEnableQ.checked);
+    });
+
+    var fDropToggle = plBuildOptionalToggle({
+      checked: false,
+      id: "pl-enable-drop",
+      bodyId: "pl-drop-panel",
+      label: "Schedule a timed drop (optional)",
+      subtitle: "Off by default. Hold sales until a future date and time (great for limited drops or event tickets) \u2014 visitors see a countdown until it opens.",
+      withBody: true
+    });
+    fEnableDrop = fDropToggle.chk;
+    var fOpensLbl = el("label", "Opens at"); fOpensLbl.setAttribute("for", "pl-opens-at");
+    fDropToggle.body.appendChild(fOpensLbl);
+    fDropToggle.body.appendChild(fOpens);
+    fDropToggle.body.appendChild(el("div", "Before this date and time, buyers see a countdown instead of the Pay button. Uses your device\u2019s local time.", "muted"));
+    fEnableDrop.addEventListener("change", function () {
+      fDropToggle.body.classList.toggle("hidden", !fEnableDrop.checked);
+    });
+
+    var fWaitlistToggle = plBuildOptionalToggle({
+      checked: false,
+      id: "pl-allow-waitlist",
+      label: "Allow waitlist signup (optional)",
+      subtitle: "Off by default. Lets visitors leave an email, Nostr npub, or X @handle when this item is sold out or before a scheduled drop opens.",
+      withBody: false
+    });
+    fWaitlist = fWaitlistToggle.chk;
+
     var fShowDirWrap = el("label", "", "ack");
     fShowDir = el("input"); fShowDir.type = "checkbox"; fShowDir.id = "pl-show-dir"; fShowDir.checked = true;
     fShowDirWrap.appendChild(fShowDir);
@@ -6895,13 +6999,13 @@ function renderPayLinks() {
     storeOpts.appendChild(pLab);
     storeOpts.appendChild(fPhoto);
     storeOpts.appendChild(fPhotoHint);
-    storeOpts.appendChild(el("label", "Custom checkout questions (optional, up to 5)"));
-    storeOpts.appendChild(fQEd.el);
+    storeOpts.appendChild(fQToggle.group);
+    storeOpts.appendChild(fDropToggle.group);
+    storeOpts.appendChild(fWaitlistToggle.group);
     storeOpts.appendChild(fAllowQtyWrap);
     [
       ["Max quantity per order (1–50)", fMaxQty, "Only used when quantity selection is turned on."],
       ["Stock limit (optional)", fStock, "Leave blank for unlimited. Automatically stops new checkouts once sold out."],
-      ["Opens at (optional \u2014 schedule a drop)", fOpens, "Leave blank to open right away. Before this time buyers see a countdown (uses your device\u2019s local time)."],
       ["Close date (optional)", fCloses, "Automatically stops new checkouts at this date and time (uses your device\u2019s local time)."],
       ["Catalog sort order", fSort, "Lower numbers appear first on /pay (0 is default)."]
     ].forEach(function (item) {
@@ -6909,7 +7013,6 @@ function renderPayLinks() {
       storeOpts.appendChild(item[1]);
       if (item[2]) storeOpts.appendChild(el("div", item[2], "muted"));
     });
-    storeOpts.appendChild(fWaitlistWrap);
     storeOpts.appendChild(fShowDirWrap);
     storeOpts.appendChild(fHideSoldWrap);
     f.appendChild(storeOpts);
@@ -6943,14 +7046,21 @@ function renderPayLinks() {
         return;
       }
       var nowCheck = Math.floor(Date.now() / 1000);
-      var opensVal = plParseCloseInput(fOpens);
-      if (typeof opensVal === "number" && isNaN(opensVal)) {
-        say("pl-form-msg", "Enter a valid open date and time, or leave it blank.", true);
-        return;
-      }
-      if (opensVal !== null && opensVal <= nowCheck) {
-        say("pl-form-msg", "Open date is in the past. Pick a future date and time, or leave it blank.", true);
-        return;
+      var opensVal = null;
+      if (fEnableDrop.checked) {
+        opensVal = plParseCloseInput(fOpens);
+        if (typeof opensVal === "number" && isNaN(opensVal)) {
+          say("pl-form-msg", "Enter a valid open date and time, or turn off Schedule a timed drop.", true);
+          return;
+        }
+        if (opensVal === null) {
+          say("pl-form-msg", "Pick a future date and time for your scheduled drop, or turn off Schedule a timed drop.", true);
+          return;
+        }
+        if (opensVal <= nowCheck) {
+          say("pl-form-msg", "Open date is in the past. Pick a future date and time, or turn off Schedule a timed drop.", true);
+          return;
+        }
       }
       var closesVal = plParseCloseInput(fCloses);
       if (typeof closesVal === "number" && isNaN(closesVal)) {
@@ -6965,7 +7075,7 @@ function renderPayLinks() {
         say("pl-form-msg", "Close date must be after the open date.", true);
         return;
       }
-      var qRes = fQEd.read();
+      var qRes = fEnableQ.checked ? fQEd.read() : { ok: true, questions: [] };
       if (!qRes.ok) {
         say("pl-form-msg", qRes.error, true);
         return;

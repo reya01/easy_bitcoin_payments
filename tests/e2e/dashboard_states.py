@@ -3864,8 +3864,13 @@ def main():
                 pr.append("confirmed Clear waitlist must call DELETE /api/v1/admin/pay-links/{id}/waitlist")
             want(pr, "cleared waitlist shows empty state", p.inner_text('[data-pl-waitlist-box="drop-tee"]'), "No one is on this waitlist yet.")
 
-            # 3. Edit / Restock: 5-photo gallery Make cover + slot Remove + Add photo + custom questions PATCH.
+            # 3. Edit / Restock: 5-photo gallery Make cover + slot Remove + Add photo + custom questions/drop toggles PATCH.
             p.click('#pl-list-wrap [data-pl-slug="drop-tee"] button:text-is("Edit / Restock")'); p.wait_for_timeout(200)
+            if not p.is_checked('[data-pl-edit-enable-drop="drop-tee"]') or not p.is_checked('[data-pl-edit-enable-questions="drop-tee"]'):
+                pr.append("Edit drawer must pre-check Schedule a timed drop and Ask custom checkout questions when already set")
+            edit_txt = p.inner_text('[data-pl-edit-box="drop-tee"]')
+            want(pr, "Edit drawer shows beginner subtitle for scheduled drops", edit_txt, "Hold sales until a future date and time")
+            want(pr, "Edit drawer shows beginner subtitle for custom questions", edit_txt, "Ask buyers for extra details before paying")
             if p.locator('[data-pl-gallery-strip="drop-tee"] [data-pl-gallery-slot]').count() != 3:
                 pr.append("Edit / Restock gallery strip must show 3 photo slots")
             p.click('[data-pl-gallery-strip="drop-tee"] [data-pl-make-cover="2"]'); p.wait_for_timeout(250)
@@ -3884,13 +3889,30 @@ def main():
             if not qdg["last_patch"] or len(qdg["last_patch"].get("custom_questions") or []) != 2 or not qdg["last_patch"].get("allow_waitlist"):
                 pr.append(f"Edit PATCH must preserve custom_questions & allow_waitlist, got {qdg['last_patch']!r}")
 
-            # 4. Create form: multi-photo (2 files), custom question builder (dropdown validation + valid), opens_at + allow_waitlist.
+            # 4. Create form: Custom questions, Scheduled drop & Waitlist are OFF by default with clear subtitles; panels hidden until toggled ON.
             p.click('#inv-links-body button:text-is("+ New pay page")'); p.wait_for_timeout(200)
             p.click('#pl-create-card [data-pl-kind="store"]'); p.wait_for_timeout(100)
+            if p.is_checked("#pl-enable-questions") or p.is_checked("#pl-enable-drop") or p.is_checked("#pl-allow-waitlist"):
+                pr.append("Create form must keep custom questions, scheduled drop, and waitlist OFF by default")
+            if p.is_visible("#pl-questions-panel") or p.is_visible("#pl-drop-panel"):
+                pr.append("Create form must hide #pl-questions-panel and #pl-drop-panel until toggled ON")
+            opts_txt = p.inner_text("#pl-store-opts")
+            want(pr, "Create form shows beginner subtitle for custom questions", opts_txt, "Ask buyers for extra details before paying")
+            want(pr, "Create form shows beginner subtitle for scheduled drops", opts_txt, "Hold sales until a future date and time")
+
             p.fill("#pl-title", "Workshop Ticket")
             p.fill("#pl-fixed", "40")
+            # Turning scheduled drop ON without picking a date prompts clearly.
+            p.check("#pl-enable-drop"); p.wait_for_timeout(80)
+            if not p.is_visible("#pl-drop-panel"):
+                pr.append("Checking #pl-enable-drop must reveal #pl-drop-panel")
+            p.click('#inv-links-body button:text-is("Create pay page")'); p.wait_for_timeout(120)
+            want(pr, "enabled scheduled drop without date prompts clearly", p.inner_text("#pl-form-msg"), "Pick a future date and time for your scheduled drop")
             p.fill("#pl-opens-at", "2030-06-01T14:00")
             p.check("#pl-allow-waitlist")
+            p.check("#pl-enable-questions"); p.wait_for_timeout(80)
+            if not p.is_visible("#pl-questions-panel"):
+                pr.append("Checking #pl-enable-questions must reveal #pl-questions-panel")
             p.click('[data-pl-q-add="create"]'); p.wait_for_timeout(100)
             p.fill('[data-pl-q-editor="create"] [data-pl-q-label]', "Session track")
             p.select_option('[data-pl-q-editor="create"] [data-pl-q-kind]', "select")

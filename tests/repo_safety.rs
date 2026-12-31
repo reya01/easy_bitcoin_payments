@@ -904,9 +904,10 @@ fn one_gb_vps_ram_guardrails_are_preserved() {
     }
 
     // 4. Pay Page image cache remains explicitly byte-bounded (<= 8 MiB).
-    let pay_links_routes = fs::read_to_string(repo_root().join("src/routes/pay_links.rs")).unwrap();
+    let pay_links_images =
+        fs::read_to_string(repo_root().join("src/routes/pay_links/images.rs")).unwrap();
     assert!(
-        pay_links_routes.contains("const MAX_CACHED_IMAGE_BYTES: usize = 8 * 1024 * 1024;"),
-        "src/routes/pay_links.rs must keep PayLinkImageCache capped at <= 8 MiB"
+        pay_links_images.contains("const MAX_CACHED_IMAGE_BYTES: usize = 8 * 1024 * 1024;"),
+        "src/routes/pay_links/images.rs must keep PayLinkImageCache capped at <= 8 MiB"
     );
 }

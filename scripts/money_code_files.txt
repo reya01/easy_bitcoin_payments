@@ -55,6 +55,10 @@ src/routes/exports.rs
 src/routes/manual_invoices.rs
 src/routes/own_domain.rs
 src/routes/pay_links.rs
+src/routes/pay_links/admin.rs
+src/routes/pay_links/cart.rs
+src/routes/pay_links/images.rs
+src/routes/pay_links/public.rs
 src/routes/payout.rs
 src/routes/invoices.rs
 src/routes/admin_session.rs

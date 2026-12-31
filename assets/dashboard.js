@@ -593,7 +593,7 @@ function clearSensitiveOnSignOut() {
   if ($("doc-text")) $("doc-text").value = "";
   if ($("doc-box")) $("doc-box").classList.add("hidden");
   if (typeof resetPkInputs === "function") resetPkInputs();
-  ["phone-home", "phone-set", "orders", "inv-list", "inv-out", "inv-links-body", "wh-list", "deliveries", "unmatched", "sweeps", "upkeep", "audit", "branta-card", "health", "balance", "attention", "update", "twofa-prompt", "pause-card", "paused-card"].forEach(function (id) {
+  ["phone-home", "phone-set", "orders", "inv-list", "inv-out", "inv-links-body", "wh-list", "deliveries", "unmatched", "sweeps", "upkeep", "audit", "branta-card", "health", "balance", "home-analytics", "attention", "update", "twofa-prompt", "pause-card", "paused-card"].forEach(function (id) {
     if ($(id)) clear($(id));
   });
 }
@@ -606,6 +606,7 @@ function signedOut() {
   if (typeof invStopWatch === "function") invStopWatch();
   if (typeof exTimer !== "undefined" && exTimer) { clearInterval(exTimer); exTimer = null; }
   LAST_PHONE = null; LAST_VERSION = null;
+  if (typeof HOME_AN !== "undefined") { HOME_AN.win = "d30"; HOME_AN.data = null; }
   Object.keys(GEN).forEach(function (k) { GEN[k]++; });
   clearFresh();
   twofaBusy = false;
@@ -1868,6 +1869,129 @@ function celebrate(kind, title, subtitle) {
   } catch (e) { /* celebrations are always optional */ }
 }
 
+var HOME_AN = { win: "d30", data: null };
+function renderHomeAnalytics(an) {
+  var box = $("home-analytics");
+  if (!box) return;
+  if (an !== undefined) HOME_AN.data = an;
+  var data = HOME_AN.data;
+  clear(box);
+  if (!data || !data.has_activity) {
+    box.classList.add("hidden");
+    return;
+  }
+  var winKey = (HOME_AN.win === "d7" || HOME_AN.win === "d30" || HOME_AN.win === "all") ? HOME_AN.win : "d30";
+  var w = data[winKey] || data.d30 || data.all;
+  if (!w) { box.classList.add("hidden"); return; }
+
+  var head = el("div", "", "an-head");
+  head.appendChild(el("span", "Business snapshot", "an-title"));
+  var tabs = el("div", "", "an-tabs");
+  tabs.setAttribute("role", "tablist");
+  tabs.setAttribute("aria-label", "Business snapshot period");
+  [["d7", "7d"], ["d30", "30d"], ["all", "All"]].forEach(function (pair) {
+    var b = el("button", pair[1], "an-tab" + (winKey === pair[0] ? " on" : ""));
+    b.type = "button";
+    b.setAttribute("role", "tab");
+    b.setAttribute("aria-selected", winKey === pair[0] ? "true" : "false");
+    b.setAttribute("data-an-win", pair[0]);
+    b.addEventListener("click", function () {
+      if (HOME_AN.win === pair[0]) return;
+      HOME_AN.win = pair[0];
+      renderHomeAnalytics();
+    });
+    tabs.appendChild(b);
+  });
+  head.appendChild(tabs);
+  box.appendChild(head);
+
+  var periodLabel = winKey === "d7" ? "Last 7 days" : (winKey === "d30" ? "Last 30 days" : "All time");
+  var grid = el("div", "", "an-grid");
+
+  // 1. Sales tile
+  var tSales = el("div", "", "an-tile");
+  var sLblRow = el("div", "", "an-lbl-row");
+  sLblRow.appendChild(el("span", "Sales", "an-lbl"));
+  if (w.trend_pct !== null && w.trend_pct !== undefined) {
+    var pct = Number(w.trend_pct);
+    var arrow = pct > 0 ? "\u2191 +" + pct + "%" : (pct < 0 ? "\u2193 " + pct + "%" : "0%");
+    var tr = el("span", arrow, "an-trend " + (pct > 0 ? "up" : "down"));
+    tr.title = "Compared with the previous " + (winKey === "d7" ? "7 days" : "30 days");
+    sLblRow.appendChild(tr);
+  }
+  tSales.appendChild(sLblRow);
+  var salesSats = Number(w.sales_sats || 0);
+  tSales.appendChild(el("div", salesSats.toLocaleString("en-US") + " sats", "an-val"));
+  var fiatOnly = FIAT ? fmtSats(salesSats).replace(/^.*\(|\)$/g, "") : "";
+  tSales.appendChild(el("div", (fiatOnly && salesSats > 0) ? fiatOnly : periodLabel, "an-sub"));
+  grid.appendChild(tSales);
+
+  // 2. Paid orders tile
+  var tPaid = el("div", "", "an-tile");
+  tPaid.appendChild(el("span", "Paid orders", "an-lbl"));
+  var paidCount = Number(w.paid_count || 0);
+  tPaid.appendChild(el("div", paidCount.toLocaleString("en-US"), "an-val"));
+  var avgSats = Number(w.avg_order_sats || 0);
+  tPaid.appendChild(el("div", paidCount > 0 ? ("Avg " + avgSats.toLocaleString("en-US") + " sats") : "None in this period", "an-sub"));
+  grid.appendChild(tPaid);
+
+  // 3. Checkout rate tile
+  var tConv = el("div", "", "an-tile");
+  tConv.appendChild(el("span", "Checkout rate", "an-lbl"));
+  var finished = Number(w.finished_count || 0);
+  var paidCreated = Number(w.paid_created_count || 0);
+  tConv.appendChild(el("div", (w.conversion_pct !== null && w.conversion_pct !== undefined) ? (String(w.conversion_pct) + "%") : "\u2014", "an-val"));
+  tConv.appendChild(el("div", finished > 0 ? (paidCreated.toLocaleString("en-US") + " of " + finished.toLocaleString("en-US") + " finished") : "No finished checkouts", "an-sub"));
+  grid.appendChild(tConv);
+
+  // 4. Top item (when Pay Page items sold) or Where sales came from
+  var tTop = el("div", "", "an-tile");
+  if (w.top_item && w.top_item.title) {
+    tTop.appendChild(el("span", "Top item", "an-lbl"));
+    tTop.appendChild(el("div", String(w.top_item.title), "an-val an-val-txt"));
+    var u = Number(w.top_item.units || 0), ord = Number(w.top_item.orders || 0);
+    tTop.appendChild(el("div", u.toLocaleString("en-US") + " sold" + (ord > 0 ? " \u00b7 " + ord.toLocaleString("en-US") + (ord === 1 ? " order" : " orders") : ""), "an-sub"));
+  } else {
+    tTop.appendChild(el("span", "Channels", "an-lbl"));
+    var src = w.by_source || {};
+    var parts = [];
+    if (Number(src.shop || 0) > 0) parts.push("Shop " + Number(src.shop).toLocaleString("en-US"));
+    if (Number(src.pay_link || 0) > 0) parts.push("Pay Pages " + Number(src.pay_link).toLocaleString("en-US"));
+    if (Number(src.manual || 0) > 0) parts.push("Invoices " + Number(src.manual).toLocaleString("en-US"));
+    tTop.appendChild(el("div", parts.length ? parts[0] : "\u2014", "an-val an-val-txt"));
+    tTop.appendChild(el("div", parts.length > 1 ? parts.slice(1).join(" \u00b7 ") : (parts.length === 1 ? periodLabel : "No paid orders yet"), "an-sub"));
+  }
+  grid.appendChild(tTop);
+  box.appendChild(grid);
+
+  var foot = el("div", "", "an-foot");
+  var days = Array.isArray(data.daily_7d) ? data.daily_7d : [];
+  if (days.length === 7) {
+    var sw = el("div", "", "an-spark-wrap");
+    var sp = el("div", "", "an-spark");
+    sp.setAttribute("role", "img");
+    sp.setAttribute("aria-label", "Daily sales activity over the last 7 days");
+    days.forEach(function (d) {
+      var lvl = Math.max(0, Math.min(10, Number(d.level || 0)));
+      var bar = el("span", "", "an-bar an-h" + lvl);
+      var ago = Number(d.days_ago || 0);
+      var dayName = ago === 0 ? "Last 24h" : (ago === 1 ? "Yesterday" : (ago + " days ago"));
+      var ds = Number(d.sales_sats || 0), dc = Number(d.paid_count || 0);
+      bar.title = dayName + ": " + ds.toLocaleString("en-US") + " sats (" + dc + " paid)";
+      sp.appendChild(bar);
+    });
+    sw.appendChild(sp);
+    sw.appendChild(el("span", "Daily activity \u00b7 last 7 days", "an-spark-cap"));
+    foot.appendChild(sw);
+  }
+  var goPay = el("button", "View payments \u2192", "small an-link");
+  goPay.type = "button";
+  goPay.addEventListener("click", function () { show("orders"); });
+  foot.appendChild(goPay);
+  box.appendChild(foot);
+  box.classList.remove("hidden");
+}
+
 function loadHome() {
   var g = ++GEN.home;
   api("GET", "/api/v1/admin/status").then(function (s) {
@@ -2038,6 +2162,7 @@ function loadHome() {
       }
       bal.classList.remove("hidden");
     } else { bal.classList.add("hidden"); }
+    renderHomeAnalytics(s.analytics || null);
     var c = s.counters || {}, a = $("attention"), asec = $("attention-sec"), atitle = $("attention-title"); clear(a);
     var n = 0;
     function makeClickableRow(r, view, foldId, scrollId) {

@@ -3592,6 +3592,100 @@ def main():
 
         ok &= run_case(pw, "Beginner next-actions: Home check jumps, urgent tap cues, Connect subtitles, cart storefront copy, npub copy, flexible edit guard", beginner_ux_handler, c_beginner_next_actions)
 
+        def home_analytics_handler(path, req, calls):
+            if path == "/api/v1/admin/status":
+                return 200, {
+                    "checks": [{"id": "https", "level": "ok", "title": "HTTPS on", "detail": "ok"}],
+                    "counters": {"received_sats_total": 270500, "payments_counted": 5},
+                    "wallet": {"offchain_sats": 10000, "in_transit_sats": 0},
+                    "mode": "live",
+                    "usd_per_btc": 100000,
+                    "display_currency": {"code": "USD", "source": "default", "per_btc": 100000, "choices": ["USD"]},
+                    "payout_set": True,
+                    "analytics": {
+                        "has_activity": True,
+                        "d7": {
+                            "sales_sats": 120500,
+                            "paid_count": 3,
+                            "avg_order_sats": 40166,
+                            "trend_pct": 25,
+                            "finished_count": 4,
+                            "paid_created_count": 3,
+                            "conversion_pct": 75,
+                            "by_source": {"shop": 1, "pay_link": 2, "manual": 0},
+                            "top_item": {"title": "Bitcoin Zine", "units": 4, "orders": 2},
+                        },
+                        "d30": {
+                            "sales_sats": 180500,
+                            "paid_count": 4,
+                            "avg_order_sats": 45125,
+                            "trend_pct": 100,
+                            "finished_count": 5,
+                            "paid_created_count": 4,
+                            "conversion_pct": 80,
+                            "by_source": {"shop": 2, "pay_link": 0, "manual": 2},
+                            "top_item": None,
+                        },
+                        "all": {
+                            "sales_sats": 270500,
+                            "paid_count": 5,
+                            "avg_order_sats": 54100,
+                            "trend_pct": None,
+                            "finished_count": 6,
+                            "paid_created_count": 5,
+                            "conversion_pct": 83,
+                            "by_source": {"shop": 2, "pay_link": 2, "manual": 1},
+                            "top_item": {"title": "Bitcoin Zine", "units": 4, "orders": 2},
+                        },
+                        "daily_7d": [
+                            {"days_ago": 6, "sales_sats": 0, "paid_count": 0, "level": 0},
+                            {"days_ago": 5, "sales_sats": 0, "paid_count": 0, "level": 0},
+                            {"days_ago": 4, "sales_sats": 0, "paid_count": 0, "level": 0},
+                            {"days_ago": 3, "sales_sats": 40500, "paid_count": 1, "level": 9},
+                            {"days_ago": 2, "sales_sats": 30000, "paid_count": 1, "level": 6},
+                            {"days_ago": 1, "sales_sats": 0, "paid_count": 0, "level": 0},
+                            {"days_ago": 0, "sales_sats": 50000, "paid_count": 1, "level": 10},
+                        ],
+                    },
+                }
+            return signed_in(path, req, calls)
+
+        def c_home_analytics(p, pr, calls):
+            p.wait_for_timeout(400)
+            if not p.is_visible("#home-analytics"):
+                pr.append("#home-analytics must be visible when analytics.has_activity is true")
+                return
+            # 30d default shows sales, fiat, trend badge, conversion, channel fallback, and 7 sparkline bars.
+            txt30 = p.inner_text("#home-analytics")
+            want(pr, "Business snapshot title shown", txt30, "Business snapshot")
+            want(pr, "30d sales sats shown", txt30, "180,500 sats")
+            want(pr, "30d sales fiat shown", txt30, "$180.50")
+            want(pr, "30d trend badge shown", txt30, "+100%")
+            want(pr, "30d checkout rate shown", txt30, "80%")
+            want(pr, "30d channel fallback shown when top_item is null", txt30, "Shop 2")
+            want(pr, "30d secondary channel shown", txt30, "Invoices 2")
+            if p.locator("#home-analytics .an-bar").count() != 7:
+                pr.append(f"expected 7 daily sparkline bars, got {p.locator('#home-analytics .an-bar').count()}")
+            # Switching to 7d and All updates immediately with zero extra /api/v1/admin/status calls.
+            before_calls = count(calls, "GET", "/api/v1/admin/status")
+            p.click('#home-analytics [data-an-win="d7"]'); p.wait_for_timeout(100)
+            txt7 = p.inner_text("#home-analytics")
+            want(pr, "7d sales sats shown", txt7, "120,500 sats")
+            want(pr, "7d top item shown", txt7, "Bitcoin Zine")
+            want(pr, "7d top item units shown", txt7, "4 sold · 2 orders")
+            p.click('#home-analytics [data-an-win="all"]'); p.wait_for_timeout(100)
+            txt_all = p.inner_text("#home-analytics")
+            want(pr, "All-time sales sats shown", txt_all, "270,500 sats")
+            want(pr, "All-time conversion shown", txt_all, "83%")
+            if count(calls, "GET", "/api/v1/admin/status") != before_calls:
+                pr.append("switching Business snapshot period must not trigger extra status fetches")
+            # View payments button jumps to Payments tab.
+            p.click('#home-analytics button:text-is("View payments →")'); p.wait_for_timeout(250)
+            if not p.is_visible("#v-orders"):
+                pr.append("View payments button in Business snapshot must open the Payments tab")
+
+        ok &= run_case(pw, "Home Business snapshot: 7d/30d/All period switcher, top item, channel fallback, CSP-safe bars, and Payments jump", home_analytics_handler, c_home_analytics)
+
         ok &= run_pay_qty_csp_case(pw)
     print(f"SHARD_SUMMARY shard={_SHARD['k']}/{_SHARD['n']} ran={_SHARD['ran']} total={_SHARD['i']}")
     sys.exit(0 if ok else 1)

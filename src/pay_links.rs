@@ -108,6 +108,8 @@ pub const MAX_WAITLIST_TOTAL: i64 = 5_000;
 pub const WAITLIST_PER_IP_PER_MINUTE: u32 = 5;
 /// Per-IP waitlist signup limit per hour.
 pub const WAITLIST_PER_IP_PER_HOUR: u32 = 20;
+/// Global waitlist signup limit per minute (checked post-validation & post-PoW).
+pub const WAITLIST_GLOBAL_PER_MINUTE: u32 = 60;
 
 /// Default label for the copy-paste "Pay with Bitcoin" website button.
 pub const DEFAULT_BUTTON_LABEL: &str = "Pay with Bitcoin";
@@ -619,6 +621,10 @@ pub fn validate_contact_email(raw: &str) -> Result<String, AppError> {
                         | b':'
                         | b'"'
                         | b'@'
+                        | b'?'
+                        | b'&'
+                        | b'#'
+                        | b'%'
                 )
         })
         || !valid_ascii_domain(domain)
@@ -1310,7 +1316,7 @@ fn is_valid_question_id(id: &str) -> bool {
 }
 
 /// Validate and normalize up to [`MAX_CUSTOM_QUESTIONS`] custom checkout form questions.
-/// Assigns stable short IDs (`q1..q5`) when omitted and enforces safe text & option limits.
+/// Assigns stable short random IDs (`q_<6hex>`) when omitted and enforces safe text & option limits.
 pub fn validate_custom_questions(raw: &[CustomQuestion]) -> Result<Vec<CustomQuestion>, AppError> {
     if raw.len() > MAX_CUSTOM_QUESTIONS {
         return Err(AppError::BadRequest(format!(
@@ -1362,13 +1368,11 @@ pub fn validate_custom_questions(raw: &[CustomQuestion]) -> Result<Vec<CustomQue
         let id = if is_valid_question_id(&candidate_id) && !used_ids.contains(&candidate_id) {
             candidate_id
         } else {
-            let mut idx = 1usize;
             loop {
-                let next = format!("q{idx}");
+                let next = format!("q_{}", crate::util::random_hex(3));
                 if !used_ids.contains(&next) {
                     break next;
                 }
-                idx += 1;
             }
         };
         used_ids.insert(id.clone());
@@ -1381,6 +1385,19 @@ pub fn validate_custom_questions(raw: &[CustomQuestion]) -> Result<Vec<CustomQue
         });
     }
     Ok(out)
+}
+
+/// Short deterministic SHA-256 fingerprint of a Pay Page's custom questions
+/// (`id`, `label`, `kind`, `options`, `required`) used as a hidden `q_ver`
+/// snapshot field so mid-checkout question edits fail cleanly with `409 Conflict`
+/// instead of silently attaching a buyer's answer to a changed question label.
+pub fn questions_fingerprint(questions: &[CustomQuestion]) -> String {
+    if questions.is_empty() {
+        return String::new();
+    }
+    let json = serde_json::to_string(questions).unwrap_or_default();
+    let hash = Sha256::digest(json.as_bytes());
+    hex::encode(&hash[..8])
 }
 
 /// Validate buyer-submitted answers for one Pay Page's custom questions.
@@ -3749,6 +3766,67 @@ pub fn is_invoice_oversold(
     is_oversold_by_id(conn, store_id, link_id)
 }
 
+struct SaleLinkFlags {
+    stock_limit: Option<i64>,
+    sold_count: i64,
+    kind: String,
+    req_contact: i64,
+    allow_qty: i64,
+    ship_amt: Option<String>,
+    ship_note: Option<String>,
+    custom_q: Option<String>,
+    opens_at: Option<i64>,
+    allow_wl: i64,
+}
+
+impl SaleLinkFlags {
+    fn is_oversold(&self) -> bool {
+        self.stock_limit.is_some_and(|cap| self.sold_count > cap)
+    }
+
+    fn is_store_like(&self) -> bool {
+        self.kind == KIND_STORE
+            || self.req_contact != 0
+            || self.stock_limit.is_some()
+            || self.allow_qty != 0
+            || self.ship_amt.is_some()
+            || self.ship_note.is_some()
+            || self
+                .custom_q
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty() && s.trim() != "[]")
+            || self.opens_at.is_some()
+            || self.allow_wl != 0
+    }
+}
+
+fn read_sale_link_flags(
+    conn: &Connection,
+    link_id: &str,
+    store_id: &str,
+) -> Result<SaleLinkFlags, AppError> {
+    conn.query_row(
+        "SELECT stock_limit, sold_count, kind, require_contact, allow_quantity, shipping_amount, shipping_note, custom_questions, opens_at, allow_waitlist
+         FROM pay_links WHERE id = ?1 AND store_id = ?2",
+        params![link_id, store_id],
+        |r| {
+            Ok(SaleLinkFlags {
+                stock_limit: r.get(0)?,
+                sold_count: r.get(1)?,
+                kind: r.get(2)?,
+                req_contact: r.get(3)?,
+                allow_qty: r.get(4)?,
+                ship_amt: r.get(5)?,
+                ship_note: r.get(6)?,
+                custom_q: r.get(7)?,
+                opens_at: r.get(8)?,
+                allow_wl: r.get(9)?,
+            })
+        },
+    )
+    .map_err(AppError::from)
+}
+
 /// Atomically credit a settled Pay Page invoice's units into `pay_links.sold_count`
 /// (across every item for multi-item cart invoices, or the single Pay Page for
 /// direct `/pay/{slug}` checkouts) and insert an open fulfillment row into
@@ -3792,40 +3870,11 @@ pub fn record_paid_sale_and_order(
                 params![qty, now, lid, store_id],
             )?;
             if changed > 0 {
-                let (stock_limit, sold_count, kind, req_contact, allow_qty, ship_amt, ship_note): (
-                    Option<i64>,
-                    i64,
-                    String,
-                    i64,
-                    i64,
-                    Option<String>,
-                    Option<String>,
-                ) = conn.query_row(
-                    "SELECT stock_limit, sold_count, kind, require_contact, allow_quantity, shipping_amount, shipping_note
-                     FROM pay_links WHERE id = ?1 AND store_id = ?2",
-                    params![lid, store_id],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                        ))
-                    },
-                )?;
-                if stock_limit.is_some_and(|cap| sold_count > cap) {
+                let flags = read_sale_link_flags(conn, lid, store_id)?;
+                if flags.is_oversold() {
                     oversold = true;
                 }
-                is_store_link = is_store_link
-                    || kind == KIND_STORE
-                    || req_contact != 0
-                    || stock_limit.is_some()
-                    || allow_qty != 0
-                    || ship_amt.is_some()
-                    || ship_note.is_some();
+                is_store_link = is_store_link || flags.is_store_like();
             }
         }
     } else {
@@ -3845,38 +3894,9 @@ pub fn record_paid_sale_and_order(
                 params![qty, now, lid, store_id],
             )?;
             if changed > 0 {
-                let (stock_limit, sold_count, kind, req_contact, allow_qty, ship_amt, ship_note): (
-                    Option<i64>,
-                    i64,
-                    String,
-                    i64,
-                    i64,
-                    Option<String>,
-                    Option<String>,
-                ) = conn.query_row(
-                    "SELECT stock_limit, sold_count, kind, require_contact, allow_quantity, shipping_amount, shipping_note
-                     FROM pay_links WHERE id = ?1 AND store_id = ?2",
-                    params![lid, store_id],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                        ))
-                    },
-                )?;
-                oversold = stock_limit.is_some_and(|cap| sold_count > cap);
-                is_store_link = is_store_link
-                    || kind == KIND_STORE
-                    || req_contact != 0
-                    || stock_limit.is_some()
-                    || allow_qty != 0
-                    || ship_amt.is_some()
-                    || ship_note.is_some();
+                let flags = read_sale_link_flags(conn, lid, store_id)?;
+                oversold = flags.is_oversold();
+                is_store_link = is_store_link || flags.is_store_like();
             }
         }
     }
@@ -4442,6 +4462,119 @@ pub fn add_waitlist_entry(
     )?;
     tx.commit()?;
     Ok(WaitlistJoinOutcome::Added)
+}
+
+/// Current waitlist row counts `(for_this_link, server_total)` used to drive
+/// waitlist PoW pressure independently of open invoice counts.
+pub fn count_waitlist_counts(
+    conn: &Connection,
+    link_id: Option<&str>,
+) -> Result<(i64, i64), AppError> {
+    let total: i64 = conn.query_row("SELECT COUNT(*) FROM pay_link_waitlist", [], |r| r.get(0))?;
+    let per_link: i64 = match link_id {
+        Some(id) => conn.query_row(
+            "SELECT COUNT(*) FROM pay_link_waitlist WHERE link_id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?,
+        None => 0,
+    };
+    Ok((per_link, total))
+}
+
+/// Atomic outcome of `POST /pay/{slug}/waitlist` re-checking enabled, paused,
+/// link existence, active state, `allow_waitlist`, and availability inside one
+/// SQLite transaction so concurrent deletion or state change never 500s.
+#[derive(Debug, Clone)]
+pub enum WaitlistSubmitOutcome {
+    Joined(WaitlistJoinOutcome, String),
+    Disabled,
+    Paused,
+    NotFound,
+    NotOpen(Box<PayLink>),
+}
+
+pub fn try_join_waitlist_tx(
+    conn: &Connection,
+    slug: &str,
+    contact: &BuyerContact,
+    now: i64,
+) -> Result<WaitlistSubmitOutcome, AppError> {
+    if contact.email.is_none() && contact.handle.is_none() {
+        return Err(AppError::BadRequest(
+            "Enter an email address or an X / Nostr handle to join the waitlist.".into(),
+        ));
+    }
+    let tx = conn.unchecked_transaction()?;
+    if !is_enabled(&tx)? {
+        return Ok(WaitlistSubmitOutcome::Disabled);
+    }
+    if crate::shopkey::is_paused(&tx)? {
+        return Ok(WaitlistSubmitOutcome::Paused);
+    }
+    let Some(link) = get_by_slug(&tx, slug)? else {
+        return Ok(WaitlistSubmitOutcome::NotFound);
+    };
+    if !link.active {
+        return Ok(WaitlistSubmitOutcome::NotFound);
+    }
+    let avail = availability(&link, now);
+    if !link.allow_waitlist
+        || !matches!(
+            avail,
+            LinkAvailability::Scheduled { .. } | LinkAvailability::SoldOut
+        )
+    {
+        return Ok(WaitlistSubmitOutcome::NotOpen(Box::new(link)));
+    }
+    let contact_hash = waitlist_contact_hash(&link.id, contact);
+    let exists: i64 = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pay_link_waitlist WHERE link_id = ?1 AND contact_hash = ?2)",
+        params![&link.id, &contact_hash],
+        |r| r.get(0),
+    )?;
+    if exists != 0 {
+        tx.commit()?;
+        return Ok(WaitlistSubmitOutcome::Joined(
+            WaitlistJoinOutcome::AlreadyJoined,
+            link.slug,
+        ));
+    }
+    let per_link: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM pay_link_waitlist WHERE link_id = ?1",
+        params![&link.id],
+        |r| r.get(0),
+    )?;
+    if per_link >= MAX_WAITLIST_PER_LINK {
+        return Ok(WaitlistSubmitOutcome::Joined(
+            WaitlistJoinOutcome::Full,
+            link.slug,
+        ));
+    }
+    let total: i64 = tx.query_row("SELECT COUNT(*) FROM pay_link_waitlist", [], |r| r.get(0))?;
+    if total >= MAX_WAITLIST_TOTAL {
+        return Ok(WaitlistSubmitOutcome::Joined(
+            WaitlistJoinOutcome::Full,
+            link.slug,
+        ));
+    }
+    let mut json = serde_json::to_string(contact)
+        .map_err(|e| AppError::Internal(format!("encode waitlist contact: {e}")))?;
+    let aad = waitlist_aad(&link.store_id, &link.id);
+    let enc_res = crate::secrets::get().encrypt(&json, &aad);
+    json.zeroize();
+    let enc = enc_res?;
+    let id = new_id("wl");
+    tx.execute(
+        "INSERT INTO pay_link_waitlist (id, store_id, link_id, contact_hash, contact_enc, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, &link.store_id, &link.id, contact_hash, enc, now],
+    )?;
+    tx.commit()?;
+    Ok(WaitlistSubmitOutcome::Joined(
+        WaitlistJoinOutcome::Added,
+        link.slug,
+    ))
 }
 
 /// List decrypted waitlist entries for one Pay Page (newest first) for the owner dashboard.
@@ -5250,6 +5383,14 @@ fn render_questions_fields(
         return String::new();
     }
     let mut out = String::new();
+    let fp = questions_fingerprint(questions);
+    let ver_name = match slug_prefix {
+        Some(slug) => format!("q_ver_{}", escape_html(slug)),
+        None => "q_ver".to_string(),
+    };
+    out.push_str(&format!(
+        "<input type=\"hidden\" name=\"{ver_name}\" value=\"{fp}\">\n"
+    ));
     for q in questions {
         let field_name = match slug_prefix {
             Some(slug) => format!("q_{}__{}", escape_html(slug), escape_html(&q.id)),
@@ -11894,8 +12035,9 @@ mod tests {
             },
         ])
         .unwrap();
-        assert_eq!(valid[0].id, "q1");
-        assert_eq!(valid[1].id, "q2");
+        assert!(valid[0].id.starts_with("q_") && is_valid_question_id(&valid[0].id));
+        assert!(valid[1].id.starts_with("q_") && is_valid_question_id(&valid[1].id));
+        assert_ne!(valid[0].id, valid[1].id);
 
         let db = Db::open(":memory:").unwrap();
         let now = 1_770_000_000;
@@ -11918,16 +12060,19 @@ mod tests {
             assert_eq!(link.kind, KIND_STORE);
             assert_eq!(link.custom_questions.len(), 2);
 
+            let q0 = &link.custom_questions[0].id;
+            let q1 = &link.custom_questions[1].id;
+
             // Missing required answer fails; invalid dropdown choice fails; valid succeeds.
             let empty_map = HashMap::new();
             assert!(validate_question_answers(&link, &empty_map, false).is_err());
             let mut bad_opt = HashMap::new();
-            bad_opt.insert("q_q1".into(), "XXXL".into());
+            bad_opt.insert(format!("q_{q0}"), "XXXL".into());
             assert!(validate_question_answers(&link, &bad_opt, false).is_err());
 
             let mut good = HashMap::new();
-            good.insert("q_q1".into(), "L".into());
-            good.insert("q_q2".into(), "21M".into());
+            good.insert(format!("q_{q0}"), "L".into());
+            good.insert(format!("q_{q1}"), "21M".into());
             let answers = validate_question_answers(&link, &good, false)?;
             assert_eq!(answers.len(), 2);
             assert_eq!(answers[0].label, "T-shirt size");
@@ -11936,7 +12081,7 @@ mod tests {
 
             // Cart-prefixed validation preserves item_slug and item_title.
             let mut cart_fields = HashMap::new();
-            cart_fields.insert("q_btc-tee__q1".into(), "M".into());
+            cart_fields.insert(format!("q_btc-tee__{q0}"), "M".into());
             let cart_answers = validate_question_answers(&link, &cart_fields, true)?;
             assert_eq!(cart_answers.len(), 1);
             assert_eq!(cart_answers[0].item_slug.as_deref(), Some("btc-tee"));
@@ -11965,7 +12110,7 @@ mod tests {
             let csv = export_orders_csv(conn, &s.id, false)?;
             assert!(csv.contains("T-shirt size: L; Engraving text: =HYPERLINK"));
 
-            // SSR renders question fields and repopulates submitted values.
+            // SSR renders question fields, q_ver fingerprint, and repopulates submitted values.
             let html = render_link_html_with_opts(
                 "Merch Shop",
                 None,
@@ -11976,9 +12121,13 @@ mod tests {
                     ..Default::default()
                 },
             );
-            assert!(html.contains("name=\"q_q1\""));
+            assert!(html.contains(&format!(
+                "name=\"q_ver\" value=\"{}\"",
+                questions_fingerprint(&link.custom_questions)
+            )));
+            assert!(html.contains(&format!("name=\"q_{q0}\"")));
             assert!(html.contains("<option value=\"L\" selected>L</option>"));
-            assert!(html.contains("name=\"q_q2\""));
+            assert!(html.contains(&format!("name=\"q_{q1}\"")));
             assert!(html.contains("value=\"21M\""));
             Ok(())
         })
@@ -12100,6 +12249,34 @@ mod tests {
 
             assert_eq!(clear_waitlist(conn, &s.id, &drop_link.id)?, 2);
             assert!(list_waitlist_entries(conn, &s.id, &drop_link.id)?.is_empty());
+
+            // Email validation rejects URL query/fragment/percent delimiters (`?`, `&`, `#`, `%`).
+            for bad_email in [
+                "user?subject=hi@example.com",
+                "user&bcc=evil@example.com",
+                "user#frag@example.com",
+                "user%3f@example.com",
+            ] {
+                assert!(
+                    validate_buyer_contact(true, Some(bad_email), None).is_err(),
+                    "must reject mailto-injectable email: {bad_email}"
+                );
+            }
+
+            // Atomic try_join_waitlist_tx handles disabled, missing, live, and open drops cleanly.
+            set_enabled(conn, true)?;
+            assert!(matches!(
+                try_join_waitlist_tx(conn, "does-not-exist", &c1, now)?,
+                WaitlistSubmitOutcome::NotFound
+            ));
+            assert!(matches!(
+                try_join_waitlist_tx(conn, "limited-hat", &c1, now)?,
+                WaitlistSubmitOutcome::Joined(WaitlistJoinOutcome::Added, _)
+            ));
+            assert!(matches!(
+                try_join_waitlist_tx(conn, "limited-hat", &c1, opens)?,
+                WaitlistSubmitOutcome::NotOpen(_)
+            ));
             Ok(())
         })
         .await

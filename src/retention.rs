@@ -32,6 +32,60 @@ const UNPAID_PAY_LINK_DAYS: i64 = 7;
 const UNPAID_PAY_LINK_BATCH: i64 = 2_000;
 const SWEEP_EVERY: Duration = Duration::from_secs(6 * 3600);
 
+/// Settings key storing counts of pruned abandoned unpaid Pay Page invoices so
+/// Home analytics conversion rates (`30d` / `all`) stay honest after 7-day pruning.
+pub const PRUNED_EXPIRED_PAY_LINK_SETTING: &str = "analytics_pruned_pay_link_expired";
+const PRUNED_DAYS_KEEP: i64 = 35;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrunedPayLinkCounts {
+    pub all: i64,
+    /// UTC day (`created_at / 86_400`) -> pruned unpaid expired Pay Page count
+    /// (trimmed to the most recent 35 days so the setting stays tiny forever).
+    #[serde(default)]
+    pub days: std::collections::BTreeMap<i64, i64>,
+}
+
+/// Read persisted counts of pruned abandoned unpaid Pay Page invoices.
+/// Defensively returns zeroes when absent, malformed, or in minimal test DBs.
+pub fn read_pruned_pay_link_counts(conn: &Connection) -> PrunedPayLinkCounts {
+    match crate::settings::get(conn, PRUNED_EXPIRED_PAY_LINK_SETTING) {
+        Ok(Some(raw)) => serde_json::from_str(&raw).unwrap_or_default(),
+        _ => PrunedPayLinkCounts::default(),
+    }
+}
+
+fn record_pruned_pay_link_days(
+    conn: &Connection,
+    pruned_created_at: &[i64],
+    now: i64,
+) -> Result<(), AppError> {
+    if pruned_created_at.is_empty() {
+        return Ok(());
+    }
+    let has_settings: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'settings'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_settings == 0 {
+        return Ok(());
+    }
+    let mut counts = read_pruned_pay_link_counts(conn);
+    counts.all = counts.all.saturating_add(pruned_created_at.len() as i64);
+    for &ts in pruned_created_at {
+        let day = ts.div_euclid(DAY);
+        let entry = counts.days.entry(day).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+    let keep_since_day = now.div_euclid(DAY) - PRUNED_DAYS_KEEP;
+    counts.days.retain(|&day, _| day >= keep_since_day);
+    let encoded = serde_json::to_string(&counts)
+        .map_err(|e| AppError::Internal(format!("encode pruned pay_link counts: {e}")))?;
+    crate::settings::set(conn, PRUNED_EXPIRED_PAY_LINK_SETTING, &encoded)?;
+    Ok(())
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Swept {
     pub audit: usize,
@@ -105,11 +159,17 @@ pub fn sweep_at(conn: &Connection, now: i64) -> Result<Swept, AppError> {
 
     // Prune abandoned unpaid expired public Pay Page invoices (and their
     // cascaded line items / BOLT11 rows) after 7 days, strictly excluding any
-    // invoice touched by money, on-chain sightings, or webhook deliveries.
-    out.unpaid_pay_links += conn.execute(
-        "DELETE FROM invoices
-         WHERE id IN (
-             SELECT i.id FROM invoices i
+    // invoice touched by money, on-chain sightings, or webhook deliveries, and
+    // persist their daily/all-time counts so Home conversion stays accurate.
+    {
+        let tx = conn.unchecked_transaction()?;
+        let has_created_at: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('invoices') WHERE name = 'created_at'",
+            [],
+            |r| r.get(0),
+        )?;
+        let select_sql = if has_created_at > 0 {
+            "SELECT i.id, i.created_at FROM invoices i
              WHERE i.source = 'pay_link'
                AND i.status = 'expired'
                AND i.paid_sats = 0
@@ -118,10 +178,41 @@ pub fn sweep_at(conn: &Connection, now: i64) -> Result<Swept, AppError> {
                AND NOT EXISTS (SELECT 1 FROM unmatched_payments u WHERE u.invoice_id = i.id)
                AND NOT EXISTS (SELECT 1 FROM onchain_seen o WHERE o.invoice_id = i.id)
                AND NOT EXISTS (SELECT 1 FROM webhook_deliveries w WHERE w.invoice_id = i.id)
-             LIMIT ?2
-         )",
-        params![now - UNPAID_PAY_LINK_DAYS * DAY, UNPAID_PAY_LINK_BATCH],
-    )?;
+             LIMIT ?2"
+        } else {
+            "SELECT i.id, i.expires_at FROM invoices i
+             WHERE i.source = 'pay_link'
+               AND i.status = 'expired'
+               AND i.paid_sats = 0
+               AND i.expires_at < ?1
+               AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.invoice_id = i.id)
+               AND NOT EXISTS (SELECT 1 FROM unmatched_payments u WHERE u.invoice_id = i.id)
+               AND NOT EXISTS (SELECT 1 FROM onchain_seen o WHERE o.invoice_id = i.id)
+               AND NOT EXISTS (SELECT 1 FROM webhook_deliveries w WHERE w.invoice_id = i.id)
+             LIMIT ?2"
+        };
+        let mut stmt = tx.prepare(select_sql)?;
+        let doomed: Vec<(String, i64)> = stmt
+            .query_map(
+                params![now - UNPAID_PAY_LINK_DAYS * DAY, UNPAID_PAY_LINK_BATCH],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if !doomed.is_empty() {
+            let ids: Vec<&str> = doomed.iter().map(|(id, _)| id.as_str()).collect();
+            let ids_json = serde_json::to_string(&ids)
+                .map_err(|e| AppError::Internal(format!("encode doomed invoice ids: {e}")))?;
+            let deleted = tx.execute(
+                "DELETE FROM invoices WHERE id IN (SELECT value FROM json_each(?1))",
+                params![ids_json],
+            )?;
+            let created_ts: Vec<i64> = doomed.iter().take(deleted).map(|(_, ts)| *ts).collect();
+            record_pruned_pay_link_days(&tx, &created_ts, now)?;
+            out.unpaid_pay_links += deleted;
+        }
+        tx.commit()?;
+    }
     Ok(out)
 }
 
@@ -394,5 +485,51 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn pruning_unpaid_pay_links_records_analytics_day_counts_without_double_counting() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        let now = 20_000_000_i64;
+        let old_a = now - 10 * DAY;
+        let old_b = now - 40 * DAY;
+        let recent = now - 2 * DAY;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            db.call(move |c| {
+                let (s, _, _) = crate::store::create(c, "Ret Shop", None)?;
+                let insert = |id: &str, created_at: i64, expires_at: i64| -> Result<(), crate::error::AppError> {
+                    c.execute(
+                        "INSERT INTO invoices (id, store_id, source, status, amount_sats, paid_sats, ark_address, onchain_address, created_at, expires_at, metadata_json)
+                         VALUES (?1, ?2, 'pay_link', 'expired', 5000, 0, ?3, '', ?4, ?5, '{}')",
+                        params![id, &s.id, format!("ark1_{id}"), created_at, expires_at],
+                    )?;
+                    Ok(())
+                };
+                insert("old_a1", old_a, old_a + 900)?;
+                insert("old_a2", old_a + 60, old_a + 960)?;
+                insert("old_b1", old_b, old_b + 900)?;
+                insert("recent1", recent, recent + 900)?;
+
+                let first = sweep_at(c, now)?;
+                assert_eq!(first.unpaid_pay_links, 3);
+                let counts = read_pruned_pay_link_counts(c);
+                assert_eq!(counts.all, 3);
+                // `old_a` (10 days ago) stays in the 35-day map; `old_b` (40 days ago) is trimmed from `days` but kept in `all`.
+                assert_eq!(counts.days.get(&old_a.div_euclid(DAY)).copied(), Some(2));
+                assert!(!counts.days.contains_key(&old_b.div_euclid(DAY)));
+
+                // Re-running sweep is idempotent and must not double-count.
+                let second = sweep_at(c, now)?;
+                assert_eq!(second.unpaid_pay_links, 0);
+                assert_eq!(read_pruned_pay_link_counts(c).all, 3);
+                Ok::<_, crate::error::AppError>(())
+            })
+            .await
+            .unwrap();
+        });
     }
 }

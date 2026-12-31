@@ -391,9 +391,14 @@ pub fn router(state: AppState) -> Router {
     // valid active slug/cart resolution and PoW verification so unauthenticated
     // junk probes cannot burn global quota.
     let public_pay_submit = Router::new()
-        .route("/pay/cart", post(pay_links::public_cart_submit))
-        .route("/pay/{slug}", post(pay_links::public_submit))
-        .layer(DefaultBodyLimit::max(16 * 1024))
+        .route(
+            "/pay/cart",
+            post(pay_links::public_cart_submit).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/pay/{slug}",
+            post(pay_links::public_submit).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             pay_links::stamp_client_ip,

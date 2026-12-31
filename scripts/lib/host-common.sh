@@ -42,6 +42,9 @@ verify_root_dir() {
   for p in "${paths[@]}"; do
     [ -e "$p" ] || continue
     [ ! -L "$p" ] || { echo "$label: refusing symlink $p" >&2; return 1; }
+    if [ "$p" != "$real_base/.git" ]; then
+      [ -d "$p" ] || { echo "$label: $p is not a directory" >&2; return 1; }
+    fi
     uid="$(stat -c %u "$p" 2>/dev/null || echo "$ebp_uid")"
     [ "$uid" != "$ebp_uid" ] || { echo "$label: refusing container-owned $p" >&2; return 1; }
     if [ -z "$base_uid" ]; then
@@ -64,24 +67,57 @@ verify_root_dir() {
 
 # Write or replace KEY=VALUE in .env atomically (0600 temp file, symlink-safe; M5).
 host_set_env() {
+  local key="${1:-}" val="${2:-}"
+  if [[ ! "$key" =~ ^[A-Z0-9_]+$ ]]; then
+    echo "error: invalid .env key '$key'" >&2
+    return 1
+  fi
   if [ -L .env ]; then
     echo "error: .env is a symlink; refusing to modify it" >&2
     return 1
   fi
   local tmp rc=0
-  tmp="$(umask 077 && mktemp .env.XXXXXX)"
+  tmp="$(umask 077 && mktemp .env.XXXXXX)" || return 1
   if [ -f .env ]; then
-    grep -v "^$1=" .env > "$tmp" || rc=$?
+    grep -v "^${key}=" .env > "$tmp" || rc=$?
     if [ "$rc" -gt 1 ]; then
       rm -f "$tmp"
       return 1
     fi
-    chmod --reference=.env "$tmp" 2>/dev/null || chmod 0600 "$tmp"
+    chmod --reference=.env "$tmp" 2>/dev/null || chmod 0600 "$tmp" || { rm -f "$tmp"; return 1; }
   else
-    chmod 0600 "$tmp"
+    chmod 0600 "$tmp" || { rm -f "$tmp"; return 1; }
   fi
-  printf '%s=%s\n' "$1" "$2" >> "$tmp"
-  mv -f -T "$tmp" .env
+  if ! printf '%s=%s\n' "$key" "$val" >> "$tmp" || ! mv -f -T "$tmp" .env; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+# Remove KEY from .env atomically (0600 temp file, symlink-safe; M5).
+host_unset_env() {
+  local key="${1:-}"
+  if [[ ! "$key" =~ ^[A-Z0-9_]+$ ]]; then
+    echo "error: invalid .env key '$key'" >&2
+    return 1
+  fi
+  if [ -L .env ]; then
+    echo "error: .env is a symlink; refusing to modify it" >&2
+    return 1
+  fi
+  [ -f .env ] || return 0
+  local tmp rc=0
+  tmp="$(umask 077 && mktemp .env.XXXXXX)" || return 1
+  grep -v "^${key}=" .env > "$tmp" || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    rm -f "$tmp"
+    return 1
+  fi
+  chmod --reference=.env "$tmp" 2>/dev/null || chmod 0600 "$tmp" || { rm -f "$tmp"; return 1; }
+  if ! mv -f -T "$tmp" .env; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 set_env() {
@@ -91,10 +127,11 @@ set_env() {
 # Write a file by temp-and-rename, so a symlink at the target is replaced, not followed.
 write_json() {
   local target="$1" body="$2" tmp
-  tmp="$(mktemp "$(dirname "$target")/.tmp.XXXXXX")"
-  printf '%s\n' "$body" > "$tmp"
-  chmod 0644 "$tmp"
-  mv -f -T "$tmp" "$target"
+  tmp="$(mktemp "$(dirname "$target")/.tmp.XXXXXX")" || return 1
+  if ! printf '%s\n' "$body" > "$tmp" || ! chmod 0644 "$tmp" || ! mv -f -T "$tmp" "$target"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 # Pick the compiled host-helper Rust binary when present, trusted, and passing self-test.

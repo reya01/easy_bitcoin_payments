@@ -211,8 +211,9 @@ fails it stops and installs nothing.
 
 `scripts/repro-build-musl.sh` builds the same reproducible musl tarball locally without publishing.
 
-**What the signed update does not protect against.** `update.sh` itself comes from `git`, not from
-the signed release: it is about 500 lines, so read it before you run it. If the GitHub account or
+**What the signed update does not protect against.** `update.sh` (and the shared helper
+`scripts/lib/host-common.sh` it sources) come from `git`, not from the signed release: together they
+are about 650 lines, so read them before you run an update. If the GitHub account or
 the release workflow were taken over, a validly signed bad image could be published; that is why
 releases are cut by hand, nothing updates by itself, and you see the version and digest first.
 The `ebp` binary and the musl download are reproducible: build a tag with

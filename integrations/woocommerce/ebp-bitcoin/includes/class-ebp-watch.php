@@ -56,16 +56,19 @@ class EBP_Watch {
 		);
 		$paid  = 0;
 		if ( ! empty( $ids ) ) {
-			$paid_ids = wc_get_orders(
-				array(
-					'limit'          => self::MAX_ORDERS,
-					'return'         => 'ids',
-					'payment_method' => 'ebp_bitcoin',
-					'date_created'   => $since,
-					'status'         => wc_get_is_paid_statuses(),
-				)
-			);
-			$paid     = min( count( $paid_ids ), count( $ids ) );
+			$paid_statuses = wc_get_is_paid_statuses();
+			if ( ! empty( $paid_statuses ) ) {
+				$paid_ids = wc_get_orders(
+					array(
+						'limit'          => self::MAX_ORDERS,
+						'return'         => 'ids',
+						'payment_method' => 'ebp_bitcoin',
+						'date_created'   => $since,
+						'status'         => $paid_statuses,
+					)
+				);
+				$paid     = count( array_intersect( $ids, $paid_ids ) );
+			}
 		}
 		return array(
 			'created_7d' => count( $ids ),

@@ -33,14 +33,26 @@
 set -euo pipefail
 
 _script_dir="$(cd -P "$(dirname "$0")" && pwd -P)"
+_base_dir="$(cd -P "$_script_dir/.." && pwd -P)"
 _host_lib_dir="$_script_dir/lib"
 _host_lib="$_host_lib_dir/host-common.sh"
 if [ "$(id -u)" = 0 ]; then
   _ebp_uid="${EBP_CONTAINER_UID:-10001}"
-  for _p in "$_host_lib_dir" "$_host_lib"; do
+  _base_uid=""
+  for _p in "$_base_dir" "$_script_dir" "$_host_lib_dir" "$_host_lib"; do
     [ ! -L "$_p" ] || { echo "update helper: refusing symlink $_p" >&2; exit 1; }
+    if [ "$_p" = "$_host_lib" ]; then
+      [ -f "$_p" ] || { echo "update helper: $_p is not a regular file" >&2; exit 1; }
+    else
+      [ -d "$_p" ] || { echo "update helper: $_p is not a directory" >&2; exit 1; }
+    fi
     _uid="$(stat -c %u "$_p" 2>/dev/null || echo "$_ebp_uid")"
     [ "$_uid" != "$_ebp_uid" ] || { echo "update helper: refusing container-owned $_p" >&2; exit 1; }
+    if [ -z "$_base_uid" ]; then
+      _base_uid="$_uid"
+    elif [ "$_uid" != "$_base_uid" ] && [ "$_uid" != 0 ]; then
+      echo "update helper: refusing mixed-owner $_p" >&2; exit 1
+    fi
     _mode="$(stat -c %a "$_p" 2>/dev/null || echo 777)"
     if [ "$_uid" = 0 ]; then
       (( (8#$_mode & 8#022) == 0 )) || { echo "update helper: $_p must not be group/world-writable" >&2; exit 1; }
@@ -48,11 +60,11 @@ if [ "$(id -u)" = 0 ]; then
       (( (8#$_mode & 8#002) == 0 )) || { echo "update helper: $_p must not be world-writable" >&2; exit 1; }
     fi
   done
-  unset _ebp_uid _p _uid _mode
+  unset _ebp_uid _base_uid _p _uid _mode
 fi
 # shellcheck source=scripts/lib/host-common.sh
 source "$_host_lib"
-unset _script_dir _host_lib_dir _host_lib
+unset _script_dir _base_dir _host_lib_dir _host_lib
 
 # 2: also "verify" (is the running server exactly its signed release?), answered in verify.json.
 HELPER_VERSION=2

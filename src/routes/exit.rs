@@ -193,9 +193,8 @@ async fn fetch_exit_wallet_status(
 /// effort, because this page matters most when things are broken.
 pub async fn status(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     let c = client(&state)?;
     let cfg_dest = state.config.settlement_destination.clone();
     let mode = state.config.mode.clone();
@@ -295,9 +294,8 @@ pub async fn status(
 /// when the problem is really there, and at most once an hour.
 pub async fn prepare(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     let c = client(&state)?;
     if let Some(off) = switched_off(&state, &c, true).await {
         return Err(AppError::BadRequest(off.to_string()));
@@ -353,9 +351,8 @@ pub async fn prepare(
 /// where the owner sends the money that pays the exit fees.
 pub async fn deposit_address(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     let address = client(&state)?.onchain_address().await?;
     // Remembered, so money that arrives here is shown as fee money under
     // Alerts instead of money from an unknown place.

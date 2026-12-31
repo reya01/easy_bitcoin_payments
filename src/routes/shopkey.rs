@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::AppError;
-use crate::routes::admin_session::{check_second_step, require_session};
+use crate::routes::admin_session::{check_second_step, AdminSession};
 use crate::routes::AppState;
 use crate::shopkey as sk;
 
@@ -35,10 +35,10 @@ pub struct PauseRequest {
 /// `POST /admin/pause`
 pub async fn pause(
     State(state): State<AppState>,
+    _session: AdminSession,
     headers: HeaderMap,
     Json(req): Json<PauseRequest>,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     if !req.paused {
         check_second_step(&state, &headers, req.code.clone()).await?;
     }
@@ -77,9 +77,8 @@ fn view(c: &rusqlite::Connection) -> Result<Value, AppError> {
 /// `POST /admin/keylock/status`
 pub async fn status(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     Ok(Json(state.db.call(|c| view(c)).await?))
 }
 
@@ -94,10 +93,10 @@ pub struct SaveRequest {
 /// `POST /admin/keylock/save`
 pub async fn save(
     State(state): State<AppState>,
+    _session: AdminSession,
     headers: HeaderMap,
     Json(req): Json<SaveRequest>,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     check_second_step(&state, &headers, req.code.clone()).await?;
     let v = state
         .db

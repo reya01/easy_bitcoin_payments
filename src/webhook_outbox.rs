@@ -756,11 +756,18 @@ pub async fn dispatch_due(
         .delivered)
 }
 
-/// Return the earliest `next_attempt_at` among pending deliveries (using
-/// `idx_webhook_deliveries_due`), or `None` when the outbox is completely empty.
+/// Return the earliest `next_attempt_at` among pending deliveries for active
+/// targets (excluding paused custom endpoints with `webhook_endpoints.active = 0`,
+/// matching [`claim_due`]), or `None` when no active pending deliveries exist.
 fn next_pending_attempt_at(conn: &Connection) -> Result<Option<i64>, AppError> {
     let ts: Option<i64> = conn.query_row(
-        "SELECT MIN(next_attempt_at) FROM webhook_deliveries WHERE status = 'pending'",
+        "SELECT MIN(wd.next_attempt_at)
+         FROM webhook_deliveries wd
+         WHERE wd.status = 'pending'
+           AND (wd.endpoint_id IS NULL OR NOT EXISTS (
+               SELECT 1 FROM webhook_endpoints e
+               WHERE e.id = wd.endpoint_id AND e.active = 0
+           ))",
         [],
         |r| r.get(0),
     )?;
@@ -774,6 +781,7 @@ fn next_pending_attempt_at(conn: &Connection) -> Result<Option<i64>, AppError> {
 /// own task so a panic is logged and the loop continues.
 pub async fn run(db: Db, emitter: Arc<WebhookEmitter>, allow_private_targets: bool) {
     loop {
+        let mut deferred_only = false;
         loop {
             let (db, emitter) = (db.clone(), Arc::clone(&emitter));
             match tokio::spawn(async move {
@@ -789,6 +797,7 @@ pub async fn run(db: Db, emitter: Arc<WebhookEmitter>, allow_private_targets: bo
                         tokio::task::yield_now().await;
                         continue;
                     }
+                    deferred_only = stats.deferred > 0 && stats.delivered == 0;
                     break;
                 }
                 Ok(Err(err)) => {
@@ -801,8 +810,9 @@ pub async fn run(db: Db, emitter: Arc<WebhookEmitter>, allow_private_targets: bo
                 }
             }
         }
+        let min_sleep: i64 = if deferred_only { 5 } else { 1 };
         let sleep_secs = match db.call(|c| next_pending_attempt_at(c)).await {
-            Ok(Some(next_at)) => next_at.saturating_sub(now_unix()).clamp(1, 60) as u64,
+            Ok(Some(next_at)) => next_at.saturating_sub(now_unix()).clamp(min_sleep, 60) as u64,
             Ok(None) => 60,
             Err(_) => 5,
         };
@@ -1606,5 +1616,57 @@ mod tests {
         }
         assert_eq!(next2, 0);
         join_set2.abort_all();
+    }
+
+    #[test]
+    fn next_pending_attempt_at_ignores_paused_endpoints() {
+        let db = test_db();
+        let now = now_unix();
+        db.execute(
+            "INSERT INTO stores (id, name, policy_json, created_at) VALUES ('s', 'Store', '{}', 0)",
+            [],
+        )
+        .unwrap();
+        // Paused custom endpoint (`active = 0`) with an overdue pending delivery.
+        db.execute(
+            "INSERT INTO webhook_endpoints
+                (id, store_id, label, url, secret_hash, secret_enc, events_json, active, created_at, updated_at)
+             VALUES ('whe_paused', 's', 'Paused', 'https://example.test/p', 'h', 'enc', '[\"invoice.paid\"]', 0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO webhook_deliveries
+                (id, store_id, invoice_id, endpoint_id, event, idempotency_key, payload_json,
+                 status, attempts, next_attempt_at, created_at)
+             VALUES ('whd_paused', 's', 'inv_1', 'whe_paused', 'invoice.paid', 'k_paused', '{}',
+                     'pending', 0, ?1, ?1)",
+            params![now - 60],
+        )
+        .unwrap();
+        assert_eq!(
+            next_pending_attempt_at(&db).unwrap(),
+            None,
+            "paused endpoint deliveries must not cause 1s spin-polling"
+        );
+
+        // Adding an active endpoint pending delivery surfaces its scheduled attempt time.
+        db.execute(
+            "INSERT INTO webhook_endpoints
+                (id, store_id, label, url, secret_hash, secret_enc, events_json, active, created_at, updated_at)
+             VALUES ('whe_active', 's', 'Active', 'https://example.test/a', 'h', 'enc', '[\"invoice.paid\"]', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO webhook_deliveries
+                (id, store_id, invoice_id, endpoint_id, event, idempotency_key, payload_json,
+                 status, attempts, next_attempt_at, created_at)
+             VALUES ('whd_active', 's', 'inv_1', 'whe_active', 'invoice.paid', 'k_active', '{}',
+                     'pending', 1, ?1, ?2)",
+            params![now + 45, now],
+        )
+        .unwrap();
+        assert_eq!(next_pending_attempt_at(&db).unwrap(), Some(now + 45));
     }
 }

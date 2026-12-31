@@ -134,9 +134,8 @@ pub async fn disable(
 /// `POST /admin/2fa/skip`
 pub async fn skip(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     state
         .db
         .call(|c| {
@@ -153,9 +152,8 @@ pub async fn skip(
 /// `POST /admin/2fa/status`
 pub async fn status(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     let (enabled, left, passkeys) = state
         .db
         .call(|c| {

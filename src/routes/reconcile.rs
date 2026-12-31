@@ -5,13 +5,12 @@
 //! * `POST /admin/reconcile/done`   — "I checked my wallet, it matches"
 
 use axum::extract::State;
-use axum::http::HeaderMap;
 use axum::Json;
 use serde_json::{json, Value};
 
 use crate::error::AppError;
 use crate::reconcile as rc;
-use crate::routes::admin_session::require_session;
+use crate::routes::admin_session::AdminSession;
 use crate::routes::AppState;
 
 fn view(s: &rc::Summary) -> Value {
@@ -29,9 +28,8 @@ fn view(s: &rc::Summary) -> Value {
 
 pub async fn status(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     let s = state
         .db
         .call(|c| rc::summary(c, crate::util::now_unix()))
@@ -41,9 +39,8 @@ pub async fn status(
 
 pub async fn done(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     let s = state
         .db
         .call(|c| {

@@ -71,9 +71,19 @@ impl AppState {
 /// session cookie has been looked up in SQLite, so downstream `signed_in_only`
 /// verifies CSRF in memory without a second DB query.
 #[derive(Clone)]
-struct LookedUpSession {
-    token: String,
-    csrf: String,
+pub(crate) struct LookedUpSession {
+    pub(crate) token: String,
+    pub(crate) csrf: String,
+}
+
+fn is_unauth_braked_login_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/admin/login"
+            | "/admin/login/passkey"
+            | "/admin/login/passkey/begin"
+            | "/admin/login/passkey/finish"
+    )
 }
 
 async fn lookup_session_from_token(
@@ -149,11 +159,15 @@ async fn overall_brake(
 /// Tag braked-group requests once with whether they carry a valid admin session,
 /// so per-IP password brakes isolate signed-in owners (`session:<ip>`) from
 /// unauthenticated floods (`anon:<ip>`) on a shared NAT or reverse-proxy IP.
+/// Rejects unauthenticated callers hitting session-only braked routes immediately
+/// with `401` before `limit_failed_tries` runs, so forged-credential floods
+/// always trip `forged_per_ip` and refund `cred_global` instead of returning 429.
 async fn tag_brake_session(
     axum::extract::State(state): axum::extract::State<AppState>,
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    use axum::response::IntoResponse;
     if !matches!(
         *request.method(),
         axum::http::Method::GET | axum::http::Method::HEAD
@@ -164,6 +178,9 @@ async fn tag_brake_session(
         );
         let found = lookup_session_from_token(&state, token).await;
         let signed_in = found.is_some();
+        if !signed_in && !is_unauth_braked_login_path(request.uri().path()) {
+            return crate::error::AppError::Unauthorized.into_response();
+        }
         request
             .extensions_mut()
             .insert(crate::ratelimit::BrakeSession(signed_in));

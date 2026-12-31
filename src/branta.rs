@@ -790,6 +790,7 @@ enum BatchGate {
     Disabled,
     Idle,
     PausedAtCap,
+    Backoff(u64),
     Ready {
         api_key: zeroize::Zeroizing<String>,
         rows: Vec<OutboxRow>,
@@ -808,6 +809,7 @@ struct TickResult {
     has_more: bool,
     cooldown_secs: u64,
     idle: bool,
+    next_sleep_secs: Option<u64>,
 }
 
 fn backoff_secs(attempts: i64) -> i64 {
@@ -1058,6 +1060,19 @@ async fn process_once_tick(
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
+            if rows.is_empty() {
+                let next_at: Option<i64> = conn.query_row(
+                    "SELECT MIN(next_attempt_at) FROM branta_outbox WHERE status = 'pending'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let min_s = POLL_INTERVAL.as_secs() as i64;
+                let max_s = IDLE_POLL_INTERVAL.as_secs() as i64;
+                let sleep_secs = next_at
+                    .map(|ts| ts.saturating_sub(now).clamp(min_s, max_s) as u64)
+                    .unwrap_or(IDLE_POLL_INTERVAL.as_secs());
+                return Ok(BatchGate::Backoff(sleep_secs));
+            }
             Ok(BatchGate::Ready { api_key, rows })
         })
         .await?;
@@ -1081,6 +1096,13 @@ async fn process_once_tick(
             // Keep the cached HTTP/TLS client warm while paused at cap.
             return Ok(TickResult {
                 idle: true,
+                ..Default::default()
+            });
+        }
+        BatchGate::Backoff(secs) => {
+            // Pending rows exist, all waiting on retry backoff (or just pruned).
+            return Ok(TickResult {
+                next_sleep_secs: Some(secs),
                 ..Default::default()
             });
         }
@@ -1426,6 +1448,7 @@ async fn process_once_tick(
         has_more: has_more_batch_work(hit_batch_limit, halted),
         cooldown_secs,
         idle: false,
+        next_sleep_secs: None,
     })
 }
 
@@ -1507,10 +1530,12 @@ pub async fn run(db: Db, environment: BrantaEnvironment) {
         let mut continue_immediately = false;
         let mut cooldown_secs = 0u64;
         let mut idle = false;
+        let mut next_sleep_secs = None;
         match process_once_tick(&db, environment, hmac.as_deref(), &mut cached_service).await {
             Ok(tick) => {
                 cooldown_secs = tick.cooldown_secs;
                 idle = tick.idle;
+                next_sleep_secs = tick.next_sleep_secs;
                 if tick.cooldown_secs == 0
                     && should_continue_immediately(
                         tick.has_more,
@@ -1552,6 +1577,8 @@ pub async fn run(db: Db, environment: BrantaEnvironment) {
 
         let sleep_for = if idle {
             IDLE_POLL_INTERVAL
+        } else if let Some(secs) = next_sleep_secs {
+            Duration::from_secs(secs)
         } else {
             POLL_INTERVAL
         };
@@ -2354,6 +2381,38 @@ mod tests {
                 .unwrap();
             assert!(idle_tick.idle);
             assert_eq!(idle_tick.registered, 0);
+
+            // Pending row in future retry backoff -> adaptive sleep capped at 60s (not 3s spin).
+            let now_real = now_unix();
+            db.call(move |c| {
+                let (store, _, _) = crate::store::create(c, "Branta Backoff Shop", None)?;
+                c.execute(
+                    "INSERT INTO invoices (id, store_id, amount_sats, status, ark_address, onchain_address, created_at, expires_at)
+                     VALUES ('inv_backoff', ?1, 20000, 'pending', 'ark1backoff000000000000000001', '', ?2, ?3)",
+                    params![store.id, now_real, now_real + 3600],
+                )?;
+                c.execute(
+                    "INSERT INTO branta_outbox (
+                        invoice_id, source, ark_address, bolt11, dedup_key,
+                        ttl_secs, expires_at, status, attempts, next_attempt_at,
+                        created_at, updated_at
+                    ) VALUES (
+                        'inv_backoff', 'shop', 'ark1backoff000000000000000001', NULL, 'inv_backoff:a:',
+                        900, ?1, 'pending', 2, ?2, ?3, ?3
+                    )",
+                    params![now_real + 3600, now_real + 300, now_real],
+                )?;
+                Ok::<_, AppError>(())
+            })
+            .await
+            .unwrap();
+            let backoff_tick =
+                process_once_tick(&db, BrantaEnvironment::Staging, None, &mut cache)
+                    .await
+                    .unwrap();
+            assert!(!backoff_tick.idle);
+            assert_eq!(backoff_tick.registered, 0);
+            assert_eq!(backoff_tick.next_sleep_secs, Some(IDLE_POLL_INTERVAL.as_secs()));
         });
     }
 }

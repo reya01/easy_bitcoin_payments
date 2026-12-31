@@ -151,8 +151,11 @@ impl RateLimiter {
         if entry.0 == i64::MIN || now.saturating_sub(entry.0) >= self.window_secs {
             *entry = (now, 0);
         }
-        entry.1 = entry.1.saturating_add(1);
-        (entry.1 <= self.per_minute, entry.0)
+        if entry.1 >= self.per_minute {
+            return (false, entry.0);
+        }
+        entry.1 += 1;
+        (true, entry.0)
     }
 
     /// Record one request from `key` at `now`; false means "over the limit".
@@ -561,6 +564,16 @@ fn safe_retry_href_for_req(req: &Request) -> String {
     base.to_string()
 }
 
+fn format_wait_duration(secs: u64) -> String {
+    match secs {
+        0 | 1 => "1 second".to_string(),
+        2..=59 => format!("{secs} seconds"),
+        60 => "1 minute".to_string(),
+        61..=119 => format!("{secs} seconds"),
+        _ => format!("{} minutes", secs.div_ceil(60)),
+    }
+}
+
 fn html_wait_response_href(
     status: StatusCode,
     retry_after_secs: u64,
@@ -570,6 +583,10 @@ fn html_wait_response_href(
     action_label: &str,
 ) -> Response {
     let pay_css_v = crate::routes::page_assets::pay_css_etag_hex();
+    let title = crate::display::escape_html(title);
+    let body = crate::display::escape_html(body);
+    let href = crate::display::escape_html(href);
+    let action_label = crate::display::escape_html(action_label);
     let safe_html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
@@ -621,8 +638,9 @@ pub async fn limit_smooth(
         next.run(req).await
     } else if prefers_html(req.headers()) {
         let wait = limiter.retry_after_secs;
+        let wait_text = format_wait_duration(wait);
         let body = format!(
-            "Too many requests arrived from this connection at once. Please wait about {wait} seconds, then try again."
+            "Too many requests arrived from this connection at once. Please wait about {wait_text}, then try again."
         );
         let href = safe_retry_href_for_req(&req);
         html_wait_response_href(
@@ -654,10 +672,13 @@ pub async fn limit_smooth_html(
         next.run(req).await
     } else {
         let wait = limiter.retry_after_secs;
-        let body = format!("Please wait about {wait} seconds, then go back and try again.");
-        let is_waitlist = req.uri().path().ends_with("/waitlist");
-        let (title, action) = if is_waitlist {
+        let wait_text = format_wait_duration(wait);
+        let body = format!("Please wait about {wait_text}, then go back and try again.");
+        let path = req.uri().path();
+        let (title, action) = if path.ends_with("/waitlist") {
             ("Too many waitlist attempts", "Back to item page")
+        } else if path == "/pay/cart" {
+            ("Too many payment attempts", "Back to your cart")
         } else {
             ("Too many payment attempts", "Back to payment page")
         };
@@ -732,8 +753,9 @@ pub async fn limit(State(limiter): State<Arc<RateLimiter>>, req: Request, next: 
         next.run(req).await
     } else if prefers_html(req.headers()) {
         let wait = u64::try_from(limiter.window_secs.max(1)).unwrap_or(60);
+        let wait_text = format_wait_duration(wait);
         let body = format!(
-            "The server is handling many requests right now. Please wait about {wait} seconds, then try again."
+            "The server is handling many requests right now. Please wait about {wait_text}, then try again."
         );
         html_wait_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -883,6 +905,9 @@ pub async fn limit_admin_and_api(
                     | StatusCode::FORBIDDEN
                     | StatusCode::NOT_FOUND
                     | StatusCode::METHOD_NOT_ALLOWED
+                    | StatusCode::REQUEST_TIMEOUT
+                    | StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::SERVICE_UNAVAILABLE
             ) {
                 limiters.cred_global.refund(&global_bucket, global_start);
             }
@@ -1461,5 +1486,52 @@ mod tests {
             Some("/pay/cart?i=coffee:2,mug:1".to_string())
         );
         assert_eq!(extract_safe_cart_query("i=<script>"), None);
+    }
+
+    #[test]
+    fn rejected_take_does_not_poison_refund_under_burst() {
+        let limiter = RateLimiter::new_global(2);
+        let now = 1_700_000_000;
+        let (ok1, b1, s1) = limiter.take("global", now);
+        let (ok2, b2, s2) = limiter.take("global", now);
+        assert!(ok1 && ok2);
+
+        // Over-limit rejections must NOT inflate the counter past `per_minute`.
+        for _ in 0..10 {
+            let (ok, _, _) = limiter.take("global", now);
+            assert!(!ok);
+        }
+
+        // Refunding both admitted slots must restore full capacity immediately.
+        limiter.refund(&b1, s1);
+        limiter.refund(&b2, s2);
+        assert!(limiter.take("global", now).0);
+        assert!(limiter.take("global", now).0);
+        assert!(!limiter.take("global", now).0);
+    }
+
+    #[tokio::test]
+    async fn wait_duration_and_html_wait_escaping() {
+        assert_eq!(format_wait_duration(1), "1 second");
+        assert_eq!(format_wait_duration(5), "5 seconds");
+        assert_eq!(format_wait_duration(60), "1 minute");
+        assert_eq!(format_wait_duration(180), "3 minutes");
+
+        let resp = html_wait_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            1,
+            "<script>bad</script>",
+            "a & b",
+            "/pay/cart",
+            "Go \"back\"",
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 16_384)
+            .await
+            .unwrap();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!html.contains("<script>bad</script>"));
+        assert!(html.contains("&lt;script&gt;bad&lt;/script&gt;"));
+        assert!(html.contains("a &amp; b"));
+        assert!(html.contains("Go &quot;back&quot;"));
     }
 }

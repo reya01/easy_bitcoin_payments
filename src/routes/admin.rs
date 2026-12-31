@@ -58,6 +58,24 @@ pub(crate) async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(
     }
 }
 
+/// Extractor verifying read-only owner/admin access BEFORE typed `Query<T>`
+/// extraction runs, so unauthenticated requests with malformed query params
+/// return `401`/`404` (refunding `cred_global` and charging `forged_per_ip`)
+/// instead of `400 Bad Request`.
+pub(crate) struct AdminReadAuth;
+
+impl axum::extract::FromRequestParts<AppState> for AdminReadAuth {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        authorize(state, &parts.headers).await?;
+        Ok(Self)
+    }
+}
+
 #[derive(Debug, serde::Deserialize)]
 pub struct SettlementsQuery {
     /// `transfers` (money sent to the owner) or `upkeep` (renewals and tidy-ups).
@@ -110,10 +128,9 @@ fn map_settlement_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 /// wallet's transfers or upkeep, newest first.
 pub async fn settlements(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _auth: AdminReadAuth,
     axum::extract::Query(q): axum::extract::Query<SettlementsQuery>,
 ) -> Result<Json<Vec<Value>>, AppError> {
-    authorize(&state, &headers).await?;
     let upkeep = match q.group.as_deref() {
         Some("upkeep") => true,
         Some("transfers") | None => false,
@@ -1405,10 +1422,9 @@ pub struct PriceSourcesRequest {
 /// (minimum 2 for resiliency), or `{"sources": null}` to reset to the default.
 pub async fn set_price_sources(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
     Json(req): Json<PriceSourcesRequest>,
 ) -> Result<Json<Value>, AppError> {
-    crate::routes::admin_session::require_session(&state, &headers).await?;
     let next = match req.sources {
         Some(list) => Some(crate::rates::parse_source_names(&list).map_err(AppError::BadRequest)?),
         None => None,

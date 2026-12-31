@@ -3,14 +3,12 @@
 //! the admin token, like the status/doctor endpoints). All content is static,
 //! bundled Rust data; nothing is read from the database, the network or logs.
 
-use axum::extract::{Query, State};
-use axum::http::HeaderMap;
+use axum::extract::Query;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 use crate::help::{self, AiPrompt, IndexEntry, Topic, WarningHelp};
-use crate::routes::AppState;
 
 /// Longest search query accepted; anything past this is ignored rather than
 /// kept in memory.
@@ -62,13 +60,9 @@ pub struct HelpResponse {
 
 /// `GET /api/v1/admin/help?q=...` (also `?topic=<id>` or `?warning=<id>`).
 pub async fn get(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+    _auth: super::admin::AdminReadAuth,
     Query(params): Query<HelpQuery>,
 ) -> Result<Json<HelpResponse>, AppError> {
-    // Same read-only owner check as the Home status and doctor report.
-    super::admin::authorize(&state, &headers).await?;
-
     let query: String = params
         .q
         .unwrap_or_default()

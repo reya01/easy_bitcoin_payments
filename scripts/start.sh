@@ -55,7 +55,7 @@ if [ "$(id -u)" = 0 ]; then
 fi
 # shellcheck source=scripts/lib/host-common.sh
 source "$_host_lib"
-cd "$_base_dir"
+cd "$(dirname "$0")/.."
 unset _script_dir _base_dir _host_lib_dir _host_lib
 verify_root_dir "start" "$PWD" || exit 1
 

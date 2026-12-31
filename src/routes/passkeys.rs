@@ -63,9 +63,8 @@ fn views(keys: &[StoredPasskey]) -> Vec<Value> {
 /// `POST /admin/passkeys/status`
 pub async fn status(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     let (two_step_on, keys, passkey_first) = state
         .db
         .call(|c| {
@@ -362,9 +361,10 @@ pub(crate) async fn check_answer(
 /// `POST /admin/passkeys/stepup/begin` — options for approving one protected action.
 pub async fn stepup_begin(
     State(state): State<AppState>,
+    session: crate::routes::admin_session::AdminSession,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
-    let token = require_session(&state, &headers).await?;
+    let token = session.token;
     let rp = rp_for_request(&state, &headers)?;
     let (ids, passkey_first) = state
         .db
@@ -397,10 +397,10 @@ pub async fn stepup_begin(
 /// Otherwise returns prefix `pk:` (paired with the admin password as usual).
 pub async fn stepup_finish(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    session: crate::routes::admin_session::AdminSession,
     Json(a): Json<AssertionBody>,
 ) -> Result<Json<Value>, AppError> {
-    let token = require_session(&state, &headers).await?;
+    let token = session.token;
     let passkey_first = state.db.call(|c| passkey::is_passkey_first(c)).await?;
     let (purpose, prefix) = if passkey_first {
         (Purpose::PasswordlessStepUp, TICKET_PREFIX_FIRST)

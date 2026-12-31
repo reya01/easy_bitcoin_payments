@@ -82,11 +82,9 @@ impl<T: std::ops::DerefMut<Target = [u8]>> Drop for ZeroizeBufOnDrop<T> {
 /// never returns the contents. Needs a signed-in session + CSRF; shares the
 /// password brake.
 pub async fn check(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
     body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_session(&state, &headers).await?;
     let (pw_preview, _) = split_check_body(&body)?; // a bad upload is refused before any slow work
     let file_offset = 4 + pw_preview.len();
     let password = zeroize::Zeroizing::new(pw_preview.to_string());

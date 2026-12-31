@@ -3,13 +3,12 @@
 //! currency, else USD). Display only: prices, orders and bookkeeping files are unchanged.
 
 use axum::extract::State;
-use axum::http::HeaderMap;
 use axum::Json;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::AppError;
-use crate::routes::admin_session::require_session;
+use crate::routes::admin_session::AdminSession;
 use crate::routes::AppState;
 
 #[derive(Deserialize)]
@@ -19,10 +18,9 @@ pub struct DisplayCurrencyRequest {
 
 pub async fn set(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: AdminSession,
     Json(req): Json<DisplayCurrencyRequest>,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     let rates = state.rates.clone();
     Ok(Json(
         state

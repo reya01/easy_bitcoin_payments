@@ -431,12 +431,11 @@ pub async fn summary(
 /// `GET /api/v1/admin/exports/{kind}` with kind `quickbooks.csv`, `xero.csv` or `monthly.csv`.
 pub async fn file(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _auth: super::admin::AdminReadAuth,
     Path(kind): Path<String>,
     Query(q): Query<ExportQuery>,
 ) -> Result<Response, AppError> {
     use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
-    super::admin::authorize(&state, &headers).await?;
     if !matches!(kind.as_str(), "quickbooks.csv" | "xero.csv" | "monthly.csv") {
         return Err(AppError::NotFound);
     }

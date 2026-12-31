@@ -510,12 +510,52 @@ pub(crate) async fn require_session(
     require_session_parts(state, token, supplied).await
 }
 
+/// Verified owner session extractor. Reuses the `VerifiedSession` stamped by
+/// `signed_in_only` or the `LookedUpSession` stamped by `tag_brake_session`
+/// (verifying CSRF in memory) before falling back to a SQLite lookup, so
+/// middleware-guarded routes never execute two `admin_sessions` queries.
+pub struct AdminSession {
+    pub(crate) token: String,
+}
+
+impl axum::extract::FromRequestParts<AppState> for AdminSession {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(verified) = parts.extensions.get::<crate::auth::VerifiedSession>() {
+            return Ok(Self {
+                token: verified.0.clone(),
+            });
+        }
+        let supplied = parts
+            .headers
+            .get(aa::CSRF_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if let Some(looked) = parts.extensions.get::<crate::routes::LookedUpSession>() {
+            return if crate::auth::ct_eq(&looked.csrf, supplied) {
+                Ok(Self {
+                    token: looked.token.clone(),
+                })
+            } else {
+                Err(AppError::Unauthorized)
+            };
+        }
+        let token = aa::token_from_headers(&parts.headers, secure(state));
+        let token = require_session_parts(state, token, supplied).await?;
+        Ok(Self { token })
+    }
+}
+
 /// `POST /admin/logout`
 pub async fn logout(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    session: AdminSession,
 ) -> Result<Response, AppError> {
-    let token = require_session(&state, &headers).await?;
+    let token = session.token;
     state
         .db
         .call(move |c| {

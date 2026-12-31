@@ -518,7 +518,6 @@ impl PollingWatcher {
             .await?;
         for invoice in expired {
             tracing::info!(invoice_id = %invoice.id, "invoice expired");
-            crate::wake::invoice_changed_for(&invoice.id);
             if invoice.paid_sats > 0 {
                 if let Err(err) = self
                     .db
@@ -530,14 +529,19 @@ impl PollingWatcher {
             }
             self.emit_invoice_event(&invoice.store_id, &invoice, InvoiceStatus::Expired, false)
                 .await;
+            crate::wake::invoice_changed_for(&invoice.id);
         }
 
         // Fill any gap in the shop's events (idempotent: an event already
         // queued is not queued again). Two days is far inside how long
         // delivered events are kept, so nothing is ever sent twice.
-        self.db
+        let gap_queued = self
+            .db
             .call(|conn| gap_fill_recent_events(conn, 2 * 86_400, 200))
             .await?;
+        if gap_queued > 0 {
+            crate::wake::outbox().notify_one();
+        }
 
         // A payment that could not be saved: the rest of this check is done,
         // and the error is reported (the cursor did not move, so it is retried).
@@ -1098,8 +1102,13 @@ struct CachedEndpoint {
 /// a single DB lock, skipping invoices whose deliveries already exist without
 /// issuing redundant reads, JSON serializations, or write-attempted `INSERT OR
 /// IGNORE` statements.
-fn gap_fill_recent_events(conn: &Connection, window_secs: i64, limit: i64) -> Result<(), AppError> {
+fn gap_fill_recent_events(
+    conn: &Connection,
+    window_secs: i64,
+    limit: i64,
+) -> Result<usize, AppError> {
     let since = now_unix() - window_secs;
+    let mut queued: usize = 0;
 
     let endpoints: Vec<CachedEndpoint> = {
         let mut stmt = conn.prepare(
@@ -1160,7 +1169,7 @@ fn gap_fill_recent_events(conn: &Connection, window_secs: i64, limit: i64) -> Re
             };
             let payload = build_invoice_payload(&inv, event, "shop");
             let idempotency_key = format!("{}:{}:{}", inv.id, event, inv.paid_sats);
-            if let Err(err) = crate::webhook_outbox::enqueue(
+            match crate::webhook_outbox::enqueue(
                 conn,
                 &inv.store_id,
                 &inv.id,
@@ -1168,10 +1177,14 @@ fn gap_fill_recent_events(conn: &Connection, window_secs: i64, limit: i64) -> Re
                 &idempotency_key,
                 &payload,
             ) {
-                tracing::error!(error = %err, event, "could not queue webhook event");
+                Ok(true) => queued += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::error!(error = %err, event, "could not queue webhook event");
+                }
             }
         }
-        return Ok(());
+        return Ok(queued);
     }
 
     // General path (at least one custom endpoint exists): still a single DB lock
@@ -1229,7 +1242,7 @@ fn gap_fill_recent_events(conn: &Connection, window_secs: i64, limit: i64) -> Re
                             .unwrap_or_default();
                         build_pay_link_payload(&inv, event, note.as_deref(), oversold, &line_items)
                     });
-                    if let Err(err) = crate::webhook_outbox::enqueue_for_endpoint(
+                    match crate::webhook_outbox::enqueue_for_endpoint(
                         conn,
                         &inv.store_id,
                         &inv.id,
@@ -1238,7 +1251,11 @@ fn gap_fill_recent_events(conn: &Connection, window_secs: i64, limit: i64) -> Re
                         &key,
                         body,
                     ) {
-                        tracing::error!(error = %err, event, "could not queue pay_link webhook event");
+                        Ok(true) => queued += 1,
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::error!(error = %err, event, "could not queue pay_link webhook event");
+                        }
                     }
                 }
             }
@@ -1256,10 +1273,19 @@ fn gap_fill_recent_events(conn: &Connection, window_secs: i64, limit: i64) -> Re
             if !exists {
                 let body =
                     payload.get_or_insert_with(|| build_invoice_payload(&inv, event, &source));
-                if let Err(err) =
-                    crate::webhook_outbox::enqueue(conn, &inv.store_id, &inv.id, event, &key, body)
-                {
-                    tracing::error!(error = %err, event, "could not queue webhook event");
+                match crate::webhook_outbox::enqueue(
+                    conn,
+                    &inv.store_id,
+                    &inv.id,
+                    event,
+                    &key,
+                    body,
+                ) {
+                    Ok(true) => queued += 1,
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::error!(error = %err, event, "could not queue webhook event");
+                    }
                 }
             }
         }
@@ -1287,7 +1313,7 @@ fn gap_fill_recent_events(conn: &Connection, window_secs: i64, limit: i64) -> Re
                 if !exists {
                     let body =
                         payload.get_or_insert_with(|| build_invoice_payload(&inv, event, &source));
-                    if let Err(err) = crate::webhook_outbox::enqueue_for_endpoint(
+                    match crate::webhook_outbox::enqueue_for_endpoint(
                         conn,
                         &inv.store_id,
                         &inv.id,
@@ -1296,13 +1322,17 @@ fn gap_fill_recent_events(conn: &Connection, window_secs: i64, limit: i64) -> Re
                         &key,
                         body,
                     ) {
-                        tracing::error!(error = %err, event, "could not queue custom webhook event");
+                        Ok(true) => queued += 1,
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::error!(error = %err, event, "could not queue custom webhook event");
+                        }
                     }
                 }
             }
         }
     }
-    Ok(())
+    Ok(queued)
 }
 
 /// Return the subset of `(handled_key, vtxo_id, txid)` candidates already held

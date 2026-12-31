@@ -19,7 +19,6 @@ use serde_json::Value;
 
 use crate::brand;
 use crate::error::AppError;
-use crate::routes::admin_session::require_session;
 use crate::routes::page_assets::{CachedImage, VersionQuery, IMMUTABLE_CACHE};
 use crate::routes::AppState;
 
@@ -119,18 +118,16 @@ pub async fn logo(
 
 pub async fn get(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     Ok(Json(state.db.call(|c| brand::admin_view(c)).await?))
 }
 
 pub async fn set_logo(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
     body: Bytes,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     let cleaned = brand::sanitize_logo(&body)?;
     let ty = brand::logo_type(&cleaned)
         .ok_or_else(|| AppError::BadRequest("Use a PNG, JPEG or WebP picture.".into()))?;
@@ -151,9 +148,8 @@ pub async fn set_logo(
 
 pub async fn remove_logo(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     let logo_cache = state.logo_cache.clone();
     let view = state
         .db
@@ -173,10 +169,9 @@ pub struct AccentRequest {
 
 pub async fn set_accent(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
     Json(req): Json<AccentRequest>,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     Ok(Json(
         state
             .db
@@ -195,10 +190,9 @@ pub struct NameRequest {
 
 pub async fn set_name(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
     Json(req): Json<NameRequest>,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     Ok(Json(
         state
             .db

@@ -2114,7 +2114,7 @@ async fn gap_fill_recent_events_enqueues_only_missing_shop_and_custom_deliveries
                 &serde_json::json!({"event": "invoice.paid"}),
             )?;
             // Fast path (no custom endpoints): queues only inv_missing.
-            gap_fill_recent_events(conn, 2 * 86_400, 200)?;
+            assert_eq!(gap_fill_recent_events(conn, 2 * 86_400, 200)?, 1);
             let shop_keys: Vec<String> = {
                 let mut st = conn.prepare(
                     "SELECT idempotency_key FROM webhook_deliveries ORDER BY idempotency_key",
@@ -2150,9 +2150,9 @@ async fn gap_fill_recent_events_enqueues_only_missing_shop_and_custom_deliveries
                  VALUES ('inv_pl', ?1, 'paid', 3000, 3000, 'ark1pl', '', ?2, ?3, ?4, 'pay_link', 'hi')",
                 params![store.id, now + 600, now - 50, now - 10],
             )?;
-            gap_fill_recent_events(conn, 2 * 86_400, 200)?;
+            assert_eq!(gap_fill_recent_events(conn, 2 * 86_400, 200)?, 3);
             // Second pass must be a complete no-op.
-            gap_fill_recent_events(conn, 2 * 86_400, 200)?;
+            assert_eq!(gap_fill_recent_events(conn, 2 * 86_400, 200)?, 0);
 
             let custom_keys: Vec<String> = {
                 let mut st = conn.prepare(
@@ -2232,7 +2232,7 @@ async fn gap_fill_recent_events_enqueues_only_missing_shop_and_custom_deliveries
                 },
                 now - 40,
             )?;
-            gap_fill_recent_events(conn, 2 * 86_400, 200)?;
+            assert_eq!(gap_fill_recent_events(conn, 2 * 86_400, 200)?, 1);
             let over_body_raw: String = conn.query_row(
                 "SELECT payload_json FROM webhook_deliveries WHERE invoice_id = 'inv_pl_over' AND endpoint_id = ?1",
                 params![ep.id],

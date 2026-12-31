@@ -1019,4 +1019,56 @@ async fn pre_release_security_hardening_shared_nat_concurrent_burst_and_q_ver() 
         .await
         .unwrap();
     assert_eq!(missing_wl.status(), 404);
+
+    // 5. Forged credentials with malformed typed query parameters on admin read endpoints
+    //    must fail auth (401/404) BEFORE Query<T> parsing (never 400), so they charge
+    //    `forged_per_ip` and refund `cred_global`.
+    let bad_settlements_q = client
+        .get(format!("{base}/api/v1/admin/settlements?limit=notanint"))
+        .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.100.70")
+        .bearer_auth("ebp_forged_query_probe")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(bad_settlements_q.status().as_u16(), 401 | 404),
+        "forged settlements query must fail auth before Query<T>, got {}",
+        bad_settlements_q.status()
+    );
+    let bad_exports_q = client
+        .get(format!(
+            "{base}/api/v1/admin/exports/monthly.csv?tz=notanint"
+        ))
+        .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.100.71")
+        .bearer_auth("ebp_forged_query_probe")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(bad_exports_q.status().as_u16(), 401 | 404),
+        "forged exports query must fail auth before Query<T>, got {}",
+        bad_exports_q.status()
+    );
+
+    // 6. Forged credentials hitting session-only braked routes (e.g. POST /admin/backup)
+    //    must return 401 BEFORE limit_failed_tries (never 429 on request #6), so
+    //    `forged_per_ip` counts every attempt and `cred_global` is refunded.
+    for attempt in 1..=10 {
+        let r = client
+            .post(format!("{base}/admin/backup"))
+            .header("host", "localhost")
+            .header("x-forwarded-for", "198.51.100.72")
+            .header("cookie", "ebp_session=forged_session_token")
+            .body("not-even-valid-json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            401,
+            "unauthenticated POST /admin/backup attempt {attempt} must return 401 before limit_failed_tries and JSON parsing"
+        );
+    }
 }

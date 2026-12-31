@@ -182,9 +182,8 @@ pub async fn change_min(
 
 pub async fn cancel(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     let cfg = state.config.settlement_destination.clone();
     let mode = state.config.mode.clone();
     let (s, pool) = state
@@ -213,10 +212,10 @@ pub struct PoolUploadRequest {
 /// + 2FA/passkey + the same safety delay as changing the single payout address.
 pub async fn upload_pool(
     State(state): State<AppState>,
+    _session: crate::routes::admin_session::AdminSession,
     headers: HeaderMap,
     Json(req): Json<PoolUploadRequest>,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     let from_cfg = state
         .config
         .settlement_destination
@@ -279,9 +278,8 @@ pub async fn upload_pool(
 /// safety delay elapses.
 pub async fn cancel_pool(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     let cfg = state.config.settlement_destination.clone();
     let mode = state.config.mode.clone();
     let (s, pool) = state
@@ -334,9 +332,8 @@ pub async fn clear_pool(
 /// payout address.
 pub async fn sweep_now(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     let cfg = state.config.settlement_destination.clone();
     let mode = state.config.mode.clone();
     let has_destination = state
@@ -389,10 +386,9 @@ pub struct TransferOutcome {
 /// It cannot send anything or change where money goes.
 pub async fn transfer_outcome(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: crate::routes::admin_session::AdminSession,
     Json(body): Json<TransferOutcome>,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     let arrived = match body.outcome.as_str() {
         "arrived" => true,
         "not_arrived" => false,

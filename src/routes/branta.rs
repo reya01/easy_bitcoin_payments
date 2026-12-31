@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::branta as br;
 use crate::error::AppError;
-use crate::routes::admin_session::{require_password_and_second_step, require_session};
+use crate::routes::admin_session::{require_password_and_second_step, AdminSession};
 use crate::routes::AppState;
 
 async fn view(state: &AppState) -> Result<Json<Value>, AppError> {
@@ -29,9 +29,8 @@ async fn view(state: &AppState) -> Result<Json<Value>, AppError> {
 /// `POST /admin/branta/status` — POST so the CSRF header check applies.
 pub async fn get(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     view(&state).await
 }
 
@@ -69,11 +68,10 @@ pub struct SaveRequest {
 /// Requires admin password + second step (or passkey-only step-up).
 pub async fn save(
     State(state): State<AppState>,
+    _session: AdminSession,
     headers: HeaderMap,
     Json(req): Json<SaveRequest>,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
-
     let new_key = req
         .api_key
         .as_deref()
@@ -167,9 +165,7 @@ pub async fn save(
         })
         .await?;
 
-    if enabled {
-        br::wake_worker();
-    }
+    br::wake_worker();
 
     view(&state).await
 }
@@ -188,10 +184,10 @@ pub struct DisableRequest {
 /// Requires admin password + second step (or passkey-only step-up).
 pub async fn disable(
     State(state): State<AppState>,
+    _session: AdminSession,
     headers: HeaderMap,
     Json(req): Json<DisableRequest>,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
     let clear_key = req.clear_key;
     state
@@ -207,5 +203,6 @@ pub async fn disable(
             Ok(())
         })
         .await?;
+    br::wake_worker();
     view(&state).await
 }

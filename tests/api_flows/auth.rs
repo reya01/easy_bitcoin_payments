@@ -1174,9 +1174,9 @@ async fn password_change_checks_the_current_password_and_the_code_and_signs_ever
     let secret = state.db.call(|c| totp::begin_setup(c)).await.unwrap();
     let key = totp::base32_decode(&secret).unwrap();
     let code = totp::code_for_step(&key, step0);
-    state
+    let codes = state
         .db
-        .call(move |c| totp::confirm(c, &code, step0 * 30 + 1).map(|_| ()))
+        .call(move |c| totp::confirm(c, &code, step0 * 30 + 1))
         .await
         .unwrap();
     let r = send(
@@ -1197,6 +1197,7 @@ async fn password_change_checks_the_current_password_and_the_code_and_signs_ever
     .await
     .unwrap();
     assert_eq!(r.status().as_u16(), 400, "wrong code");
+
     // Nothing changed: the old password still signs in (and asks for the code).
     let r = send(
         "/admin/login",
@@ -1244,11 +1245,34 @@ async fn password_change_checks_the_current_password_and_the_code_and_signs_ever
         "/admin/login",
         "10.2.0.8",
         None,
-        serde_json::json!({"password": new_pw}),
+        serde_json::json!({"password": new_pw, "code": codes[0]}),
     )
     .await
     .unwrap();
     assert_eq!(r.status().as_u16(), 200, "new password works");
+    let cookie2 = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let csrf2 = r.json::<serde_json::Value>().await.unwrap()["csrf"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sess2 = Some((cookie2.as_str(), csrf2.as_str()));
+
+    // Unauthenticated probes to session-only braked routes fail with 401 before the brake.
+    let r = send(
+        "/admin/password",
+        "10.2.0.98",
+        None,
+        serde_json::json!({"current": "x", "new": new_pw}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 401);
 
     // The route shares the password-guessing brake (a few tries a minute per client).
     let mut last = 0;
@@ -1256,7 +1280,7 @@ async fn password_change_checks_the_current_password_and_the_code_and_signs_ever
         last = send(
             "/admin/password",
             "10.2.0.99",
-            None,
+            sess2,
             serde_json::json!({"current": "x", "new": new_pw}),
         )
         .await

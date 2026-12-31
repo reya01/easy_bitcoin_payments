@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use crate::alerts as al;
 use crate::error::AppError;
 use crate::routes::admin_session::{
-    check_second_step, require_password_and_second_step, require_session,
+    check_second_step, require_password_and_second_step, AdminSession,
 };
 use crate::routes::AppState;
 
@@ -48,9 +48,8 @@ async fn view(state: &AppState) -> Result<Json<Value>, AppError> {
 
 pub async fn get(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     view(&state).await
 }
 
@@ -64,10 +63,10 @@ pub struct EnableRequest {
 
 pub async fn enable(
     State(state): State<AppState>,
+    _session: AdminSession,
     headers: HeaderMap,
     Json(req): Json<EnableRequest>,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     // Sending alerts to another server is the one change here that could
     // hide trouble from the owner, so it asks for the second step. Turning
     // alerts on with the default server never does.
@@ -91,10 +90,9 @@ pub struct ActivityRequest {
 /// `POST /admin/alerts/activity` — `daily`, `each` or `off`.
 pub async fn activity(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: AdminSession,
     Json(req): Json<ActivityRequest>,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     state
         .db
         .call(move |c| al::set_activity(c, &req.mode))
@@ -110,10 +108,9 @@ pub struct WeeklyRequest {
 /// `POST /admin/alerts/weekly` — `{"on": true}` or `{"on": false}`: the Monday summary.
 pub async fn weekly(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: AdminSession,
     Json(req): Json<WeeklyRequest>,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     state.db.call(move |c| al::set_weekly(c, req.on)).await?;
     view(&state).await
 }
@@ -127,10 +124,10 @@ pub struct DisableRequest {
 
 pub async fn disable(
     State(state): State<AppState>,
+    _session: AdminSession,
     headers: HeaderMap,
     Json(req): Json<DisableRequest>,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     // Saying "no thanks" to the first question, or turning off alerts that were
     // already off, needs nothing. Switching off alerts that work asks for the
     // second step (when it is on), because silence is what an attacker wants.
@@ -157,10 +154,10 @@ pub struct NewTopicRequest {
 
 pub async fn new_topic(
     State(state): State<AppState>,
+    _session: AdminSession,
     headers: HeaderMap,
     Json(req): Json<NewTopicRequest>,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     // Moving alerts to a name the owner's phone is not on would silence them, which is what an
     // attacker wants. So, like the payout address, it needs the admin password and, when two-step
     // sign-in is on, the second step (or a passkey-first approval).
@@ -171,9 +168,8 @@ pub async fn new_topic(
 
 pub async fn test(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _session: AdminSession,
 ) -> Result<Json<Value>, AppError> {
-    require_session(&state, &headers).await?;
     al::send_test(&state.db).await?;
     Ok(Json(json!({ "sent": true })))
 }

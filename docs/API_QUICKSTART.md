@@ -17,7 +17,7 @@ Set up your EBP server first ([START_HERE.md](START_HERE.md) or [START_HERE_ADVA
    - Need a fresh one? On your payment server, open **Connect → Connect your WooCommerce shop** and click **Make a new API key**.
    - **Blast-radius limit by design:** a store API key can only create, read, list, export, and cancel `source = "shop"` invoices. It cannot see manual invoices, buyer contact details, balances, recovery words, or payout settings.
 2. **Webhook URL + signing secret (`whsec_…`)**
-   - Either save **Your shop's webhook address** under **Connect → Connect your WooCommerce shop** (receives all `invoice.*` events for API-created invoices), **or** add a dedicated HTTPS endpoint under **Connect → Paid notifications for your own tools (Pay Pages & custom webhooks)** (up to 5 endpoints, selectable events: `invoice.paid`, `invoice.overpaid`, `invoice.underpaid`, `invoice.expired`, `pay_link.paid`, `pay_link.overpaid`).
+   - Either save **Your shop's webhook address** under **Connect → Connect your WooCommerce shop** (receives all `invoice.*` events for API-created invoices, including `invoice.underpaid` and `invoice.expired`), **or** add a dedicated HTTPS endpoint under **Connect → Paid notifications for your own tools (Pay Pages & custom webhooks)** (up to 5 endpoints; the dashboard UI offers checkboxes for `pay_link.paid`/`pay_link.overpaid` and `invoice.paid`/`invoice.overpaid`, and the admin API also accepts `invoice.underpaid` and `invoice.expired`).
    - Both sign requests with the exact same `X-EBP-Signature` header and use the same durable retry outbox.
 
 ---
@@ -154,7 +154,7 @@ Example `invoice.paid` payload:
 }
 ```
 
-*(A test ping from **Connect → Test** sends `X-EBP-Event: webhook.test` with `{"test": true, "message": "..."}`. Pay Page webhooks send `pay_link.paid` / `pay_link.overpaid` with a `pay_link` object containing slug, title, quantity, optional `items`, optional `shipping`, optional `answers`, and opt-in `contact`.)*
+*(A test ping from **Connect → Connect your WooCommerce shop → Send a test notification** or a custom webhook's **Test** button sends `X-EBP-Event: webhook.test` with `{"test": true, "message": "..."}`. Pay Page webhooks send `pay_link.paid` / `pay_link.overpaid` with a `pay_link` object containing slug, title, quantity, optional `items`, optional `shipping`, optional `answers`, and opt-in `contact`.)*
 
 ### Four rules for every webhook receiver
 

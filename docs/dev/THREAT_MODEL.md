@@ -52,7 +52,7 @@ reporting and no phone-home beyond the lines above.
 
 | # | Attacker | Wants |
 |---|---|---|
-| A | **Anyone on the internet** (no account, no key) | Break in through the public surface: checkout pages (`/i/{id}`), public Pay Pages (`/pay`, `/pay/{slug}`), buyer receipt links (`/r/{token}`), static assets (including optional `/assets/embed.js`), `/api/v1/health`, the sign-in page, `/setup` before setup is done |
+| A | **Anyone on the internet** (no account, no key) | Break in through the public surface: checkout pages (`/i/{id}`), public Pay Pages & multi-item cart (`/pay`, `/pay/{slug}`, `/pay/{slug}/waitlist`, `/pay/cart`), buyer receipt links (`/r/{token}`), static assets (including optional `/assets/embed.js`), `/api/v1/health`, the sign-in page, `/setup` before setup is done |
 | B | **A customer** | Free goods; make a payment count twice; confuse the server about which order was paid; pay late or short and still get the goods |
 | C | **A hacked shop** (WordPress, PHP or a plugin taken over) | Money, free goods, the owner's customers sent to an attacker's address |
 | D | **A thief of the owner's sign-in** (stolen session, guessed or reused password, phishing, malware on the owner's device) | Change the payout address, start an emergency withdrawal, read the 12 words |
@@ -66,13 +66,21 @@ reporting and no phone-home beyond the lines above.
 
 **A, anyone on the internet.**
 Checkout pages, public Pay Pages, and buyer receipt links are rate-limited ([REVIEWING.md](REVIEWING.md)).
-Public Pay Pages (`/pay`, `/pay/{slug}`) enforce per-IP, per-link, and global open-invoice caps
-plus progressive WebCrypto SHA-256 proof-of-work (`src/pow.rs`, `src/routes/pay_links.rs`), and
-`/i/{id}/json` and `/i/{id}/status` send `Cache-Control: private, no-store`. Permanent buyer
-receipt links (`/r/{token}`, `src/receipts.rs`) use a 256-bit OS-random capability token (hashed
-for lookup and `SecretBox`-encrypted for display), send `Cache-Control: private, no-store` and
-`X-Robots-Tag: noindex, nofollow`, show a non-capability reference (`RCPT-…` or the manual invoice
-number) instead of the raw `invoice_id`, omit buyer-entered Pay Page notes, and return a uniform
+Public Pay Pages and the stateless multi-item cart (`/pay`, `/pay/{slug}`, `/pay/cart`) enforce
+per-IP, per-link, and global open-invoice caps plus IP-bound progressive WebCrypto SHA-256
+proof-of-work (`src/pow.rs`, `src/routes/pay_links.rs`), transactional price/stock/question
+version guards (`409 Conflict` on mid-checkout edits), and `/i/{id}/json` and `/i/{id}/status` send
+`Cache-Control: private, no-store`. Opt-in drop/sold-out waitlist signups (`POST /pay/{slug}/waitlist`,
+`pay_link_waitlist`) use isolated per-IP/global rate limits, progressive PoW, per-link/server row
+caps, `SecretBox` encryption at rest with domain-separated `ring::hmac` deduplication, and
+automatic 90-day retention (`src/retention.rs`). Custom checkout question answers
+(`pay_link_answers` in invoice metadata) are stored plaintext alongside order metadata for owner
+fulfillment, Orders CSV, and opt-in custom webhooks, stripped from external shop API creates, and
+never rendered on public receipts. Permanent buyer receipt links (`/r/{token}`, `src/receipts.rs`)
+use a 256-bit OS-random capability token (hashed for lookup and `SecretBox`-encrypted for display),
+send `Cache-Control: private, no-store` and `X-Robots-Tag: noindex, nofollow`, show a non-capability
+reference (`RCPT-…` or the manual invoice number) instead of the raw `invoice_id`, omit
+buyer-entered Pay Page notes, buyer contacts, and custom checkout answers, and return a uniform
 HTML 404 when unknown, revoked, or unpaid. Checkout and invoice long-poll waiters release global
 admission slots before parking (`src/routes/checkout.rs`, `src/routes/manual_invoices.rs`) so idle
 waiters cannot starve other visitors or admins.

@@ -3686,6 +3686,232 @@ def main():
 
         ok &= run_case(pw, "Home Business snapshot: 7d/30d/All period switcher, top item, channel fallback, CSP-safe bars, and Payments jump", home_analytics_handler, c_home_analytics)
 
+        # Custom checkout questions, scheduled drops & waitlist drawer, 5-photo gallery manager, and order answers.
+        qdg = {
+            "links": [
+                {
+                    "id": "pl_drop", "store_id": "st_1", "kind": "store",
+                    "slug": "drop-tee", "title": "Drop Tee", "description": "Limited edition",
+                    "currency": "USD", "fixed_amount": "35.00", "shipping_amount": "5.00", "shipping_note": None,
+                    "presets": [], "allow_custom": False, "min_sats": 1000, "max_sats": None,
+                    "allow_note": True, "return_url": None, "allow_quantity": True, "max_quantity": 5,
+                    "stock_limit": 20, "sold_count": 0,
+                    "opens_at": 4102444800, "closes_at": None, "allow_waitlist": True, "waitlist_count": 2,
+                    "custom_questions": [
+                        {"id": "q1", "label": "T-shirt size", "kind": "select", "required": True, "options": ["S", "M", "L"]},
+                        {"id": "q2", "label": "Engraving text", "kind": "text", "required": False, "options": []},
+                    ],
+                    "show_in_directory": True, "hide_when_sold_out": False, "sort_order": 0,
+                    "require_contact": True, "image_version": "aa1111111111",
+                    "image_versions": ["aa1111111111", "bb2222222222", "cc3333333333"],
+                    "active": True, "created_at": 1700000000, "updated_at": 1700000000,
+                }
+            ],
+            "waitlist": [
+                {"id": "wl_1", "email": "fan@example.com", "handle": None, "created_at": "2026-12-30T10:00:00Z"},
+                {"id": "wl_2", "email": None, "handle": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqs705336", "created_at": "2026-12-30T11:00:00Z"},
+            ],
+            "reorders": [],
+            "img_deletes": [],
+            "img_uploads": [],
+            "wl_csv_hits": 0,
+            "wl_cleared": 0,
+            "last_patch": None,
+            "last_create": None,
+        }
+
+        def qdg_handler(path, req, calls):
+            if path == "/api/v1/admin/invoices/settings":
+                return 200, {"enabled": False, "currencies": ["USD"], "next_number": "1", "customer_names": []}
+            if path == "/api/v1/invoices":
+                return 200, [{
+                    "id": "inv_q_1", "status": "paid", "amount_sats": 35000, "paid_sats": 35000,
+                    "fiat_currency": "USD", "fiat_amount": "35.00", "created_at": "2026-12-30T12:00:00Z",
+                    "receipt_ref": "EBP-Q1",
+                    "buyer_contact": {"email": "buyer@example.com"},
+                    "metadata": {
+                        "pay_link_title": "Drop Tee",
+                        "pay_link_answers": [
+                            {"item_slug": "drop-tee", "item_title": "Drop Tee", "question_id": "q1", "label": "T-shirt size", "value": "L"},
+                            {"item_slug": "drop-tee", "item_title": "Drop Tee", "question_id": "q2", "label": "Engraving text", "value": "21M"},
+                        ],
+                    },
+                }]
+            if path == "/api/v1/admin/pay-links/orders":
+                return 200, {
+                    "orders": [{
+                        "invoice_id": "inv_q_1", "pay_link_title": "Drop Tee", "quantity": 1,
+                        "status": "paid", "paid_sats": 35000, "amount_sats": 35000,
+                        "fiat_currency": "USD", "fiat_amount": "35.00",
+                        "paid_at": "2026-12-30T12:00:00Z", "handled_at": None,
+                        "buyer_contact": {"email": "buyer@example.com"},
+                        "answers": [
+                            {"item_slug": "drop-tee", "item_title": "Drop Tee", "question_id": "q1", "label": "T-shirt size", "value": "L"},
+                            {"item_slug": "drop-tee", "item_title": "Drop Tee", "question_id": "q2", "label": "Engraving text", "value": "21M"},
+                        ],
+                    }],
+                    "open_count": 1, "handled_count": 0,
+                }
+            if path == "/api/v1/admin/pay-links":
+                if req.method == "POST":
+                    b = json.loads(req.post_data or "{}")
+                    qdg["last_create"] = b
+                    item = {
+                        "id": "pl_created_q", "store_id": "st_1", "kind": b.get("kind", "store"),
+                        "slug": b["slug"], "title": b["title"], "description": b.get("description", ""),
+                        "currency": b.get("currency", "USD"), "fixed_amount": b.get("fixed_amount"),
+                        "shipping_amount": b.get("shipping_amount"), "shipping_note": b.get("shipping_note"),
+                        "presets": b.get("presets", []), "allow_custom": b.get("allow_custom", False),
+                        "min_sats": 1000, "max_sats": None, "allow_note": b.get("allow_note", True),
+                        "return_url": b.get("return_url"), "allow_quantity": b.get("allow_quantity", True),
+                        "max_quantity": b.get("max_quantity", 10), "stock_limit": b.get("stock_limit"), "sold_count": 0,
+                        "opens_at": b.get("opens_at"), "closes_at": b.get("closes_at"),
+                        "allow_waitlist": b.get("allow_waitlist", False), "waitlist_count": 0,
+                        "custom_questions": b.get("custom_questions", []),
+                        "show_in_directory": True, "hide_when_sold_out": False, "sort_order": 0,
+                        "require_contact": True, "image_version": None, "image_versions": [],
+                        "active": True, "created_at": 1700000010, "updated_at": 1700000010,
+                    }
+                    qdg["links"].append(item)
+                    return 201, item
+                return 200, {"enabled": True, "public_base": "https://pay.example.com", "links": qdg["links"]}
+            if path == "/api/v1/admin/pay-links/pl_drop" and req.method == "PATCH":
+                b = json.loads(req.post_data or "{}")
+                qdg["last_patch"] = b
+                for k in ("title", "opens_at", "closes_at", "allow_waitlist", "custom_questions"):
+                    if k in b: qdg["links"][0][k] = b[k]
+                return 200, qdg["links"][0]
+            if path == "/api/v1/admin/pay-links/pl_drop/images/reorder" and req.method == "POST":
+                b = json.loads(req.post_data or "{}")
+                qdg["reorders"].append(b.get("order"))
+                vers = qdg["links"][0]["image_versions"]
+                new_vers = [vers[i] for i in b["order"]]
+                qdg["links"][0]["image_versions"] = new_vers
+                qdg["links"][0]["image_version"] = new_vers[0] if new_vers else None
+                return 200, qdg["links"][0]
+            if path.startswith("/api/v1/admin/pay-links/") and path.endswith("/image"):
+                lid = path.split("/")[5]
+                url_q = req.url.split("?", 1)[1] if "?" in req.url else ""
+                if req.method == "GET":
+                    return 200, PNG_BYTES
+                if req.method == "POST":
+                    qdg["img_uploads"].append((lid, url_q))
+                    for l in qdg["links"]:
+                        if l["id"] == lid:
+                            nv = f"dd{len(qdg['img_uploads']):010x}"
+                            if "mode=append" in url_q:
+                                l["image_versions"].append(nv)
+                            else:
+                                if l["image_versions"]: l["image_versions"][0] = nv
+                                else: l["image_versions"] = [nv]
+                            l["image_version"] = l["image_versions"][0]
+                            return 200, l
+                if req.method == "DELETE":
+                    qdg["img_deletes"].append((lid, url_q))
+                    l = qdg["links"][0]
+                    if "slot=all" in url_q:
+                        l["image_versions"] = []
+                    elif "slot=" in url_q:
+                        slot = int(url_q.split("slot=")[1].split("&")[0])
+                        if 0 <= slot < len(l["image_versions"]):
+                            l["image_versions"].pop(slot)
+                    elif l["image_versions"]:
+                        l["image_versions"].pop(0)
+                    l["image_version"] = l["image_versions"][0] if l["image_versions"] else None
+                    return 200, l
+            if path == "/api/v1/admin/pay-links/pl_drop/waitlist":
+                if req.method == "GET":
+                    return 200, {"entries": qdg["waitlist"], "count": len(qdg["waitlist"])}
+                if req.method == "DELETE":
+                    qdg["wl_cleared"] += 1
+                    n = len(qdg["waitlist"])
+                    qdg["waitlist"] = []
+                    qdg["links"][0]["waitlist_count"] = 0
+                    return 200, {"removed": n}
+            if path == "/api/v1/admin/pay-links/pl_drop/waitlist.csv":
+                qdg["wl_csv_hits"] += 1
+                return 200, "joined_at,email,handle\r\n2026-12-30T10:00:00Z,fan@example.com,\r\n"
+            return signed_in(path, req, calls)
+
+        def c_pay_pages_questions_drops_gallery_waitlist(p, pr, calls):
+            p.wait_for_timeout(300)
+            # 1. Payments tab displays custom checkout answers on the Pay Page row.
+            p.click('#tabs button[data-v="orders"]'); p.wait_for_timeout(300)
+            want(pr, "Payments row renders custom checkout answers", p.inner_text("#orders"), "T-shirt size: L")
+            want(pr, "Payments row renders second checkout answer", p.inner_text("#orders"), "Engraving text: 21M")
+
+            # 2. Get Paid -> Pay Pages renders answers in Orders to fulfill, Scheduled/3 photos pills, and Waitlist drawer.
+            p.click("#tab-inv"); p.wait_for_timeout(350)
+            want(pr, "Orders to fulfill displays custom checkout answers", p.inner_text("#pl-open-orders"), "T-shirt size: L")
+            card_txt = p.inner_text('#pl-list-wrap [data-pl-slug="drop-tee"]')
+            want(pr, "card shows Scheduled pill", card_txt, "Scheduled")
+            want(pr, "card shows 3 photos pill", card_txt, "3 photos")
+            want(pr, "card shows 2 checkout questions subtitle", card_txt, "2 checkout questions")
+            want(pr, "card shows Waitlist (2) button", card_txt, "Waitlist (2)")
+
+            # Open inline Waitlist drawer -> shows email + npub Copy button, CSV download, and confirmed Clear waitlist.
+            p.click('[data-pl-waitlist-btn="drop-tee"]'); p.wait_for_timeout(250)
+            wl_txt = p.inner_text('[data-pl-waitlist-box="drop-tee"]')
+            want(pr, "waitlist drawer lists email signup", wl_txt, "fan@example.com")
+            if not p.locator('[data-pl-waitlist-box="drop-tee"] button:text-is("Copy npub (White Noise)")').count():
+                pr.append("waitlist drawer must show Copy npub (White Noise) for npub entries")
+            p.click('[data-pl-wl-csv="drop-tee"]'); p.wait_for_timeout(200)
+            if qdg["wl_csv_hits"] != 1:
+                pr.append("Download waitlist (CSV) must fetch /api/v1/admin/pay-links/{id}/waitlist.csv")
+            p.click('[data-pl-wl-clear="drop-tee"]'); p.wait_for_timeout(150)
+            p.click('#dlg-back button:text-is("Clear waitlist")'); p.wait_for_timeout(250)
+            if qdg["wl_cleared"] != 1:
+                pr.append("confirmed Clear waitlist must call DELETE /api/v1/admin/pay-links/{id}/waitlist")
+            want(pr, "cleared waitlist shows empty state", p.inner_text('[data-pl-waitlist-box="drop-tee"]'), "No one is on this waitlist yet.")
+
+            # 3. Edit / Restock: 5-photo gallery Make cover + slot Remove + Add photo + custom questions PATCH.
+            p.click('#pl-list-wrap [data-pl-slug="drop-tee"] button:text-is("Edit / Restock")'); p.wait_for_timeout(200)
+            if p.locator('[data-pl-gallery-strip="drop-tee"] [data-pl-gallery-slot]').count() != 3:
+                pr.append("Edit / Restock gallery strip must show 3 photo slots")
+            p.click('[data-pl-gallery-strip="drop-tee"] [data-pl-make-cover="2"]'); p.wait_for_timeout(250)
+            if qdg["reorders"] != [[2, 0, 1]]:
+                pr.append(f"Make cover on slot 2 must POST order=[2, 0, 1], got {qdg['reorders']!r}")
+            p.click('[data-pl-gallery-strip="drop-tee"] [data-pl-remove-slot="1"]'); p.wait_for_timeout(250)
+            if ("pl_drop", "slot=1") not in qdg["img_deletes"]:
+                pr.append(f"Remove on slot 1 must DELETE ?slot=1, got {qdg['img_deletes']!r}")
+            if p.locator('[data-pl-gallery-strip="drop-tee"] [data-pl-gallery-slot]').count() != 2:
+                pr.append("gallery strip must update in-place to 2 slots after removing slot 1")
+            p.set_input_files('[data-pl-edit-photo="drop-tee"]', {"name": "extra.png", "mimeType": "image/png", "buffer": PNG_BYTES})
+            p.click('[data-pl-edit-box="drop-tee"] button:text-is("Add photo")'); p.wait_for_timeout(250)
+            if ("pl_drop", "mode=append") not in qdg["img_uploads"]:
+                pr.append(f"Add photo must POST ?mode=append, got {qdg['img_uploads']!r}")
+            p.click('[data-pl-edit-box="drop-tee"] button:text-is("Save changes")'); p.wait_for_timeout(300)
+            if not qdg["last_patch"] or len(qdg["last_patch"].get("custom_questions") or []) != 2 or not qdg["last_patch"].get("allow_waitlist"):
+                pr.append(f"Edit PATCH must preserve custom_questions & allow_waitlist, got {qdg['last_patch']!r}")
+
+            # 4. Create form: multi-photo (2 files), custom question builder (dropdown validation + valid), opens_at + allow_waitlist.
+            p.click('#inv-links-body button:text-is("+ New pay page")'); p.wait_for_timeout(200)
+            p.click('#pl-create-card [data-pl-kind="store"]'); p.wait_for_timeout(100)
+            p.fill("#pl-title", "Workshop Ticket")
+            p.fill("#pl-fixed", "40")
+            p.fill("#pl-opens-at", "2030-06-01T14:00")
+            p.check("#pl-allow-waitlist")
+            p.click('[data-pl-q-add="create"]'); p.wait_for_timeout(100)
+            p.fill('[data-pl-q-editor="create"] [data-pl-q-label]', "Session track")
+            p.select_option('[data-pl-q-editor="create"] [data-pl-q-kind]', "select")
+            p.fill('[data-pl-q-editor="create"] [data-pl-q-options]', "OnlyOne")
+            p.click('#inv-links-body button:text-is("Create pay page")'); p.wait_for_timeout(150)
+            want(pr, "dropdown with <2 options rejected client-side", p.inner_text("#pl-form-msg"), "at least 2 comma-separated choices")
+            p.fill('[data-pl-q-editor="create"] [data-pl-q-options]', "Morning, Afternoon")
+            p.check('[data-pl-q-editor="create"] [data-pl-q-req]')
+            p.set_input_files("#pl-photo", [
+                {"name": "p1.png", "mimeType": "image/png", "buffer": PNG_BYTES},
+                {"name": "p2.png", "mimeType": "image/png", "buffer": PNG_BYTES},
+            ])
+            p.click('#inv-links-body button:text-is("Create pay page")'); p.wait_for_timeout(450)
+            lc = qdg["last_create"]
+            if not lc or not lc.get("opens_at") or not lc.get("allow_waitlist") or len(lc.get("custom_questions") or []) != 1:
+                pr.append(f"Create POST must include opens_at, allow_waitlist, custom_questions, got {lc!r}")
+            if ("pl_created_q", "") not in qdg["img_uploads"] or ("pl_created_q", "mode=append") not in qdg["img_uploads"]:
+                pr.append(f"2-photo Create upload must upload slot 0 then ?mode=append, got {qdg['img_uploads']!r}")
+
+        ok &= run_case(pw, "Pay Pages: custom checkout questions, scheduled drops & waitlist drawer, 5-photo gallery manager, and order answers", qdg_handler, c_pay_pages_questions_drops_gallery_waitlist)
+
         ok &= run_pay_qty_csp_case(pw)
     print(f"SHARD_SUMMARY shard={_SHARD['k']}/{_SHARD['n']} ran={_SHARD['ran']} total={_SHARD['i']}")
     sys.exit(0 if ok else 1)

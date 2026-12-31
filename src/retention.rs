@@ -39,6 +39,7 @@ pub struct Swept {
     pub onchain_seen: usize,
     pub sessions: usize,
     pub contacts: usize,
+    pub waitlist: usize,
     pub unpaid_pay_links: usize,
 }
 
@@ -91,10 +92,14 @@ pub fn sweep_at(conn: &Connection, now: i64) -> Result<Swept, AppError> {
     )?;
 
     // Purge abandoned unpaid Pay Page buyer contacts once the 3-hour late window closes,
-    // and enforce the hard 90-day ceiling on all stored buyer contacts.
+    // and enforce the hard 90-day ceiling on all stored buyer contacts and waitlist entries.
     out.contacts += crate::pay_links::purge_expired_unpaid_contacts(conn, now)?;
     out.contacts += conn.execute(
         "DELETE FROM invoice_contacts WHERE created_at < ?1",
+        params![now - crate::pay_links::CONTACT_RETENTION_DAYS * DAY],
+    )?;
+    out.waitlist += conn.execute(
+        "DELETE FROM pay_link_waitlist WHERE created_at < ?1",
         params![now - crate::pay_links::CONTACT_RETENTION_DAYS * DAY],
     )?;
 
@@ -176,6 +181,14 @@ mod tests {
              CREATE TABLE invoice_contacts (
                invoice_id TEXT PRIMARY KEY,
                store_id TEXT NOT NULL,
+               contact_enc TEXT NOT NULL,
+               created_at INTEGER NOT NULL
+             );
+             CREATE TABLE pay_link_waitlist (
+               id TEXT PRIMARY KEY,
+               store_id TEXT NOT NULL,
+               link_id TEXT NOT NULL,
+               contact_hash TEXT NOT NULL,
                contact_enc TEXT NOT NULL,
                created_at INTEGER NOT NULL
              );",
@@ -347,6 +360,38 @@ mod tests {
         // The newest survive.
         assert_eq!(
             count(&c, "SELECT COUNT(*) FROM audit_log WHERE id = 'f00549'"),
+            1
+        );
+    }
+
+    #[test]
+    fn purges_waitlist_entries_older_than_90_days() {
+        let c = conn();
+        let now = 20_000_000_i64;
+        let old = now - (crate::pay_links::CONTACT_RETENTION_DAYS + 1) * DAY;
+        let fresh = now - 5 * DAY;
+        c.execute(
+            "INSERT INTO pay_link_waitlist (id, store_id, link_id, contact_hash, contact_enc, created_at)
+             VALUES
+               ('wl_old', 's', 'pl1', 'h1', 'enc:v1:00', ?1),
+               ('wl_new', 's', 'pl1', 'h2', 'enc:v1:00', ?2)",
+            params![old, fresh],
+        )
+        .unwrap();
+        let s = sweep_at(&c, now).unwrap();
+        assert_eq!(s.waitlist, 1);
+        assert_eq!(
+            count(
+                &c,
+                "SELECT COUNT(*) FROM pay_link_waitlist WHERE id = 'wl_old'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                &c,
+                "SELECT COUNT(*) FROM pay_link_waitlist WHERE id = 'wl_new'"
+            ),
             1
         );
     }

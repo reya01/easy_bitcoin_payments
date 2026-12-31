@@ -1483,8 +1483,8 @@ async fn pay_link_flat_shipping_single_cart_toctou_receipt_webhook_and_csv() {
         .text()
         .await
         .unwrap();
-    assert!(csv.contains(",shipping_amount\r\n"), "{csv}");
-    assert!(csv.contains(",USD 8.00\r\n"), "{csv}");
+    assert!(csv.contains(",shipping_amount,answers\r\n"), "{csv}");
+    assert!(csv.contains(",USD 8.00,\r\n"), "{csv}");
 
     // 5. Mid-checkout shipping_amount mutation aborts with 409 Conflict (TOCTOU guard) on both single and cart.
     let db2 = Db::open(":memory:").unwrap();
@@ -2213,5 +2213,730 @@ async fn pay_link_cart_diff_return_direct_submit_and_per_link_cap() {
         multi_still_ok.status(),
         303,
         "2-item cart must use cart pool, not ret-a per-link cap"
+    );
+}
+
+fn test_png_sized(total_len: usize) -> Vec<u8> {
+    const BASE_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0,
+        0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89, 0, 0, 0, 10, b'I', b'D', b'A',
+        b'T', 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4,
+        0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    assert!(total_len >= 57);
+    let idat_len = total_len - 57;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&BASE_PNG[..33]);
+    out.extend_from_slice(&(idat_len as u32).to_be_bytes());
+    let idat_start = out.len();
+    out.extend_from_slice(b"IDAT");
+    out.resize(out.len() + idat_len, 0u8);
+    let crc = crc32(&out[idat_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&BASE_PNG[BASE_PNG.len() - 12..]);
+    out
+}
+
+#[tokio::test]
+async fn pay_link_custom_questions_single_and_cart_end_to_end() {
+    let (base, state, store_id) = serve_with_rates(
+        Config::default(),
+        RateService::seeded_for_tests(&[("USD", 100_000.0)]),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (cookie, _csrf) = owner_session(&base, &state).await;
+
+    let captured_hooks: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_hooks);
+    let hook_app = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(move |axum::Json(v): axum::Json<serde_json::Value>| {
+            let cap = Arc::clone(&cap_clone);
+            async move {
+                cap.lock().unwrap().push(v);
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    let hook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_url = format!("http://{}/hook", hook_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(hook_listener, hook_app).await;
+    });
+
+    let sid = store_id.clone();
+    let (tee_size_id, tee_eng_id, hat_note_id) = state
+        .db
+        .call(move |c| {
+            let now = now_unix();
+            pay_links::set_enabled(c, true)?;
+            easy_bitcoin_payments::webhook_endpoints::create(
+                c,
+                &sid,
+                "Questions Hook",
+                &hook_url,
+                None,
+                true,
+                now - 10,
+            )?;
+            let tee = pay_links::create(
+                c,
+                &sid,
+                CreatePayLink {
+                    slug: "tee".into(),
+                    title: "Bitcoin Tee".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("25.00".into()),
+                    allow_custom: false,
+                    allow_quantity: true,
+                    require_contact: true,
+                    kind: KIND_STORE.into(),
+                    custom_questions: vec![
+                        pay_links::CustomQuestion {
+                            id: String::new(),
+                            label: "T-shirt size".into(),
+                            kind: "select".into(),
+                            required: true,
+                            options: vec!["S".into(), "M".into(), "L".into()],
+                        },
+                        pay_links::CustomQuestion {
+                            id: String::new(),
+                            label: "Engraving text".into(),
+                            kind: "text".into(),
+                            required: false,
+                            options: Vec::new(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                now,
+            )?;
+            let hat = pay_links::create(
+                c,
+                &sid,
+                CreatePayLink {
+                    slug: "hat".into(),
+                    title: "Orange Cap".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("20.00".into()),
+                    allow_custom: false,
+                    require_contact: true,
+                    kind: KIND_STORE.into(),
+                    custom_questions: vec![pay_links::CustomQuestion {
+                        id: String::new(),
+                        label: "Pickup day".into(),
+                        kind: "text".into(),
+                        required: true,
+                        options: Vec::new(),
+                    }],
+                    ..Default::default()
+                },
+                now,
+            )?;
+            Ok((
+                tee.custom_questions[0].id.clone(),
+                tee.custom_questions[1].id.clone(),
+                hat.custom_questions[0].id.clone(),
+            ))
+        })
+        .await
+        .unwrap();
+
+    // 1. Single-item GET renders questions; missing required or invalid option returns 400.
+    let get_tee = client
+        .get(format!("{base}/pay/tee"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        get_tee.contains(&format!("name=\"q_{tee_size_id}\"")),
+        "{get_tee}"
+    );
+    assert!(get_tee.contains("Engraving text (optional)"), "{get_tee}");
+
+    let k_size = format!("q_{tee_size_id}");
+    let k_eng = format!("q_{tee_eng_id}");
+    let k_cart_size = format!("q_tee__{tee_size_id}");
+    let k_cart_eng = format!("q_tee__{tee_eng_id}");
+    let k_cart_pickup = format!("q_hat__{hat_note_id}");
+
+    let missing_req = client
+        .post(format!("{base}/pay/tee"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("quantity", "1"), ("contact_email", "buyer@example.com")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_req.status(), 400);
+    assert!(missing_req
+        .text()
+        .await
+        .unwrap()
+        .contains("Please answer &quot;T-shirt size&quot;."));
+
+    let bad_opt = client
+        .post(format!("{base}/pay/tee"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[
+            ("quantity", "1"),
+            ("contact_email", "buyer@example.com"),
+            (k_size.as_str(), "XXL"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_opt.status(), 400);
+
+    // Valid single-item submit succeeds (303 /i/...).
+    let ok_single = client
+        .post(format!("{base}/pay/tee"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[
+            ("quantity", "1"),
+            ("contact_email", "buyer@example.com"),
+            (k_size.as_str(), "L"),
+            (k_eng.as_str(), "21M"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_single.status(), 303);
+
+    // 2. Cart GET renders per-item .cart-row-questions; missing required cart answer returns 400.
+    let get_cart = client
+        .get(format!("{base}/pay/cart?i=tee:1,hat:1"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        get_cart.contains(&format!("name=\"{k_cart_size}\"")),
+        "{get_cart}"
+    );
+    assert!(
+        get_cart.contains(&format!("name=\"{k_cart_pickup}\"")),
+        "{get_cart}"
+    );
+
+    let bad_cart = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[
+            ("items", "tee:1,hat:1"),
+            ("contact_email", "cartq@example.com"),
+            (k_cart_size.as_str(), "M"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_cart.status(), 400);
+    assert!(bad_cart
+        .text()
+        .await
+        .unwrap()
+        .contains("Please answer &quot;Pickup day&quot; for Orange Cap."));
+
+    let ok_cart = client
+        .post(format!("{base}/pay/cart"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[
+            ("items", "tee:1,hat:1"),
+            ("contact_email", "cartq@example.com"),
+            (k_cart_size.as_str(), "M"),
+            (k_cart_eng.as_str(), "Satoshis"),
+            (k_cart_pickup.as_str(), "Saturday"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_cart.status(), 303);
+    let cart_inv_id = ok_cart.headers()["location"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("/i/")
+        .unwrap()
+        .to_string();
+
+    // 3. Settle cart invoice -> verify webhook, Orders API, Orders CSV 18th column, and ZERO PII/answers on /r/{token}.
+    let (ark_addr, amt_sats) = state
+        .db
+        .call({
+            let sid_p = store_id.clone();
+            let iid = cart_inv_id.clone();
+            move |c| {
+                let inv = invoice::get(c, &sid_p, &iid)?.unwrap();
+                Ok((inv.ark_address, inv.amount_sats))
+            }
+        })
+        .await
+        .unwrap();
+    let emitter = Arc::new(WebhookEmitter::new(5));
+    let watcher = easy_bitcoin_payments::watcher::PollingWatcher::new(
+        Arc::new(FixedPaymentWallet {
+            address: ark_addr,
+            amount_sats: amt_sats,
+            vtxo_id: "vtxo_q_cart_1".into(),
+        }),
+        state.db.clone(),
+        Arc::clone(&emitter),
+        std::time::Duration::from_secs(10),
+        604_800,
+    );
+    watcher.tick().await.unwrap();
+    let delivered = easy_bitcoin_payments::webhook_outbox::dispatch_due(&state.db, &emitter, true)
+        .await
+        .unwrap();
+    assert_eq!(delivered, 1);
+    {
+        let hooks = captured_hooks.lock().unwrap();
+        let answers = hooks[0]["pay_link"]["answers"].as_array().unwrap();
+        assert_eq!(answers.len(), 3);
+        assert_eq!(answers[0]["label"], "T-shirt size");
+        assert_eq!(answers[0]["value"], "M");
+        assert_eq!(answers[2]["label"], "Pickup day");
+        assert_eq!(answers[2]["value"], "Saturday");
+    }
+
+    let paid_json: serde_json::Value = client
+        .get(format!("{base}/i/{cart_inv_id}/json?qr=0"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rcpt_url = paid_json["receipt_url"].as_str().unwrap();
+    let rcpt_html = client
+        .get(format!("{base}{rcpt_url}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!rcpt_html.contains("Satoshis"));
+    assert!(!rcpt_html.contains("Saturday"));
+    assert!(!rcpt_html.contains("cartq@example.com"));
+
+    let orders: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/pay-links/orders"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(orders["orders"][0]["answers"].as_array().unwrap().len(), 3);
+
+    let csv = client
+        .get(format!(
+            "{base}/api/v1/admin/pay-links/orders.csv?scope=open"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(csv.contains("Bitcoin Tee — T-shirt size: M"), "{csv}");
+    assert!(csv.contains("Orange Cap — Pickup day: Saturday"), "{csv}");
+}
+
+#[tokio::test]
+async fn pay_link_scheduled_drop_and_encrypted_waitlist_http_flow() {
+    let (base, state, store_id) = serve_with_rates(
+        Config::default(),
+        RateService::seeded_for_tests(&[("USD", 100_000.0)]),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let future_open = now_unix() + 7_200;
+
+    let sid = store_id.clone();
+    let drop_id = state
+        .db
+        .call(move |c| {
+            let now = now_unix();
+            pay_links::set_enabled(c, true)?;
+            let link = pay_links::create(
+                c,
+                &sid,
+                CreatePayLink {
+                    slug: "friday-drop".into(),
+                    title: "Limited Print".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("50.00".into()),
+                    allow_custom: false,
+                    stock_limit: Some(10),
+                    opens_at: Some(future_open),
+                    allow_waitlist: true,
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            Ok(link.id)
+        })
+        .await
+        .unwrap();
+
+    // 1. GET /pay/friday-drop renders drop countdown + waitlist form + pay-page.js, and NO checkout form.
+    let drop_html = client
+        .get(format!("{base}/pay/friday-drop"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(drop_html.contains(&format!("data-drop-at=\"{future_open}\"")));
+    assert!(drop_html.contains("action=\"/pay/friday-drop/waitlist\""));
+    assert!(drop_html.contains("/assets/pay-page.js"));
+    assert!(!drop_html.contains("Pay USD 50.00 with Bitcoin"));
+
+    // 2. Direct POST /pay/friday-drop returns 409 Conflict; cart drops the scheduled item.
+    let early_buy = client
+        .post(format!("{base}/pay/friday-drop"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("quantity", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(early_buy.status(), 409);
+
+    let cart_html = client
+        .get(format!("{base}/pay/cart?i=friday-drop:1"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        cart_html.contains("Limited Print opens on ")
+            && cart_html.contains("and was removed from your cart."),
+        "{cart_html}"
+    );
+
+    // 3. POST /pay/friday-drop/waitlist adds encrypted entry, deduplicates case-insensitively, PRG redirects.
+    let join1 = client
+        .post(format!("{base}/pay/friday-drop/waitlist"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("contact_email", "Fan@Example.com")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(join1.status(), 303);
+    assert_eq!(
+        join1.headers()["location"].to_str().unwrap(),
+        "/pay/friday-drop?waitlist=joined"
+    );
+
+    let join2 = client
+        .post(format!("{base}/pay/friday-drop/waitlist"))
+        .header("host", "localhost")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("contact_email", "fan@example.com")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(join2.status(), 303);
+    assert_eq!(
+        join2.headers()["location"].to_str().unwrap(),
+        "/pay/friday-drop?waitlist=already"
+    );
+
+    let confirm_html = client
+        .get(format!("{base}/pay/friday-drop?waitlist=joined"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(confirm_html.contains("You're on the waitlist!"));
+
+    // 4. Admin lists decrypted waitlist, downloads CSV (no-store), and clears waitlist.
+    let wl_json: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/pay-links/{drop_id}/waitlist"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wl_json["count"], 1);
+    assert_eq!(wl_json["entries"][0]["email"], "Fan@Example.com");
+
+    let wl_csv_resp = client
+        .get(format!(
+            "{base}/api/v1/admin/pay-links/{drop_id}/waitlist.csv"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wl_csv_resp.status(), 200);
+    assert_eq!(wl_csv_resp.headers()["cache-control"], "no-store");
+    let wl_csv = wl_csv_resp.text().await.unwrap();
+    assert!(wl_csv.contains("Fan@Example.com"), "{wl_csv}");
+
+    let clear_resp: serde_json::Value = client
+        .delete(format!("{base}/api/v1/admin/pay-links/{drop_id}/waitlist"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clear_resp["removed"], 1);
+
+    let wl_after: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/pay-links/{drop_id}/waitlist"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wl_after["count"], 0);
+}
+
+#[tokio::test]
+async fn pay_link_five_photo_gallery_upload_reorder_delete_and_cache() {
+    let (base, state, store_id) = serve_with_rates(
+        Config::default(),
+        RateService::seeded_for_tests(&[("USD", 100_000.0)]),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+
+    let sid = store_id.clone();
+    let link_id = state
+        .db
+        .call(move |c| {
+            pay_links::set_enabled(c, true)?;
+            let link = pay_links::create(
+                c,
+                &sid,
+                CreatePayLink {
+                    slug: "jacket".into(),
+                    title: "Denim Jacket".into(),
+                    currency: "USD".into(),
+                    fixed_amount: Some("120.00".into()),
+                    allow_custom: false,
+                    kind: KIND_STORE.into(),
+                    ..Default::default()
+                },
+                now_unix(),
+            )?;
+            Ok(link.id)
+        })
+        .await
+        .unwrap();
+
+    // 1. Upload 5 distinct valid PNGs (slot 0 via plain POST, slots 1..4 via ?mode=append).
+    let mut versions = Vec::new();
+    for i in 0..5usize {
+        let url = if i == 0 {
+            format!("{base}/api/v1/admin/pay-links/{link_id}/image")
+        } else {
+            format!("{base}/api/v1/admin/pay-links/{link_id}/image?mode=append")
+        };
+        let resp = client
+            .post(&url)
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .header("content-type", "application/octet-stream")
+            .body(test_png_sized(100 + i * 12))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let j: serde_json::Value = resp.json().await.unwrap();
+        let arr = j["image_versions"].as_array().unwrap();
+        assert_eq!(arr.len(), i + 1);
+        versions = arr
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+    }
+
+    // 6th append is refused with 400.
+    let sixth = client
+        .post(format!(
+            "{base}/api/v1/admin/pay-links/{link_id}/image?mode=append"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .header("content-type", "application/octet-stream")
+        .body(test_png_sized(180))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sixth.status(), 400);
+
+    // 2. Public GET /pay/jacket/image?n=0..4 serves all 5 photos; ?n=5 returns 404; /assets/pay-page.js serves 200.
+    for (slot, ver) in versions.iter().enumerate() {
+        let r = client
+            .get(format!("{base}/pay/jacket/image?n={slot}&v={ver}"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "slot {slot} must serve 200");
+        assert!(r.headers().get("etag").is_some());
+    }
+    assert_eq!(
+        client
+            .get(format!("{base}/pay/jacket/image?n=5"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/assets/pay-page.js"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let page_html = client
+        .get(format!("{base}/pay/jacket"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page_html.contains("data-gallery"));
+    assert!(page_html.contains("1 / 5"));
+    assert!(page_html.contains("/assets/pay-page.js"));
+
+    // 3. Reorder: promote slot 2 to cover -> image_version updates and cache invalidates.
+    let reordered: serde_json::Value = client
+        .post(format!(
+            "{base}/api/v1/admin/pay-links/{link_id}/images/reorder"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({ "order": [2, 0, 1, 3, 4] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reordered["image_version"], versions[2]);
+    assert_eq!(reordered["image_versions"][1], versions[0]);
+
+    // 4. Delete cover slot 0 -> compacts to 4 photos (former slot 1 becomes cover).
+    let del0: serde_json::Value = client
+        .delete(format!(
+            "{base}/api/v1/admin/pay-links/{link_id}/image?slot=0"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del0["image_versions"].as_array().unwrap().len(), 4);
+    assert_eq!(del0["image_version"], versions[0]);
+
+    // 5. Delete all -> clears cover and gallery; public image returns 404.
+    let del_all: serde_json::Value = client
+        .delete(format!(
+            "{base}/api/v1/admin/pay-links/{link_id}/image?slot=all"
+        ))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(del_all["image_version"].is_null());
+    assert!(del_all["image_versions"].as_array().unwrap().is_empty());
+    assert_eq!(
+        client
+            .get(format!("{base}/pay/jacket/image"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
     );
 }

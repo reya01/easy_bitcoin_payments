@@ -37,6 +37,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0028_pay_link_cart.sql"),
     include_str!("../migrations/0029_branta_upgrade_and_cart_slug.sql"),
     include_str!("../migrations/0030_pay_link_shipping.sql"),
+    include_str!("../migrations/0031_pay_link_questions_drops_gallery.sql"),
 ];
 
 /// The newest schema version this build understands (what `PRAGMA user_version`
@@ -776,6 +777,58 @@ mod tests {
                 .expect("existing pay_link must survive v29 -> v30 migration");
             assert_eq!(link.shipping_amount, None);
             assert_eq!(link.shipping_note, None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_0030_to_0031_adds_questions_drops_waitlist_and_gallery_safely() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for (idx, sql) in MIGRATIONS.iter().take(30).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (idx + 1) as i64)
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO stores (id, name, created_at) VALUES ('st_v30', 'Shop', 1700000000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pay_links (
+                 id, store_id, slug, title, description, currency, fixed_amount,
+                 presets_json, allow_custom, min_sats, max_sats, allow_note,
+                 active, created_at, updated_at, return_url
+             ) VALUES (
+                 'pl_pre_v31', 'st_v30', 'shirt', 'Shirt', '', 'USD', '25.00',
+                 '[]', 0, 1000, NULL, 0,
+                 1, 1700000000, 1700000000, NULL
+             )",
+            [],
+        )
+        .unwrap();
+
+        let db = Db::from_connection(conn).unwrap();
+        db.call(|c| {
+            let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            assert_eq!(version, MIGRATIONS.len() as i64);
+            let link = crate::pay_links::get_by_id(c, "st_v30", "pl_pre_v31")?
+                .expect("existing pay_link must survive v30 -> v31 migration");
+            assert!(link.custom_questions.is_empty());
+            assert_eq!(link.opens_at, None);
+            assert!(!link.allow_waitlist);
+            assert_eq!(link.waitlist_count, 0);
+            assert!(link.image_versions.is_empty());
+            // Verify new tables enforce FK cascade & position bounds.
+            let bad_pos = c.execute(
+                "INSERT INTO pay_link_gallery_images (link_id, position, mime, bytes, version)
+                 VALUES ('pl_pre_v31', 5, 'image/png', X'89504E47', 'abcdef012345')",
+                [],
+            );
+            assert!(bad_pos.is_err(), "gallery position > 4 must fail CHECK");
             Ok(())
         })
         .await

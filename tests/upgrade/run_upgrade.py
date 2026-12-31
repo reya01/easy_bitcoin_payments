@@ -292,6 +292,9 @@ def main():
         assert c2 == 201 and res["webhook_secret"].startswith("whsec_"), (c2, res)
         state["custom_wh_id"] = res["endpoint"]["id"]
         state["custom_wh_secret"] = res["webhook_secret"]
+        c_on, _, _ = jhttp("POST", f"{base}/api/v1/admin/pay-links/enabled", {"enabled": True}, headers=h)
+        assert c_on == 200, c_on
+        drop_open = int(time.time()) + 7200
         c3, _, pl = jhttp("POST", f"{base}/api/v1/admin/pay-links", {
             "kind": "store",
             "title": "Upgrade Poster",
@@ -303,9 +306,63 @@ def main():
             "allow_custom": False,
             "allow_quantity": True,
             "require_contact": True,
+            "opens_at": drop_open,
+            "allow_waitlist": True,
+            "custom_questions": [
+                {"label": "Size", "kind": "select", "required": True, "options": ["S", "M", "L"]},
+                {"label": "Dedication", "kind": "text", "required": False, "options": []},
+            ],
         }, headers=h)
-        assert c3 == 201 and pl.get("shipping_amount") == "5.00" and pl.get("shipping_note") == "Continental 48 US states only — email for elsewhere.", (c3, pl)
+        assert (
+            c3 == 201
+            and pl.get("shipping_amount") == "5.00"
+            and pl.get("shipping_note") == "Continental 48 US states only — email for elsewhere."
+            and pl.get("opens_at") == drop_open
+            and pl.get("allow_waitlist") is True
+            and len(pl.get("custom_questions") or []) == 2
+        ), (c3, pl)
         state["ship_pl_id"] = pl["id"]
+        state["drop_open"] = drop_open
+        # Upload 2 valid PNGs (cover + gallery slot 1) and join the encrypted waitlist.
+        png1 = bytes([
+            0x89, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89, 0, 0, 0, 10, 73, 68, 65, 84, 0x78, 0x9C, 0x63,
+            0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0, 0, 0, 0, 73, 69,
+            78, 68, 0xAE, 0x42, 0x60, 0x82,
+        ])
+        import zlib
+        idat2 = b"\x78\x9c\x63\x60\x00\x00\x00\x02\x00\x01"
+        png2 = png1[:33] + len(idat2).to_bytes(4, "big") + b"IDAT" + idat2 + (zlib.crc32(b"IDAT" + idat2) & 0xFFFFFFFF).to_bytes(4, "big") + png1[-12:]
+        req1 = urllib.request.Request(
+            f"{base}/api/v1/admin/pay-links/{pl['id']}/image",
+            data=png1,
+            method="POST",
+            headers={"content-type": "application/octet-stream", **h},
+        )
+        with urllib.request.urlopen(req1, timeout=15) as r1:
+            assert r1.status == 200
+        req2 = urllib.request.Request(
+            f"{base}/api/v1/admin/pay-links/{pl['id']}/image?mode=append",
+            data=png2,
+            method="POST",
+            headers={"content-type": "application/octet-stream", **h},
+        )
+        with urllib.request.urlopen(req2, timeout=15) as r2:
+            pl_imgs = json.loads(r2.read())
+            assert r2.status == 200 and len(pl_imgs.get("image_versions") or []) == 2, pl_imgs
+        wl_req = urllib.request.Request(
+            f"{base}/pay/upgrade-poster/waitlist",
+            data=b"contact_email=waitlist%40example.com",
+            method="POST",
+            headers={
+                "content-type": "application/x-www-form-urlencoded",
+                "sec-fetch-site": "same-origin",
+                "host": f"localhost:{PORT}",
+            },
+        )
+        with urllib.request.urlopen(wl_req, timeout=15) as wlr:
+            wl_body = wlr.read()
+            assert wlr.status == 200 and b"waitlist" in wl_body.lower(), (wlr.status, wl_body[:200])
 
     if state["manual"]:
         @step("the invoice from the Invoices tab survived, with its late payment shown on it and under Alerts")
@@ -386,7 +443,16 @@ def main():
             and ship_rows
             and ship_rows[0].get("shipping_amount") == "5.00"
             and ship_rows[0].get("shipping_note") == "Continental 48 US states only — email for elsewhere."
+            and ship_rows[0].get("opens_at") == state["drop_open"]
+            and ship_rows[0].get("allow_waitlist") is True
+            and ship_rows[0].get("waitlist_count") == 1
+            and len(ship_rows[0].get("custom_questions") or []) == 2
+            and len(ship_rows[0].get("image_versions") or []) == 2
         ), (c_pl, pls)
+        c_img1, _, img1_bytes = http("GET", f"{b2}/api/v1/admin/pay-links/{state['ship_pl_id']}/image?n=1", headers={"cookie": cookie3})
+        assert c_img1 == 200 and img1_bytes.startswith(b"\x89PNG"), (c_img1, len(img1_bytes))
+        c_wl, _, wl = jhttp("GET", f"{b2}/api/v1/admin/pay-links/{state['ship_pl_id']}/waitlist", headers={"cookie": cookie3})
+        assert c_wl == 200 and wl.get("count") == 1 and wl["entries"][0].get("email") == "waitlist@example.com", (c_wl, wl)
         # Prove the restored custom webhook's encrypted secret decrypts and signs a real test delivery.
         received_hooks.clear()
         c5, _, tres = jhttp("POST", f"{b2}/api/v1/admin/webhook-endpoints/{state['custom_wh_id']}/test", {}, headers=h3)

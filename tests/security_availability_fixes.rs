@@ -606,6 +606,7 @@ async fn dos_hardening_admin_api_split_static_assets_pay_page_caps_waiters_and_p
                     kind: "simple".into(),
                     shipping_amount: None,
                     shipping_note: None,
+                    ..Default::default()
                 },
                 now_unix(),
             )?;

@@ -395,3 +395,21 @@ button.linkish{background:none;border:none;box-shadow:none;padding:4px 0;color:v
 .pl-ord-note{margin-top:4px;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
 .pl-ord-items{margin:6px 0 2px;padding-left:18px;font-size:13.5px;color:var(--fg)}
 .pl-ord-items li{margin:2px 0;overflow-wrap:anywhere}
+.pl-ord-answers,.ord-answers{margin-top:6px;padding:6px 10px;border-left:3px solid var(--accent);background:var(--bg);border-radius:0 8px 8px 0;font-size:13px;color:var(--fg);display:flex;flex-direction:column;gap:3px;overflow-wrap:anywhere}
+.ord-answers{margin-top:4px}
+.pl-gallery-strip{display:flex;flex-wrap:wrap;gap:10px;margin:6px 0 8px}
+.pl-gallery-slot{display:flex;flex-direction:column;align-items:center;gap:5px;padding:6px;border:1.5px solid var(--soft);border-radius:10px;background:var(--card);width:96px}
+.pl-gallery-slot img{width:80px;height:80px;border-radius:8px;object-fit:cover;border:1px solid var(--line);background:var(--bg)}
+.pl-gallery-slot-tag{font-size:11px;font-weight:700;padding:1px 6px;border-radius:999px;background:color-mix(in srgb,var(--accent) 20%,transparent);color:var(--fg)}
+.pl-gallery-slot-acts{display:flex;flex-direction:column;gap:4px;width:100%}
+.pl-gallery-slot-acts button.small{min-height:30px;padding:4px 6px;font-size:11.5px;width:100%}
+.pl-q-editor{display:flex;flex-direction:column;gap:8px;margin:6px 0 10px}
+.pl-q-row{display:flex;flex-direction:column;gap:6px;padding:10px;border:1.5px solid var(--soft);border-radius:10px;background:var(--card)}
+.pl-q-row-top{display:grid;grid-template-columns:minmax(0,1fr) 170px;gap:8px}
+@media(max-width:520px){.pl-q-row-top{grid-template-columns:1fr}}
+.pl-q-row-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.pl-wl-box{margin-top:10px;padding:12px;border:1.5px solid var(--soft);border-radius:12px;background:var(--bg);display:flex;flex-direction:column;gap:8px}
+.pl-wl-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 0;border-top:1px solid var(--soft)}
+.pl-wl-row:first-of-type{border-top:0;padding-top:2px}
+.pl-wl-contact{display:flex;flex-direction:column;gap:2px;min-width:0;overflow-wrap:anywhere;font-size:14px}
+.pl-wl-acts{display:flex;align-items:center;gap:6px;flex-wrap:wrap}

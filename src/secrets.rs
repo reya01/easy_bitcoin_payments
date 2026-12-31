@@ -119,6 +119,18 @@ impl SecretBox {
         out.zeroize();
         encoded
     }
+
+    /// Keyed, domain-separated HMAC-SHA256 digest (`ring::hmac`), hex encoded.
+    /// Used for blind deduplication of encrypted-at-rest contacts (e.g. Pay Page
+    /// waitlists) so the database never stores plaintext emails/handles or an
+    /// unsalted hash that can be dictionary-tested offline.
+    pub fn keyed_hmac_hex(&self, domain: &str, value: &str) -> String {
+        let mut sub = self.subkey(domain);
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &sub);
+        let tag = ring::hmac::sign(&key, value.as_bytes());
+        sub.zeroize();
+        hex::encode(tag.as_ref())
+    }
 }
 
 /// Parse a 64-hex-character key.

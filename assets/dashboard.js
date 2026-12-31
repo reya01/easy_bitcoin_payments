@@ -554,7 +554,7 @@ function show(name) {
   if (name === "home") { PAGE.sweeps = 0; PAGE.upkeep = 0; loadHome(); cheerCheck(true); } else { if ($("fold-upkeep")) $("fold-upkeep").open = false; if ($("health-details") && !$("health-details").dataset.hasWarn) $("health-details").open = false; }
   if (name === "help") helpOnShow();
   if (name === "orders") { PAGE.orders = 0; loadOrders(); }
-  if (name === "inv") { PAGE.inv = 0; staleLoad("invSettings", loadInvSettings); staleLoad("payLinks", loadPayLinks); loadInvList(); } else { var hadPlDrawer = !!(PL.creating || PL.buttonFor || PL.editingFor); invRequestedFold = null; PL.creating = false; PL.tpl = null; PL.createKind = "simple"; PL.buttonFor = null; PL.editingFor = null; PL.msg = ""; PL.msgErr = false; if (hadPlDrawer && (PL.enabled || plNeedsAttentionWhenOff())) renderPayLinks(); invStopWatch(); if (INV.enabled && (PL.enabled || plNeedsAttentionWhenOff())) { if ($("fold-manual-inv")) $("fold-manual-inv").open = false; if ($("fold-inv-links")) $("fold-inv-links").open = false; } }
+  if (name === "inv") { PAGE.inv = 0; staleLoad("invSettings", loadInvSettings); staleLoad("payLinks", loadPayLinks); loadInvList(); } else { var hadPlDrawer = !!(PL.creating || PL.buttonFor || PL.editingFor || PL.waitlistFor); invRequestedFold = null; PL.creating = false; PL.tpl = null; PL.createKind = "simple"; PL.buttonFor = null; PL.editingFor = null; PL.waitlistFor = null; PL.waitlistPage = 0; PL.msg = ""; PL.msgErr = false; if (hadPlDrawer && (PL.enabled || plNeedsAttentionWhenOff())) renderPayLinks(); invStopWatch(); if (INV.enabled && (PL.enabled || plNeedsAttentionWhenOff())) { if ($("fold-manual-inv")) $("fold-manual-inv").open = false; if ($("fold-inv-links")) $("fold-inv-links").open = false; } }
   if (name === "alerts") loadAlerts();
   if (name === "hooks") { PAGE.deliveries = 0; loadDeliveries(); loadKeylock(); loadCustomWebhooks(); }
   // The emergency answer is fetched ahead, so the section is usually ready when it is opened.
@@ -620,7 +620,7 @@ function signedOut() {
   csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; passkeysOn = false; passkeyFirstOn = false; loginPasskey = null;
   if (typeof CHEER !== "undefined") { CHEER.busy = false; CHEER.fails = 0; CHEER.nextAt = 0; }
   if (typeof decoratePasskeyInputs === "function") decoratePasskeyInputs();
-  INV.enabled = false; INV.s = null; PL.enabled = false; PL.links = []; PL.orders = []; PL.loadErr = ""; PL.ordersErr = ""; PL.ordMsg = ""; PL.ordersOpenCount = 0; PL.ordersOpenPage = 0; PL.ordersHandledPage = 0; PL.ordersHandledOpen = false; PL.createKind = "simple"; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.editingFor = null; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false; invRequestedFold = null; pendingScrollTarget = null;
+  INV.enabled = false; INV.s = null; PL.enabled = false; PL.links = []; PL.orders = []; PL.loadErr = ""; PL.ordersErr = ""; PL.ordMsg = ""; PL.ordersOpenCount = 0; PL.ordersOpenPage = 0; PL.ordersHandledPage = 0; PL.ordersHandledOpen = false; PL.createKind = "simple"; PL.creating = false; PL.tpl = null; PL.buttonFor = null; PL.editingFor = null; PL.waitlistFor = null; PL.waitlistData = {}; PL.waitlistPage = 0; PL.buttonLabels = {}; PL.accent = null; PL.base = ""; PL.msg = ""; PL.msgErr = false; invDualMode = false; invRequestedFold = null; pendingScrollTarget = null;
   if ($("inv-badge")) { $("inv-badge").textContent = "0"; $("inv-badge").classList.add("hidden"); }
   if ($("woo-fold-sub")) $("woo-fold-sub").textContent = "Server address, API key, shop notifications, and a test button.";
   if ($("custom-hooks-fold-sub")) $("custom-hooks-fold-sub").textContent = "Send signed paid notices to Zapier, n8n, Make, or your own script.";
@@ -2450,9 +2450,13 @@ function loadOrders() {
           ? paidSats.toLocaleString("en-US") + " of " + expSats.toLocaleString("en-US") + " sats (part paid)"
           : expSats.toLocaleString("en-US") + " sats";
       var r = prow(satsHead, (money ? money + " \u00b7 " : "") + when(i.created_at) + plMeta + ref, i.status);
+      var left = r.querySelector(".pl");
+      if (left && i.metadata && Array.isArray(i.metadata.pay_link_answers) && i.metadata.pay_link_answers.length) {
+        var ansBlock = plRenderAnswersBlock(i.metadata.pay_link_answers, "ord-answers", !!(i.metadata.pay_link_cart && i.metadata.pay_link_cart.length > 1));
+        if (ansBlock) left.appendChild(ansBlock);
+      }
       var contactText = formatBuyerContact(i.buyer_contact);
       if (contactText) {
-        var left = r.querySelector(".pl");
         if (left) {
           var cRow = el("div", "", "ord-contact");
           cRow.setAttribute("data-ord-contact", i.id);
@@ -4501,7 +4505,9 @@ function renderInvSettings() {
   var m = el("p", "", "msg hidden"); m.id = "inv-set-msg"; box.appendChild(m);
 }
 
-var PL = { enabled: false, base: "", accent: null, links: [], orders: [], loadErr: "", ordersErr: "", ordMsg: "", ordersOpenCount: 0, ordersOpenPage: 0, ordersHandledPage: 0, ordersHandledOpen: false, createKind: "simple", creating: false, tpl: null, buttonFor: null, editingFor: null, buttonLabels: {}, msg: "", msgErr: false };
+var PL = { enabled: false, base: "", accent: null, links: [], orders: [], loadErr: "", ordersErr: "", ordMsg: "", ordersOpenCount: 0, ordersOpenPage: 0, ordersHandledPage: 0, ordersHandledOpen: false, createKind: "simple", creating: false, tpl: null, buttonFor: null, editingFor: null, waitlistFor: null, waitlistData: {}, waitlistPage: 0, buttonLabels: {}, msg: "", msgErr: false };
+var MAX_PAY_LINK_PHOTOS = 5;
+var MAX_PAY_LINK_QUESTIONS = 5;
 function updateInvBadge(n) {
   var count = Number(n || 0);
   if (!isFinite(count) || count < 0) count = 0;
@@ -4511,12 +4517,238 @@ function updateInvBadge(n) {
   b.classList.toggle("hidden", !count);
 }
 function plIsStoreLink(l) {
-  return !!(l && (l.kind === "store" || l.require_contact || l.shipping_amount || l.shipping_note || l.stock_limit !== null && l.stock_limit !== undefined || l.allow_quantity));
+  return !!(l && (
+    l.kind === "store"
+    || l.require_contact
+    || l.shipping_amount
+    || l.shipping_note
+    || (l.stock_limit !== null && l.stock_limit !== undefined)
+    || l.allow_quantity
+    || (Array.isArray(l.custom_questions) && l.custom_questions.length > 0)
+    || (l.opens_at !== null && l.opens_at !== undefined)
+    || l.allow_waitlist
+  ));
+}
+function plImageVersions(l) {
+  if (!l) return [];
+  var raw = Array.isArray(l.image_versions) && l.image_versions.length
+    ? l.image_versions
+    : (l.image_version ? [l.image_version] : []);
+  var out = [];
+  for (var i = 0; i < raw.length && out.length < MAX_PAY_LINK_PHOTOS; i++) {
+    var v = raw[i];
+    if (typeof v === "string" && /^[0-9a-f]{1,32}$/.test(v)) out.push(v);
+  }
+  return out;
+}
+function plSafeSlotUrl(l, idx, ver) {
+  if (!l || !l.id || !ver || !/^[0-9a-f]{1,32}$/.test(ver)) return null;
+  var base = "/api/v1/admin/pay-links/" + encodeURIComponent(l.id) + "/image";
+  return idx === 0 ? (base + "?v=" + ver) : (base + "?n=" + String(idx) + "&v=" + ver);
 }
 function plSafeThumbUrl(l) {
-  if (!l || !l.id || !l.image_version) return null;
-  if (!/^[0-9a-f]{1,32}$/.test(l.image_version)) return null;
-  return "/api/v1/admin/pay-links/" + encodeURIComponent(l.id) + "/image?v=" + l.image_version;
+  var vers = plImageVersions(l);
+  return vers.length ? plSafeSlotUrl(l, 0, vers[0]) : null;
+}
+function plRenderAnswersBlock(answers, cls, showItemTitle) {
+  if (!Array.isArray(answers) || !answers.length) return null;
+  var box = el("div", "", cls || "pl-ord-answers");
+  var multiSlug = !!showItemTitle;
+  if (!multiSlug) {
+    var firstSlug = null;
+    for (var k = 0; k < answers.length; k++) {
+      var s = answers[k] && answers[k].item_slug;
+      if (s) {
+        if (firstSlug === null) firstSlug = s;
+        else if (firstSlug !== s) { multiSlug = true; break; }
+      }
+    }
+  }
+  var count = 0;
+  answers.forEach(function (a) {
+    if (!a || !a.label || !a.value) return;
+    var row = el("div");
+    var prefix = (multiSlug && a.item_title) ? (String(a.item_title) + " \u2014 ") : "";
+    row.appendChild(el("strong", prefix + String(a.label) + ": "));
+    row.appendChild(document.createTextNode(String(a.value)));
+    box.appendChild(row);
+    count++;
+  });
+  return count ? box : null;
+}
+function plBuildOptionalToggle(opts) {
+  var group = el("div", "", "pl-opt-group");
+  var lab = el("label", "", "ack");
+  var chk = document.createElement("input");
+  chk.type = "checkbox";
+  chk.checked = !!opts.checked;
+  if (opts.id) chk.id = opts.id;
+  if (opts.dataAttr) chk.setAttribute(opts.dataAttr, opts.dataVal || "1");
+  lab.appendChild(chk);
+  lab.appendChild(el("span", opts.label));
+  group.appendChild(lab);
+  if (opts.subtitle) {
+    group.appendChild(el("div", opts.subtitle, "pl-opt-sub"));
+  }
+  var body = null;
+  if (opts.withBody) {
+    body = el("div", "", "pl-opt-body" + (chk.checked ? "" : " hidden"));
+    if (opts.bodyId) body.id = opts.bodyId;
+    if (opts.bodyAttr) body.setAttribute(opts.bodyAttr, opts.dataVal || "1");
+    group.appendChild(body);
+  }
+  return { group: group, chk: chk, body: body };
+}
+function plBuildQuestionsEditor(initialQuestions, scopeKey, onChange) {
+  var wrap = el("div", "", "pl-q-editor");
+  wrap.setAttribute("data-pl-q-editor", scopeKey || "create");
+  var rowsHost = el("div", "", "pl-q-editor");
+  wrap.appendChild(rowsHost);
+  var rows = [];
+
+  var addBtn = button("+ Add question", function () {
+    if (rows.length >= MAX_PAY_LINK_QUESTIONS) return;
+    addRow({ id: "", label: "", kind: "text", required: false, options: [] });
+    if (onChange) onChange();
+  }, "small");
+  addBtn.setAttribute("data-pl-q-add", scopeKey || "create");
+  var foot = el("div", "", "btns");
+  foot.appendChild(addBtn);
+  var hint = el("span", "Up to 5 optional or required checkout prompts (e.g. T-shirt size, engraving text).", "muted");
+  foot.appendChild(hint);
+  wrap.appendChild(foot);
+
+  function syncAddBtn() {
+    addBtn.disabled = rows.length >= MAX_PAY_LINK_QUESTIONS;
+    addBtn.textContent = rows.length >= MAX_PAY_LINK_QUESTIONS
+      ? "Max 5 questions reached"
+      : "+ Add question";
+  }
+
+  function addRow(q) {
+    var rowEl = el("div", "", "pl-q-row");
+    rowEl.setAttribute("data-pl-q-row", String(rows.length));
+    var top = el("div", "", "pl-q-row-top");
+    var lblIn = document.createElement("input");
+    lblIn.type = "text";
+    lblIn.maxLength = 60;
+    lblIn.autocomplete = "off";
+    lblIn.placeholder = "Question label (e.g. T-shirt size)";
+    lblIn.value = (q && q.label) ? String(q.label) : "";
+    lblIn.setAttribute("data-pl-q-label", "1");
+
+    var kindSel = document.createElement("select");
+    kindSel.setAttribute("data-pl-q-kind", "1");
+    var oText = el("option", "Short text"); oText.value = "text";
+    var oSel = el("option", "Dropdown choices"); oSel.value = "select";
+    kindSel.appendChild(oText);
+    kindSel.appendChild(oSel);
+    kindSel.value = (q && q.kind === "select") ? "select" : "text";
+    top.appendChild(lblIn);
+    top.appendChild(kindSel);
+    rowEl.appendChild(top);
+
+    var optsIn = document.createElement("input");
+    optsIn.type = "text";
+    optsIn.autocomplete = "off";
+    optsIn.placeholder = "Choices, comma-separated (e.g. S, M, L, XL)";
+    optsIn.value = (q && Array.isArray(q.options)) ? q.options.join(", ") : "";
+    optsIn.setAttribute("data-pl-q-options", "1");
+    optsIn.classList.toggle("hidden", kindSel.value !== "select");
+    rowEl.appendChild(optsIn);
+
+    var rowFoot = el("div", "", "pl-q-row-foot");
+    var reqLab = el("label", "", "ack");
+    var reqIn = document.createElement("input");
+    reqIn.type = "checkbox";
+    reqIn.checked = !!(q && q.required);
+    reqIn.setAttribute("data-pl-q-req", "1");
+    reqLab.appendChild(reqIn);
+    reqLab.appendChild(el("span", "Required"));
+    rowFoot.appendChild(reqLab);
+
+    var model = {
+      id: (q && q.id) ? String(q.id) : "",
+      el: rowEl,
+      lblIn: lblIn,
+      kindSel: kindSel,
+      optsIn: optsIn,
+      reqIn: reqIn
+    };
+    var remBtn = button("Remove", function () {
+      var idx = rows.indexOf(model);
+      if (idx >= 0) rows.splice(idx, 1);
+      rowEl.remove();
+      syncAddBtn();
+      if (onChange) onChange();
+    }, "small");
+    remBtn.setAttribute("data-pl-q-remove", "1");
+    rowFoot.appendChild(remBtn);
+    rowEl.appendChild(rowFoot);
+
+    kindSel.addEventListener("change", function () {
+      optsIn.classList.toggle("hidden", kindSel.value !== "select");
+      if (onChange) onChange();
+    });
+    lblIn.addEventListener("input", function () { if (onChange) onChange(); });
+    optsIn.addEventListener("input", function () { if (onChange) onChange(); });
+    reqIn.addEventListener("change", function () { if (onChange) onChange(); });
+
+    rows.push(model);
+    rowsHost.appendChild(rowEl);
+    syncAddBtn();
+  }
+
+  if (Array.isArray(initialQuestions)) {
+    initialQuestions.slice(0, MAX_PAY_LINK_QUESTIONS).forEach(addRow);
+  }
+  syncAddBtn();
+
+  return {
+    el: wrap,
+    hasAny: function () { return rows.length > 0; },
+    clearAll: function () {
+      rows = [];
+      clear(rowsHost);
+      syncAddBtn();
+    },
+    read: function () {
+      var out = [];
+      for (var i = 0; i < rows.length; i++) {
+        var r = rows[i];
+        var label = r.lblIn.value.trim();
+        if (!label) {
+          return { ok: false, error: "Enter a label for each checkout question (or remove empty ones)." };
+        }
+        var kind = r.kindSel.value === "select" ? "select" : "text";
+        var options = [];
+        if (kind === "select") {
+          var seen = {};
+          r.optsIn.value.split(",").forEach(function (part) {
+            var opt = part.trim();
+            if (!opt) return;
+            var key = opt.toLowerCase();
+            if (!seen[key]) { seen[key] = true; options.push(opt); }
+          });
+          if (options.length < 2) {
+            return { ok: false, error: "Enter at least 2 comma-separated choices for \u201c" + label + "\u201d." };
+          }
+          if (options.length > 12) {
+            return { ok: false, error: "Each dropdown question can have at most 12 choices." };
+          }
+        }
+        var item = {
+          label: label,
+          kind: kind,
+          required: !!r.reqIn.checked,
+          options: options
+        };
+        if (r.id) item.id = r.id;
+        out.push(item);
+      }
+      return { ok: true, questions: out };
+    }
+  };
 }
 function plHasBadInput(inp) {
   return !!(inp && inp.validity && inp.validity.badInput);
@@ -4570,11 +4802,12 @@ function plFormatCloseDate(sec) {
     return d.toLocaleString();
   }
 }
-function plUploadImage(linkId, file, preShrunkBody) {
+function plUploadImage(linkId, file, preShrunkBody, querySuffix) {
   var prep = preShrunkBody ? Promise.resolve(preShrunkBody) : shrinkPayLinkPhoto(file);
+  var url = "/api/v1/admin/pay-links/" + encodeURIComponent(linkId) + "/image" + (querySuffix || "");
   return prep
     .then(function (body) {
-      return fetch("/api/v1/admin/pay-links/" + encodeURIComponent(linkId) + "/image", {
+      return fetch(url, {
         method: "POST",
         credentials: "same-origin",
         headers: { "content-type": "application/octet-stream", "x-ebp-csrf": csrf },
@@ -4611,8 +4844,12 @@ function plUploadImage(linkId, file, preShrunkBody) {
       throw err;
     });
 }
-function plDeleteImage(linkId) {
-  return api("DELETE", "/api/v1/admin/pay-links/" + encodeURIComponent(linkId) + "/image");
+function plDeleteImage(linkId, slot) {
+  var suffix = (slot !== undefined && slot !== null) ? ("?slot=" + encodeURIComponent(String(slot))) : "";
+  return api("DELETE", "/api/v1/admin/pay-links/" + encodeURIComponent(linkId) + "/image" + suffix);
+}
+function plReorderImages(linkId, order) {
+  return api("POST", "/api/v1/admin/pay-links/" + encodeURIComponent(linkId) + "/images/reorder", { order: order });
 }
 var PL_TEMPLATES = [
   { id: "coffee", kind: "simple", name: "Tip / Coffee", desc: "Quick buttons + custom amount & note", title: "Buy me a coffee", slug: "coffee", custom: true, note: true },
@@ -4865,15 +5102,18 @@ function loadPayLinks(force) {
     if (PL.editingFor && !PL.links.some(function (x) { return x.id === PL.editingFor; })) {
       PL.editingFor = null;
     }
+    if (PL.waitlistFor && !PL.links.some(function (x) { return x.id === PL.waitlistFor; })) {
+      PL.waitlistFor = null;
+    }
     var pendingOffMsg = (!PL.enabled && !plNeedsAttentionWhenOff() && PL.msg) ? { text: PL.msg, err: PL.msgErr } : null;
     if (pendingOffMsg) { PL.msg = ""; PL.msgErr = false; }
     updateInvTab();
-    // Never wipe an open creation form, website-button editor, or edit/restock drawer
-    // if a background refresh finishes while the owner is typing. Explicit mutations
+    // Never wipe an open creation form, website-button editor, waitlist drawer, or edit/restock drawer
+    // if a background refresh finishes while the owner is working. Explicit mutations
     // pass force=true so the list and message always redraw.
     if (PL.enabled && PL.creating && $("pl-create-card") && $("pl-list-wrap")) {
       if ($("pl-orders-wrap")) renderPayLinksOrders();
-      if (force || (!PL.buttonFor && !PL.editingFor)) {
+      if (force || (!PL.buttonFor && !PL.editingFor && !PL.waitlistFor)) {
         renderPayLinksList();
         if (PL.msg) {
           var cm = PL.msg, cme = PL.msgErr;
@@ -4881,11 +5121,11 @@ function loadPayLinks(force) {
           say("pl-msg", cm, cme);
         }
       }
-    } else if (!force && (PL.enabled || plNeedsAttentionWhenOff()) && (PL.buttonFor || PL.editingFor) && $("pl-list-wrap")) {
+    } else if (!force && (PL.enabled || plNeedsAttentionWhenOff()) && (PL.buttonFor || PL.editingFor || PL.waitlistFor) && $("pl-list-wrap")) {
       if ($("pl-orders-wrap")) renderPayLinksOrders();
-      // Keep the open Website button or Edit / Restock drawer intact while typing.
+      // Keep the open Website button, Waitlist, or Edit / Restock drawer intact while working.
     } else {
-      if (!PL.enabled) { PL.creating = false; PL.tpl = null; PL.buttonFor = null; if (!plNeedsAttentionWhenOff()) PL.editingFor = null; }
+      if (!PL.enabled) { PL.creating = false; PL.tpl = null; PL.buttonFor = null; if (!plNeedsAttentionWhenOff()) { PL.editingFor = null; PL.waitlistFor = null; } }
       renderPayLinks();
     }
     if (pendingOffMsg && $("pl-set-msg")) say("pl-set-msg", pendingOffMsg.text, pendingOffMsg.err);
@@ -4993,6 +5233,10 @@ function plBuildOrderCard(o, isHandled) {
       cRow.appendChild(makeCopyAction("Copy contact", contactText));
     }
     card.appendChild(cRow);
+  }
+  if (Array.isArray(o.answers) && o.answers.length) {
+    var ordAns = plRenderAnswersBlock(o.answers, "pl-ord-answers", Array.isArray(o.items) && o.items.length > 1);
+    if (ordAns) card.appendChild(ordAns);
   }
   if (o.note) {
     card.appendChild(el("div", "Note: " + o.note, "pl-ord-note"));
@@ -5273,8 +5517,14 @@ function renderPayLinksList() {
       var head = el("div", "", "pl-item-head");
       var headLeft = el("div", "", "pl-head-left");
       var titleEl = el("strong", l.title);
-      function setCardThumb(nextVer) {
-        l.image_version = nextVer || null;
+      function setCardThumb(nextVer, nextVers) {
+        if (Array.isArray(nextVers)) {
+          l.image_versions = nextVers.slice(0, MAX_PAY_LINK_PHOTOS);
+          l.image_version = l.image_versions.length ? l.image_versions[0] : null;
+        } else {
+          l.image_version = nextVer || null;
+          l.image_versions = nextVer ? [nextVer] : [];
+        }
         var oldThumb = headLeft.querySelector(".pl-thumb");
         if (oldThumb) oldThumb.remove();
         var nextUrl = plSafeThumbUrl(l);
@@ -5288,15 +5538,17 @@ function renderPayLinksList() {
           headLeft.insertBefore(img, titleEl);
         }
       }
-      var thumbUrl = plSafeThumbUrl(l);
+      var initVers = plImageVersions(l);
       headLeft.appendChild(titleEl);
-      if (thumbUrl) setCardThumb(l.image_version);
+      if (initVers.length) setCardThumb(initVers[0], initVers);
       head.appendChild(headLeft);
 
       var pills = el("div", "", "pl-head-pills");
       var isStore = plIsStoreLink(l);
       if (isStore) pills.appendChild(el("span", "One-page store", "st"));
       if (!l.active) pills.appendChild(el("span", "Paused", "st st-warn"));
+      var isScheduled = l.opens_at !== null && l.opens_at !== undefined && l.opens_at > nowSec;
+      if (isScheduled) pills.appendChild(el("span", "Scheduled", "st st-warn"));
       var soldCount = typeof l.sold_count === "number" ? l.sold_count : 0;
       if (l.stock_limit !== null && l.stock_limit !== undefined) {
         if (soldCount > l.stock_limit) {
@@ -5312,6 +5564,9 @@ function renderPayLinksList() {
       if (l.closes_at !== null && l.closes_at !== undefined && l.closes_at <= nowSec) {
         pills.appendChild(el("span", "Closed", "st st-warn"));
       }
+      if (initVers.length > 1) {
+        pills.appendChild(el("span", initVers.length + " photos", "st"));
+      }
       if (l.show_in_directory === false) {
         pills.appendChild(el("span", "Unlisted", "st"));
       }
@@ -5322,8 +5577,14 @@ function renderPayLinksList() {
       if (l.fixed_amount && l.shipping_amount) sub += " + " + plFormatShipping(l.currency, l.shipping_amount) + " shipping";
       if (l.allow_quantity && l.fixed_amount) sub += " · Qty up to " + (l.max_quantity || 10);
       if (l.require_contact) sub += " · Contact required";
+      var qCount = Array.isArray(l.custom_questions) ? l.custom_questions.length : 0;
+      if (qCount > 0) sub += " · " + qCount + (qCount === 1 ? " checkout question" : " checkout questions");
       item.appendChild(el("div", sub, "muted"));
       if (l.fixed_amount && l.shipping_note) item.appendChild(el("div", "Shipping note: " + l.shipping_note, "muted"));
+      if (l.opens_at !== null && l.opens_at !== undefined) {
+        var oLabel = plFormatCloseDate(l.opens_at);
+        if (oLabel) item.appendChild(el("div", (l.opens_at > nowSec ? "Drops " : "Opened ") + oLabel, "muted"));
+      }
       if (l.closes_at !== null && l.closes_at !== undefined) {
         var cLabel = plFormatCloseDate(l.closes_at);
         if (cLabel) item.appendChild(el("div", (l.closes_at <= nowSec ? "Closed " : "Closes ") + cLabel, "muted"));
@@ -5345,14 +5606,43 @@ function renderPayLinksList() {
         var btnOpen = PL.buttonFor === l.id;
         acts.appendChild(button(btnOpen ? "Hide button code" : "Website button", function () {
           PL.buttonFor = (PL.buttonFor === l.id) ? null : l.id;
-          if (PL.buttonFor) PL.editingFor = null;
+          if (PL.buttonFor) { PL.editingFor = null; PL.waitlistFor = null; }
           renderPayLinksList();
         }, "small"));
+      }
+      var wlCount = typeof l.waitlist_count === "number" ? l.waitlist_count : 0;
+      if (l.allow_waitlist || wlCount > 0) {
+        var wlOpen = PL.waitlistFor === l.id;
+        var wlBtn = button(wlOpen ? "Hide waitlist" : ("Waitlist (" + wlCount + ")"), function () {
+          PL.waitlistFor = wlOpen ? null : l.id;
+          PL.waitlistPage = 0;
+          if (PL.waitlistFor) {
+            PL.editingFor = null;
+            PL.buttonFor = null;
+            PL.waitlistData[l.id] = { loading: true, entries: [], err: "" };
+            renderPayLinksList();
+            api("GET", "/api/v1/admin/pay-links/" + encodeURIComponent(l.id) + "/waitlist")
+              .then(function (res) {
+                var list = (res && Array.isArray(res.entries)) ? res.entries : [];
+                l.waitlist_count = list.length;
+                PL.waitlistData[l.id] = { loading: false, entries: list, err: "" };
+                if (PL.waitlistFor === l.id) renderPayLinksList();
+              })
+              .catch(function (err) {
+                PL.waitlistData[l.id] = { loading: false, entries: [], err: (err && err.message) || "Could not load waitlist right now." };
+                if (PL.waitlistFor === l.id) renderPayLinksList();
+              });
+          } else {
+            renderPayLinksList();
+          }
+        }, "small");
+        wlBtn.setAttribute("data-pl-waitlist-btn", l.slug);
+        acts.appendChild(wlBtn);
       }
       var editOpen = PL.editingFor === l.id;
       acts.appendChild(button(editOpen ? "Close editor" : "Edit / Restock", function () {
         PL.editingFor = (PL.editingFor === l.id) ? null : l.id;
-        if (PL.editingFor) PL.buttonFor = null;
+        if (PL.editingFor) { PL.buttonFor = null; PL.waitlistFor = null; }
         renderPayLinksList();
       }, "small"));
       acts.appendChild(button(l.active ? "Pause" : "Resume", function (btn) {
@@ -5377,6 +5667,8 @@ function renderPayLinksList() {
             .then(function () {
               if (PL.buttonFor === l.id) PL.buttonFor = null;
               if (PL.editingFor === l.id) PL.editingFor = null;
+              if (PL.waitlistFor === l.id) PL.waitlistFor = null;
+              delete PL.waitlistData[l.id];
               PL.msg = "Pay page deleted."; PL.msgErr = false;
               return loadPayLinks(true);
             })
@@ -5385,6 +5677,126 @@ function renderPayLinksList() {
         });
       }, "small"));
       item.appendChild(acts);
+
+      if (PL.waitlistFor === l.id) {
+        var wlBox = el("div", "", "pl-wl-box");
+        wlBox.setAttribute("data-pl-waitlist-box", l.slug);
+        var wlState = PL.waitlistData[l.id] || { loading: false, entries: [], err: "" };
+        wlBox.appendChild(el("strong", "Waitlist for \"" + l.title + "\" (" + (wlState.loading ? "\u2026" : wlState.entries.length) + ")"));
+        wlBox.appendChild(el("div", "Encrypted at rest on your server and automatically deleted after 90 days. Reach out manually when this item drops or restocks.", "muted"));
+        var wlMsg = el("p", "", "msg hidden");
+        wlMsg.id = "pl-wl-msg-" + l.id;
+        wlBox.appendChild(wlMsg);
+        if (wlState.loading) {
+          wlBox.appendChild(el("div", "Loading waitlist\u2026", "muted"));
+        } else if (wlState.err) {
+          wlBox.appendChild(el("div", wlState.err, "bad"));
+          var wlRetry = el("div", "", "btns");
+          wlRetry.appendChild(button("Try again", function () {
+            PL.waitlistData[l.id] = { loading: true, entries: [], err: "" };
+            renderPayLinksList();
+            api("GET", "/api/v1/admin/pay-links/" + encodeURIComponent(l.id) + "/waitlist")
+              .then(function (res) {
+                var list = (res && Array.isArray(res.entries)) ? res.entries : [];
+                l.waitlist_count = list.length;
+                PL.waitlistData[l.id] = { loading: false, entries: list, err: "" };
+                if (PL.waitlistFor === l.id) renderPayLinksList();
+              })
+              .catch(function (err) {
+                PL.waitlistData[l.id] = { loading: false, entries: [], err: (err && err.message) || "Could not load waitlist right now." };
+                if (PL.waitlistFor === l.id) renderPayLinksList();
+              });
+          }, "small"));
+          wlBox.appendChild(wlRetry);
+        } else if (!wlState.entries.length) {
+          wlBox.appendChild(el("div", "No one is on this waitlist yet.", "muted"));
+        } else {
+          var wlPageSize = 10;
+          var wlTotalPages = Math.ceil(wlState.entries.length / wlPageSize);
+          if (PL.waitlistPage >= wlTotalPages) PL.waitlistPage = wlTotalPages - 1;
+          if (PL.waitlistPage < 0) PL.waitlistPage = 0;
+          var wlSlice = wlState.entries.slice(PL.waitlistPage * wlPageSize, (PL.waitlistPage + 1) * wlPageSize);
+          wlSlice.forEach(function (entry) {
+            var row = el("div", "", "pl-wl-row");
+            var info = el("div", "", "pl-wl-contact");
+            var contactLabel = formatBuyerContact(entry);
+            info.appendChild(el("span", contactLabel || "Contact"));
+            if (entry.created_at) info.appendChild(el("span", "Joined " + when(entry.created_at), "muted"));
+            row.appendChild(info);
+            var rowActs = el("div", "", "pl-wl-acts");
+            function mkWlCopy(lbl, val) {
+              return button(lbl, function (btn) {
+                var orig = btn.getAttribute("data-orig-label") || btn.textContent;
+                btn.setAttribute("data-orig-label", orig);
+                plCopyText(
+                  val,
+                  function () {
+                    btn.textContent = "\u2713 Copied!";
+                    setTimeout(function () { btn.textContent = orig; }, 1800);
+                  },
+                  function () { say(wlMsg.id, "Could not copy automatically. Copy the contact above manually.", true); }
+                );
+              }, "small");
+            }
+            if (entry.email) {
+              rowActs.appendChild(mkWlCopy("Copy email", entry.email));
+              if (/^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/.test(entry.email)) {
+                var mLink = el("a", "Email", "btn small");
+                mLink.href = "mailto:" + entry.email + "?subject=" + encodeURIComponent(l.title + " is available!");
+                rowActs.appendChild(mLink);
+              }
+            }
+            if (entry.handle) {
+              rowActs.appendChild(mkWlCopy(/^npub1/i.test(entry.handle) ? "Copy npub (White Noise)" : "Copy @handle", entry.handle));
+            }
+            row.appendChild(rowActs);
+            wlBox.appendChild(row);
+          });
+          if (wlTotalPages > 1) {
+            var pBar = el("div", "", "btns");
+            var pPrev = el("button", "\u2190 Newer", "small"); pPrev.type = "button"; pPrev.disabled = PL.waitlistPage === 0;
+            pPrev.addEventListener("click", function () { if (PL.waitlistPage > 0) { PL.waitlistPage--; renderPayLinksList(); } });
+            var pNext = el("button", "Older \u2192", "small"); pNext.type = "button"; pNext.disabled = PL.waitlistPage + 1 >= wlTotalPages;
+            pNext.addEventListener("click", function () { if (PL.waitlistPage + 1 < wlTotalPages) { PL.waitlistPage++; renderPayLinksList(); } });
+            pBar.appendChild(pPrev);
+            pBar.appendChild(el("span", "Page " + (PL.waitlistPage + 1) + " of " + wlTotalPages, "muted"));
+            pBar.appendChild(pNext);
+            wlBox.appendChild(pBar);
+          }
+          var wlActs = el("div", "", "btns");
+          var csvBtn = button("Download waitlist (CSV)", function () {
+            downloadCsv(csvBtn.id, wlMsg.id, "/api/v1/admin/pay-links/" + encodeURIComponent(l.id) + "/waitlist.csv", "ebp-waitlist-" + l.slug + "-");
+          }, "small");
+          csvBtn.id = "pl-wl-csv-" + l.id;
+          csvBtn.setAttribute("data-pl-wl-csv", l.slug);
+          wlActs.appendChild(csvBtn);
+          var clrWlBtn = button("Clear waitlist", function (btn) {
+            askConfirm({
+              title: "Clear waitlist for \"" + l.title + "\"?",
+              body: "This permanently deletes all " + wlState.entries.length + " waitlist contact(s) for this item from your server. Download the CSV first if you still need them.",
+              cancel: "Keep waitlist",
+              ok: "Clear waitlist"
+            }).then(function (yes) {
+              if (!yes) return;
+              btn.disabled = true;
+              api("DELETE", "/api/v1/admin/pay-links/" + encodeURIComponent(l.id) + "/waitlist")
+                .then(function () {
+                  l.waitlist_count = 0;
+                  PL.waitlistData[l.id] = { loading: false, entries: [], err: "" };
+                  delete FRESH.payLinks;
+                  PL.msg = "Waitlist cleared."; PL.msgErr = false;
+                  renderPayLinksList();
+                  if ($("pl-msg")) say("pl-msg", "Waitlist cleared.");
+                })
+                .catch(function (err) { btn.disabled = false; say(wlMsg.id, err.message || "Could not clear waitlist.", true); });
+            });
+          }, "small");
+          clrWlBtn.setAttribute("data-pl-wl-clear", l.slug);
+          wlActs.appendChild(clrWlBtn);
+          wlBox.appendChild(wlActs);
+        }
+        item.appendChild(wlBox);
+      }
 
       if (PL.editingFor === l.id) {
         var ebox = el("div", "", "pl-edit-box");
@@ -5509,6 +5921,57 @@ function renderPayLinksList() {
           eAllowQty.addEventListener("change", syncEditQty);
         }
 
+        var eClose = el("input"); eClose.type = "datetime-local";
+        var initialCloseVal = plEpochToLocalInput(l.closes_at);
+        eClose.value = initialCloseVal;
+        eClose.setAttribute("data-pl-edit-closes", l.slug);
+        var eCloseWrap = el("div", "", "pl-edit-full");
+        var eCloseL = el("label", "Close date (optional)"); eCloseL.appendChild(eClose); eCloseWrap.appendChild(eCloseL);
+        eCloseWrap.appendChild(el("div", "Leave blank to stay open indefinitely. Uses your device\u2019s local time.", "muted"));
+        eGrid.appendChild(eCloseWrap);
+        ebox.appendChild(eGrid);
+
+        var eOpen = el("input"); eOpen.type = "datetime-local";
+        var initialOpenVal = plEpochToLocalInput(l.opens_at);
+        eOpen.value = initialOpenVal;
+        eOpen.setAttribute("data-pl-edit-opens", l.slug);
+        var eDropToggle = plBuildOptionalToggle({
+          checked: !!l.opens_at,
+          dataAttr: "data-pl-edit-enable-drop",
+          dataVal: l.slug,
+          bodyAttr: "data-pl-edit-drop-panel",
+          label: "Schedule a timed drop (optional)",
+          subtitle: "Off by default. Hold sales until a future date and time (great for limited drops or event tickets) \u2014 visitors see a countdown until it opens.",
+          withBody: true
+        });
+        var eEnableDrop = eDropToggle.chk;
+        var eOpenL = el("label", "Opens at"); eOpenL.appendChild(eOpen);
+        eDropToggle.body.appendChild(eOpenL);
+        eDropToggle.body.appendChild(el("div", "Before this date and time, buyers see a countdown instead of the Pay button. Uses your device\u2019s local time.", "muted"));
+        ebox.appendChild(eDropToggle.group);
+
+        var eWaitlistToggle = plBuildOptionalToggle({
+          checked: !!l.allow_waitlist,
+          dataAttr: "data-pl-edit-waitlist",
+          dataVal: l.slug,
+          label: "Allow waitlist signup (optional)",
+          subtitle: "Off by default. Lets visitors leave an email, Nostr npub, or X @handle when this item is sold out or before a scheduled drop opens.",
+          withBody: false
+        });
+        var eWaitlist = eWaitlistToggle.chk;
+        ebox.appendChild(eWaitlistToggle.group);
+
+        var eQToggle = plBuildOptionalToggle({
+          checked: !!(l.custom_questions && l.custom_questions.length),
+          dataAttr: "data-pl-edit-enable-questions",
+          dataVal: l.slug,
+          bodyAttr: "data-pl-edit-questions-panel",
+          label: "Ask custom checkout questions (optional)",
+          subtitle: "Off by default. Ask buyers for extra details before paying \u2014 like T-shirt size, engraving text, attendee name, or local pickup day (up to 5 questions).",
+          withBody: true
+        });
+        var eEnableQ = eQToggle.chk;
+        var eQEd = null;
         var autoClearedForSimple = false;
         function syncEditKindHint() {
           if (eFixedL && eFixedL.firstChild) {
@@ -5519,7 +5982,14 @@ function renderPayLinksList() {
             eKindHint.textContent = "One-page store pages show up in Orders to fulfill when paid and alert your phone (when Phone alerts are on).";
             return;
           }
-          var hasStoreFlags = eReqContact.checked || !!(eShip && eShip.value.trim()) || !!(eShipNote && eShipNote.value.trim()) || eStock.value.trim() !== "" || !!(eAllowQty && eAllowQty.checked);
+          var hasStoreFlags = eReqContact.checked
+            || !!(eShip && eShip.value.trim())
+            || !!(eShipNote && eShipNote.value.trim())
+            || eStock.value.trim() !== ""
+            || !!(eAllowQty && eAllowQty.checked)
+            || (eEnableDrop.checked && eOpen.value.trim() !== "")
+            || eWaitlist.checked
+            || !!(eEnableQ.checked && eQEd && eQEd.hasAny());
           if (hasStoreFlags) {
             autoClearedForSimple = false;
             eKindHint.textContent = "Note: turning off buyer contact, shipping, stock limit, and quantity below is required for this page to act as a Simple pay page.";
@@ -5531,38 +6001,54 @@ function renderPayLinksList() {
             eKindHint.textContent = "Simple pay pages skip the Orders to fulfill checklist.";
           }
         }
+        eQEd = plBuildQuestionsEditor(l.custom_questions || [], l.slug, syncEditKindHint);
+        eQToggle.body.appendChild(eQEd.el);
+        ebox.appendChild(eQToggle.group);
+
+        function syncEditOptPanels() {
+          eDropToggle.body.classList.toggle("hidden", !eEnableDrop.checked);
+          eQToggle.body.classList.toggle("hidden", !eEnableQ.checked);
+          syncEditKindHint();
+        }
+        eEnableDrop.addEventListener("change", syncEditOptPanels);
+        eEnableQ.addEventListener("change", syncEditOptPanels);
+
         eKind.addEventListener("change", function () {
           if (eKind.value === "store") {
             if (!eReqContact.checked) eReqContact.checked = true;
           } else {
-            var hadStoreFlags = eReqContact.checked || !!(eShip && eShip.value.trim()) || !!(eShipNote && eShipNote.value.trim()) || eStock.value.trim() !== "" || !!(eAllowQty && eAllowQty.checked);
+            var hadStoreFlags = eReqContact.checked
+              || !!(eShip && eShip.value.trim())
+              || !!(eShipNote && eShipNote.value.trim())
+              || eStock.value.trim() !== ""
+              || !!(eAllowQty && eAllowQty.checked)
+              || eEnableDrop.checked
+              || eWaitlist.checked
+              || eEnableQ.checked;
             if (hadStoreFlags) {
               eReqContact.checked = false;
               if (eShip) eShip.value = "";
               if (eShipNote) eShipNote.value = "";
               eStock.value = "";
               if (eAllowQty) { eAllowQty.checked = false; if (syncEditQty) syncEditQty(); }
+              eEnableDrop.checked = false;
+              eOpen.value = "";
+              eWaitlist.checked = false;
+              eEnableQ.checked = false;
+              eQEd.clearAll();
               autoClearedForSimple = true;
             }
           }
-          syncEditKindHint();
+          syncEditOptPanels();
         });
         eReqContact.addEventListener("change", syncEditKindHint);
         if (eShip) eShip.addEventListener("input", syncEditKindHint);
         if (eShipNote) eShipNote.addEventListener("input", syncEditKindHint);
         eStock.addEventListener("input", syncEditKindHint);
         if (eAllowQty) eAllowQty.addEventListener("change", syncEditKindHint);
-        syncEditKindHint();
-
-        var eClose = el("input"); eClose.type = "datetime-local";
-        var initialCloseVal = plEpochToLocalInput(l.closes_at);
-        eClose.value = initialCloseVal;
-        eClose.setAttribute("data-pl-edit-closes", l.slug);
-        var eCloseWrap = el("div", "", "pl-edit-full");
-        var eCloseL = el("label", "Close date (optional)"); eCloseL.appendChild(eClose); eCloseWrap.appendChild(eCloseL);
-        eCloseWrap.appendChild(el("div", "Leave blank to stay open indefinitely. Uses your device\u2019s local time.", "muted"));
-        eGrid.appendChild(eCloseWrap);
-        ebox.appendChild(eGrid);
+        eOpen.addEventListener("input", syncEditKindHint);
+        eWaitlist.addEventListener("change", syncEditKindHint);
+        syncEditOptPanels();
 
         var eShowWrap = el("label", "", "ack");
         var eShow = el("input"); eShow.type = "checkbox"; eShow.checked = l.show_in_directory !== false;
@@ -5576,15 +6062,20 @@ function renderPayLinksList() {
         eHideWrap.appendChild(eHide); eHideWrap.appendChild(el("span", "Hide from /pay automatically when sold out"));
         ebox.appendChild(eHideWrap);
 
-        // Item photo management (in-place updates preserve unsaved drawer edits)
-        var ePhotoSection = el("div", "", "pl-photo-row");
+        // Multi-photo gallery management (up to 5 photos; in-place updates preserve unsaved drawer edits)
+        var galleryVers = plImageVersions(l);
+        var eGalleryStrip = el("div", "", "pl-gallery-strip");
+        eGalleryStrip.setAttribute("data-pl-gallery-strip", l.slug);
         var ePhotoInput = document.createElement("input");
         ePhotoInput.type = "file";
+        ePhotoInput.multiple = true;
         ePhotoInput.accept = "image/png,image/jpeg,image/webp";
         ePhotoInput.setAttribute("data-pl-edit-photo", l.slug);
-        var ePhotoLab = el("label", "Item photo (PNG, JPEG or WebP, auto-shrunk under 250 KB)");
+        var ePhotoLab = el("label", "");
+        var ePhotoLabText = document.createTextNode("");
+        ePhotoLab.appendChild(ePhotoLabText);
         ePhotoLab.appendChild(ePhotoInput);
-        ebox.appendChild(ePhotoLab);
+        var ePhotoSection = el("div", "", "pl-photo-row");
         var ePhotoMsg = el("p", "", "msg hidden");
         ePhotoMsg.setAttribute("data-pl-edit-msg", l.slug);
         function showEditMsg(text, isErr) {
@@ -5599,24 +6090,45 @@ function renderPayLinksList() {
         ePhotoInput.addEventListener("change", function () {
           ePhotoClearBtn.classList.toggle("hidden", !(ePhotoInput.files && ePhotoInput.files.length));
         });
-        var ePhotoUploadBtn = button(l.image_version ? "Replace photo" : "Upload photo", function (btn) {
-          var pf = ePhotoInput.files && ePhotoInput.files[0];
-          if (!pf) { showEditMsg("Choose a picture first.", true); return; }
+        var ePhotoUploadBtn = button("Upload photo", function (btn) {
+          var files = ePhotoInput.files ? Array.prototype.slice.call(ePhotoInput.files) : [];
+          if (!files.length) { showEditMsg("Choose a picture first.", true); return; }
+          var remaining = MAX_PAY_LINK_PHOTOS - galleryVers.length;
+          if (remaining <= 0) { showEditMsg("This item already has the maximum of 5 photos. Remove one first.", true); return; }
+          if (files.length > remaining) {
+            showEditMsg("You can add at most " + remaining + " more photo" + (remaining === 1 ? "" : "s") + " (5 max per item).", true);
+            return;
+          }
           btn.disabled = true;
-          if (pf.size > MAX_PAY_LINK_IMAGE_BYTES) showEditMsg("Shrinking picture\u2026", false);
-          plUploadImage(l.id, pf)
-            .then(function (updated) {
-              var nextVer = (updated && updated.image_version) || l.image_version;
-              setCardThumb(nextVer);
-              ePhotoUploadBtn.textContent = l.image_version ? "Replace photo" : "Upload photo";
-              ePhotoRemoveBtn.classList.toggle("hidden", !l.image_version);
+          if (files.some(function (pf) { return pf.size > MAX_PAY_LINK_IMAGE_BYTES; })) {
+            showEditMsg("Shrinking picture\u2026", false);
+          }
+          var usePlainFirst = (galleryVers.length === 0 && files.length === 1);
+          var chain = Promise.resolve(null);
+          files.forEach(function (pf, idx) {
+            chain = chain.then(function () {
+              var q = (usePlainFirst && idx === 0) ? "" : "?mode=append";
+              return plUploadImage(l.id, pf, null, q).then(function (updated) {
+                var nextVers = updated && Array.isArray(updated.image_versions)
+                  ? updated.image_versions
+                  : (updated && updated.image_version ? galleryVers.concat([updated.image_version]) : galleryVers);
+                galleryVers = nextVers.slice(0, MAX_PAY_LINK_PHOTOS);
+                setCardThumb(galleryVers[0] || null, galleryVers);
+                return updated;
+              });
+            });
+          });
+          chain
+            .then(function () {
+              renderGalleryManager();
               ePhotoInput.value = "";
               ePhotoClearBtn.classList.add("hidden");
               delete FRESH.payLinks;
               if ($("pl-msg")) $("pl-msg").classList.add("hidden");
-              showEditMsg("Item photo saved.", false);
+              showEditMsg(files.length === 1 ? "Item photo saved." : (files.length + " photos saved."), false);
             })
             .catch(function (err) {
+              renderGalleryManager();
               ePhotoInput.value = "";
               ePhotoClearBtn.classList.add("hidden");
               showEditMsg(err.message, true);
@@ -5624,21 +6136,94 @@ function renderPayLinksList() {
             .then(function () { btn.disabled = false; });
         }, "small");
         var ePhotoRemoveBtn = button("Remove photo", function (btn) {
+          var removeAll = galleryVers.length > 1;
           btn.disabled = true;
-          plDeleteImage(l.id)
+          plDeleteImage(l.id, removeAll ? "all" : null)
             .then(function () {
-              setCardThumb(null);
-              ePhotoUploadBtn.textContent = "Upload photo";
-              ePhotoRemoveBtn.classList.add("hidden");
+              galleryVers = [];
+              setCardThumb(null, []);
+              renderGalleryManager();
               ePhotoInput.value = "";
               ePhotoClearBtn.classList.add("hidden");
               delete FRESH.payLinks;
               if ($("pl-msg")) $("pl-msg").classList.add("hidden");
-              showEditMsg("Item photo removed.", false);
+              showEditMsg(removeAll ? "All item photos removed." : "Item photo removed.", false);
             })
             .catch(function (err) { showEditMsg(err.message, true); })
             .then(function () { btn.disabled = false; });
-        }, "small" + (l.image_version ? "" : " hidden"));
+        }, "small");
+
+        function renderGalleryManager() {
+          clear(eGalleryStrip);
+          eGalleryStrip.classList.toggle("hidden", !galleryVers.length);
+          ePhotoLabText.nodeValue = "Item photos (" + galleryVers.length + " of " + MAX_PAY_LINK_PHOTOS + " \u2014 PNG, JPEG or WebP, auto-shrunk under 250 KB)";
+          ePhotoUploadBtn.textContent = galleryVers.length === 0 ? "Upload photo" : "Add photo";
+          ePhotoUploadBtn.disabled = galleryVers.length >= MAX_PAY_LINK_PHOTOS;
+          ePhotoInput.disabled = galleryVers.length >= MAX_PAY_LINK_PHOTOS;
+          ePhotoRemoveBtn.textContent = galleryVers.length > 1 ? "Remove all photos" : "Remove photo";
+          ePhotoRemoveBtn.classList.toggle("hidden", !galleryVers.length);
+
+          galleryVers.forEach(function (ver, idx) {
+            var slotEl = el("div", "", "pl-gallery-slot");
+            slotEl.setAttribute("data-pl-gallery-slot", String(idx));
+            var slotUrl = plSafeSlotUrl(l, idx, ver);
+            if (slotUrl) {
+              var sImg = document.createElement("img");
+              sImg.src = slotUrl;
+              sImg.alt = "Photo " + String(idx + 1);
+              slotEl.appendChild(sImg);
+            }
+            if (idx === 0) {
+              slotEl.appendChild(el("span", "Cover", "pl-gallery-slot-tag"));
+            }
+            var sActs = el("div", "", "pl-gallery-slot-acts");
+            if (idx > 0) {
+              var covBtn = button("Make cover", function (btn) {
+                btn.disabled = true;
+                var nextOrder = [idx];
+                for (var k = 0; k < galleryVers.length; k++) {
+                  if (k !== idx) nextOrder.push(k);
+                }
+                plReorderImages(l.id, nextOrder)
+                  .then(function (updated) {
+                    var nextVers = updated && Array.isArray(updated.image_versions)
+                      ? updated.image_versions
+                      : nextOrder.map(function (pos) { return galleryVers[pos]; });
+                    galleryVers = nextVers.slice(0, MAX_PAY_LINK_PHOTOS);
+                    setCardThumb(galleryVers[0] || null, galleryVers);
+                    renderGalleryManager();
+                    delete FRESH.payLinks;
+                    showEditMsg("Cover photo updated.", false);
+                  })
+                  .catch(function (err) { btn.disabled = false; showEditMsg(err.message, true); });
+              }, "small");
+              covBtn.setAttribute("data-pl-make-cover", String(idx));
+              sActs.appendChild(covBtn);
+            }
+            var rmSlotBtn = button("Remove", function (btn) {
+              btn.disabled = true;
+              plDeleteImage(l.id, idx)
+                .then(function (updated) {
+                  var nextVers = updated && Array.isArray(updated.image_versions)
+                    ? updated.image_versions
+                    : galleryVers.filter(function (_, k) { return k !== idx; });
+                  galleryVers = nextVers.slice(0, MAX_PAY_LINK_PHOTOS);
+                  setCardThumb(galleryVers[0] || null, galleryVers);
+                  renderGalleryManager();
+                  delete FRESH.payLinks;
+                  showEditMsg("Photo removed.", false);
+                })
+                .catch(function (err) { btn.disabled = false; showEditMsg(err.message, true); });
+            }, "small");
+            rmSlotBtn.setAttribute("data-pl-remove-slot", String(idx));
+            sActs.appendChild(rmSlotBtn);
+            slotEl.appendChild(sActs);
+            eGalleryStrip.appendChild(slotEl);
+          });
+        }
+        renderGalleryManager();
+        ebox.appendChild(ePhotoLab);
+        ebox.appendChild(eGalleryStrip);
         ePhotoSection.appendChild(ePhotoUploadBtn);
         ePhotoSection.appendChild(ePhotoClearBtn);
         ePhotoSection.appendChild(ePhotoRemoveBtn);
@@ -5665,13 +6250,44 @@ function renderPayLinksList() {
             showEditMsg("Catalog sort order must be a whole number between -10,000 and 10,000.", true);
             return;
           }
+          var nowCheck = Math.floor(Date.now() / 1000);
+          var opensVal = null;
+          if (eEnableDrop.checked) {
+            opensVal = plParseCloseInput(eOpen, initialOpenVal, l.opens_at);
+            if (typeof opensVal === "number" && isNaN(opensVal)) {
+              showEditMsg("Enter a valid open date and time, or turn off Schedule a timed drop.", true);
+              return;
+            }
+            if (opensVal === null) {
+              showEditMsg("Pick a future date and time for your scheduled drop, or turn off Schedule a timed drop.", true);
+              return;
+            }
+            if (eOpen.value !== initialOpenVal && opensVal <= nowCheck) {
+              showEditMsg("Open date is in the past. Pick a future date and time, or turn off Schedule a timed drop.", true);
+              return;
+            }
+          }
           var closesVal = plParseCloseInput(eClose, initialCloseVal, l.closes_at);
           if (typeof closesVal === "number" && isNaN(closesVal)) {
             showEditMsg("Enter a valid close date and time, or leave it blank.", true);
             return;
           }
-          if (closesVal !== null && eClose.value !== initialCloseVal && closesVal <= Math.floor(Date.now() / 1000)) {
+          if (closesVal !== null && eClose.value !== initialCloseVal && closesVal <= nowCheck) {
             showEditMsg("Close date is in the past. Pick a future date and time, or leave it blank.", true);
+            return;
+          }
+          if (opensVal !== null && closesVal !== null && closesVal <= opensVal) {
+            showEditMsg("Close date must be after the open date.", true);
+            return;
+          }
+          var qRes = eEnableQ.checked ? eQEd.read() : { ok: true, questions: [] };
+          if (!qRes.ok) {
+            showEditMsg(qRes.error, true);
+            return;
+          }
+          var pendingFiles = ePhotoInput.files ? Array.prototype.slice.call(ePhotoInput.files) : [];
+          if (pendingFiles.length > MAX_PAY_LINK_PHOTOS - galleryVers.length) {
+            showEditMsg("You can have at most 5 photos per item. Remove one before adding more.", true);
             return;
           }
           var patch = {
@@ -5682,7 +6298,10 @@ function renderPayLinksList() {
             allow_note: eNote.checked,
             require_contact: eReqContact.checked,
             stock_limit: stockVal,
+            opens_at: opensVal,
             closes_at: closesVal,
+            allow_waitlist: eWaitlist.checked,
+            custom_questions: qRes.questions,
             show_in_directory: eShow.checked,
             hide_when_sold_out: eHide.checked,
             sort_order: sortVal
@@ -5707,24 +6326,33 @@ function renderPayLinksList() {
               patch.max_quantity = mq;
             }
           }
-          var pendingPhoto = ePhotoInput.files && ePhotoInput.files[0];
           btn.disabled = true;
-          var prepPhoto = pendingPhoto
+          var prepPhotos = pendingFiles.length
             ? (function () {
-                if (pendingPhoto.size > MAX_PAY_LINK_IMAGE_BYTES) showEditMsg("Shrinking picture\u2026", false);
-                return shrinkPayLinkPhoto(pendingPhoto).catch(function (err) {
+                if (pendingFiles.some(function (pf) { return pf.size > MAX_PAY_LINK_IMAGE_BYTES; })) {
+                  showEditMsg("Shrinking picture\u2026", false);
+                }
+                return Promise.all(pendingFiles.map(function (pf) { return shrinkPayLinkPhoto(pf); })).catch(function (err) {
                   ePhotoInput.value = "";
                   ePhotoClearBtn.classList.add("hidden");
                   throw err;
                 });
               })()
-            : Promise.resolve(null);
-          prepPhoto
-            .then(function (shrunkBody) {
+            : Promise.resolve([]);
+          prepPhotos
+            .then(function (shrunkBodies) {
               return api("PATCH", "/api/v1/admin/pay-links/" + encodeURIComponent(l.id), patch)
                 .then(function () {
-                  if (!pendingPhoto) return { photoErr: null };
-                  return plUploadImage(l.id, pendingPhoto, shrunkBody)
+                  if (!pendingFiles.length) return { photoErr: null };
+                  var usePlainFirst = (galleryVers.length === 0 && pendingFiles.length === 1);
+                  var uChain = Promise.resolve();
+                  pendingFiles.forEach(function (pf, idx) {
+                    uChain = uChain.then(function () {
+                      var q = (usePlainFirst && idx === 0) ? "" : "?mode=append";
+                      return plUploadImage(l.id, pf, shrunkBodies[idx], q);
+                    });
+                  });
+                  return uChain
                     .then(function () { return { photoErr: null }; })
                     .catch(function (err) {
                       if (err && err.status === 401) throw err;
@@ -6049,7 +6677,12 @@ function renderPayLinks() {
     var storeOpts = null;
     var fAllowQty = null;
     var fStock = null;
+    var fEnableDrop = null;
+    var fOpens = null;
     var fCloses = null;
+    var fWaitlist = null;
+    var fEnableQ = null;
+    var fQEd = null;
     var fPhoto = null;
     var fShowDir = null;
     var fHideSold = null;
@@ -6060,7 +6693,12 @@ function renderPayLinks() {
     function isStoreOptsUntouched() {
       return (!fAllowQty || !fAllowQty.dataset.edited)
         && (!fStock || !fStock.value.trim())
+        && (!fEnableDrop || !fEnableDrop.checked)
+        && (!fOpens || !fOpens.value.trim())
         && (!fCloses || !fCloses.value.trim())
+        && (!fWaitlist || !fWaitlist.checked)
+        && (!fEnableQ || !fEnableQ.checked)
+        && (!fQEd || !fQEd.hasAny())
         && (!fPhoto || !(fPhoto.files && fPhoto.files.length))
         && (!fShowDir || fShowDir.checked)
         && (!fHideSold || !fHideSold.checked)
@@ -6268,17 +6906,70 @@ function renderPayLinks() {
     f.appendChild(more);
 
     storeOpts = el("details", "", "more"); storeOpts.id = "pl-store-opts";
-    storeOpts.appendChild(el("summary", "One-page store options (photo, quantity, stock limit, close date, catalog)"));
+    storeOpts.appendChild(el("summary", "One-page store options (photos, questions, drops & waitlist, stock, catalog)"));
 
     fPhoto = document.createElement("input");
-    fPhoto.type = "file"; fPhoto.id = "pl-photo"; fPhoto.accept = "image/png,image/jpeg,image/webp";
+    fPhoto.type = "file"; fPhoto.id = "pl-photo"; fPhoto.multiple = true; fPhoto.accept = "image/png,image/jpeg,image/webp";
+    var fPhotoHint = el("div", "Select up to 5 PNG, JPEG or WebP pictures (first photo is the cover; larger ones are shrunk automatically under 250 KB).", "muted");
+    fPhoto.addEventListener("change", function () {
+      var n = (fPhoto.files && fPhoto.files.length) || 0;
+      if (n > MAX_PAY_LINK_PHOTOS) {
+        fPhotoHint.textContent = "Selected " + n + " files — please choose at most 5 photos.";
+      } else if (n > 1) {
+        fPhotoHint.textContent = n + " photos selected (first photo is the cover; each auto-shrunk under 250 KB).";
+      } else {
+        fPhotoHint.textContent = "Select up to 5 PNG, JPEG or WebP pictures (first photo is the cover; larger ones are shrunk automatically under 250 KB).";
+      }
+    });
     var fAllowQtyWrap = el("label", "", "ack");
     fAllowQty = el("input"); fAllowQty.type = "checkbox"; fAllowQty.id = "pl-allow-qty"; fAllowQty.checked = (initKind === "store");
     fAllowQtyWrap.appendChild(fAllowQty);
     fAllowQtyWrap.appendChild(el("span", "Allow quantity selection (fixed-price items only)"));
     var fMaxQty = el("input"); fMaxQty.type = "number"; fMaxQty.id = "pl-max-qty"; fMaxQty.min = "1"; fMaxQty.max = "50"; fMaxQty.step = "1"; fMaxQty.value = "10";
     fStock = el("input"); fStock.type = "number"; fStock.id = "pl-stock-limit"; fStock.min = "1"; fStock.max = "1000000"; fStock.step = "1"; fStock.placeholder = "Unlimited";
+    fOpens = el("input"); fOpens.type = "datetime-local"; fOpens.id = "pl-opens-at";
     fCloses = el("input"); fCloses.type = "datetime-local"; fCloses.id = "pl-closes-at";
+    var fQToggle = plBuildOptionalToggle({
+      checked: false,
+      id: "pl-enable-questions",
+      bodyId: "pl-questions-panel",
+      label: "Ask custom checkout questions (optional)",
+      subtitle: "Off by default. Ask buyers for extra details before paying \u2014 like T-shirt size, engraving text, attendee name, or local pickup day (up to 5 questions).",
+      withBody: true
+    });
+    fEnableQ = fQToggle.chk;
+    fQEd = plBuildQuestionsEditor([], "create");
+    fQToggle.body.appendChild(fQEd.el);
+    fEnableQ.addEventListener("change", function () {
+      fQToggle.body.classList.toggle("hidden", !fEnableQ.checked);
+    });
+
+    var fDropToggle = plBuildOptionalToggle({
+      checked: false,
+      id: "pl-enable-drop",
+      bodyId: "pl-drop-panel",
+      label: "Schedule a timed drop (optional)",
+      subtitle: "Off by default. Hold sales until a future date and time (great for limited drops or event tickets) \u2014 visitors see a countdown until it opens.",
+      withBody: true
+    });
+    fEnableDrop = fDropToggle.chk;
+    var fOpensLbl = el("label", "Opens at"); fOpensLbl.setAttribute("for", "pl-opens-at");
+    fDropToggle.body.appendChild(fOpensLbl);
+    fDropToggle.body.appendChild(fOpens);
+    fDropToggle.body.appendChild(el("div", "Before this date and time, buyers see a countdown instead of the Pay button. Uses your device\u2019s local time.", "muted"));
+    fEnableDrop.addEventListener("change", function () {
+      fDropToggle.body.classList.toggle("hidden", !fEnableDrop.checked);
+    });
+
+    var fWaitlistToggle = plBuildOptionalToggle({
+      checked: false,
+      id: "pl-allow-waitlist",
+      label: "Allow waitlist signup (optional)",
+      subtitle: "Off by default. Lets visitors leave an email, Nostr npub, or X @handle when this item is sold out or before a scheduled drop opens.",
+      withBody: false
+    });
+    fWaitlist = fWaitlistToggle.chk;
+
     var fShowDirWrap = el("label", "", "ack");
     fShowDir = el("input"); fShowDir.type = "checkbox"; fShowDir.id = "pl-show-dir"; fShowDir.checked = true;
     fShowDirWrap.appendChild(fShowDir);
@@ -6304,10 +6995,13 @@ function renderPayLinks() {
       syncQtyControls();
     });
 
-    var pLab = el("label", "Item photo (optional)"); pLab.setAttribute("for", "pl-photo");
+    var pLab = el("label", "Item photos (optional, up to 5)"); pLab.setAttribute("for", "pl-photo");
     storeOpts.appendChild(pLab);
     storeOpts.appendChild(fPhoto);
-    storeOpts.appendChild(el("div", "PNG, JPEG or WebP picture (larger ones are shrunk automatically under 250 KB).", "muted"));
+    storeOpts.appendChild(fPhotoHint);
+    storeOpts.appendChild(fQToggle.group);
+    storeOpts.appendChild(fDropToggle.group);
+    storeOpts.appendChild(fWaitlistToggle.group);
     storeOpts.appendChild(fAllowQtyWrap);
     [
       ["Max quantity per order (1–50)", fMaxQty, "Only used when quantity selection is turned on."],
@@ -6351,16 +7045,46 @@ function renderPayLinks() {
         say("pl-form-msg", "Catalog sort order must be a whole number between -10,000 and 10,000.", true);
         return;
       }
+      var nowCheck = Math.floor(Date.now() / 1000);
+      var opensVal = null;
+      if (fEnableDrop.checked) {
+        opensVal = plParseCloseInput(fOpens);
+        if (typeof opensVal === "number" && isNaN(opensVal)) {
+          say("pl-form-msg", "Enter a valid open date and time, or turn off Schedule a timed drop.", true);
+          return;
+        }
+        if (opensVal === null) {
+          say("pl-form-msg", "Pick a future date and time for your scheduled drop, or turn off Schedule a timed drop.", true);
+          return;
+        }
+        if (opensVal <= nowCheck) {
+          say("pl-form-msg", "Open date is in the past. Pick a future date and time, or turn off Schedule a timed drop.", true);
+          return;
+        }
+      }
       var closesVal = plParseCloseInput(fCloses);
       if (typeof closesVal === "number" && isNaN(closesVal)) {
         say("pl-form-msg", "Enter a valid close date and time, or leave it blank.", true);
         return;
       }
-      if (closesVal !== null && closesVal <= Math.floor(Date.now() / 1000)) {
+      if (closesVal !== null && closesVal <= nowCheck) {
         say("pl-form-msg", "Close date is in the past. Pick a future date and time, or leave it blank.", true);
         return;
       }
-      var photoFile = fPhoto.files && fPhoto.files[0];
+      if (opensVal !== null && closesVal !== null && closesVal <= opensVal) {
+        say("pl-form-msg", "Close date must be after the open date.", true);
+        return;
+      }
+      var qRes = fEnableQ.checked ? fQEd.read() : { ok: true, questions: [] };
+      if (!qRes.ok) {
+        say("pl-form-msg", qRes.error, true);
+        return;
+      }
+      var photoFiles = fPhoto.files ? Array.prototype.slice.call(fPhoto.files) : [];
+      if (photoFiles.length > MAX_PAY_LINK_PHOTOS) {
+        say("pl-form-msg", "You can upload up to 5 photos per item.", true);
+        return;
+      }
 
       btn.disabled = true;
       var presets = isStoreSubmit
@@ -6382,24 +7106,35 @@ function renderPayLinks() {
         allow_quantity: !!(fixedStr && fAllowQty.checked),
         max_quantity: maxQtyVal,
         stock_limit: stockVal,
+        opens_at: opensVal,
         closes_at: closesVal,
+        allow_waitlist: fWaitlist.checked,
+        custom_questions: qRes.questions,
         show_in_directory: fShowDir.checked,
         hide_when_sold_out: fHideSold.checked,
         sort_order: sortVal,
         require_contact: fReqContact.checked
       };
-      var prepPhoto = photoFile
+      var prepPhotos = photoFiles.length
         ? (function () {
-            if (photoFile.size > MAX_PAY_LINK_IMAGE_BYTES) say("pl-form-msg", "Shrinking picture\u2026");
-            return shrinkPayLinkPhoto(photoFile);
+            if (photoFiles.some(function (pf) { return pf.size > MAX_PAY_LINK_IMAGE_BYTES; })) {
+              say("pl-form-msg", "Shrinking picture\u2026");
+            }
+            return Promise.all(photoFiles.map(function (pf) { return shrinkPayLinkPhoto(pf); }));
           })()
-        : Promise.resolve(null);
-      prepPhoto
-        .then(function (shrunkBody) {
+        : Promise.resolve([]);
+      prepPhotos
+        .then(function (shrunkBodies) {
           return api("POST", "/api/v1/admin/pay-links", body)
             .then(function (created) {
-              if (photoFile && created && created.id) {
-                return plUploadImage(created.id, photoFile, shrunkBody)
+              if (photoFiles.length && created && created.id) {
+                var uChain = Promise.resolve();
+                photoFiles.forEach(function (pf, idx) {
+                  uChain = uChain.then(function () {
+                    return plUploadImage(created.id, pf, shrunkBodies[idx], idx === 0 ? "" : "?mode=append");
+                  });
+                });
+                return uChain
                   .then(function () { return { photoErr: null }; })
                   .catch(function (err) {
                     if (err && err.status === 401) throw err;

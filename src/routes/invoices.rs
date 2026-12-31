@@ -810,6 +810,7 @@ pub async fn create(
             "pay_link_custom_return",
             "pay_link_shipping_amount",
             "pay_link_shipping_currency",
+            "pay_link_answers",
             "customer_note",
         ] {
             fields.remove(key);

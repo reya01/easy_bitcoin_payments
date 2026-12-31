@@ -35,9 +35,16 @@ from page_assets import HEADERS, ROOT, watch_csp
 PAY_CSS = open(os.path.join(ROOT, "assets", "pay.css"), "rb").read()
 PAY_CART_JS = open(os.path.join(ROOT, "assets", "pay-cart.js"), "rb").read()
 PAY_QTY_JS = open(os.path.join(ROOT, "assets", "pay-qty.js"), "rb").read()
+PAY_PAGE_JS = open(os.path.join(ROOT, "assets", "pay-page.js"), "rb").read()
 CHECKOUT_HTML = open(os.path.join(ROOT, "assets", "checkout.html"), "rb").read()
 CHECKOUT_CSS = open(os.path.join(ROOT, "assets", "checkout.css"), "rb").read()
 CHECKOUT_JS = open(os.path.join(ROOT, "assets", "checkout.js"), "rb").read()
+TINY_PNG = bytes([
+    0x89, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+    8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89, 0, 0, 0, 10, 73, 68, 65, 84, 0x78, 0x9C, 0x63,
+    0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0, 0, 0, 0, 73, 69,
+    78, 68, 0xAE, 0x42, 0x60, 0x82,
+])
 
 
 CATALOG_HTML = """<!doctype html>
@@ -363,10 +370,144 @@ class CartServer:
                     return self.send_with_headers(200, "application/javascript; charset=utf-8", PAY_CART_JS)
                 if path == "/assets/pay-qty.js":
                     return self.send_with_headers(200, "application/javascript; charset=utf-8", PAY_QTY_JS)
+                if path == "/assets/pay-page.js":
+                    return self.send_with_headers(200, "application/javascript; charset=utf-8", PAY_PAGE_JS)
                 if path == "/assets/checkout.css":
                     return self.send_with_headers(200, "text/css; charset=utf-8", CHECKOUT_CSS)
                 if path == "/assets/checkout.js":
                     return self.send_with_headers(200, "application/javascript; charset=utf-8", CHECKOUT_JS)
+                if path == "/pay/jacket/image":
+                    return self.send_with_headers(200, "image/png", TINY_PNG)
+                if path == "/pay/jacket":
+                    html = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Shop Jacket — Roast &amp; Press</title>
+<link rel="stylesheet" href="/assets/pay.css">
+</head>
+<body>
+<main><article class="sheet">
+<header><div class="brand"><span class="dot" aria-hidden="true"></span><div><h1>Roast &amp; Press</h1><div class="sub">Bitcoin checkout</div></div></div></header>
+<div class="gallery" data-gallery data-total="3">
+<div class="gallery-stage">
+<img class="item-hero" id="item-hero-img" src="/pay/jacket/image?n=0&amp;v=aaa" alt="">
+<button type="button" class="gallery-nav gallery-prev hidden" data-gallery-prev aria-label="Previous photo">‹</button>
+<button type="button" class="gallery-nav gallery-next hidden" data-gallery-next aria-label="Next photo">›</button>
+<span class="gallery-count" id="gallery-count" aria-live="polite">1 / 3</span>
+</div>
+<div class="gallery-thumbs" role="list">
+<a class="gallery-thumb is-active" href="/pay/jacket/image?n=0&amp;v=aaa" data-gallery-thumb="0" data-src="/pay/jacket/image?n=0&amp;v=aaa" aria-label="Photo 1 of 3" aria-current="true"><img src="/pay/jacket/image?n=0&amp;v=aaa" alt="" loading="lazy"></a>
+<a class="gallery-thumb" href="/pay/jacket/image?n=1&amp;v=bbb" data-gallery-thumb="1" data-src="/pay/jacket/image?n=1&amp;v=bbb" aria-label="Photo 2 of 3"><img src="/pay/jacket/image?n=1&amp;v=bbb" alt="" loading="lazy"></a>
+<a class="gallery-thumb" href="/pay/jacket/image?n=2&amp;v=ccc" data-gallery-thumb="2" data-src="/pay/jacket/image?n=2&amp;v=ccc" aria-label="Photo 3 of 3"><img src="/pay/jacket/image?n=2&amp;v=ccc" alt="" loading="lazy"></a>
+</div>
+</div>
+<h2 class="title">Shop Jacket</h2>
+<form method="post" action="/pay/jacket">
+<div class="amt-box"><div class="amt-lbl">Amount</div><div class="amt">USD 85.00</div></div>
+<fieldset class="questions-box">
+<legend class="contact-legend">Order details</legend>
+<label class="lbl" for="q_q1">T-shirt size</label>
+<select id="q_q1" name="q_q1" required><option value="">Choose an option…</option><option value="Small">Small</option><option value="Large">Large</option></select>
+<label class="lbl" for="q_q2">Engraving text (optional)</label>
+<input id="q_q2" name="q_q2" type="text" maxlength="160" placeholder="Optional">
+</fieldset>
+<button class="btn primary" type="submit">Pay with Bitcoin</button>
+</form>
+<footer><span>Bitcoin payments cannot be reversed.</span><span>Easy Bitcoin Payments</span></footer>
+</article></main>
+<script src="/assets/pay-page.js" defer></script>
+</body></html>"""
+                    return self.send_with_headers(200, "text/html; charset=utf-8", html.encode("utf-8"))
+                if path in ("/pay/drop", "/pay/drop-live"):
+                    drop_at = 4102444800 if path == "/pay/drop" else 1700000000
+                    html = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Limited Print — Roast &amp; Press</title>
+<link rel="stylesheet" href="/assets/pay.css">
+</head>
+<body>
+<main><article class="sheet">
+<header><div class="brand"><span class="dot" aria-hidden="true"></span><div><h1>Roast &amp; Press</h1><div class="sub">Bitcoin checkout</div></div></div></header>
+<h2 class="title">Limited Print</h2>
+<div class="amt-box"><div class="amt-lbl">Drop price</div><div class="amt">USD 40.00</div></div>
+<div class="drop-box" data-drop-at="{drop_at}" role="status">
+<div class="drop-title">Scheduled drop</div>
+<div class="drop-time">Opens <strong data-drop-time>2100-01-01 00:00 UTC</strong></div>
+<div class="drop-countdown muted" data-drop-countdown aria-live="polite"></div>
+<div class="drop-ready hidden" data-drop-ready><a class="btn primary" href="/pay/drop">Drop is live — reload to buy</a></div>
+</div>
+<form class="waitlist-form" method="post" action="/pay/drop/waitlist">
+<fieldset class="contact-box">
+<legend class="contact-legend">Get notified when it opens</legend>
+<label class="lbl" for="waitlist_contact">Email, Nostr npub (White Noise chat), or X @handle</label>
+<input id="waitlist_contact" name="waitlist_contact" type="text" required placeholder="you@example.com, npub1…, or @handle">
+</fieldset>
+<button class="btn primary" type="submit">Notify me</button>
+</form>
+<footer><span>Bitcoin payments cannot be reversed.</span><span>Easy Bitcoin Payments</span></footer>
+</article></main>
+<script src="/assets/pay-page.js" defer></script>
+</body></html>"""
+                    return self.send_with_headers(200, "text/html; charset=utf-8", html.encode("utf-8"))
+                if path == "/pay/cart-q":
+                    html = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Your cart — Roast &amp; Press</title>
+<link rel="stylesheet" href="/assets/pay.css">
+</head>
+<body>
+<main data-cart-page="1" data-had-query="1" data-paused="0" data-currency="USD" data-max-items="20" data-max-units="100">
+<article class="sheet">
+<header><div class="brand"><span class="dot" aria-hidden="true"></span><div><h1>Roast &amp; Press</h1><div class="sub">Your cart · Bitcoin checkout</div></div></div></header>
+<h2 class="title">Review your cart</h2>
+<form method="post" action="/pay/cart" id="cart-checkout-form">
+<input type="hidden" name="items" id="cart-items-input" value="coffee:1,mug:1">
+<div class="cart-list" id="cart-list">
+<div class="cart-row" data-cart-row data-slug="coffee" data-title="Coffee Beans" data-unit="19.99" data-currency="USD" data-qty="1" data-max-qty="3" data-require-contact="1" data-allow-note="0">
+<div class="cart-row-info"><a class="cart-row-title" href="/pay/coffee">Coffee Beans</a><div class="cart-row-meta">USD 19.99 each</div></div>
+<div class="cart-row-ctrl">
+<span class="cart-static-qty" data-cart-static-qty>Qty 1</span>
+<div class="cart-row-total" data-cart-line-total>USD 19.99</div>
+<button type="button" class="cart-remove-btn hidden" data-cart-remove aria-label="Remove Coffee Beans">Remove</button>
+</div>
+<div class="cart-row-questions" data-cart-row-questions>
+<label class="lbl" for="q_coffee__q1">Grind</label>
+<select id="q_coffee__q1" name="q_coffee__q1" required><option value="">Choose an option…</option><option value="Whole bean">Whole bean</option><option value="Espresso">Espresso</option></select>
+</div>
+</div>
+<div class="cart-row" data-cart-row data-slug="mug" data-title="Bitcoin Mug" data-unit="15.01" data-currency="USD" data-qty="1" data-max-qty="5" data-require-contact="1" data-allow-note="0">
+<div class="cart-row-info"><a class="cart-row-title" href="/pay/mug">Bitcoin Mug</a><div class="cart-row-meta">USD 15.01 each</div></div>
+<div class="cart-row-ctrl">
+<span class="cart-static-qty" data-cart-static-qty>Qty 1</span>
+<div class="cart-row-total" data-cart-line-total>USD 15.01</div>
+<button type="button" class="cart-remove-btn hidden" data-cart-remove aria-label="Remove Bitcoin Mug">Remove</button>
+</div>
+<div class="cart-row-questions" data-cart-row-questions>
+<label class="lbl" for="q_mug__q2">Engraving text (optional)</label>
+<input id="q_mug__q2" name="q_mug__q2" type="text" maxlength="160" placeholder="Optional">
+</div>
+</div>
+</div>
+<div class="amt-box cart-total-box" aria-live="polite" aria-atomic="true">
+<div class="amt-lbl">Total (<span id="cart-unit-count">2 items</span>)</div>
+<div class="amt" id="cart-grand-total">USD 35.00</div>
+</div>
+<button class="btn primary" id="cart-submit-btn" type="submit">Pay USD 35.00 with Bitcoin</button>
+</form>
+<div id="cart-empty-state" class="cart-empty hidden"><p class="desc">Your cart is empty.</p></div>
+<footer><span>Bitcoin payments cannot be reversed.</span><span>Easy Bitcoin Payments</span></footer>
+</article></main>
+<script src="/assets/pay-cart.js" defer></script>
+</body></html>"""
+                    return self.send_with_headers(200, "text/html; charset=utf-8", html.encode("utf-8"))
                 if path == "/pay":
                     return self.send_with_headers(200, "text/html; charset=utf-8", CATALOG_HTML.encode("utf-8"))
                 if path == "/pay/coffee":
@@ -897,6 +1038,73 @@ def main():
             pr.extend(olerrs)
             check("per-IP open-limit banner links back to the buyer's last open checkout", pr)
             ol_ctx.close()
+
+            # 10. Multi-photo gallery (/assets/pay-page.js), scheduled drop countdown &
+            #     live reveal, and per-item custom checkout questions in cart.
+            pg_ctx = browser.new_context(viewport={"width": 390, "height": 844})
+            pgp = pg_ctx.new_page()
+            pgerrs = []
+            pgp.on("pageerror", lambda e: pgerrs.append(str(e)))
+            watch_csp(pgp, pgerrs)
+            pr = []
+
+            pgp.goto(srv.origin + "/pay/jacket")
+            pgp.wait_for_timeout(150)
+            if not pgp.is_visible("[data-gallery-prev]") or not pgp.is_visible("[data-gallery-next]"):
+                pr.append("gallery prev/next buttons must reveal under JS")
+            pgp.click('[data-gallery-thumb="1"]')
+            pgp.wait_for_timeout(80)
+            if pgp.get_attribute("#item-hero-img", "src") != "/pay/jacket/image?n=1&v=bbb":
+                pr.append(f"thumb 2 click did not update hero src: {pgp.get_attribute('#item-hero-img', 'src')!r}")
+            if pgp.inner_text("#gallery-count").strip() != "2 / 3":
+                pr.append(f"expected gallery count '2 / 3', got {pgp.inner_text('#gallery-count')!r}")
+            pgp.click("[data-gallery-next]")
+            pgp.wait_for_timeout(80)
+            if pgp.inner_text("#gallery-count").strip() != "3 / 3":
+                pr.append(f"expected gallery count '3 / 3' after next, got {pgp.inner_text('#gallery-count')!r}")
+            pgp.keyboard.press("ArrowLeft")
+            pgp.wait_for_timeout(80)
+            if pgp.inner_text("#gallery-count").strip() != "2 / 3":
+                pr.append(f"expected gallery count '2 / 3' after ArrowLeft, got {pgp.inner_text('#gallery-count')!r}")
+            if not pgp.is_visible('select[name="q_q1"]') or not pgp.is_visible('input[name="q_q2"]'):
+                pr.append("custom checkout questions must be visible on /pay/jacket")
+            pr.extend(overflow_problem(pgp, "/pay/jacket"))
+
+            pgp.goto(srv.origin + "/pay/drop")
+            pgp.wait_for_timeout(150)
+            cd_txt = pgp.inner_text("[data-drop-countdown]").strip()
+            if "Opens in " not in cd_txt:
+                pr.append(f"expected future drop countdown to start with 'Opens in ', got {cd_txt!r}")
+            if pgp.is_visible("[data-drop-ready]"):
+                pr.append("[data-drop-ready] must stay hidden before drop time")
+            if not pgp.is_visible(".waitlist-form input[name='waitlist_contact']"):
+                pr.append("waitlist contact input must be visible on /pay/drop")
+            pr.extend(overflow_problem(pgp, "/pay/drop"))
+
+            pgp.goto(srv.origin + "/pay/drop-live")
+            pgp.wait_for_timeout(150)
+            live_txt = pgp.inner_text("[data-drop-countdown]").strip()
+            if live_txt != "Drop is live now!":
+                pr.append(f"expected past drop countdown 'Drop is live now!', got {live_txt!r}")
+            if not pgp.is_visible("[data-drop-ready]"):
+                pr.append("[data-drop-ready] must reveal once drop time has passed")
+            pr.extend(overflow_problem(pgp, "/pay/drop-live"))
+
+            pgp.goto(srv.origin + "/pay/cart-q")
+            pgp.wait_for_timeout(150)
+            if not pgp.locator('select[name="q_coffee__q1"]').count() or not pgp.locator('input[name="q_mug__q2"]').count():
+                pr.append("cart per-item custom questions must render for both rows")
+            pr.extend(overflow_problem(pgp, "/pay/cart-q"))
+            pgp.click('[data-slug="coffee"] [data-cart-remove]')
+            pgp.wait_for_timeout(100)
+            if pgp.locator('select[name="q_coffee__q1"]').count():
+                pr.append("removing coffee row must remove its custom question from DOM")
+            if not pgp.locator('input[name="q_mug__q2"]').count():
+                pr.append("removing coffee row must keep mug's custom question intact")
+
+            pr.extend(pgerrs)
+            check("multi-photo gallery, scheduled drop countdown/live reveal, and cart custom questions (390px)", pr)
+            pg_ctx.close()
             browser.close()
     finally:
         srv.stop()

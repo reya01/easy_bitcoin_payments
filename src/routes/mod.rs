@@ -393,7 +393,7 @@ pub fn router(state: AppState) -> Router {
     let public_pay_submit = Router::new()
         .route("/pay/cart", post(pay_links::public_cart_submit))
         .route("/pay/{slug}", post(pay_links::public_submit))
-        .layer(DefaultBodyLimit::max(8 * 1024))
+        .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             pay_links::stamp_client_ip,
@@ -426,11 +426,44 @@ pub fn router(state: AppState) -> Router {
             pay_links::reject_cross_site_post,
         ));
 
+    // Public Pay Page waitlist signup (POST /pay/{slug}/waitlist): isolated
+    // per-IP rate limits, cross-site POST guard, small body limit, and PoW.
+    let public_waitlist_submit = Router::new()
+        .route(
+            "/pay/{slug}/waitlist",
+            post(pay_links::public_waitlist_submit),
+        )
+        .layer(DefaultBodyLimit::max(4 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            pay_links::stamp_client_ip,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::SmoothLimiter::with_window(
+                crate::pay_links::WAITLIST_PER_IP_PER_HOUR,
+                3_600,
+                state.config.trust_proxy_headers,
+            )),
+            crate::ratelimit::limit_smooth_html,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(crate::ratelimit::SmoothLimiter::new(
+                crate::pay_links::WAITLIST_PER_IP_PER_MINUTE,
+                state.config.trust_proxy_headers,
+            )),
+            crate::ratelimit::limit_smooth_html,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            pay_links::reject_cross_site_post,
+        ));
+
     // Invoice API + the rate-limited checkout routes sit behind the setup gate.
     let gated = Router::new()
         .merge(public_checkout)
         .merge(public_media)
         .merge(public_pay_submit)
+        .merge(public_waitlist_submit)
         .route(
             "/api/v1/invoices",
             post(invoices::create).get(invoices::list),
@@ -525,6 +558,18 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(
                     crate::pay_links::MAX_IMAGE_BYTES + 1024,
                 )),
+        )
+        .route(
+            "/api/v1/admin/pay-links/{id}/images/reorder",
+            post(pay_links::admin_reorder_images),
+        )
+        .route(
+            "/api/v1/admin/pay-links/{id}/waitlist",
+            get(pay_links::admin_list_waitlist).delete(pay_links::admin_clear_waitlist),
+        )
+        .route(
+            "/api/v1/admin/pay-links/{id}/waitlist.csv",
+            get(pay_links::admin_export_waitlist_csv),
         )
         .route("/api/v1/admin/status", get(admin::status))
         .route("/api/v1/admin/settlements", get(admin::settlements))
@@ -636,6 +681,7 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/pay-pow.js", get(page_assets::pay_pow_js))
         .route("/assets/pay-qty.js", get(page_assets::pay_qty_js))
         .route("/assets/pay-cart.js", get(page_assets::pay_cart_js))
+        .route("/assets/pay-page.js", get(page_assets::pay_page_js))
         .route("/assets/embed.js", get(page_assets::embed_js))
         .route("/assets/setup.js", get(page_assets::setup_js))
         .route("/assets/setup.css", get(page_assets::setup_css))

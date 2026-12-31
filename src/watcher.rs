@@ -905,6 +905,14 @@ fn build_pay_link_payload(
             );
         }
     }
+    let answers = crate::pay_links::parse_metadata_answers(&meta);
+    if !answers.is_empty() {
+        if let Some(map) = pay_link_obj.as_object_mut() {
+            if let Ok(val) = serde_json::to_value(&answers) {
+                map.insert("answers".into(), val);
+            }
+        }
+    }
     serde_json::json!({
         "event": event,
         "invoice_id": invoice.id,

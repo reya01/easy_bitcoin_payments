@@ -210,6 +210,12 @@ static_asset!(
     include_bytes!("../../assets/pay-cart.js")
 );
 static_asset!(
+    PAY_PAGE_JS,
+    JS,
+    NO_CACHE,
+    include_bytes!("../../assets/pay-page.js")
+);
+static_asset!(
     EMBED_JS,
     JS,
     NO_CACHE,
@@ -266,6 +272,10 @@ pub async fn pay_qty_js(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Re
 
 pub async fn pay_cart_js(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Response {
     PAY_CART_JS.respond_versioned(&headers, q.v.as_deref())
+}
+
+pub async fn pay_page_js(Query(q): Query<VersionQuery>, headers: HeaderMap) -> Response {
+    PAY_PAGE_JS.respond_versioned(&headers, q.v.as_deref())
 }
 
 /// Optional self-hosted Pay Page button embed script (`/assets/embed.js`).

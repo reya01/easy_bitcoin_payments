@@ -22,7 +22,7 @@ use crate::invoice::{self, NewInvoice};
 use crate::pay_links::{self, CreatePayLink, PayLink};
 use crate::routes::manual_invoices::issue_lightning;
 use crate::routes::page_assets::{
-    etag_header, etag_matches_version, if_none_match, VersionQuery, IMMUTABLE_CACHE,
+    etag_header, etag_matches_version, if_none_match, IMMUTABLE_CACHE,
 };
 use crate::routes::AppState;
 use crate::store;
@@ -95,18 +95,18 @@ enum ImageCacheLookup {
 struct PayLinkImageCacheInner {
     generation: u64,
     enabled: Option<bool>,
-    /// Bounded set (≤ 50 slugs) of active links that currently have a photo.
-    /// Allows arbitrary 404 slug probes to be rejected without hitting SQLite
+    /// Bounded set (≤ 50 × 5 = 250 entries) of active `(slug, slot)` photo pairs.
+    /// Allows arbitrary 404 slug/slot probes to be rejected without hitting SQLite
     /// and without storing attacker-supplied strings in memory.
-    active_photo_slugs: Option<HashSet<String>>,
-    entries: HashMap<String, Arc<CachedPayLinkImage>>,
-    order: VecDeque<String>,
+    active_photo_slots: Option<HashSet<(String, u8)>>,
+    entries: HashMap<(String, u8), Arc<CachedPayLinkImage>>,
+    order: VecDeque<(String, u8)>,
     total_bytes: usize,
 }
 
-/// Per-`AppState` bounded cache for active Pay Page item photos.
-/// Tracks the global enabled flag and the bounded set of active photo slugs
-/// (≤ 50 entries) so disabled/missing probes never touch SQLite and never
+/// Per-`AppState` bounded cache for active Pay Page item photos (cover + gallery).
+/// Tracks the global enabled flag and the bounded set of active `(slug, slot)`
+/// entries (≤ 250) so disabled/missing probes never touch SQLite and never
 /// evict real catalog photos.
 #[derive(Clone, Default)]
 pub struct PayLinkImageCache {
@@ -118,19 +118,20 @@ impl PayLinkImageCache {
         Self::default()
     }
 
-    fn lookup(&self, slug: &str) -> ImageCacheLookup {
+    fn lookup(&self, slug: &str, slot: u8) -> ImageCacheLookup {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         if guard.enabled == Some(false) {
             return ImageCacheLookup::NotFound;
         }
+        let key = (slug.to_string(), slot);
         if guard.enabled == Some(true) {
-            if let Some(img) = guard.entries.get(slug) {
+            if let Some(img) = guard.entries.get(&key) {
                 return ImageCacheLookup::Hit(img.clone());
             }
             if guard
-                .active_photo_slugs
+                .active_photo_slots
                 .as_ref()
-                .is_some_and(|set| !set.contains(slug))
+                .is_some_and(|set| !set.contains(&key))
             {
                 return ImageCacheLookup::NotFound;
             }
@@ -142,7 +143,7 @@ impl PayLinkImageCache {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if guard.generation == generation {
             guard.enabled = Some(false);
-            guard.active_photo_slugs = None;
+            guard.active_photo_slots = None;
             guard.entries.clear();
             guard.order.clear();
             guard.total_bytes = 0;
@@ -152,20 +153,20 @@ impl PayLinkImageCache {
     fn populate_if_unchanged(
         &self,
         generation: u64,
-        active_slugs: HashSet<String>,
-        loaded: Option<(String, Arc<CachedPayLinkImage>)>,
+        active_slots: HashSet<(String, u8)>,
+        loaded: Option<((String, u8), Arc<CachedPayLinkImage>)>,
     ) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if guard.generation != generation {
             return;
         }
         guard.enabled = Some(true);
-        guard.active_photo_slugs = Some(active_slugs);
-        if let Some((slug, img)) = loaded {
+        guard.active_photo_slots = Some(active_slots);
+        if let Some((key, img)) = loaded {
             let new_len = img.bytes.len();
-            if let Some(prev) = guard.entries.remove(&slug) {
+            if let Some(prev) = guard.entries.remove(&key) {
                 guard.total_bytes = guard.total_bytes.saturating_sub(prev.bytes.len());
-                guard.order.retain(|k| k != &slug);
+                guard.order.retain(|k| k != &key);
             }
             while !guard.entries.is_empty()
                 && (guard.entries.len() >= MAX_CACHED_IMAGES
@@ -179,9 +180,9 @@ impl PayLinkImageCache {
                     break;
                 }
             }
-            guard.order.push_back(slug.clone());
+            guard.order.push_back(key.clone());
             guard.total_bytes = guard.total_bytes.saturating_add(new_len);
-            guard.entries.insert(slug, img);
+            guard.entries.insert(key, img);
         }
     }
 
@@ -191,23 +192,48 @@ impl PayLinkImageCache {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.generation = guard.generation.wrapping_add(1);
         guard.enabled = None;
-        guard.active_photo_slugs = None;
+        guard.active_photo_slots = None;
         guard.entries.clear();
         guard.order.clear();
         guard.total_bytes = 0;
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ImageQuery {
+    #[serde(default)]
+    pub v: Option<String>,
+    #[serde(default)]
+    pub n: Option<u8>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ImageUploadQuery {
+    #[serde(default)]
+    pub slot: Option<u8>,
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ImageDeleteQuery {
+    #[serde(default)]
+    pub slot: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
-pub struct PaySubmit {
+pub struct ReorderImagesRequest {
+    pub order: Vec<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PublicLinkQuery {
     #[serde(default)]
-    pub preset: Option<String>,
-    #[serde(default)]
-    pub amount: Option<String>,
-    #[serde(default)]
-    pub quantity: Option<String>,
-    #[serde(default)]
-    pub note: Option<String>,
+    pub waitlist: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct WaitlistSubmit {
     #[serde(default)]
     pub contact_email: Option<String>,
     #[serde(default)]
@@ -216,6 +242,49 @@ pub struct PaySubmit {
     pub pow_challenge: Option<String>,
     #[serde(default)]
     pub pow_nonce: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct PaySubmit {
+    pub preset: Option<String>,
+    pub amount: Option<String>,
+    pub quantity: Option<String>,
+    pub note: Option<String>,
+    pub contact_email: Option<String>,
+    pub contact_handle: Option<String>,
+    pub pow_challenge: Option<String>,
+    pub pow_nonce: Option<String>,
+    pub answers: HashMap<String, String>,
+}
+
+const MAX_FORM_ANSWER_FIELDS: usize = 120;
+
+fn parse_pay_submit_pairs(pairs: Vec<(String, String)>) -> PaySubmit {
+    let mut out = PaySubmit::default();
+    for (k, v) in pairs {
+        match k.as_str() {
+            "preset" => out.preset = Some(v),
+            "amount" => out.amount = Some(v),
+            "quantity" => out.quantity = Some(v),
+            "note" => out.note = Some(v),
+            "contact_email" => out.contact_email = Some(v),
+            "contact_handle" => out.contact_handle = Some(v),
+            "pow_challenge" => out.pow_challenge = Some(v),
+            "pow_nonce" => out.pow_nonce = Some(v),
+            _ if k.starts_with("q_")
+                && k.len() <= 80
+                && out.answers.len() < MAX_FORM_ANSWER_FIELDS =>
+            {
+                let cut: String = v
+                    .chars()
+                    .take(pay_links::MAX_QUESTION_ANSWER_LEN * 2)
+                    .collect();
+                out.answers.insert(k, cut);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -224,20 +293,41 @@ pub struct CartQuery {
     pub i: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default)]
 pub struct CartSubmit {
-    #[serde(default)]
     pub items: String,
-    #[serde(default)]
     pub note: Option<String>,
-    #[serde(default)]
     pub contact_email: Option<String>,
-    #[serde(default)]
     pub contact_handle: Option<String>,
-    #[serde(default)]
     pub pow_challenge: Option<String>,
-    #[serde(default)]
     pub pow_nonce: Option<String>,
+    pub answers: HashMap<String, String>,
+}
+
+fn parse_cart_submit_pairs(pairs: Vec<(String, String)>) -> CartSubmit {
+    let mut out = CartSubmit::default();
+    for (k, v) in pairs {
+        match k.as_str() {
+            "items" => out.items = v,
+            "note" => out.note = Some(v),
+            "contact_email" => out.contact_email = Some(v),
+            "contact_handle" => out.contact_handle = Some(v),
+            "pow_challenge" => out.pow_challenge = Some(v),
+            "pow_nonce" => out.pow_nonce = Some(v),
+            _ if k.starts_with("q_")
+                && k.len() <= 80
+                && out.answers.len() < MAX_FORM_ANSWER_FIELDS =>
+            {
+                let cut: String = v
+                    .chars()
+                    .take(pay_links::MAX_QUESTION_ANSWER_LEN * 2)
+                    .collect();
+                out.answers.insert(k, cut);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The rate-limit client key carried from middleware to the Pay Page handlers.
@@ -314,6 +404,12 @@ pub struct CreateLinkRequest {
     pub shipping_amount: Option<String>,
     #[serde(default)]
     pub shipping_note: Option<String>,
+    #[serde(default)]
+    pub custom_questions: Vec<pay_links::CustomQuestion>,
+    #[serde(default)]
+    pub opens_at: Option<i64>,
+    #[serde(default)]
+    pub allow_waitlist: bool,
 }
 
 fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
@@ -358,6 +454,18 @@ pub struct UpdateLinkRequest {
     pub shipping_amount: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub shipping_note: Option<Option<String>>,
+    #[serde(default)]
+    pub custom_questions: Option<Vec<pay_links::CustomQuestion>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub opens_at: Option<Option<i64>>,
+    #[serde(default)]
+    pub allow_waitlist: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminWaitlistResponse {
+    pub entries: Vec<pay_links::WaitlistEntry>,
+    pub count: usize,
 }
 
 fn default_currency() -> String {
@@ -499,18 +607,22 @@ fn not_found_no_store() -> Response {
 }
 
 /// `GET /pay/{slug}/image` — serve the sanitized PNG/JPEG/WebP item photo for
-/// an active public Pay Page (404 when Pay Pages are disabled, the link is
-/// paused/missing, or no photo is set).
+/// an active public Pay Page (`?n=0..4`, defaulting to cover slot `0`; 404 when
+/// Pay Pages are disabled, the link is paused/missing, or the slot is empty).
 pub async fn public_link_image(
     State(state): State<AppState>,
     Path(slug): Path<String>,
-    Query(q): Query<VersionQuery>,
+    Query(q): Query<ImageQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
+    let slot = q.n.unwrap_or(0);
+    if usize::from(slot) >= pay_links::MAX_PHOTOS_PER_LINK {
+        return Ok(not_found_no_store());
+    }
     let Ok(clean_slug) = pay_links::validate_slug(&slug) else {
         return Ok(not_found_no_store());
     };
-    let cached = match state.pay_link_image_cache.lookup(&clean_slug) {
+    let cached = match state.pay_link_image_cache.lookup(&clean_slug, slot) {
         ImageCacheLookup::Hit(img) => img,
         ImageCacheLookup::NotFound => return Ok(not_found_no_store()),
         ImageCacheLookup::Miss(generation) => {
@@ -521,16 +633,16 @@ pub async fn public_link_image(
                     if !pay_links::is_enabled(conn)? {
                         return Ok(None);
                     }
-                    let active_slugs = pay_links::list_active_photo_slugs(conn)?;
-                    let img = if active_slugs.contains(&slug_for_db) {
-                        pay_links::get_image_by_slug(conn, &slug_for_db)?
+                    let active_slots = pay_links::list_active_photo_slots(conn)?;
+                    let img = if active_slots.contains(&(slug_for_db.clone(), slot)) {
+                        pay_links::get_image_by_slug_slot(conn, &slug_for_db, slot)?
                     } else {
                         None
                     };
-                    Ok(Some((active_slugs, img)))
+                    Ok(Some((active_slots, img)))
                 })
                 .await?;
-            let Some((active_slugs, img_opt)) = loaded else {
+            let Some((active_slots, img_opt)) = loaded else {
                 state
                     .pay_link_image_cache
                     .populate_disabled_if_unchanged(generation);
@@ -540,8 +652,8 @@ pub async fn public_link_image(
                 img_opt.map(|img| Arc::new(CachedPayLinkImage::new(img.mime, img.bytes)));
             state.pay_link_image_cache.populate_if_unchanged(
                 generation,
-                active_slugs,
-                cached_opt.clone().map(|img| (clean_slug, img)),
+                active_slots,
+                cached_opt.clone().map(|img| ((clean_slug, slot), img)),
             );
             let Some(img) = cached_opt else {
                 return Ok(not_found_no_store());
@@ -726,6 +838,7 @@ fn open_limit_message(oldest_exp: Option<i64>, now: i64) -> String {
 pub async fn public_link(
     State(state): State<AppState>,
     Path(slug): Path<String>,
+    Query(q): Query<PublicLinkQuery>,
     headers: HeaderMap,
     axum::Extension(ClientIp(ip)): axum::Extension<ClientIp>,
 ) -> Result<Response, AppError> {
@@ -899,14 +1012,34 @@ pub async fn public_link(
         ));
     };
     let avail = pay_links::availability(&link, now);
-    let challenge = if !paused
-        && matches!(avail, pay_links::LinkAvailability::Available { .. })
-        && !is_plain_http_lan(&state.config, &headers, &ip)
-    {
-        state
-            .pow
-            .difficulty_for_link(&ip, open_count, open_for_link, now)
-            .map(|bits| crate::pow::issue_with_difficulty(&link.slug, now, bits))
+    let waitlist_status = match q.waitlist.as_deref().map(str::trim) {
+        Some("joined") => Some("joined"),
+        Some("already") => Some("already"),
+        Some("full") => Some("full"),
+        _ => None,
+    };
+    let is_waitlist_open = !paused
+        && link.allow_waitlist
+        && matches!(
+            avail,
+            pay_links::LinkAvailability::Scheduled { .. } | pay_links::LinkAvailability::SoldOut
+        );
+    let challenge = if !paused && !is_plain_http_lan(&state.config, &headers, &ip) {
+        if matches!(avail, pay_links::LinkAvailability::Available { .. }) {
+            state
+                .pow
+                .difficulty_for_link(&ip, open_count, open_for_link, now)
+                .map(|bits| crate::pow::issue_with_difficulty(&link.slug, now, bits))
+        } else if is_waitlist_open && waitlist_status.is_none() {
+            state
+                .pow
+                .difficulty_for_link(&ip, open_count, open_for_link, now)
+                .map(|bits| {
+                    crate::pow::issue_with_difficulty(&format!("wl:{}", link.slug), now, bits)
+                })
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -924,14 +1057,265 @@ pub async fn public_link(
             storefront_href: has_other_active.then_some("/pay"),
             cart_enabled,
             storefront_cart_enabled,
+            waitlist_status,
             ..Default::default()
         },
     );
-    if challenge.is_some() {
+    if challenge.is_some() || waitlist_status.is_some() {
         Ok(html_no_store_response(StatusCode::OK, html))
     } else {
         Ok(html_response(StatusCode::OK, html))
     }
+}
+
+/// `POST /pay/{slug}/waitlist` — add a validated email or X/Nostr handle to a
+/// scheduled drop or sold-out Pay Page's encrypted waitlist (PRG 303 redirect).
+pub async fn public_waitlist_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    axum::Extension(ClientIp(ip)): axum::Extension<ClientIp>,
+    Form(form): Form<WaitlistSubmit>,
+) -> Result<Response, AppError> {
+    let is_test = state.config.mode == "test";
+    if is_cross_site_post(&headers, &state.config.public_base_url) {
+        let path = format!("/pay/{slug}");
+        return Ok(cross_site_forbidden_response(&path, is_test));
+    }
+    let now = now_unix();
+    let (enabled, store_opt, link_opt, brand, paused, has_other_active, open_count, open_for_link) =
+        state
+            .db
+            .call(move |conn| {
+                let enabled = pay_links::is_enabled(conn)?;
+                if !enabled {
+                    return Ok((
+                        false,
+                        None,
+                        None,
+                        serde_json::Value::Null,
+                        false,
+                        false,
+                        0,
+                        0,
+                    ));
+                }
+                let link = pay_links::get_by_slug(conn, &slug)?;
+                let s = match &link {
+                    Some(l) => store::get(conn, &l.store_id)?,
+                    None => store::first(conn)?,
+                };
+                let brand = crate::brand::view(conn)?;
+                let paused = crate::shopkey::is_paused(conn)?;
+                let open_count = pay_links::count_open_invoices(conn, now)?;
+                let open_for_link = match &link {
+                    Some(l) => pay_links::count_open_invoices_for_link(conn, &l.id, now)?,
+                    None => 0,
+                };
+                let other_avail = match (&s, paused) {
+                    (Some(st), false) => pay_links::has_any_available_public(conn, &st.id, now)?,
+                    _ => false,
+                };
+                Ok((
+                    true,
+                    s,
+                    link,
+                    brand,
+                    paused,
+                    other_avail,
+                    open_count,
+                    open_for_link,
+                ))
+            })
+            .await?;
+
+    if !enabled {
+        return Ok(html_no_store_response(
+            StatusCode::NOT_FOUND,
+            pay_links::render_notice_html(
+                None,
+                None,
+                "Payment pages are not enabled",
+                "This server is not accepting payments through public pay pages right now.",
+                None,
+                None,
+                is_test,
+            ),
+        ));
+    }
+    let (action_href, action_label) = if has_other_active {
+        (Some("/pay"), Some("Browse available items"))
+    } else {
+        (None, None)
+    };
+    let store_name = store_opt.as_ref().map(|s| s.name.as_str());
+    let Some(link) = link_opt else {
+        return Ok(html_no_store_response(
+            StatusCode::NOT_FOUND,
+            pay_links::render_notice_html(
+                store_name,
+                brand["logo"].as_str(),
+                "Payment page not found",
+                "We couldn't find that payment page.",
+                action_href,
+                action_label,
+                is_test,
+            ),
+        ));
+    };
+    if !link.active {
+        return Ok(html_no_store_response(
+            StatusCode::NOT_FOUND,
+            pay_links::render_notice_html(
+                store_name,
+                brand["logo"].as_str(),
+                &format!("{} is paused", link.title),
+                "This payment page is paused right now. Please check back later.",
+                action_href,
+                action_label,
+                is_test,
+            ),
+        ));
+    }
+    let Some(s) = store_opt else {
+        return Ok(html_no_store_response(
+            StatusCode::NOT_FOUND,
+            pay_links::render_notice_html(
+                None,
+                None,
+                "Payment page not found",
+                "We couldn't find that payment page.",
+                None,
+                None,
+                is_test,
+            ),
+        ));
+    };
+
+    let avail = pay_links::availability(&link, now);
+    if !paused && matches!(avail, pay_links::LinkAvailability::Available { .. }) {
+        // Item is already live / back in stock — redirect directly so the buyer can purchase.
+        return Ok(Redirect::to(&format!("/pay/{}", link.slug)).into_response());
+    }
+
+    let plain_lan = is_plain_http_lan(&state.config, &headers, &ip);
+    let render_wl_err = |status: StatusCode, msg: &str| {
+        let eval_now = now_unix();
+        let challenge = if !paused
+            && link.allow_waitlist
+            && matches!(
+                pay_links::availability(&link, eval_now),
+                pay_links::LinkAvailability::Scheduled { .. }
+                    | pay_links::LinkAvailability::SoldOut
+            )
+            && !plain_lan
+        {
+            state
+                .pow
+                .difficulty_for_link(&ip, open_count, open_for_link, eval_now)
+                .map(|bits| {
+                    crate::pow::issue_with_difficulty(&format!("wl:{}", link.slug), eval_now, bits)
+                })
+        } else {
+            None
+        };
+        let html = pay_links::render_link_html_with_opts(
+            &s.name,
+            brand["logo"].as_str(),
+            &link,
+            pay_links::RenderLinkOpts {
+                is_test_mode: is_test,
+                paused,
+                error_msg: Some(msg),
+                pow: challenge.as_ref(),
+                now: Some(eval_now),
+                contact_email: form.contact_email.as_deref(),
+                contact_handle: form.contact_handle.as_deref(),
+                server_max_sats: Some(state.config.max_invoice_sats),
+                storefront_href: has_other_active.then_some("/pay"),
+                ..Default::default()
+            },
+        );
+        html_no_store_response(status, html)
+    };
+
+    if paused {
+        return Ok(render_wl_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Payments are paused right now. Please try again later.",
+        ));
+    }
+    if !link.allow_waitlist
+        || !matches!(
+            avail,
+            pay_links::LinkAvailability::Scheduled { .. } | pay_links::LinkAvailability::SoldOut
+        )
+    {
+        return Ok(render_wl_err(
+            StatusCode::CONFLICT,
+            "The waitlist is not open for this item right now.",
+        ));
+    }
+
+    let contact = match pay_links::validate_buyer_contact(
+        true,
+        form.contact_email.as_deref(),
+        form.contact_handle.as_deref(),
+    ) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return Ok(render_wl_err(
+                StatusCode::BAD_REQUEST,
+                "Enter an email address, a Nostr npub1… (White Noise chat), or an X @handle to join the waitlist.",
+            ));
+        }
+        Err(AppError::BadRequest(msg)) => return Ok(render_wl_err(StatusCode::BAD_REQUEST, &msg)),
+        Err(e) => return Err(e),
+    };
+
+    let pow_required = !plain_lan
+        && state
+            .pow
+            .needs_challenge_for_link(&ip, open_count, open_for_link, now);
+    state.pow.note_attempt(&ip, now);
+    if pow_required {
+        let pow_scope = format!("wl:{}", link.slug);
+        let outcome = match (form.pow_challenge.as_deref(), form.pow_nonce.as_deref()) {
+            (Some(challenge), Some(nonce)) => {
+                crate::pow::verify_outcome(&pow_scope, challenge, nonce, now)
+            }
+            _ => crate::pow::VerifyOutcome::Invalid,
+        };
+        match outcome {
+            crate::pow::VerifyOutcome::Valid => {}
+            crate::pow::VerifyOutcome::Expired => {
+                return Ok(render_wl_err(
+                    StatusCode::BAD_REQUEST,
+                    "The quick anti-spam check expired while this page was open. Please wait a moment and try again.",
+                ));
+            }
+            crate::pow::VerifyOutcome::Invalid => {
+                return Ok(render_wl_err(
+                    StatusCode::BAD_REQUEST,
+                    "Please wait a moment for the quick anti-spam check below to finish, then try again.",
+                ));
+            }
+        }
+    }
+
+    let store_id = s.id.clone();
+    let link_id = link.id.clone();
+    let slug_clean = link.slug.clone();
+    let outcome = state
+        .db
+        .call(move |conn| pay_links::add_waitlist_entry(conn, &store_id, &link_id, &contact, now))
+        .await?;
+    let param = match outcome {
+        pay_links::WaitlistJoinOutcome::Added => "joined",
+        pay_links::WaitlistJoinOutcome::AlreadyJoined => "already",
+        pay_links::WaitlistJoinOutcome::Full => "full",
+    };
+    Ok(Redirect::to(&format!("/pay/{slug_clean}?waitlist={param}")).into_response())
 }
 
 /// Block drive-by cross-site POSTs (e.g. a hidden form on an attacker's page
@@ -1077,8 +1461,9 @@ pub async fn public_submit(
     headers: axum::http::HeaderMap,
     Path(slug): Path<String>,
     axum::Extension(ClientIp(ip)): axum::Extension<ClientIp>,
-    Form(form): Form<PaySubmit>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Result<Response, AppError> {
+    let form = parse_pay_submit_pairs(pairs);
     let is_test = state.config.mode == "test";
     if is_cross_site_post(&headers, &state.config.public_base_url) {
         let path = format!("/pay/{slug}");
@@ -1314,6 +1699,7 @@ pub async fn public_submit(
                     contact_email: form.contact_email.as_deref(),
                     contact_handle: form.contact_handle.as_deref(),
                     note: form.note.as_deref(),
+                    answers: Some(&form.answers),
                     amount: form.amount.as_deref(),
                     preset: form.preset.as_deref(),
                     quantity: submitted_qty,
@@ -1322,6 +1708,7 @@ pub async fn public_submit(
                     cart_enabled,
                     storefront_cart_enabled,
                     open_limit_hit,
+                    waitlist_status: None,
                 },
             );
             let mut resp = html_no_store_response(status, html);
@@ -1339,7 +1726,9 @@ pub async fn public_submit(
     let render_err = |status: StatusCode, msg: &str| render_err_for(&link, status, Some(msg));
     let render_avail_err = |current: &PayLink, err: pay_links::AvailabilityError| {
         let msg = match err {
-            pay_links::AvailabilityError::Closed | pay_links::AvailabilityError::SoldOut => None,
+            pay_links::AvailabilityError::Closed
+            | pay_links::AvailabilityError::SoldOut
+            | pay_links::AvailabilityError::NotOpenYet { .. } => None,
             pay_links::AvailabilityError::InsufficientStock { .. } => Some(err.message()),
         };
         render_err_for(current, StatusCode::CONFLICT, msg.as_deref())
@@ -1383,6 +1772,12 @@ pub async fn public_submit(
         Err(AppError::BadRequest(msg)) => return Ok(render_err(StatusCode::BAD_REQUEST, &msg)),
         Err(e) => return Err(e),
     };
+    if let Err(err) = pay_links::validate_question_answers(&link, &form.answers, false) {
+        match err {
+            AppError::BadRequest(msg) => return Ok(render_err(StatusCode::BAD_REQUEST, &msg)),
+            other => return Err(other),
+        }
+    }
 
     let quote = if link.currency == "SATS" {
         None
@@ -1504,14 +1899,15 @@ pub async fn public_submit(
         Paused(String, bool),
         PriceChanged(Box<PayLink>),
         ContactRequired(Box<PayLink>),
+        QuestionsChanged(Box<PayLink>, String),
         QuantityPolicyChanged(Box<PayLink>),
         Unavailable(Box<PayLink>, pay_links::AvailabilityError),
     }
 
     // Fetch a fresh address and atomically re-check global toggles, link
-    // state, price/currency, contact requirement, quantity policy,
-    // availability, open caps, address uniqueness, insert, and source tagging
-    // inside one SQLite transaction. Retry once if an address collides
+    // state, price/currency, contact requirement, custom questions, quantity
+    // policy, availability, open caps, address uniqueness, insert, and source
+    // tagging inside one SQLite transaction. Retry once if an address collides
     // concurrently.
     let mut created_label: Option<String> = None;
     let public_base_trimmed = state
@@ -1548,6 +1944,7 @@ pub async fn public_submit(
         };
         let store_id = s.id.clone();
         let raw_note_for_tx = form.note.clone();
+        let raw_answers_for_tx = form.answers.clone();
         let link_id_for_cap = link.id.clone();
         let expected_fixed_for_tx = link.fixed_amount.clone();
         let expected_shipping_for_tx = link.shipping_amount.clone();
@@ -1587,6 +1984,14 @@ pub async fn public_submit(
                 if fresh.require_contact && contact_for_tx.is_none() {
                     return Ok(InsertOutcome::ContactRequired(Box::new(fresh)));
                 }
+                let fresh_answers =
+                    match pay_links::validate_question_answers(&fresh, &raw_answers_for_tx, false) {
+                        Ok(a) => a,
+                        Err(AppError::BadRequest(msg)) => {
+                            return Ok(InsertOutcome::QuestionsChanged(Box::new(fresh), msg));
+                        }
+                        Err(e) => return Err(e),
+                    };
                 let qty_allowed = qty_for_tx == 1
                     || (fresh.fixed_amount.is_some()
                         && fresh.allow_quantity
@@ -1646,6 +2051,11 @@ pub async fn public_submit(
                         "pay_link_shipping_currency".into(),
                         serde_json::Value::String(fresh.currency.clone()),
                     );
+                }
+                if !fresh_answers.is_empty() {
+                    if let Ok(val) = serde_json::to_value(&fresh_answers) {
+                        metadata.insert("pay_link_answers".into(), val);
+                    }
                 }
                 if fresh.is_store_item() {
                     metadata.insert("pay_link_track_order".into(), serde_json::Value::Bool(true));
@@ -1803,6 +2213,9 @@ pub async fn public_submit(
                     StatusCode::BAD_REQUEST,
                     Some("Enter an email address, a Nostr npub1… (White Noise chat), or an X @handle so the seller can reach you."),
                 ));
+            }
+            Ok(InsertOutcome::QuestionsChanged(fresh, msg)) => {
+                return Ok(render_err_for(&fresh, StatusCode::CONFLICT, Some(&msg)));
             }
             Ok(InsertOutcome::QuantityPolicyChanged(fresh)) => {
                 let msg = if fresh.allow_quantity {
@@ -2043,6 +2456,21 @@ fn evaluate_cart_inputs(
                 notices.push(format!(
                     "{} is closed and was removed from your cart.",
                     link.title
+                ));
+                strict_error.get_or_insert_with(|| {
+                    (
+                        StatusCode::CONFLICT,
+                        "Your cart changed while you were checking out — review the updated items below."
+                            .to_string(),
+                    )
+                });
+                continue;
+            }
+            pay_links::LinkAvailability::Scheduled { opens_at } => {
+                notices.push(format!(
+                    "{} opens on {} and was removed from your cart.",
+                    link.title,
+                    pay_links::format_utc_timestamp(opens_at)
                 ));
                 strict_error.get_or_insert_with(|| {
                     (
@@ -2362,8 +2790,9 @@ pub async fn public_cart_submit(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     axum::Extension(ClientIp(ip)): axum::Extension<ClientIp>,
-    Form(form): Form<CartSubmit>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Result<Response, AppError> {
+    let form = parse_cart_submit_pairs(pairs);
     let is_test = state.config.mode == "test";
     if is_cross_site_post(&headers, &state.config.public_base_url) {
         return Ok(cross_site_forbidden_response("/pay/cart", is_test));
@@ -2512,6 +2941,7 @@ pub async fn public_cart_submit(
                 contact_email: form.contact_email.as_deref(),
                 contact_handle: form.contact_handle.as_deref(),
                 note: form.note.as_deref(),
+                answers: Some(&form.answers),
                 had_query_items: true,
                 open_limit_hit,
             },
@@ -2670,6 +3100,22 @@ pub async fn public_cart_submit(
         }
         Err(e) => return Err(e),
     };
+    for it in &eval.review_items {
+        if let Err(err) = pay_links::validate_question_answers(&it.link, &form.answers, true) {
+            match err {
+                AppError::BadRequest(msg) => {
+                    return Ok(render_cart_err(
+                        &eval.review_items,
+                        &eval.notices,
+                        StatusCode::BAD_REQUEST,
+                        Some(&msg),
+                        false,
+                    ));
+                }
+                other => return Err(other),
+            }
+        }
+    }
 
     let cart_currency = eval.review_items[0].link.currency.clone();
     let quote = if cart_currency == "SATS" {
@@ -2872,6 +3318,7 @@ pub async fn public_cart_submit(
         };
         let store_id = s.id.clone();
         let raw_note_for_tx = form.note.clone();
+        let raw_answers_for_tx = form.answers.clone();
         let contact_for_tx = buyer_contact.clone();
         let est_price_for_tx = est_price_meta.clone();
         let public_base_for_tx = public_base_trimmed.clone();
@@ -2893,6 +3340,7 @@ pub async fn public_cart_submit(
                 }
 
                 let mut fresh_links: Vec<(PayLink, u32)> = Vec::with_capacity(expected_for_tx.len());
+                let mut fresh_answers: Vec<pay_links::QuestionAnswer> = Vec::new();
                 let mut any_fresh_contact = false;
                 let mut any_fresh_note = false;
                 let mut any_fresh_store = expected_for_tx.len() > 1;
@@ -2953,6 +3401,25 @@ pub async fn public_cart_submit(
                             updated.notices,
                             updated.open_scope_count,
                         ));
+                    }
+                    match pay_links::validate_question_answers(&fresh, &raw_answers_for_tx, true) {
+                        Ok(mut item_answers) => fresh_answers.append(&mut item_answers),
+                        Err(AppError::BadRequest(msg)) => {
+                            let updated = evaluate_cart_inputs(
+                                &tx,
+                                &store_id,
+                                &parsed_for_tx,
+                                tx_now,
+                                max_sats,
+                            )?;
+                            return Ok(CartInsertOutcome::CartChanged(
+                                msg,
+                                updated.review_items,
+                                updated.notices,
+                                updated.open_scope_count,
+                            ));
+                        }
+                        Err(e) => return Err(e),
                     }
                     any_fresh_contact |= fresh.require_contact;
                     any_fresh_note |= fresh.allow_note;
@@ -3056,6 +3523,11 @@ pub async fn public_cart_submit(
                         "pay_link_shipping_currency".into(),
                         serde_json::Value::String(first_fresh.currency.clone()),
                     );
+                }
+                if !fresh_answers.is_empty() {
+                    if let Ok(val) = serde_json::to_value(&fresh_answers) {
+                        metadata.insert("pay_link_answers".into(), val);
+                    }
                 }
 
                 if any_fresh_store {
@@ -3378,6 +3850,9 @@ pub async fn admin_create(
         sort_order: req.sort_order,
         require_contact: req.require_contact,
         kind: req.kind,
+        custom_questions: req.custom_questions,
+        opens_at: req.opens_at,
+        allow_waitlist: req.allow_waitlist,
     };
     let created = state
         .db
@@ -3386,8 +3861,9 @@ pub async fn admin_create(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-/// `PATCH /api/v1/admin/pay-links/{id}` — update copy, price, flat shipping, return page,
-/// quantity, stock cap / restock, close date, storefront visibility, or sort order.
+/// `PATCH /api/v1/admin/pay-links/{id}` — update copy, price, flat shipping,
+/// custom questions, scheduled drop, waitlist, return page, quantity, stock cap /
+/// restock, close date, storefront visibility, or sort order.
 pub async fn admin_update(
     State(state): State<AppState>,
     auth: OwnerAuth,
@@ -3413,6 +3889,9 @@ pub async fn admin_update(
         sort_order: req.sort_order,
         require_contact: req.require_contact,
         kind: req.kind,
+        custom_questions: req.custom_questions,
+        opens_at: req.opens_at,
+        allow_waitlist: req.allow_waitlist,
     };
     let updated = state
         .db
@@ -3556,19 +4035,23 @@ pub async fn admin_handle_order(
 }
 
 /// `GET /api/v1/admin/pay-links/{id}/image` — serve a Pay Page's sanitized
-/// item photo to the signed-in owner dashboard (including paused Pay Pages or
-/// while public Pay Pages are turned off).
+/// item photo (`?n=0..4`, defaulting to cover slot `0`) to the signed-in owner
+/// dashboard (including paused Pay Pages or while public Pay Pages are turned off).
 pub async fn admin_get_image(
     State(state): State<AppState>,
     auth: OwnerAuth,
     Path(id): Path<String>,
-    Query(q): Query<VersionQuery>,
+    Query(q): Query<ImageQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
+    let slot = q.n.unwrap_or(0);
+    if usize::from(slot) >= pay_links::MAX_PHOTOS_PER_LINK {
+        return Ok(not_found_no_store());
+    }
     let store_id = auth.store.id.clone();
     let Some(img) = state
         .db
-        .call(move |conn| pay_links::get_image_by_id(conn, &store_id, &id))
+        .call(move |conn| pay_links::get_image_by_id_slot(conn, &store_id, &id, slot))
         .await?
     else {
         return Ok(not_found_no_store());
@@ -3608,12 +4091,31 @@ pub async fn admin_get_image(
 
 /// `POST /api/v1/admin/pay-links/{id}/image` — upload or replace a Pay Page item
 /// photo (sanitized PNG, JPEG, or WebP, max 250 KB).
+/// Defaults to cover slot `0`; pass `?mode=append` to add up to 5 photos or
+/// `?slot=0..4` to target a specific slot.
 pub async fn admin_set_image(
     State(state): State<AppState>,
     auth: OwnerAuth,
     Path(id): Path<String>,
+    Query(q): Query<ImageUploadQuery>,
     body: Bytes,
 ) -> Result<Json<PayLink>, AppError> {
+    let target = match q.mode.as_deref().map(str::trim) {
+        Some("append") => pay_links::ImageSlotTarget::Append,
+        Some("") | None => {
+            let slot = q.slot.unwrap_or(0);
+            if usize::from(slot) >= pay_links::MAX_PHOTOS_PER_LINK {
+                return Err(AppError::BadRequest(format!(
+                    "Photo slot must be between 0 and {}.",
+                    pay_links::MAX_PHOTOS_PER_LINK - 1
+                )));
+            }
+            pay_links::ImageSlotTarget::Slot(slot)
+        }
+        Some(_) => {
+            return Err(AppError::BadRequest("Invalid image upload mode.".into()));
+        }
+    };
     let image = pay_links::sanitize_item_image(&body)?;
     let store_id = auth.store.id.clone();
     let now = now_unix();
@@ -3621,7 +4123,8 @@ pub async fn admin_set_image(
     let updated = state
         .db
         .call(move |conn| {
-            let link = pay_links::store_sanitized_image(conn, &store_id, &id, &image, now)?;
+            let link =
+                pay_links::store_sanitized_image_slot(conn, &store_id, &id, target, &image, now)?;
             if link.is_some() {
                 img_cache.invalidate_all();
             }
@@ -3634,19 +4137,41 @@ pub async fn admin_set_image(
     Ok(Json(link))
 }
 
-/// `DELETE /api/v1/admin/pay-links/{id}/image` — remove a Pay Page's item photo.
+/// `DELETE /api/v1/admin/pay-links/{id}/image` — remove a Pay Page photo slot
+/// (`?slot=0..4`, defaulting to `0` and compacting remaining photos) or all
+/// photos (`?slot=all`).
 pub async fn admin_delete_image(
     State(state): State<AppState>,
     auth: OwnerAuth,
     Path(id): Path<String>,
+    Query(q): Query<ImageDeleteQuery>,
 ) -> Result<Json<PayLink>, AppError> {
+    let target = match q.slot.as_deref().map(str::trim) {
+        None | Some("") => pay_links::ImageDeleteTarget::Slot(0),
+        Some("all") => pay_links::ImageDeleteTarget::All,
+        Some(s) => {
+            let slot: u8 = s.parse().map_err(|_| {
+                AppError::BadRequest(format!(
+                    "Photo slot must be 'all' or 0..={}.",
+                    pay_links::MAX_PHOTOS_PER_LINK - 1
+                ))
+            })?;
+            if usize::from(slot) >= pay_links::MAX_PHOTOS_PER_LINK {
+                return Err(AppError::BadRequest(format!(
+                    "Photo slot must be 'all' or 0..={}.",
+                    pay_links::MAX_PHOTOS_PER_LINK - 1
+                )));
+            }
+            pay_links::ImageDeleteTarget::Slot(slot)
+        }
+    };
     let store_id = auth.store.id.clone();
     let now = now_unix();
     let img_cache = state.pay_link_image_cache.clone();
     let updated = state
         .db
         .call(move |conn| {
-            let link = pay_links::delete_image(conn, &store_id, &id, now)?;
+            let link = pay_links::delete_image_slot(conn, &store_id, &id, target, now)?;
             if link.is_some() {
                 img_cache.invalidate_all();
             }
@@ -3657,6 +4182,144 @@ pub async fn admin_delete_image(
         return Err(AppError::NotFound);
     };
     Ok(Json(link))
+}
+
+/// `POST /api/v1/admin/pay-links/{id}/images/reorder` — atomically reorder
+/// uploaded photos (`order` is a permutation of `0..N`, `order[0]` becomes cover).
+pub async fn admin_reorder_images(
+    State(state): State<AppState>,
+    auth: OwnerAuth,
+    Path(id): Path<String>,
+    Json(req): Json<ReorderImagesRequest>,
+) -> Result<Json<PayLink>, AppError> {
+    let store_id = auth.store.id.clone();
+    let now = now_unix();
+    let img_cache = state.pay_link_image_cache.clone();
+    let order = req.order;
+    let updated = state
+        .db
+        .call(move |conn| {
+            let link = pay_links::reorder_images(conn, &store_id, &id, &order, now)?;
+            if link.is_some() {
+                img_cache.invalidate_all();
+            }
+            Ok(link)
+        })
+        .await?;
+    let Some(link) = updated else {
+        return Err(AppError::NotFound);
+    };
+    Ok(Json(link))
+}
+
+/// `GET /api/v1/admin/pay-links/{id}/waitlist` — list decrypted waitlist signups
+/// for one Pay Page (owner only).
+pub async fn admin_list_waitlist(
+    State(state): State<AppState>,
+    auth: OwnerAuth,
+    Path(id): Path<String>,
+) -> Result<Json<AdminWaitlistResponse>, AppError> {
+    let store_id = auth.store.id.clone();
+    let entries = state
+        .db
+        .call(move |conn| {
+            if pay_links::get_by_id(conn, &store_id, &id)?.is_none() {
+                return Err(AppError::NotFound);
+            }
+            pay_links::list_waitlist_entries(conn, &store_id, &id)
+        })
+        .await?;
+    let count = entries.len();
+    Ok(Json(AdminWaitlistResponse { entries, count }))
+}
+
+/// `GET /api/v1/admin/pay-links/{id}/waitlist.csv` — export decrypted waitlist
+/// contacts as UTF-8 CSV (owner only, audited, `Cache-Control: no-store`).
+pub async fn admin_export_waitlist_csv(
+    State(state): State<AppState>,
+    auth: OwnerAuth,
+    Path(id): Path<String>,
+) -> Result<Response, AppError> {
+    use axum::http::header::CONTENT_DISPOSITION;
+
+    let store_id = auth.store.id.clone();
+    let (slug, entries) = state
+        .db
+        .call(move |conn| {
+            let Some(link) = pay_links::get_by_id(conn, &store_id, &id)? else {
+                return Err(AppError::NotFound);
+            };
+            let entries = pay_links::list_waitlist_entries(conn, &store_id, &id)?;
+            crate::audit::record(
+                conn,
+                &store_id,
+                "pay_link.waitlist_csv_exported",
+                Some(&link.slug),
+            )?;
+            Ok((link.slug, entries))
+        })
+        .await?;
+    let csv = pay_links::render_waitlist_csv(&entries);
+    let safe_slug: String = slug
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let disp = format!(
+        "attachment; filename=\"ebp-waitlist-{}.csv\"",
+        if safe_slug.is_empty() {
+            "item"
+        } else {
+            &safe_slug
+        }
+    );
+    Ok((
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/csv; charset=utf-8"),
+            ),
+            (
+                CONTENT_DISPOSITION,
+                HeaderValue::from_str(&disp).unwrap_or_else(|_| {
+                    HeaderValue::from_static("attachment; filename=\"ebp-waitlist.csv\"")
+                }),
+            ),
+            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        ],
+        csv,
+    )
+        .into_response())
+}
+
+/// `DELETE /api/v1/admin/pay-links/{id}/waitlist` — clear all waitlist signups
+/// for one Pay Page after notifying interested buyers (owner only, audited).
+pub async fn admin_clear_waitlist(
+    State(state): State<AppState>,
+    auth: OwnerAuth,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let store_id = auth.store.id.clone();
+    let removed = state
+        .db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            let Some(link) = pay_links::get_by_id(&tx, &store_id, &id)? else {
+                return Err(AppError::NotFound);
+            };
+            let removed = pay_links::clear_waitlist(&tx, &store_id, &id)?;
+            crate::audit::record(
+                &tx,
+                &store_id,
+                "pay_link.waitlist_cleared",
+                Some(&link.slug),
+            )?;
+            tx.commit()?;
+            Ok(removed)
+        })
+        .await?;
+    Ok(Json(serde_json::json!({ "removed": removed })))
 }
 
 /// `POST /api/v1/admin/pay-links/{id}/toggle` — pause or resume one payment link.
@@ -4090,6 +4753,9 @@ mod cross_site_tests {
         assert_eq!(req.kind, crate::pay_links::KIND_SIMPLE);
         assert_eq!(req.shipping_amount, None);
         assert_eq!(req.shipping_note, None);
+        assert!(req.custom_questions.is_empty());
+        assert_eq!(req.opens_at, None);
+        assert!(!req.allow_waitlist);
     }
 
     #[test]
@@ -4097,29 +4763,34 @@ mod cross_site_tests {
         let omitted: super::UpdateLinkRequest = serde_json::from_str("{}").unwrap();
         assert_eq!(omitted.fixed_amount, None);
         assert_eq!(omitted.stock_limit, None);
+        assert_eq!(omitted.opens_at, None);
         assert_eq!(omitted.closes_at, None);
         assert_eq!(omitted.return_url, None);
         assert_eq!(omitted.require_contact, None);
         assert_eq!(omitted.kind, None);
         assert_eq!(omitted.shipping_amount, None);
         assert_eq!(omitted.shipping_note, None);
+        assert_eq!(omitted.custom_questions, None);
+        assert_eq!(omitted.allow_waitlist, None);
 
         let cleared: super::UpdateLinkRequest = serde_json::from_str(
-            r#"{"stock_limit":null,"closes_at":null,"return_url":null,"shipping_amount":null,"shipping_note":null}"#,
+            r#"{"stock_limit":null,"opens_at":null,"closes_at":null,"return_url":null,"shipping_amount":null,"shipping_note":null}"#,
         )
         .unwrap();
         assert_eq!(cleared.stock_limit, Some(None));
+        assert_eq!(cleared.opens_at, Some(None));
         assert_eq!(cleared.closes_at, Some(None));
         assert_eq!(cleared.return_url, Some(None));
         assert_eq!(cleared.shipping_amount, Some(None));
         assert_eq!(cleared.shipping_note, Some(None));
 
         let set: super::UpdateLinkRequest = serde_json::from_str(
-            r#"{"fixed_amount":"19.50","stock_limit":25,"closes_at":1800000000,"return_url":"https://example.com/ok","sort_order":-5,"require_contact":true,"kind":"store","shipping_amount":"5.00","shipping_note":"US 48 states only"}"#,
+            r#"{"fixed_amount":"19.50","stock_limit":25,"opens_at":1790000000,"closes_at":1800000000,"return_url":"https://example.com/ok","sort_order":-5,"require_contact":true,"kind":"store","shipping_amount":"5.00","shipping_note":"US 48 states only","allow_waitlist":true,"custom_questions":[{"label":"Size","kind":"select","required":true,"options":["S","M","L"]}]}"#,
         )
         .unwrap();
         assert_eq!(set.fixed_amount.as_deref(), Some("19.50"));
         assert_eq!(set.stock_limit, Some(Some(25)));
+        assert_eq!(set.opens_at, Some(Some(1_790_000_000)));
         assert_eq!(set.closes_at, Some(Some(1_800_000_000)));
         assert_eq!(
             set.return_url,
@@ -4133,6 +4804,8 @@ mod cross_site_tests {
             set.shipping_note,
             Some(Some("US 48 states only".to_string()))
         );
+        assert_eq!(set.allow_waitlist, Some(true));
+        assert_eq!(set.custom_questions.as_ref().map(Vec::len), Some(1));
     }
 
     #[test]
@@ -4143,7 +4816,7 @@ mod cross_site_tests {
         assert_eq!(super::MAX_CACHED_IMAGE_BYTES, 8_388_608);
 
         let cache = super::PayLinkImageCache::new();
-        let gen0 = match cache.lookup("coffee") {
+        let gen0 = match cache.lookup("coffee", 0) {
             super::ImageCacheLookup::Miss(g) => g,
             _ => panic!("cold cache must miss"),
         };
@@ -4151,46 +4824,57 @@ mod cross_site_tests {
             "image/png",
             vec![0x89, b'P', b'N', b'G'],
         ));
-        let mut slugs = HashSet::new();
-        slugs.insert("coffee".to_string());
+        let mut slots = HashSet::new();
+        slots.insert(("coffee".to_string(), 0u8));
+        slots.insert(("coffee".to_string(), 1u8));
         cache.populate_if_unchanged(
             gen0,
-            slugs.clone(),
-            Some(("coffee".to_string(), img.clone())),
+            slots.clone(),
+            Some((("coffee".to_string(), 0u8), img.clone())),
         );
 
         assert!(matches!(
-            cache.lookup("coffee"),
+            cache.lookup("coffee", 0),
             super::ImageCacheLookup::Hit(_)
         ));
+        // Slot 1 is known active but not yet loaded -> Miss, not NotFound.
         assert!(matches!(
-            cache.lookup("unknown-slug"),
+            cache.lookup("coffee", 1),
+            super::ImageCacheLookup::Miss(g) if g == gen0
+        ));
+        // Slot 2 or unknown slug -> NotFound without touching SQLite.
+        assert!(matches!(
+            cache.lookup("coffee", 2),
+            super::ImageCacheLookup::NotFound
+        ));
+        assert!(matches!(
+            cache.lookup("unknown-slug", 0),
             super::ImageCacheLookup::NotFound
         ));
 
         // Invalidating bumps generation so stale cold reads cannot repopulate either enabled or disabled.
         cache.invalidate_all();
-        let gen1 = match cache.lookup("coffee") {
+        let gen1 = match cache.lookup("coffee", 0) {
             super::ImageCacheLookup::Miss(g) => g,
             _ => panic!("invalidated cache must miss"),
         };
         assert_ne!(gen0, gen1);
 
-        cache.populate_if_unchanged(gen0, slugs, Some(("coffee".to_string(), img)));
+        cache.populate_if_unchanged(gen0, slots, Some((("coffee".to_string(), 0u8), img)));
         assert!(matches!(
-            cache.lookup("coffee"),
+            cache.lookup("coffee", 0),
             super::ImageCacheLookup::Miss(g) if g == gen1
         ));
 
         cache.populate_disabled_if_unchanged(gen0);
         assert!(matches!(
-            cache.lookup("coffee"),
+            cache.lookup("coffee", 0),
             super::ImageCacheLookup::Miss(g) if g == gen1
         ));
 
         cache.populate_disabled_if_unchanged(gen1);
         assert!(matches!(
-            cache.lookup("coffee"),
+            cache.lookup("coffee", 0),
             super::ImageCacheLookup::NotFound
         ));
     }

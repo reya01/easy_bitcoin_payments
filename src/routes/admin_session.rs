@@ -514,7 +514,7 @@ pub(crate) async fn require_session(
 /// `signed_in_only` or the `LookedUpSession` stamped by `tag_brake_session`
 /// (verifying CSRF in memory) before falling back to a SQLite lookup, so
 /// middleware-guarded routes never execute two `admin_sessions` queries.
-pub(crate) struct AdminSession {
+pub struct AdminSession {
     pub(crate) token: String,
 }
 

@@ -62,7 +62,7 @@ pub(crate) async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(
 /// extraction runs, so unauthenticated requests with malformed query params
 /// return `401`/`404` (refunding `cred_global` and charging `forged_per_ip`)
 /// instead of `400 Bad Request`.
-pub(crate) struct AdminReadAuth;
+pub struct AdminReadAuth;
 
 impl axum::extract::FromRequestParts<AppState> for AdminReadAuth {
     type Rejection = AppError;

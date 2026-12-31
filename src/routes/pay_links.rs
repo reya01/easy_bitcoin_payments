@@ -920,6 +920,7 @@ pub async fn public_link(
                                 && matches!(
                                     pay_links::availability(other, now),
                                     pay_links::LinkAvailability::Available { .. }
+                                        | pay_links::LinkAvailability::Scheduled { .. }
                                 )
                         });
                         let other_cart_eligible = pub_links.iter().any(|other| {
@@ -1085,6 +1086,16 @@ pub async fn public_link(
         Ok(html_no_store_response(StatusCode::OK, html))
     } else {
         Ok(html_response(StatusCode::OK, html))
+    }
+}
+
+/// `GET /pay/{slug}/waitlist` — redirect cleanly to `/pay/{slug}` (or `/pay` if
+/// the slug is invalid) so refreshing or navigating back to a waitlist POST URL
+/// never lands on a raw HTTP 405 page.
+pub async fn public_waitlist_get(Path(slug): Path<String>) -> Response {
+    match pay_links::validate_slug(&slug) {
+        Ok(clean) => Redirect::to(&format!("/pay/{clean}")).into_response(),
+        Err(_) => Redirect::to("/pay").into_response(),
     }
 }
 
@@ -1489,13 +1500,14 @@ fn is_cross_site_post(headers: &axum::http::HeaderMap, public_base_url: &str) ->
 }
 
 fn cross_site_forbidden_response(path: &str, is_test: bool) -> Response {
-    let back_href = if path.starts_with("/pay/")
-        && path.len() <= 64
-        && path[5..]
+    let normalized = path.strip_suffix("/waitlist").unwrap_or(path);
+    let back_href = if normalized.starts_with("/pay/")
+        && normalized.len() <= 64
+        && normalized[5..]
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        Some(path)
+        Some(normalized)
     } else {
         None
     };
@@ -1559,6 +1571,7 @@ pub async fn public_submit(
         open_for_link,
         still_open_for_ip,
         oldest_open_exp,
+        (wl_link, wl_total),
     ) = state
         .db
         .call(move |conn| {
@@ -1577,6 +1590,7 @@ pub async fn public_submit(
                     0,
                     Vec::new(),
                     None,
+                    (0, 0),
                 ));
             }
             let link = pay_links::get_by_slug(conn, &slug)?;
@@ -1590,6 +1604,11 @@ pub async fn public_submit(
             let open_for_link = match &link {
                 Some(l) => pay_links::count_open_invoices_for_link(conn, &l.id, now)?,
                 None => 0,
+            };
+            let wl_counts = if link.as_ref().is_some_and(|l| l.allow_waitlist) {
+                pay_links::count_waitlist_counts(conn, link.as_ref().map(|l| l.id.as_str()))?
+            } else {
+                (0, 0)
             };
             let still_open_for_ip =
                 pay_links::filter_still_open_invoice_ids(conn, &candidate_ip_open_db, now)?;
@@ -1615,6 +1634,7 @@ pub async fn public_submit(
                                 && matches!(
                                     pay_links::availability(other, now),
                                     pay_links::LinkAvailability::Available { .. }
+                                        | pay_links::LinkAvailability::Scheduled { .. }
                                 )
                         });
                         let other_cart_eligible = pub_links.iter().any(|other| {
@@ -1660,6 +1680,7 @@ pub async fn public_submit(
                 open_for_link,
                 still_open_for_ip,
                 oldest_open_exp,
+                wl_counts,
             ))
         })
         .await?;
@@ -1750,6 +1771,26 @@ pub async fn public_submit(
                     .pow
                     .difficulty_for_link(&ip, open_count, open_for_link, eval_now)
                     .map(|bits| crate::pow::issue_for_client(&current.slug, &ip, eval_now, bits))
+            } else if !paused
+                && current.allow_waitlist
+                && matches!(
+                    avail_cur,
+                    pay_links::LinkAvailability::Scheduled { .. }
+                        | pay_links::LinkAvailability::SoldOut
+                )
+                && !plain_lan
+            {
+                state
+                    .pow
+                    .difficulty_for_waitlist(&ip, wl_link, wl_total, eval_now)
+                    .map(|bits| {
+                        crate::pow::issue_for_client(
+                            &format!("wl:{}", current.slug),
+                            &ip,
+                            eval_now,
+                            bits,
+                        )
+                    })
             } else {
                 None
             };

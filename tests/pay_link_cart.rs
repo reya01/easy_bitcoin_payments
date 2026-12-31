@@ -2940,3 +2940,36 @@ async fn pay_link_five_photo_gallery_upload_reorder_delete_and_cache() {
         404
     );
 }
+
+#[tokio::test]
+async fn waitlist_get_redirects_cleanly_instead_of_405() {
+    let (base, _state, _store_id) = serve_with_rates(
+        Config::default(),
+        RateService::seeded_for_tests(&[("USD", 100_000.0)]),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Valid slug redirects cleanly to /pay/{slug} (303) instead of HTTP 405.
+    let valid = client
+        .get(format!("{base}/pay/limited-hat/waitlist"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(valid.status(), 303);
+    assert_eq!(valid.headers()["location"], "/pay/limited-hat");
+
+    // Invalid slug redirects cleanly to /pay instead of HTTP 405.
+    let bad = client
+        .get(format!("{base}/pay/bad%20slug!/waitlist"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 303);
+    assert_eq!(bad.headers()["location"], "/pay");
+}

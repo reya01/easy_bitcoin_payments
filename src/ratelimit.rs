@@ -422,14 +422,15 @@ fn safe_retry_href(path: &str) -> &str {
     ) {
         return path;
     }
-    if let Some(rest) = path.strip_prefix("/pay/") {
+    let normalized = path.strip_suffix("/waitlist").unwrap_or(path);
+    if let Some(rest) = normalized.strip_prefix("/pay/") {
         if !rest.is_empty()
             && rest.len() <= 64
             && rest
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
-            return path;
+            return normalized;
         }
     }
     if let Some(rest) = path.strip_prefix("/i/") {
@@ -455,17 +456,52 @@ fn safe_retry_href(path: &str) -> &str {
     "/pay"
 }
 
-/// Render a friendly self-contained HTML wait card for rate-limited (`429`) or
-/// temporarily busy (`503`) browser navigations (zero inline JS, strict CSP).
-pub fn html_wait_response(
+fn extract_safe_cart_query(raw_query: &str) -> Option<String> {
+    for pair in raw_query.split('&') {
+        if let Some(val) = pair.strip_prefix("i=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 512
+                && trimmed.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b',' || b == b':'
+                })
+                && crate::pay_links::parse_cart_spec(trimmed).is_ok()
+            {
+                return Some(format!("/pay/cart?i={trimmed}"));
+            }
+        }
+    }
+    None
+}
+
+fn safe_retry_href_for_req(req: &Request) -> String {
+    let base = safe_retry_href(req.uri().path());
+    if base == "/pay/cart" {
+        if let Some(with_items) = req.uri().query().and_then(extract_safe_cart_query) {
+            return with_items;
+        }
+        if let Some(with_items) = req
+            .headers()
+            .get(header::REFERER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|r| reqwest::Url::parse(r).ok())
+            .filter(|u| u.path() == "/pay/cart")
+            .and_then(|u| u.query().and_then(extract_safe_cart_query))
+        {
+            return with_items;
+        }
+    }
+    base.to_string()
+}
+
+fn html_wait_response_href(
     status: StatusCode,
     retry_after_secs: u64,
     title: &str,
     body: &str,
-    path: &str,
+    href: &str,
     action_label: &str,
 ) -> Response {
-    let href = safe_retry_href(path);
     let safe_html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
@@ -491,6 +527,20 @@ pub fn html_wait_response(
         .into_response()
 }
 
+/// Render a friendly self-contained HTML wait card for rate-limited (`429`) or
+/// temporarily busy (`503`) browser navigations (zero inline JS, strict CSP).
+pub fn html_wait_response(
+    status: StatusCode,
+    retry_after_secs: u64,
+    title: &str,
+    body: &str,
+    path: &str,
+    action_label: &str,
+) -> Response {
+    let href = safe_retry_href(path);
+    html_wait_response_href(status, retry_after_secs, title, body, href, action_label)
+}
+
 /// axum middleware for [`SmoothLimiter`]: 429 + Retry-After when over quota.
 /// Returns a styled HTML wait page for browser `GET` navigations and plain text
 /// for JSON/API callers.
@@ -507,12 +557,13 @@ pub async fn limit_smooth(
         let body = format!(
             "Too many requests arrived from this connection at once. Please wait about {wait} seconds, then try again."
         );
-        html_wait_response(
+        let href = safe_retry_href_for_req(&req);
+        html_wait_response_href(
             StatusCode::TOO_MANY_REQUESTS,
             wait,
             "Please wait a moment",
             &body,
-            req.uri().path(),
+            &href,
             "Try again",
         )
     } else {
@@ -538,13 +589,20 @@ pub async fn limit_smooth_html(
     } else {
         let wait = limiter.retry_after_secs;
         let body = format!("Please wait about {wait} seconds, then go back and try again.");
-        html_wait_response(
+        let is_waitlist = req.uri().path().ends_with("/waitlist");
+        let (title, action) = if is_waitlist {
+            ("Too many waitlist attempts", "Back to item page")
+        } else {
+            ("Too many payment attempts", "Back to payment page")
+        };
+        let href = safe_retry_href_for_req(&req);
+        html_wait_response_href(
             StatusCode::TOO_MANY_REQUESTS,
             wait,
-            "Too many payment attempts",
+            title,
             &body,
-            req.uri().path(),
-            "Back to payment page",
+            &href,
+            action,
         )
     }
 }
@@ -1313,10 +1371,17 @@ mod tests {
 
         assert_eq!(safe_retry_href("/pay"), "/pay");
         assert_eq!(safe_retry_href("/pay/coffee"), "/pay/coffee");
+        assert_eq!(safe_retry_href("/pay/drop-hat/waitlist"), "/pay/drop-hat");
+        assert_eq!(safe_retry_href("/pay/bad/path/waitlist"), "/pay");
         assert_eq!(safe_retry_href("/pay/cart"), "/pay/cart");
         assert_eq!(safe_retry_href("/i/inv_abc123"), "/i/inv_abc123");
         assert_eq!(safe_retry_href("/r/rcpt_deadbeef"), "/r/rcpt_deadbeef");
         assert_eq!(safe_retry_href("/pay/coffee?x=1"), "/pay");
         assert_eq!(safe_retry_href("//evil.example/pay"), "/pay");
+        assert_eq!(
+            extract_safe_cart_query("i=coffee:2,mug:1"),
+            Some("/pay/cart?i=coffee:2,mug:1".to_string())
+        );
+        assert_eq!(extract_safe_cart_query("i=<script>"), None);
     }
 }

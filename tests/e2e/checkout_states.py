@@ -744,6 +744,51 @@ def main():
             [{"status": "paid", "receipt_url": VALID_RCPT}],
             c_store_paid_contact_and_primary_receipt,
         )
+
+        def c_late_json_error_after_paid(a, pr):
+            pg = a["page"]; pg.wait_for_timeout(800)
+            has(a, pr, "late /json failure must not clobber Paid status", "Paid. Thank you")
+            if a["card"]():
+                pr.append("pay card must stay hidden after late /json failure on paid invoice")
+        ok &= run_case(
+            pw,
+            "late /json failure after /status already settled as paid: never overwrites Paid status",
+            "abort",
+            [{"status": "paid", "receipt_url": VALID_RCPT}],
+            c_late_json_error_after_paid,
+            json_delay_ms=600,
+        )
+
+        def c_429_load_recovers_preserves_underpaid(a, pr):
+            pg = a["page"]; pg.wait_for_timeout(1800)
+            has(a, pr, "underpaid banner survives 429 recovery", "Part paid: 1,000 sats to go")
+            if not a["card"]():
+                pr.append("pay card must stay visible for open underpaid invoice")
+        ok &= run_case(
+            pw,
+            "initial /json 429 on underpaid invoice: recovery preserves part-paid banner instead of resetting to Waiting",
+            [429, invoice(status="underpaid", amount_sats=1500, received_sats=500, remaining_sats=1000, topup_window_open=True, topup_closes_at_unix=int(time.time()) + 600)],
+            [{"status": "underpaid", "amount_sats": 1500, "received_sats": 500, "remaining_sats": 1000, "topup_window_open": True, "topup_closes_at_unix": int(time.time()) + 600}],
+            c_429_load_recovers_preserves_underpaid,
+        )
+
+        def c_underpaid_offline_topup_expiry(a, pr):
+            pg = a["page"]; pg.wait_for_timeout(4500)
+            if a["card"]():
+                pr.append("pay card must hide once top-up window expires while offline")
+            has(a, pr, "part-paid offline expiry warning", "top-up window appears to have ended while offline")
+            has(a, pr, "quotes invoice reference id", "inv_part_off")
+        ok &= run_case(
+            pw,
+            "part-paid checkout offline past topup_closes_at_unix: hides QR and quotes invoice ref",
+            invoice(status="underpaid", amount_sats=1500, expires_at_unix=int(time.time()) + 600),
+            [
+                {"status": "underpaid", "amount_sats": 1500, "received_sats": 500, "remaining_sats": 1000, "topup_window_open": True, "topup_closes_at_unix": int(time.time()) - 10},
+                "abort",
+            ],
+            c_underpaid_offline_topup_expiry,
+            inv_id="inv_part_off",
+        )
     print(f"SHARD_SUMMARY shard={_SHARD['k']}/{_SHARD['n']} ran={_SHARD['ran']} total={_SHARD['i']}")
     sys.exit(0 if ok else 1)
 

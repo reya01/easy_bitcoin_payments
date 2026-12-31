@@ -557,7 +557,7 @@ async fn finalize_pay_link_invoice(
         ip,
         invoice_id.clone(),
         expires_at,
-        now_unix(),
+        crate::util::now_unix(),
     );
 
     let bolt11_desc = pay_links::bolt11_description_for_label(default_label);

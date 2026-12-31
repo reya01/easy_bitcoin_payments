@@ -35,14 +35,26 @@ set -euo pipefail
 export LC_ALL=C
 
 _script_dir="$(cd -P "$(dirname "$0")" && pwd -P)"
+_base_dir="$(cd -P "$_script_dir/.." && pwd -P)"
 _host_lib_dir="$_script_dir/lib"
 _host_lib="$_host_lib_dir/host-common.sh"
 if [ "$(id -u)" = 0 ]; then
   _ebp_uid="${EBP_CONTAINER_UID:-10001}"
-  for _p in "$_host_lib_dir" "$_host_lib"; do
+  _base_uid=""
+  for _p in "$_base_dir" "$_script_dir" "$_host_lib_dir" "$_host_lib"; do
     [ ! -L "$_p" ] || { printf 'Stopped: refusing symlink %s\nNothing was changed.\n' "$_p" >&2; exit 1; }
+    if [ "$_p" = "$_host_lib" ]; then
+      [ -f "$_p" ] || { printf 'Stopped: %s is not a regular file\nNothing was changed.\n' "$_p" >&2; exit 1; }
+    else
+      [ -d "$_p" ] || { printf 'Stopped: %s is not a directory\nNothing was changed.\n' "$_p" >&2; exit 1; }
+    fi
     _uid="$(stat -c %u "$_p" 2>/dev/null || echo "$_ebp_uid")"
     [ "$_uid" != "$_ebp_uid" ] || { printf 'Stopped: refusing container-owned %s\nNothing was changed.\n' "$_p" >&2; exit 1; }
+    if [ -z "$_base_uid" ]; then
+      _base_uid="$_uid"
+    elif [ "$_uid" != "$_base_uid" ] && [ "$_uid" != 0 ]; then
+      printf 'Stopped: refusing mixed-owner %s\nNothing was changed.\n' "$_p" >&2; exit 1
+    fi
     _mode="$(stat -c %a "$_p" 2>/dev/null || echo 777)"
     if [ "$_uid" = 0 ]; then
       (( (8#$_mode & 8#022) == 0 )) || { printf 'Stopped: %s must not be group/world-writable\nNothing was changed.\n' "$_p" >&2; exit 1; }
@@ -50,11 +62,11 @@ if [ "$(id -u)" = 0 ]; then
       (( (8#$_mode & 8#002) == 0 )) || { printf 'Stopped: %s must not be world-writable\nNothing was changed.\n' "$_p" >&2; exit 1; }
     fi
   done
-  unset _ebp_uid _p _uid _mode
+  unset _ebp_uid _base_uid _p _uid _mode
 fi
 # shellcheck source=scripts/lib/host-common.sh
 source "$_host_lib"
-unset _script_dir _host_lib_dir _host_lib
+unset _script_dir _base_dir _host_lib_dir _host_lib
 
 REPO="reya01/easy_bitcoin_payments"
 IMAGE_REPO="ghcr.io/${REPO}"
@@ -145,9 +157,10 @@ version_cmp() {
   echo 0
 }
 
-# Run git with hooks and fsmonitor disabled (M9).
+# Run git with hooks and fsmonitor disabled, and mark this verified install
+# folder as safe.directory so non-root installs work when run under sudo/root (M9).
 safe_git() {
-  git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
+  git -c safe.directory="$PWD" -c safe.directory="$(pwd -P)" -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
 }
 
 current_git_ref() {
@@ -163,16 +176,7 @@ set_env() {
 }
 unset_env() {
   [ ! -L .env ] || die ".env is a symlink; refusing to modify it" bad_env
-  [ -f .env ] || return 0
-  local tmp rc=0
-  tmp="$(umask 077 && mktemp .env.XXXXXX)"
-  grep -v "^$1=" .env > "$tmp" || rc=$?
-  if [ "$rc" -gt 1 ]; then
-    rm -f "$tmp"
-    return 1
-  fi
-  chmod --reference=.env "$tmp" 2>/dev/null || chmod 0600 "$tmp"
-  mv -f -T "$tmp" .env
+  host_unset_env "$@"
 }
 get_env() { [ -f .env ] && grep "^$1=" .env | tail -n 1 | cut -d= -f2- || true; }
 
@@ -330,6 +334,7 @@ usage() {
 
 main() {
   cd "$(dirname "$0")/.."
+  verify_root_dir "update" "$PWD" --with-git || exit 1
 
   local check_only="" assume_yes="" from_source="" allow_unknown="" version="" expect_digest="" verify_running="" prepare_only=""
   while [ "$#" -gt 0 ]; do
@@ -463,16 +468,19 @@ main() {
   status updating ok
 
   # 5. Switch. The folder's files move to the release's own files first.
-  local prev_ref
+  local prev_ref previous
   prev_ref="$(current_git_ref)"
-  safe_git -c advice.detachedHead=false checkout -q "$tag" || die "could not switch this folder to the release files (do you have local changes? run: git status)" checkout_failed
-  local previous
   previous="$(get_env EBP_IMAGE)"
-  set_env EBP_IMAGE "$ref"
+  [ ! -L .env ] || die ".env is a symlink; refusing to modify it" bad_env
+  safe_git -c advice.detachedHead=false checkout -q "$tag" || die "could not switch this folder to the release files (do you have local changes? run: git status)" checkout_failed
+  if ! set_env EBP_IMAGE "$ref"; then
+    if [ -n "$prev_ref" ]; then safe_git -c advice.detachedHead=false checkout -q "$prev_ref" || true; fi
+    die "could not update .env (is the disk full?)" bad_env
+  fi
   export EBP_IMAGE="$ref"
   if [ -n "$prepare_only" ]; then
     if ! docker compose pull ebp; then
-      if [ -n "$previous" ]; then set_env EBP_IMAGE "$previous"; else unset_env EBP_IMAGE; fi
+      if [ -n "$previous" ]; then set_env EBP_IMAGE "$previous" || true; else unset_env EBP_IMAGE || true; fi
       if [ -n "$prev_ref" ]; then safe_git -c advice.detachedHead=false checkout -q "$prev_ref" || true; fi
       say "Could not download the signed server image. The previous files and image setting were put back." >&2
       exit 1
@@ -483,7 +491,7 @@ main() {
     return
   fi
   if ! EBP_REQUIRE_PREBUILT=1 ./scripts/start.sh; then
-    if [ -n "$previous" ]; then set_env EBP_IMAGE "$previous"; else unset_env EBP_IMAGE; fi
+    if [ -n "$previous" ]; then set_env EBP_IMAGE "$previous" || true; else unset_env EBP_IMAGE || true; fi
     if [ -n "$prev_ref" ]; then safe_git -c advice.detachedHead=false checkout -q "$prev_ref" || true; fi
     say "The update did not finish. The previous files and image setting were put back." >&2
     say "Your data was not touched. Run ./scripts/start.sh to start the version you had." >&2
@@ -523,11 +531,15 @@ from_source_update() {
   local prev_ref previous
   prev_ref="$(current_git_ref)"
   previous="$(get_env EBP_IMAGE)"
+  [ ! -L .env ] || die ".env is a symlink; refusing to modify it" bad_env
   safe_git -c advice.detachedHead=false checkout -q "$tag" || die "could not switch this folder to the release files (do you have local changes? run: git status)" checkout_failed
-  unset_env EBP_IMAGE
+  if ! unset_env EBP_IMAGE; then
+    if [ -n "$prev_ref" ]; then safe_git -c advice.detachedHead=false checkout -q "$prev_ref" || true; fi
+    die "could not update .env (is the disk full?)" bad_env
+  fi
   unset EBP_IMAGE
   if ! ./scripts/start.sh; then
-    if [ -n "$previous" ]; then set_env EBP_IMAGE "$previous"; else unset_env EBP_IMAGE; fi
+    if [ -n "$previous" ]; then set_env EBP_IMAGE "$previous" || true; else unset_env EBP_IMAGE || true; fi
     if [ -n "$prev_ref" ]; then safe_git -c advice.detachedHead=false checkout -q "$prev_ref" || true; fi
     say "The build/update did not finish. The previous files and image setting were put back." >&2
     say "Your data was not touched. Run ./scripts/start.sh to start the version you had." >&2

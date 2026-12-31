@@ -458,7 +458,7 @@ class EBP_Gateway extends WC_Payment_Gateway {
 			$order_id,
 			function () use ( $order_id, $invoice_id, $invoice ) {
 				$order = wc_get_order( $order_id );
-				if ( ! $order || $this->id !== $order->get_payment_method() ) {
+				if ( ! ( $order instanceof WC_Order ) || $this->id !== $order->get_payment_method() ) {
 					return array( 'ignored' => 'unknown invoice' );
 				}
 				if ( EBP_Core::order_id_from_ref( isset( $invoice['order_id'] ) ? $invoice['order_id'] : '' ) !== $order->get_id() ) {

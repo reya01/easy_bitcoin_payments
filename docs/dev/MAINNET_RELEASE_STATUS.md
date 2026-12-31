@@ -145,12 +145,12 @@ Needs a real-money check or an answer from someone else:
   and `5.1` were completed on `v0.3.10-rc1` mainnet on 27 December 2026; see
   [INVOICE_DRILL.md](INVOICE_DRILL.md) and [INVOICE_DRILL_COVERAGE.md](INVOICE_DRILL_COVERAGE.md)).
   The 30-day soak and 1,000,000-sat volume gate are already complete.
-- Observe one native `barkd 0.9.1` scheduled delegated renewal on mainnet (now
+- Observe one native `barkd 0.9.3` scheduled delegated renewal on mainnet (now
   that EBP's hand-rolled renewal scheduler is retired).
 - Confirm one fresh restore from a `v0.3.7+` `.ebpbackup` (verifying Pay Pages,
   custom branding/logo, own-domain settings, and two-step sign-in coming back
   off cleanly).
-- Confirm settling an unclear transfer from `barkd 0.9.1` history on a live send.
+- Confirm settling an unclear transfer from `barkd 0.9.3` history on a live send.
 - Try one real on-chain sweep using the advanced CSV payout address pool (shipped in `v0.3.8-rc1`).
 - Lightning claims depend on mailbox notifications; a missed one stayed stuck
   for hours in the drills. Ask Second how claims are issued and whether a
@@ -178,8 +178,9 @@ Decisions for the owner:
 
 Use this in place of any signet-only line in the notes of a release:
 
-> Play money (signet) is the default. Real bitcoin can be switched on
-> (`EBP_MODE=live`, see `docs/START_HERE.md`) and has been used end to end on a
+> Fresh setup defaults to real bitcoin (mainnet) with an explicit experimental-software
+> warning; play money (signet) remains selectable on the setup screen or via
+> `EBP_MODE=test` (see `docs/START_HERE.md`). Real bitcoin has been used end to end on a
 > small scale: payments over Lightning and Ark, a WooCommerce shop, payouts to
 > the owner's own wallet, and a full emergency withdrawal. It is still
 > experimental. Use only an amount you can afford to lose, keep payments small

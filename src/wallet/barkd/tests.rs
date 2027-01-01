@@ -1115,6 +1115,83 @@ fn plain_ark_address_receive_is_credited_using_its_output_vtxo_as_the_dedupe_key
 }
 
 #[test]
+fn dedupe_keys_are_invariant_to_htlc_output_and_destination_reordering() {
+    // Multi-HTLC Lightning receive (MPP): reversed htlc_vtxos must produce the
+    // exact same dedupe key.
+    let ln_a: HistoryEntry = serde_json::from_str(
+        r#"{"id": 10, "status": "successful",
+            "subsystem": {"name": "lightning", "kind": "receive"},
+            "received_on": [{"destination": {"type": "invoice", "value": "lnbc1mpp"}, "amount_sat": 5000}],
+            "metadata": {"htlc_vtxos": ["zz99:1", "aa11:0"]},
+            "time": {"created_at": "2026-11-05T10:00:00Z"}}"#,
+    )
+    .unwrap();
+    let ln_b: HistoryEntry = serde_json::from_str(
+        r#"{"id": 10, "status": "successful",
+            "subsystem": {"name": "lightning", "kind": "receive"},
+            "received_on": [{"destination": {"type": "invoice", "value": "lnbc1mpp"}, "amount_sat": 5000}],
+            "metadata": {"htlc_vtxos": ["aa11:0", "zz99:1"]},
+            "time": {"created_at": "2026-11-05T10:00:00Z"}}"#,
+    )
+    .unwrap();
+    let pa = ln_a.into_wallet_payments().unwrap();
+    let pb = ln_b.into_wallet_payments().unwrap();
+    assert_eq!(pa[0].vtxo_id.as_deref(), Some("aa11:0:0"));
+    assert_eq!(pa[0].vtxo_id, pb[0].vtxo_id);
+
+    // Multi-output Ark receive with multiple destinations: reordering either
+    // output_vtxos or received_on must produce identical (address, amount, key)
+    // entries.
+    let ark_a: HistoryEntry = serde_json::from_str(
+        r#"{"id": 11, "status": "successful",
+            "subsystem": {"name": "bark.arkoor", "kind": "receive"},
+            "received_on": [
+                {"destination": {"type": "ark", "value": "tark1qsecond"}, "amount_sat": 3000},
+                {"destination": {"type": "ark", "value": "tark1qfirst"}, "amount_sat": 1500}
+            ],
+            "output_vtxos": ["ff88:1", "bb22:0"],
+            "time": {"created_at": "2026-11-05T10:00:00Z"}}"#,
+    )
+    .unwrap();
+    let ark_b: HistoryEntry = serde_json::from_str(
+        r#"{"id": 11, "status": "successful",
+            "subsystem": {"name": "bark.arkoor", "kind": "receive"},
+            "received_on": [
+                {"destination": {"type": "ark", "value": "tark1qfirst"}, "amount_sat": 1500},
+                {"destination": {"type": "ark", "value": "tark1qsecond"}, "amount_sat": 3000}
+            ],
+            "output_vtxos": ["bb22:0", "ff88:1"],
+            "time": {"created_at": "2026-11-05T10:00:00Z"}}"#,
+    )
+    .unwrap();
+    let qa = ark_a.into_wallet_payments().unwrap();
+    let qb = ark_b.into_wallet_payments().unwrap();
+    assert_eq!(qa.len(), 2);
+    assert_eq!(qa[0].address, "tark1qfirst");
+    assert_eq!(qa[0].vtxo_id.as_deref(), Some("bb22:0:0"));
+    assert_eq!(qa[1].address, "tark1qsecond");
+    assert_eq!(qa[1].vtxo_id.as_deref(), Some("bb22:0:1"));
+    assert_eq!(
+        qa.iter()
+            .map(|p| (&p.address, p.amount_sats, &p.vtxo_id))
+            .collect::<Vec<_>>(),
+        qb.iter()
+            .map(|p| (&p.address, p.amount_sats, &p.vtxo_id))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn http_408_maps_to_wallet_unavailable() {
+    let (base, _) = mock::spawn(|_| (408, "request timeout".to_string()));
+    let err = client(&base).balances().await.unwrap_err();
+    assert!(
+        matches!(&err, WalletError::Unavailable(m) if m.contains("HTTP 408")),
+        "expected Unavailable with HTTP 408, got {err:?}"
+    );
+}
+
+#[test]
 fn loopback_url_detection_checks_host_strictly() {
     for ok in [
         "http://localhost:3000",

@@ -1208,9 +1208,71 @@ fn did_not_arrive_is_refused_for_a_pending_or_odd_amount_send() {
         &hour_ago_sent
     ));
     assert_eq!(
-        count_unclaimed_history_matches(&u, &[second_entry, hour_ago_entry], now, &hour_ago_sent),
+        count_unclaimed_history_matches(
+            &u,
+            &[second_entry.clone(), hour_ago_entry],
+            now,
+            &hour_ago_sent
+        ),
         1
     );
+
+    // H4: a prior broadcast send inside [u_floor, u.created_at) whose own
+    // history row is absent must NEVER claim a history entry at/after
+    // u.created_at or strictly closer to u.created_at than to itself.
+    assert!(history_may_show_send_unclaimed(
+        &u,
+        std::slice::from_ref(&second_entry),
+        &already_sent
+    ));
+    assert!(any_history_trace(
+        &u,
+        std::slice::from_ref(&second_entry),
+        &already_sent
+    ));
+    let near_u_entry = entry("successful", 50_000, "tark1dest", now - 70);
+    assert!(history_may_show_send_unclaimed(
+        &u,
+        std::slice::from_ref(&near_u_entry),
+        &already_sent
+    ));
+    assert!(any_history_trace(
+        &u,
+        std::slice::from_ref(&near_u_entry),
+        &already_sent
+    ));
+}
+
+#[tokio::test]
+async fn load_already_sent_excludes_manually_confirmed_rows() {
+    let db = Db::open(":memory:").unwrap();
+    let now = now_unix();
+    let u = UnsettledSend {
+        id: "unclear-1".into(),
+        kind: "sweep_ark".into(),
+        amount_sats: 50_000,
+        destination: "tark1dest".into(),
+        created_at: now - 30,
+        vtxos: vec![],
+    };
+    db.call(move |conn| {
+        conn.execute(
+            "INSERT INTO settlements (id, kind, amount_sats, destination, status, detail, created_at)
+             VALUES (?1, 'sweep_ark', 50000, 'tark1dest', 'broadcast', 'You confirmed it arrived.', ?2)",
+            rusqlite::params!["manual-confirm-1", now - 120],
+        )?;
+        conn.execute(
+            "INSERT INTO settlements (id, kind, amount_sats, destination, status, detail, created_at)
+             VALUES (?1, 'sweep_ark', 50000, 'tark1dest', 'broadcast', 'txid abc', ?2)",
+            rusqlite::params!["real-send-1", now - 200],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let sent = load_already_sent(&db, &u).await.unwrap();
+    assert_eq!(sent, vec![(50_000, now - 200)]);
 }
 
 #[test]
@@ -1228,12 +1290,22 @@ fn only_a_possibly_delivered_request_counts_as_unknown() {
     assert!(!send_outcome_unknown(&WalletError::Unavailable(
         "barkd connection failed: refused".into()
     )));
+    // Plain HTTP 500 stays non-unknown per AGENTS.md.
     assert!(!send_outcome_unknown(&WalletError::Unavailable(
         "barkd returned HTTP 500".into()
     )));
-    // A gateway that gave up says nothing about the send behind it.
+    // Request timeout or gateway/overload errors say nothing about the send behind it.
+    assert!(send_outcome_unknown(&WalletError::Unavailable(
+        "barkd returned HTTP 408: request timeout".into()
+    )));
+    assert!(send_outcome_unknown(&WalletError::Rejected(
+        "barkd rejected the request (HTTP 408)".into()
+    )));
     assert!(send_outcome_unknown(&WalletError::Unavailable(
         "barkd returned HTTP 502: bad gateway".into()
+    )));
+    assert!(send_outcome_unknown(&WalletError::Unavailable(
+        "barkd returned HTTP 503: service unavailable".into()
     )));
     assert!(send_outcome_unknown(&WalletError::Unavailable(
         "barkd returned HTTP 504".into()

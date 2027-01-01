@@ -676,3 +676,87 @@ async fn a_restore_whose_answer_was_lost_carries_on_and_shows_the_words_again() 
         "the words are shown again to check against the paper copy"
     );
 }
+
+#[tokio::test]
+async fn adopting_a_timed_out_fresh_create_during_restore_does_not_mark_wallet_restored() {
+    const WORDS: &str =
+        "abandon ability able about above absent absorb abstract absurd abuse access accident";
+    let restore = serde_json::json!({
+        "network": "signet", "mnemonic": WORDS, "paper_copies_exist": true
+    });
+
+    // Prior timed-out attempt was a fresh `create`: adopting that wallet on a
+    // subsequent restore request must NOT mark the server as wallet-restored.
+    let (base, state) = serve_fresh_setup(wallet_already_there_barkd().await, true).await;
+    state
+        .db
+        .call(|c| {
+            easy_bitcoin_payments::settings::set(c, "setup_wallet_create_tried_kind", "create")
+        })
+        .await
+        .unwrap();
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/setup/wallet"))
+        .header("host", "localhost")
+        .json(&restore)
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["already_exists"], true);
+    assert_eq!(body["restored"], false);
+    assert_eq!(body["mnemonic_source"], "not-exposed");
+    let (created, restored, confirmed) = state
+        .db
+        .call(|c| {
+            use easy_bitcoin_payments::settings::get_bool;
+            Ok((
+                get_bool(c, "setup_wallet_created")?,
+                get_bool(c, "setup_wallet_restored")?,
+                get_bool(c, "setup_backup_confirmed")?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(created);
+    assert!(!restored);
+    assert!(!confirmed);
+
+    // Prior timed-out attempt was a `restore`: retrying restore keeps
+    // setup_wallet_restored = true while still requiring backup confirmation.
+    let (base, state) = serve_fresh_setup(wallet_already_there_barkd().await, true).await;
+    state
+        .db
+        .call(|c| {
+            easy_bitcoin_payments::settings::set(c, "setup_wallet_create_tried_kind", "restore")
+        })
+        .await
+        .unwrap();
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/setup/wallet"))
+        .header("host", "localhost")
+        .json(&restore)
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["already_exists"], true);
+    assert_eq!(body["restored"], true);
+    assert_eq!(body["mnemonic_source"], "restored");
+    let (created, restored, confirmed) = state
+        .db
+        .call(|c| {
+            use easy_bitcoin_payments::settings::get_bool;
+            Ok((
+                get_bool(c, "setup_wallet_created")?,
+                get_bool(c, "setup_wallet_restored")?,
+                get_bool(c, "setup_backup_confirmed")?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(created && restored);
+    assert!(!confirmed);
+}

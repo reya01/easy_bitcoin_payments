@@ -521,7 +521,7 @@ impl BarkdClient {
             WalletError::Rejected(format!(
                 "barkd authentication failed (HTTP {status}); check or rotate EBP_BARKD_TOKEN"
             ))
-        } else if status.is_server_error() {
+        } else if status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
             WalletError::Unavailable(format!("barkd returned {detail}"))
         } else {
             WalletError::Rejected(format!("barkd rejected the request ({detail})"))
@@ -1308,18 +1308,24 @@ impl HistoryEntry {
                 .is_some_and(|all| all.contains(&want))
     }
 
-    /// The dedupe key for a receive entry: the HTLC outpoint(s) (pinned on
-    /// LN receives), else the first output vtxo, else an entry-level
-    /// vtxo_id. Payments without ANY of these cannot be deduped and are
-    /// never credited (the unique index needs a key).
+    /// The dedupe key for a receive entry: the lexicographically smallest HTLC
+    /// outpoint (pinned on LN receives), else an entry-level vtxo_id/txid, else
+    /// the lexicographically smallest output VTXO. Sorting/min makes multi-HTLC
+    /// (MPP) and multi-output keys invariant to array reordering while staying
+    /// byte-identical for single-element arrays. Payments without ANY of these
+    /// cannot be deduped and are never credited (the unique index needs a key).
     fn dedupe_key(&self) -> Option<String> {
         self.metadata
             .as_ref()
             .and_then(|m| m.get("htlc_vtxos"))
             .and_then(Json::as_array)
-            .and_then(|a| a.first())
-            .and_then(Json::as_str)
-            .filter(|k| !k.trim().is_empty())
+            .and_then(|a| {
+                a.iter()
+                    .filter_map(Json::as_str)
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .min()
+            })
             .map(str::to_string)
             // NO fallback to the destination value (a bolt11): that is
             // unique per INVOICE, not per payment — an MPP split (two HTLCs
@@ -1333,9 +1339,14 @@ impl HistoryEntry {
             .or_else(|| {
                 self.output_vtxos
                     .as_ref()
-                    .and_then(|o| o.first())
-                    .filter(|o| !o.trim().is_empty())
-                    .cloned()
+                    .and_then(|o| {
+                        o.iter()
+                            .map(String::as_str)
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .min()
+                    })
+                    .map(str::to_string)
             })
     }
 
@@ -1374,7 +1385,18 @@ impl HistoryEntry {
         let detected_at = self.detected_at_unix()?;
         let dedupe = self.dedupe_key()?;
 
-        if let Some(destinations) = self.receive_destinations() {
+        if let Some(mut destinations) = self.receive_destinations() {
+            // Canonicalize multi-destination order so array reordering across
+            // barkd polls/restarts never swaps `{dedupe}:{index}` keys. For a
+            // single destination (the normal case) this is a no-op (`:0`).
+            if destinations.len() > 1 {
+                destinations.sort_by(|a, b| {
+                    a.kind
+                        .cmp(&b.kind)
+                        .then_with(|| a.value.cmp(&b.value))
+                        .then_with(|| a.amount_sats.cmp(&b.amount_sats))
+                });
+            }
             let payments = destinations
                 .into_iter()
                 .enumerate()

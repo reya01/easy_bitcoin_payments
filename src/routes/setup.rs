@@ -64,6 +64,8 @@ use std::sync::{LazyLock, OnceLock, RwLock};
 
 /// Settings key: this wizard has asked barkd to make the wallet at least once.
 const WALLET_CREATE_TRIED_KEY: &str = "setup_wallet_create_tried";
+/// Settings key: whether that prior wizard wallet attempt was `"create"` or `"restore"`.
+const WALLET_CREATE_TRIED_KIND_KEY: &str = "setup_wallet_create_tried_kind";
 /// Shown when barkd already holds a wallet this wizard never made.
 pub const WALLET_NOT_OURS: &str = "The wallet service already holds a wallet that this setup did not make, so it was not used: someone else may have its recovery words. Set up a fresh server (an empty wallet folder) and run setup there.";
 
@@ -949,18 +951,25 @@ pub async fn create_wallet(
     };
 
     let token = effective_barkd_token(&state.config);
+    let this_kind = if restore_words.is_some() {
+        "restore"
+    } else {
+        "create"
+    };
     // Remember, BEFORE barkd is asked, that this wizard is making the wallet.
     // A wallet that is already there is adopted only when an earlier attempt
     // by this wizard may have made it (the answer was lost). One that was
     // there before the wizard ever tried is treated as someone else's.
-    let tried_before = state
+    let (tried_before, tried_kind_before) = state
         .db
-        .call(|conn| {
+        .call(move |conn| {
             let before = settings::get_bool(conn, WALLET_CREATE_TRIED_KEY)?;
+            let kind_before = settings::get(conn, WALLET_CREATE_TRIED_KIND_KEY)?;
             if !before {
                 settings::set(conn, WALLET_CREATE_TRIED_KEY, "true")?;
+                settings::set(conn, WALLET_CREATE_TRIED_KIND_KEY, this_kind)?;
             }
-            Ok(before)
+            Ok((before, kind_before))
         })
         .await?;
     let outcome = match create_till_wallet_checked(
@@ -983,8 +992,11 @@ pub async fn create_wallet(
                     .db
                     .call(|conn| {
                         conn.execute(
-                            "DELETE FROM settings WHERE key = ?1",
-                            rusqlite::params![WALLET_CREATE_TRIED_KEY],
+                            "DELETE FROM settings WHERE key IN (?1, ?2)",
+                            rusqlite::params![
+                                WALLET_CREATE_TRIED_KEY,
+                                WALLET_CREATE_TRIED_KIND_KEY
+                            ],
                         )?;
                         Ok(())
                     })
@@ -1006,8 +1018,8 @@ pub async fn create_wallet(
             .db
             .call(|conn| {
                 conn.execute(
-                    "DELETE FROM settings WHERE key = ?1",
-                    rusqlite::params![WALLET_CREATE_TRIED_KEY],
+                    "DELETE FROM settings WHERE key IN (?1, ?2)",
+                    rusqlite::params![WALLET_CREATE_TRIED_KEY, WALLET_CREATE_TRIED_KIND_KEY],
                 )?;
                 Ok(())
             })
@@ -1055,11 +1067,17 @@ pub async fn create_wallet(
     // response below, once. A restore also records that the owner typed the
     // words (so they hold them) and said the paper copies exist; that stands
     // in for the "write the words down" step, which has nothing to show.
-    let restored = restore_words.is_some();
+    let restored_req = restore_words.is_some();
     // A restore carried on from an earlier attempt: the words this wallet
     // holds were not typed in this request, so the backup step still shows
-    // them for checking.
-    let restored_now = restored && !outcome.already_exists;
+    // them for checking. And if the earlier attempt was a fresh `create`
+    // (not a `restore`), adopting that fresh wallet must NOT mark the server
+    // as wallet-restored or unlock backup restore.
+    let restored_now = restored_req && !outcome.already_exists;
+    let restored = restored_now
+        || (restored_req
+            && outcome.already_exists
+            && tried_kind_before.as_deref() != Some("create"));
     drop(restore_words);
     // The wallet is now on this network: the server's mode follows it for
     // good. A running server applies a changed mode after one restart, at the

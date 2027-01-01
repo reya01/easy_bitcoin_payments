@@ -796,6 +796,19 @@ body.has-cart-bar {
   text-align: center;
   margin-top: 4px;
 }
+.cart-saved-hint {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--fg);
+  background: var(--card-hover);
+  border: 1.5px solid var(--line);
+  border-radius: 10px;
+  padding: 6px 10px;
+  margin: 0 0 8px;
+}
+.cart-options-btn {
+  text-decoration: none;
+}
 .contact-or {
   display: flex;
   align-items: center;

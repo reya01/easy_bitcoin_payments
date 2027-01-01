@@ -5832,3 +5832,95 @@ async fn pre_rc_storefront_visibility_cart_guard_and_waitlist_privacy() {
     .await
     .unwrap();
 }
+
+#[test]
+fn cart_required_fields_attributes_and_item_button_placement() {
+    let mut item_req = sample_link();
+    item_req.id = "pl_sticker_a".into();
+    item_req.slug = "sticker-a".into();
+    item_req.title = "Sticker A".into();
+    item_req.currency = "USD".into();
+    item_req.fixed_amount = Some("1.99".into());
+    item_req.require_contact = true;
+    item_req.allow_note = true;
+    item_req.allow_quantity = true;
+    item_req.max_quantity = 5;
+    item_req.custom_questions = vec![CustomQuestion {
+        id: "q1".into(),
+        label: "Sticker Size".into(),
+        kind: "select".into(),
+        required: true,
+        options: vec!["Small 2 inch".into(), "Big 3 inch".into()],
+    }];
+
+    let mut item_opt = sample_link();
+    item_opt.id = "pl_sticker_b".into();
+    item_opt.slug = "sticker-b".into();
+    item_opt.title = "Sticker B".into();
+    item_opt.currency = "USD".into();
+    item_opt.fixed_amount = Some("2.99".into());
+    item_opt.require_contact = false;
+    item_opt.custom_questions = vec![CustomQuestion {
+        id: "q2".into(),
+        label: "Gift note".into(),
+        kind: "text".into(),
+        required: false,
+        options: Vec::new(),
+    }];
+
+    let dir_html = render_directory_html_full(
+        "Sticker Shop",
+        None,
+        &[item_req.clone(), item_opt.clone()],
+        false,
+        false,
+        None,
+        None,
+    );
+    let card_a_start = dir_html.find("data-slug=\"sticker-a\"").unwrap();
+    let card_a_end = dir_html[card_a_start..].find("</div>").unwrap() + card_a_start;
+    let card_a = &dir_html[card_a_start..card_a_end];
+    assert!(
+        card_a.contains("data-has-req-questions=\"1\""),
+        "required question item must emit data-has-req-questions: {card_a}"
+    );
+    assert!(
+        card_a.contains("data-require-contact=\"1\""),
+        "require_contact item must emit data-require-contact: {card_a}"
+    );
+
+    let card_b_start = dir_html.find("data-slug=\"sticker-b\"").unwrap();
+    let card_b_end = dir_html[card_b_start..].find("</div>").unwrap() + card_b_start;
+    let card_b = &dir_html[card_b_start..card_b_end];
+    assert!(
+        !card_b.contains("data-has-req-questions"),
+        "optional-only question item must not emit data-has-req-questions: {card_b}"
+    );
+    assert!(
+        !card_b.contains("data-require-contact"),
+        "non-contact item must not emit data-require-contact: {card_b}"
+    );
+
+    let item_html = render_link_html_with_opts(
+        "Sticker Shop",
+        None,
+        &item_req,
+        RenderLinkOpts {
+            storefront_href: Some("/pay"),
+            cart_enabled: true,
+            ..Default::default()
+        },
+    );
+    let q_pos = item_html.find("class=\"questions-box\"").unwrap();
+    let c_pos = item_html.find("class=\"contact-box\"").unwrap();
+    let n_pos = item_html.find("id=\"note\"").unwrap();
+    let cart_pos = item_html.find("id=\"item-cart-box\"").unwrap();
+    let pay_pos = item_html.find("id=\"pay-submit-btn\"").unwrap();
+    assert!(
+        q_pos < c_pos && c_pos < n_pos && n_pos < cart_pos && cart_pos < pay_pos,
+        "Add to cart must sit below questions, contact, and note, and above direct Pay button"
+    );
+    assert!(item_html.contains("id=\"item-cart-req-hint\""));
+    assert!(item_html.contains("id=\"contact-saved-hint\""));
+    assert!(item_html.contains("data-require-contact=\"1\""));
+}

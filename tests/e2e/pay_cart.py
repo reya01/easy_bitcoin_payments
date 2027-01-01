@@ -537,6 +537,136 @@ class CartServer:
 <script src="/assets/pay-cart.js" defer></script>
 </body></html>"""
                     return self.send_with_headers(200, "text/html; charset=utf-8", html.encode("utf-8"))
+                if path == "/pay/dir-req":
+                    html = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sticker Shop</title>
+<link rel="stylesheet" href="/assets/pay.css">
+</head>
+<body>
+<main class="store-main"><article class="sheet">
+<header><div class="brand"><span class="dot" aria-hidden="true"></span><div><h1>Sticker Shop</h1><div class="sub">Pay with Bitcoin</div></div></div></header>
+<div class="catalog-grid" data-cart-catalog="1" data-max-items="20" data-max-units="100">
+<article class="catalog-card catalog-card-rich">
+  <a class="card-link" href="/pay/sticker-a"><div class="card-body"><strong>Sticker A</strong><div class="card-meta"><span class="pill">USD 1.99</span></div></div></a>
+  <div class="card-actions hidden" data-cart-item data-slug="sticker-a" data-title="Sticker A" data-unit="1.99" data-currency="USD" data-max-qty="5" data-has-req-questions="1" data-require-contact="1" data-href="/pay/sticker-a"><button type="button" class="btn cart-add-btn">+ Add to cart</button></div>
+</article>
+<article class="catalog-card catalog-card-rich">
+  <a class="card-link" href="/pay/sticker-b"><div class="card-body"><strong>Sticker B</strong><div class="card-meta"><span class="pill">USD 2.99</span></div></div></a>
+  <div class="card-actions hidden" data-cart-item data-slug="sticker-b" data-title="Sticker B" data-unit="2.99" data-currency="USD" data-max-qty="5" data-has-req-questions="1" data-require-contact="1" data-href="/pay/sticker-b"><button type="button" class="btn cart-add-btn">+ Add to cart</button></div>
+</article>
+<article class="catalog-card catalog-card-rich">
+  <a class="card-link" href="/pay/contact-only"><div class="card-body"><strong>Plain Sticker</strong><div class="card-meta"><span class="pill">USD 1.50</span></div></div></a>
+  <div class="card-actions hidden" data-cart-item data-slug="contact-only" data-title="Plain Sticker" data-unit="1.50" data-currency="USD" data-max-qty="5" data-require-contact="1" data-href="/pay/contact-only"><button type="button" class="btn cart-add-btn">+ Add to cart</button></div>
+</article>
+</div>
+<footer><span>Bitcoin payments cannot be reversed.</span><span>Powered by Easy Bitcoin Payments</span></footer>
+</article></main>
+<div id="cart-bar" class="cart-bar hidden" role="region" aria-label="Shopping cart"><div class="cart-bar-inner"><div class="cart-bar-summary"><strong id="cart-bar-count">0 items</strong><span id="cart-bar-total" class="cart-bar-total"></span></div><div class="cart-bar-actions"><button type="button" id="cart-bar-clear" class="cart-clear-link">Clear</button><a id="cart-bar-go" class="btn primary cart-go-btn" href="/pay/cart">Review cart &amp; pay →</a></div></div></div>
+<script src="/assets/pay-cart.js" defer></script>
+</body></html>"""
+                    return self.send_with_headers(200, "text/html; charset=utf-8", html.encode("utf-8"))
+                if path in ("/pay/sticker-a", "/pay/sticker-b"):
+                    slug = "sticker-a" if path == "/pay/sticker-a" else "sticker-b"
+                    title = "Sticker A" if slug == "sticker-a" else "Sticker B"
+                    unit = "1.99" if slug == "sticker-a" else "2.99"
+                    html = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{title} — Sticker Shop</title>
+<link rel="stylesheet" href="/assets/pay.css">
+</head>
+<body>
+<main><article class="sheet">
+<header><div class="brand"><span class="dot" aria-hidden="true"></span><div><h1>Sticker Shop</h1><div class="sub">Bitcoin checkout</div></div></div></header>
+<div class="back-catalog-wrap cart-top-row"><a class="back-catalog" href="/pay/dir-req">← All items</a><a id="cart-header-pill" class="cart-pill hidden" href="/pay/cart">Cart (0)</a></div>
+<h2 class="title">{title}</h2>
+<form method="post" action="/pay/{slug}">
+<div class="amt-box"><div class="amt-lbl">Price each</div><div class="amt">USD {unit}</div></div>
+<label class="lbl" for="quantity">Quantity</label>
+<select id="quantity" name="quantity"><option value="1">1</option><option value="2">2</option></select>
+<fieldset class="questions-box">
+<legend class="contact-legend">Order details</legend>
+<input type="hidden" name="q_ver" value="v1">
+<label class="lbl" for="q_q1">Sticker Size<span class="req-mark" aria-hidden="true"> *</span></label>
+<select id="q_q1" name="q_q1" required><option value="">Choose one…</option><option value="Small 2 inch">Small 2 inch</option><option value="Big 3 inch">Big 3 inch</option></select>
+</fieldset>
+<fieldset class="contact-box">
+<legend class="contact-legend">How should the seller reach you? (enter at least one)</legend>
+<p id="contact-saved-hint" class="cart-saved-hint hidden" role="status"></p>
+<label class="lbl" for="contact_email">Email address</label>
+<input id="contact_email" name="contact_email" type="email" placeholder="you@example.com">
+<label class="lbl" for="contact_handle">Or X @handle / Nostr npub</label>
+<input id="contact_handle" name="contact_handle" type="text" placeholder="@yourhandle or npub1…">
+</fieldset>
+<div id="item-cart-box" class="item-cart-box hidden" data-cart-single data-slug="{slug}" data-title="{title}" data-unit="{unit}" data-currency="USD" data-max-qty="5" data-max-items="20" data-max-units="100" data-require-contact="1">
+<button type="button" class="btn cart-secondary-btn" id="item-add-cart-btn">Add to cart</button>
+<p id="item-cart-req-hint" class="cart-cap-hint hidden" role="status" aria-live="polite"></p>
+<div id="item-cart-feedback" class="cart-added-box hidden" role="status" aria-live="polite"></div>
+</div>
+<div id="item-solo-divider" class="contact-or hidden" aria-hidden="true"><span>or buy just this item now</span></div>
+<button class="btn primary" id="pay-submit-btn" type="submit">Pay USD {unit} with Bitcoin</button>
+</form>
+<footer><span>Bitcoin payments cannot be reversed.</span><span>Easy Bitcoin Payments</span></footer>
+</article></main>
+<script src="/assets/pay-cart.js" defer></script>
+</body></html>"""
+                    return self.send_with_headers(200, "text/html; charset=utf-8", html.encode("utf-8"))
+                if path == "/pay/cart-req":
+                    html = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Your cart — Sticker Shop</title>
+<link rel="stylesheet" href="/assets/pay.css">
+</head>
+<body>
+<main data-cart-page="1" data-had-query="1" data-paused="0" data-currency="USD" data-max-items="20" data-max-units="100">
+<article class="sheet">
+<header><div class="brand"><span class="dot" aria-hidden="true"></span><div><h1>Sticker Shop</h1><div class="sub">Your cart · Bitcoin checkout</div></div></div></header>
+<h2 class="title">Review your cart</h2>
+<form method="post" action="/pay/cart" id="cart-checkout-form">
+<input type="hidden" name="items" id="cart-items-input" value="sticker-a:1,sticker-b:1">
+<div class="cart-list" id="cart-list">
+<div class="cart-row" data-cart-row data-slug="sticker-a" data-title="Sticker A" data-unit="1.99" data-currency="USD" data-qty="1" data-max-qty="5" data-require-contact="1" data-allow-note="0">
+<div class="cart-row-info"><a class="cart-row-title" href="/pay/sticker-a">Sticker A</a><div class="cart-row-meta">USD 1.99 each</div></div>
+<div class="cart-row-ctrl"><span class="cart-static-qty" data-cart-static-qty>Qty 1</span><div class="cart-row-total" data-cart-line-total>USD 1.99</div><button type="button" class="cart-remove-btn hidden" data-cart-remove>Remove</button></div>
+<fieldset class="cart-row-questions" data-cart-row-questions><legend class="sr-only">Sticker A details</legend>
+<label class="lbl" for="q_sticker-a__q1">Sticker Size *</label>
+<select id="q_sticker-a__q1" name="q_sticker-a__q1" required><option value="">Choose one…</option><option value="Small 2 inch">Small 2 inch</option><option value="Big 3 inch">Big 3 inch</option></select>
+</fieldset>
+</div>
+<div class="cart-row" data-cart-row data-slug="sticker-b" data-title="Sticker B" data-unit="2.99" data-currency="USD" data-qty="1" data-max-qty="5" data-require-contact="1" data-allow-note="0">
+<div class="cart-row-info"><a class="cart-row-title" href="/pay/sticker-b">Sticker B</a><div class="cart-row-meta">USD 2.99 each</div></div>
+<div class="cart-row-ctrl"><span class="cart-static-qty" data-cart-static-qty>Qty 1</span><div class="cart-row-total" data-cart-line-total>USD 2.99</div><button type="button" class="cart-remove-btn hidden" data-cart-remove>Remove</button></div>
+<fieldset class="cart-row-questions" data-cart-row-questions><legend class="sr-only">Sticker B details</legend>
+<label class="lbl" for="q_sticker-b__q1">Sticker Size *</label>
+<select id="q_sticker-b__q1" name="q_sticker-b__q1" required><option value="">Choose one…</option><option value="Small 2 inch">Small 2 inch</option><option value="Big 3 inch">Big 3 inch</option></select>
+</fieldset>
+</div>
+</div>
+<div class="amt-box cart-total-box"><div class="amt-lbl">Total (<span id="cart-unit-count">2 items</span>)</div><div class="amt" id="cart-grand-total">USD 4.98</div></div>
+<fieldset class="contact-box" id="cart-contact-box">
+<legend class="contact-legend">How should the seller reach you? (enter at least one)</legend>
+<label class="lbl" for="contact_email">Email address</label>
+<input id="contact_email" name="contact_email" type="email" placeholder="you@example.com">
+<label class="lbl" for="contact_handle">Or X @handle / Nostr npub</label>
+<input id="contact_handle" name="contact_handle" type="text" placeholder="@yourhandle or npub1…">
+</fieldset>
+<button class="btn primary" id="cart-submit-btn" type="submit">Pay USD 4.98 with Bitcoin</button>
+</form>
+<div id="cart-empty-state" class="cart-empty hidden"><p class="desc">Your cart is empty.</p></div>
+<footer><span>Bitcoin payments cannot be reversed.</span><span>Easy Bitcoin Payments</span></footer>
+</article></main>
+<script src="/assets/pay-cart.js" defer></script>
+</body></html>"""
+                    return self.send_with_headers(200, "text/html; charset=utf-8", html.encode("utf-8"))
                 if path == "/pay":
                     return self.send_with_headers(200, "text/html; charset=utf-8", CATALOG_HTML.encode("utf-8"))
                 if path == "/pay/coffee":
@@ -1157,6 +1287,114 @@ def main():
             pr.extend(pgerrs)
             check("multi-photo gallery, scheduled drop countdown/live reveal, and cart custom questions (390px)", pr)
             pg_ctx.close()
+
+            # 11. Required-field gating on directory & item pages + cross-page answer/contact persistence.
+            req_ctx = browser.new_context(viewport={"width": 390, "height": 844})
+            rp = req_ctx.new_page()
+            rerrs = []
+            rp.on("pageerror", lambda e: rerrs.append(str(e)))
+            watch_csp(rp, rerrs)
+            rr = []
+
+            rp.goto(srv.origin + "/pay/dir-req")
+            rp.wait_for_timeout(150)
+            sa_link = rp.locator('[data-slug="sticker-a"] a.cart-options-btn')
+            sb_link = rp.locator('[data-slug="sticker-b"] a.cart-options-btn')
+            co_link = rp.locator('[data-slug="contact-only"] a.cart-options-btn')
+            if sa_link.count() != 1 or sa_link.inner_text().strip() != "Select options":
+                rr.append("sticker-a with required question must render 'Select options' link on directory")
+            if sb_link.count() != 1 or sb_link.inner_text().strip() != "Select options":
+                rr.append("sticker-b with required question must render 'Select options' link on directory")
+            if co_link.count() != 1 or co_link.inner_text().strip() != "View & add to cart":
+                rr.append("contact-only item must render 'View & add to cart' link before contact is saved")
+            if rp.locator('[data-cart-item] button.cart-add-btn').count() != 0:
+                rr.append("directory must not expose direct Add to cart buttons for items with unmet required fields")
+            rr.extend(overflow_problem(rp, "/pay/dir-req"))
+
+            # Navigate to sticker-a via Select options link and verify placement + gating.
+            sa_link.click()
+            rp.wait_for_url("**/pay/sticker-a")
+            rp.wait_for_timeout(150)
+            order_ok = rp.evaluate("""() => {
+                const q = document.querySelector('.questions-box');
+                const c = document.querySelector('.contact-box');
+                const cart = document.getElementById('item-cart-box');
+                const pay = document.getElementById('pay-submit-btn');
+                if (!q || !c || !cart || !pay) return false;
+                return Boolean(
+                    (q.compareDocumentPosition(c) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+                    (c.compareDocumentPosition(cart) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+                    (cart.compareDocumentPosition(pay) & Node.DOCUMENT_POSITION_FOLLOWING)
+                );
+            }""")
+            if not order_ok:
+                rr.append("item-cart-box must appear after questions-box and contact-box and before pay-submit-btn")
+            if not rp.is_disabled("#item-add-cart-btn"):
+                rr.append("Add to cart on /pay/sticker-a must start disabled until required fields are filled")
+            if not rp.is_visible("#item-cart-req-hint"):
+                rr.append("#item-cart-req-hint must be visible while Add to cart is gated")
+            rp.select_option("#q_q1", "Big 3 inch")
+            rp.wait_for_timeout(80)
+            if not rp.is_disabled("#item-add-cart-btn"):
+                rr.append("Add to cart must remain disabled after question when required contact is still blank")
+            if "email or X / Nostr handle" not in rp.inner_text("#item-cart-req-hint"):
+                rr.append(f"unexpected contact hint text: {rp.inner_text('#item-cart-req-hint')!r}")
+            rp.fill("#contact_email", "alice@example.com")
+            rp.wait_for_timeout(80)
+            if rp.is_disabled("#item-add-cart-btn"):
+                rr.append("Add to cart must enable once required question and email are entered")
+            if rp.is_visible("#item-cart-req-hint"):
+                rr.append("#item-cart-req-hint must hide once required fields are satisfied")
+            rp.click("#item-add-cart-btn")
+            rp.wait_for_timeout(120)
+            if not rp.is_visible("#item-cart-feedback"):
+                rr.append("clicking Add to cart on /pay/sticker-a must show added feedback")
+            rr.extend(overflow_problem(rp, "/pay/sticker-a"))
+
+            # Return to directory: sticker-a is in cart, sticker-b still requires Select options,
+            # while contact-only upgrades to + Add to cart because contact is already saved.
+            rp.goto(srv.origin + "/pay/dir-req")
+            rp.wait_for_timeout(150)
+            if rp.locator('[data-slug="sticker-a"] .cart-step-qty').inner_text().strip() != "1":
+                rr.append("sticker-a must show stepper qty 1 on directory after adding")
+            if rp.locator('[data-slug="sticker-b"] a.cart-options-btn').count() != 1:
+                rr.append("sticker-b must STILL require 'Select options' on directory")
+            if rp.locator('[data-slug="contact-only"] button.cart-add-btn').count() != 1:
+                rr.append("contact-only item should upgrade to '+ Add to cart' once contact is saved in cart")
+
+            # Visit sticker-b: contact should auto-prefill without re-entry, while required question still gates Add to cart.
+            rp.locator('[data-slug="sticker-b"] a.cart-options-btn').click()
+            rp.wait_for_url("**/pay/sticker-b")
+            rp.wait_for_timeout(150)
+            if rp.input_value("#contact_email") != "alice@example.com":
+                rr.append(f"expected pre-filled contact_email on sticker-b, got {rp.input_value('#contact_email')!r}")
+            if not rp.is_visible("#contact-saved-hint"):
+                rr.append("#contact-saved-hint must be visible when contact was pre-filled from cart")
+            if not rp.is_disabled("#item-add-cart-btn"):
+                rr.append("Add to cart on sticker-b must remain disabled until its required question is answered")
+            if "Answer the required question above" not in rp.inner_text("#item-cart-req-hint"):
+                rr.append(f"unexpected question-only hint text: {rp.inner_text('#item-cart-req-hint')!r}")
+            rp.select_option("#q_q1", "Small 2 inch")
+            rp.wait_for_timeout(80)
+            if rp.is_disabled("#item-add-cart-btn"):
+                rr.append("Add to cart on sticker-b must enable once its required question is answered")
+            rp.click("#item-add-cart-btn")
+            rp.wait_for_timeout(120)
+
+            # Open /pay/cart-req and confirm both items' dropdown selections and buyer email persisted.
+            rp.goto(srv.origin + "/pay/cart-req")
+            rp.wait_for_timeout(150)
+            if rp.input_value('select[name="q_sticker-a__q1"]') != "Big 3 inch":
+                rr.append(f"sticker-a answer did not persist to cart: {rp.input_value('select[name=\"q_sticker-a__q1\"]')!r}")
+            if rp.input_value('select[name="q_sticker-b__q1"]') != "Small 2 inch":
+                rr.append(f"sticker-b answer did not persist to cart: {rp.input_value('select[name=\"q_sticker-b__q1\"]')!r}")
+            if rp.input_value("#contact_email") != "alice@example.com":
+                rr.append(f"buyer contact_email did not persist to cart: {rp.input_value('#contact_email')!r}")
+            rr.extend(overflow_problem(rp, "/pay/cart-req"))
+
+            rr.extend(rerrs)
+            check("cart required-field gating, item-page button placement, and cross-page answer/contact persistence (390px)", rr)
+            req_ctx.close()
             browser.close()
     finally:
         srv.stop()

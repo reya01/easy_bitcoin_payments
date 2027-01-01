@@ -5835,10 +5835,16 @@ async fn pre_rc_storefront_visibility_cart_guard_and_waitlist_privacy() {
 
 #[test]
 fn cart_required_fields_attributes_and_item_button_placement() {
-    let mut item_req = sample_fixed_link("sticker-a", "Sticker A", "1.99", "USD");
+    let mut item_req = sample_link();
+    item_req.id = "pl_sticker_a".into();
+    item_req.slug = "sticker-a".into();
+    item_req.title = "Sticker A".into();
+    item_req.currency = "USD".into();
+    item_req.fixed_amount = Some("1.99".into());
     item_req.require_contact = true;
     item_req.allow_note = true;
     item_req.allow_quantity = true;
+    item_req.max_quantity = 5;
     item_req.custom_questions = vec![CustomQuestion {
         id: "q1".into(),
         label: "Sticker Size".into(),
@@ -5847,7 +5853,12 @@ fn cart_required_fields_attributes_and_item_button_placement() {
         options: vec!["Small 2 inch".into(), "Big 3 inch".into()],
     }];
 
-    let mut item_opt = sample_fixed_link("sticker-b", "Sticker B", "2.99", "USD");
+    let mut item_opt = sample_link();
+    item_opt.id = "pl_sticker_b".into();
+    item_opt.slug = "sticker-b".into();
+    item_opt.title = "Sticker B".into();
+    item_opt.currency = "USD".into();
+    item_opt.fixed_amount = Some("2.99".into());
     item_opt.require_contact = false;
     item_opt.custom_questions = vec![CustomQuestion {
         id: "q2".into(),

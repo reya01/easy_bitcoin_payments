@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Roadmap: automated encrypted backups with one recovery phrase and optional paid EBP Backup service (`docs/ROADMAP.md`):** expands the v0.7 backup item with an opt-in, one-recovery-phrase design (same BIP-39/BIP-85 seed as the wallet; P-521 HPKE + AES-256-GCM via a vetted off-the-shelf RFC 9180 library; one encrypted Blossom blob per snapshot plus a signed Nostr manifest; excludes `barkd/` wallet files; includes future White Noise chat/MLS state; classical-security scope only) and records an optional post-1.0 zero-knowledge paid EBP Backup (Blossom + Nostr) service without enclave requirements or lock-in. Docs only; no code or schema changes.
+
 - **Settlement, dedupe, emergency-exit & setup-wizard hardening (`src/wallet/settlement.rs`, `src/wallet/barkd.rs`, `src/routes/exit.rs`, `src/routes/setup.rs`):** closes five defensive edge cases with zero breaking changes and zero schema migrations:
   - **Settlement unclear-send claiming & ambiguous timeouts:** excludes manually owner-confirmed rows (`You confirmed it arrived.`) from `load_already_sent` and prevents prior broadcast sends from claiming a `barkd` history entry at/after `u.created_at` or strictly closer to `u.created_at` than to itself; maps `HTTP 408` to `WalletError::Unavailable` and treats `HTTP 408`/`HTTP 503` as unknown send outcomes alongside `502`/`504` (keeping plain `HTTP 500` non-unknown per `AGENTS.md`).
   - **Order-independent payment dedupe keys:** selects the lexicographically smallest non-empty ID across `htlc_vtxos` and `output_vtxos` and canonically sorts multi-destination `received_on` entries before indexing, keeping single-element receives byte-identical (`{dedupe}:0`) while preventing duplicate crediting on array reordering.

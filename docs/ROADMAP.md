@@ -68,9 +68,9 @@ Rules that shape every stage:
 *The goal: Bark updates and bad days cost you nothing.*
 
 1. **Follow Bark on purpose.** Move to the current Bark by one written recipe: backup first, the wallet identity unchanged, a restore from the 12 words, one small send that must arrive as an Ark payment. A weekly check warns us when Bark changes something we use. Second's open questions answered (whether a missed Lightning claim can be retried, how long a client works after the server raises its minimum version) and the code or docs updated to match.
-2. **Easier, safer backups.** An opt-in backup that happens on its own to a place the owner chooses (today the encrypted backup is a manual download). Off by default, no new outside connection unless the owner sets it up.
+2. **Automated encrypted backups, one recovery phrase.** An opt-in scheduled backup to Blossom-compatible storage, encrypted to a **P-521 HPKE recipient** derived from the existing **12 recovery words** via BIP-85 using the exact same BIP-39 seed rule as the wallet (no separate backup key). Derive two purpose-separated internal keys from that one seed: one for backup encryption and one for Nostr manifest signing. Using an off-the-shelf, vetted RFC 9180 HPKE library (P-521 + AES-256-GCM; no hand-rolled crypto; P-384 only if the library-vetting gate requires it before the format freezes), back up the server database, `ebp.key`, settings/history and, when enabled, White Noise chat/MLS state — but **never `barkd/` wallet files** (money remains backed up only by the 12 words). One encrypted Blossom blob per snapshot (multiple Blossom blobs only if size requires; never relay chunks), pointed to by a small signed Nostr manifest event (blob hash, size, format version, scope, Blossom server hints), with an independent restore CLI. Classical-security scope only (P-521; 12-word root remains 128-bit), no post-quantum claim. Off by default, opt-in outside connection only, within the 1 GB VPS budget.
 
-*Gate:* a Bark move with an identical wallet before and after and a working restore; a server destroyed and rebuilt from the automatic backup and the 12 words; 4,000,000 sats received in total.
+*Gate:* a Bark move with an identical wallet before and after and a working restore; a server destroyed and rebuilt from the automated backup and the 12 words with orders, settings, shop connection and (if enabled) White Noise chat; corrupted/missing/unsigned Blossom blobs refused; the server never stores a decryption key; a bounded-memory backup stays within the 1 GB VPS budget; self-hosted Blossom and an independent restore tool documented; 4,000,000 sats received in total.
 
 ### v0.8: More places to run it
 
@@ -151,6 +151,7 @@ One at a time, only when WooCommerce and invoices are solid. Each stage still en
 - Silent Payments payouts, Lightning payouts, refunds, and automatic updates. (Branta address checks are already built as an opt-in setting; see [docs/dev/BRANTA.md](dev/BRANTA.md).)
 - More hosts (Render and others).
 - **A DigitalOcean Marketplace 1-click app.** Tap "create", open the setup page on your phone, done in about 10 minutes. The server image is built and tested by the automatic checks like every release.
+- **Optional paid EBP Backup service.** A hosted, zero-knowledge Blossom-compatible encrypted blob store plus Nostr relay endpoint implementing the same open backup protocol. Self-hosted and third-party Blossom/relay options stay first-class; export/delete any time; the service never holds the 12 words or decryption keys and cannot restore backups without the owner. Optional paid tiers fund durability, retention and support without lock-in; no separate enclave/attestation requirement.
 
 ### Far out: in-person counter POS (after Shopify)
 

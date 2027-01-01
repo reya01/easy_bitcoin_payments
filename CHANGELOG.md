@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Secrets & PII hard rules and automated pre-commit/CI scanner (`AGENTS.md`, `.github/CONTRIBUTING.md`, `.gitignore`, `scripts/check_secrets_pii.py`, `scripts/test_check_secrets_pii.py`, `tests/repo_safety.rs`, `.github/workflows/ci.yml`):** strengthens the hard rules banning committed secrets or personally identifiable information (PII) in the public repo and mandates a pre-commit secrets/PII check (`python3 scripts/check_secrets_pii.py --staged`) before every public commit; adds `ebp.key`, `*.ebpbackup`, and `nwc.json` to `.gitignore`; adds a zero-dependency secrets/PII scanner (`--staged`, `--diff`, and whole-repo modes) wired into CI's `changes` job so **every** PR (including docs-only PRs) is scanned automatically; and expands `tests/repo_safety.rs::no_live_private_keys_or_tokens_committed` with checks for EBP env secrets, Nostr `nsec` keys, NWC secret URIs, extended private keys (`xprv`/`tprv`), provider tokens, and personal email PII. No runtime or schema changes.
+
 ## 0.4.1-rc1 — One-page store multi-item cart, flat shipping, custom questions, drops & waitlist, 5-photo galleries, Home Business snapshot, Branta cost shield & 1 GB VPS/security hardening (31 December 2026)
 
 - **Pre-`v0.4.1-rc1` deep-audit hardening — backend security, buyer/owner UX, host scripts, Dockerfile, CI & WooCommerce (`#742`, `#743`, `#744`):**

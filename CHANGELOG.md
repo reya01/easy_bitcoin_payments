@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Wider desktop dashboard layout (`assets/dashboard.css`):** widens the admin dashboard main container from `560px` to `960px` on desktop screens (`>= 760px`), arranges the Home Business snapshot KPI tiles into a 4-column row, widens the bottom navigation tabs to align with the content column, and keeps the sign-in form (`480px`) and checkout brand preview (`460px`) comfortably proportioned while leaving phone layouts (`390px`) unchanged.
 - **Settlement, dedupe, emergency-exit & setup-wizard hardening (`src/wallet/settlement.rs`, `src/wallet/barkd.rs`, `src/routes/exit.rs`, `src/routes/setup.rs`):** closes five defensive edge cases with zero breaking changes and zero schema migrations:
   - **Settlement unclear-send claiming & ambiguous timeouts:** excludes manually owner-confirmed rows (`You confirmed it arrived.`) from `load_already_sent` and prevents prior broadcast sends from claiming a `barkd` history entry at/after `u.created_at` or strictly closer to `u.created_at` than to itself; maps `HTTP 408` to `WalletError::Unavailable` and treats `HTTP 408`/`HTTP 503` as unknown send outcomes alongside `502`/`504` (keeping plain `HTTP 500` non-unknown per `AGENTS.md`).
   - **Order-independent payment dedupe keys:** selects the lexicographically smallest non-empty ID across `htlc_vtxos` and `output_vtxos` and canonically sorts multi-destination `received_on` entries before indexing, keeping single-element receives byte-identical (`{dedupe}:0`) while preventing duplicate crediting on array reordering.

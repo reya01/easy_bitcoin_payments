@@ -188,9 +188,67 @@ async fn fetch_exit_wallet_status(
     }
 }
 
+/// Remove persisted emergency-withdrawal markers once `barkd` confirms no live
+/// exits remain, and refresh the cached wallet status so Home clears the
+/// in-progress banner immediately.
+async fn clear_exit_markers(state: &AppState) -> Result<(), AppError> {
+    state
+        .db
+        .call(|conn| {
+            conn.execute(
+                "DELETE FROM settings WHERE key IN (?1, ?2, ?3)",
+                rusqlite::params![
+                    ee::EXIT_STARTED_AT_KEY,
+                    ee::EXIT_CLAIMABLE_KEY,
+                    EXIT_DESTINATION_KEY
+                ],
+            )?;
+            Ok(())
+        })
+        .await?;
+    crate::routes::admin::invalidate_wallet_status_cache();
+    Ok(())
+}
+
+/// True while a recorded emergency withdrawal is still running (or cannot be
+/// proven finished). Mirrors `settlement::exit_pause`: when `EXIT_STARTED_AT_KEY`
+/// is older than 120 seconds and `barkd` confirms zero live exits remain, clear
+/// the finished markers immediately so Settings/Exit never stays stuck when
+/// automatic sweeps are disabled.
+async fn exit_is_still_running(
+    state: &AppState,
+    barkd: Option<&BarkdClient>,
+) -> Result<bool, AppError> {
+    let raw = state
+        .db
+        .call(|conn| crate::settings::get(conn, ee::EXIT_STARTED_AT_KEY))
+        .await?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let Ok(started) = raw.parse::<i64>() else {
+        return Ok(true);
+    };
+    if crate::util::now_unix() - started <= 120 {
+        return Ok(true);
+    }
+    let Some(c) = barkd else {
+        return Ok(true);
+    };
+    match c.exits_live().await {
+        Ok(v) if ee::parse_live(&v).is_empty() => {
+            clear_exit_markers(state).await?;
+            Ok(false)
+        }
+        Ok(_) | Err(_) => Ok(true),
+    }
+}
+
 /// `POST /admin/exit/status` — everything the page shows before (and while)
-/// an emergency withdrawal runs. Read-only; every wallet figure is best
-/// effort, because this page matters most when things are broken.
+/// an emergency withdrawal runs. Every wallet figure is best effort, because
+/// this page matters most when things are broken; if a recorded exit is older
+/// than 120 seconds and `barkd` confirms zero live exits remain, this also
+/// clears the finished markers.
 pub async fn status(
     State(state): State<AppState>,
     _session: crate::routes::admin_session::AdminSession,
@@ -198,7 +256,7 @@ pub async fn status(
     let c = client(&state)?;
     let cfg_dest = state.config.settlement_destination.clone();
     let mode = state.config.mode.clone();
-    let (two_step_on, started_at, destination, opted_in, payout, preparing_since) = state
+    let (two_step_on, mut started_at, mut destination, opted_in, payout, preparing_since) = state
         .db
         .call(move |conn| {
             let payout = crate::payout::effective(conn, cfg_dest.as_deref(), &mode)
@@ -221,9 +279,9 @@ pub async fn status(
             ))
         })
         .await?;
-    let claim_to = destination.or(payout);
+    let fee_to = destination.clone().or_else(|| payout.clone());
 
-    let snap = fetch_exit_wallet_status(&c, claim_to.as_deref(), EXIT_STATUS_TIMEOUT).await;
+    let snap = fetch_exit_wallet_status(&c, fee_to.as_deref(), EXIT_STATUS_TIMEOUT).await;
     let ark_sats = snap.ark_sats;
     let confirmed = snap.onchain.as_ref().and_then(ee::confirmed_onchain_sats);
     let pending = snap
@@ -238,6 +296,13 @@ pub async fn status(
     let live = snap.live;
     let live_err = snap.live_error;
     let deadline = snap.deadline;
+    if started_at.is_some_and(|t| crate::util::now_unix() - t > 120) && !live_err && live.is_empty()
+    {
+        clear_exit_markers(&state).await?;
+        started_at = None;
+        destination = None;
+    }
+    let claim_to = destination.or(payout);
     let off = if ee::ENABLED_ON_MAINNET {
         None
     } else {
@@ -300,12 +365,7 @@ pub async fn prepare(
     if let Some(off) = switched_off(&state, &c, true).await {
         return Err(AppError::BadRequest(off.to_string()));
     }
-    let running = state
-        .db
-        .call(|conn| crate::settings::get(conn, ee::EXIT_STARTED_AT_KEY))
-        .await?
-        .is_some();
-    if running {
+    if exit_is_still_running(&state, Some(&c)).await? {
         return Ok(Json(
             json!({ "started": false, "why": "an emergency withdrawal is already running" }),
         ));
@@ -454,11 +514,7 @@ pub async fn start(
     // Serialize against automatic sweeps and concurrent starts before reading
     // balances, syncing on-chain, or recording the exit destination.
     let _cycle = crate::wallet::settlement::lock_cycle().await;
-    let already = state
-        .db
-        .call(|c| crate::settings::get(c, ee::EXIT_STARTED_AT_KEY))
-        .await?;
-    if already.is_some() {
+    if exit_is_still_running(&state, Some(&c)).await? {
         return Err(AppError::BadRequest(
             "An emergency withdrawal is already in progress.".into(),
         ));
@@ -730,12 +786,8 @@ pub async fn set_opt_in(
         authorize(&state, &headers, req.admin_password, req.code).await?;
     } else {
         require_password_and_second_step(&state, &headers, req.admin_password, req.code).await?;
-        let running = state
-            .db
-            .call(|c| crate::settings::get(c, ee::EXIT_STARTED_AT_KEY))
-            .await?
-            .is_some();
-        if running {
+        let c = client(&state).ok();
+        if exit_is_still_running(&state, c.as_deref()).await? {
             return Err(AppError::BadRequest(
                 "An emergency withdrawal is in progress. Wait until it has finished before turning this off: it is using the fee money.".into(),
             ));
@@ -1076,5 +1128,133 @@ mod tests {
         assert!(snap.live_error);
         assert!(snap.deadline.is_none());
         assert!(snap.fee_answer.is_err());
+    }
+
+    #[tokio::test]
+    async fn stale_finished_exit_markers_clear_once_barkd_confirms_empty_and_stay_fail_closed_otherwise(
+    ) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::Arc;
+
+        // 0 = empty live exits, 1 = one live exit, 2 = HTTP 500 error
+        let mode = Arc::new(AtomicU8::new(0));
+        let srv_mode = Arc::clone(&mode);
+        let (base, _) = crate::wallet::barkd::mock::spawn(move |req| match req.route() {
+            "/api/v1/exits/status/live" => match srv_mode.load(Ordering::SeqCst) {
+                0 => (200, "[]".to_string()),
+                1 => (
+                    200,
+                    r#"[{"vtxo_id":"v1","state":{"type":"awaiting-delta"}}]"#.to_string(),
+                ),
+                _ => (500, "internal error".to_string()),
+            },
+            "/api/v1/wallet/balance" => (200, r#"{"spendable_sat":25000}"#.to_string()),
+            "/api/v1/onchain/sync" => (200, "{}".to_string()),
+            "/api/v1/onchain/balance" => (
+                200,
+                r#"{"trusted_spendable_sat":10000,"confirmed_sat":10000,"total_sat":10000}"#
+                    .to_string(),
+            ),
+            "/api/v1/exits/fee" => (
+                200,
+                r#"{"exit_fee_sat":1500,"claim_fee_sat":500,"total_sat":2000,"fundable":true}"#
+                    .to_string(),
+            ),
+            "/api/v1/wallet/connected" => (200, r#"{"connected":true}"#.to_string()),
+            "/api/v1/wallet/vtxos" => (200, "[]".to_string()),
+            "/api/v1/bitcoin/tip" => (200, r#"{"tip_height":900000}"#.to_string()),
+            "/api/v1/wallet/ark-info" => (
+                200,
+                r#"{"network":"signet","vtxo_exit_delta":12}"#.to_string(),
+            ),
+            _ => (404, "{}".to_string()),
+        });
+
+        let cfg = crate::config::Config {
+            barkd_url: base.clone(),
+            barkd_token: Some("t".to_string()),
+            ..crate::config::Config::default()
+        };
+        let state = AppState {
+            db: crate::db::Db::open(":memory:").unwrap(),
+            config: Arc::new(cfg),
+            rates: Arc::new(crate::rates::RateService::new()),
+            wallet: Arc::new(crate::wallet::StubWallet::new()),
+            webhooks: Arc::new(crate::webhook::WebhookEmitter::new(5)),
+            pow: crate::pow::PowTracker::new(),
+            logo_cache: crate::routes::brand::LogoCache::new(),
+            pay_link_image_cache: crate::routes::pay_links::PayLinkImageCache::new(),
+        };
+        let barkd = BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(base, "t")).unwrap();
+        let now = crate::util::now_unix();
+
+        let seed_markers = |state: &AppState, started_at: i64| {
+            let db = state.db.clone();
+            async move {
+                db.call(move |conn| {
+                    crate::settings::set(conn, ee::EXIT_STARTED_AT_KEY, &started_at.to_string())?;
+                    crate::settings::set(conn, ee::EXIT_CLAIMABLE_KEY, "true")?;
+                    crate::settings::set(conn, EXIT_DESTINATION_KEY, OLD)?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        };
+        let read_markers = |state: &AppState| {
+            let db = state.db.clone();
+            async move {
+                db.call(|conn| {
+                    Ok((
+                        crate::settings::get(conn, ee::EXIT_STARTED_AT_KEY)?,
+                        crate::settings::get(conn, ee::EXIT_CLAIMABLE_KEY)?,
+                        crate::settings::get(conn, EXIT_DESTINATION_KEY)?,
+                    ))
+                })
+                .await
+                .unwrap()
+            }
+        };
+
+        // 1. Inside 120s startup grace window: stays running even if live is empty.
+        seed_markers(&state, now - 30).await;
+        mode.store(0, Ordering::SeqCst);
+        assert!(exit_is_still_running(&state, Some(&barkd)).await.unwrap());
+        assert!(read_markers(&state).await.0.is_some());
+
+        // 2. Older than 120s, but barkd errors: stays fail-closed.
+        seed_markers(&state, now - 300).await;
+        mode.store(2, Ordering::SeqCst);
+        assert!(exit_is_still_running(&state, Some(&barkd)).await.unwrap());
+        assert!(read_markers(&state).await.0.is_some());
+
+        // 3. Older than 120s, barkd reports a live exit: stays running.
+        mode.store(1, Ordering::SeqCst);
+        assert!(exit_is_still_running(&state, Some(&barkd)).await.unwrap());
+        assert!(read_markers(&state).await.0.is_some());
+
+        // 4. Older than 120s, no barkd client available: stays fail-closed.
+        assert!(exit_is_still_running(&state, None).await.unwrap());
+        assert!(read_markers(&state).await.0.is_some());
+
+        // 5. Older than 120s, barkd confirms zero live exits: clears all 3 markers.
+        mode.store(0, Ordering::SeqCst);
+        assert!(!exit_is_still_running(&state, Some(&barkd)).await.unwrap());
+        assert_eq!(read_markers(&state).await, (None, None, None));
+
+        // 6. POST /admin/exit/status also clears stale finished markers and omits
+        // in_progress_since / stale destination in its response.
+        seed_markers(&state, now - 300).await;
+        let Json(body) = status(
+            State(state.clone()),
+            crate::routes::admin_session::AdminSession {
+                token: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(body["in_progress_since"].is_null());
+        assert!(body["destination"].is_null());
+        assert_eq!(read_markers(&state).await, (None, None, None));
     }
 }

@@ -439,10 +439,14 @@ async fn load_already_sent(db: &Db, u: &UnsettledSend) -> Result<Vec<SentTransfe
     let id = u.id.clone();
     let since = u.created_at - HISTORY_MATCH_SLACK_SECS - 86_400;
     db.call(move |conn| {
+        // Exclude rows marked `broadcast` solely by manual owner confirmation
+        // ("You confirmed it arrived.") because they have no verified barkd
+        // history entry and must never claim a later real send's history row.
         let mut st = conn.prepare(
             "SELECT amount_sats, created_at FROM settlements
              WHERE destination = ?1 AND id <> ?2 AND status = 'broadcast'
-               AND kind IN ('sweep_ark', 'sweep_onchain') AND created_at >= ?3",
+               AND kind IN ('sweep_ark', 'sweep_onchain') AND created_at >= ?3
+               AND COALESCE(detail, '') <> 'You confirmed it arrived.'",
         )?;
         let rows = st
             .query_map(params![dest, id, since], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -495,6 +499,13 @@ fn unclaimed_entries<'a>(
                     // window must never claim an entry inside this unclear
                     // send's window.
                     && !(*created_at < u_floor && t >= u_floor)
+                    // A prior broadcast send (completed before `u` began under
+                    // CYCLE_LOCK) must never claim an entry at/after `u`'s
+                    // start time, nor steal an entry strictly closer to `u`
+                    // than to itself (e.g. when its own history row is absent).
+                    && !(*created_at < u.created_at
+                        && (t >= u.created_at
+                            || t.abs_diff(u.created_at) < t.abs_diff(*created_at)))
             })
             .min_by_key(|&(_, (_, created_at))| t.abs_diff(*created_at))
             .map(|(i, _)| i);
@@ -582,20 +593,24 @@ pub(crate) fn history_may_show_send_unclaimed(
 pub const TRANSFER_UNKNOWN_NOTE: &str = "A transfer to your payout address may or may not have gone out: it was interrupted before the server heard back. Your money is safe either way. No more transfers are made until this is cleared, so it is not sent again by mistake. Check your payout wallet, then tell the server below whether it arrived.";
 
 /// Did this failed send possibly go through anyway? A timeout, a dropped
-/// connection after the request left, or an answer we could not read: yes.
-/// A clear refusal, a connection that never opened or an error answer: no.
+/// connection after the request left, an ambiguous gateway/timeout/overload
+/// status (`408`/`502`/`503`/`504`), or an answer we could not read: yes.
+/// A clear refusal, a connection that never opened, or a plain HTTP 500
+/// error answer (decided in AGENTS.md): no.
 pub(crate) fn send_outcome_unknown(err: &crate::wallet::WalletError) -> bool {
     use crate::wallet::WalletError;
     match err {
         WalletError::Unavailable(m) => {
             m.contains("timed out")
                 || m.contains("request failed")
-                // A gateway that gave up waiting says nothing about whether
-                // the send went through behind it.
+                // Request timeout or gateway/overload errors say nothing about
+                // whether the send already executed behind the boundary.
+                || m.contains("HTTP 408")
                 || m.contains("HTTP 502")
+                || m.contains("HTTP 503")
                 || m.contains("HTTP 504")
         }
-        WalletError::Rejected(m) => m.contains("unparseable response"),
+        WalletError::Rejected(m) => m.contains("unparseable response") || m.contains("HTTP 408"),
     }
 }
 

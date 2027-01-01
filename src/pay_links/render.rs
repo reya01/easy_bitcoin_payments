@@ -629,8 +629,18 @@ pub fn render_directory_html_full(
                                 Some(ship) => format!(" data-shipping=\"{}\"", escape_html(ship)),
                                 None => String::new(),
                             };
+                            let req_q_attr = if l.custom_questions.iter().any(|q| q.required) {
+                                " data-has-req-questions=\"1\""
+                            } else {
+                                ""
+                            };
+                            let req_c_attr = if l.require_contact {
+                                " data-require-contact=\"1\""
+                            } else {
+                                ""
+                            };
                             format!(
-                                "<div class=\"card-actions hidden\" data-cart-item data-slug=\"{safe_slug}\" data-title=\"{safe_title}\" data-unit=\"{safe_unit}\" data-currency=\"{safe_cur}\"{ship_attr} data-max-qty=\"{max_qty}\" data-href=\"/pay/{safe_slug}\"><button type=\"button\" class=\"btn cart-add-btn\">+ Add to cart</button></div>"
+                                "<div class=\"card-actions hidden\" data-cart-item data-slug=\"{safe_slug}\" data-title=\"{safe_title}\" data-unit=\"{safe_unit}\" data-currency=\"{safe_cur}\"{ship_attr} data-max-qty=\"{max_qty}\"{req_q_attr}{req_c_attr} data-href=\"/pay/{safe_slug}\"><button type=\"button\" class=\"btn cart-add-btn\">+ Add to cart</button></div>"
                             )
                         } else {
                             String::new()
@@ -859,9 +869,15 @@ pub fn render_link_html_with_opts(
     let item_cart_html = if show_item_cart {
         let safe_fixed = escape_html(link.fixed_amount.as_deref().unwrap_or(""));
         let safe_currency = escape_html(&link.currency);
+        let req_c_attr = if link.require_contact {
+            " data-require-contact=\"1\""
+        } else {
+            ""
+        };
         format!(
-            "<div id=\"item-cart-box\" class=\"item-cart-box hidden\" data-cart-single data-slug=\"{safe_slug}\" data-title=\"{safe_title}\" data-unit=\"{safe_fixed}\" data-currency=\"{safe_currency}\" data-max-qty=\"{cart_max_qty}\" data-max-items=\"{MAX_CART_ITEMS}\" data-max-units=\"{MAX_CART_TOTAL_UNITS}\">\n\
+            "<div id=\"item-cart-box\" class=\"item-cart-box hidden\" data-cart-single data-slug=\"{safe_slug}\" data-title=\"{safe_title}\" data-unit=\"{safe_fixed}\" data-currency=\"{safe_currency}\" data-max-qty=\"{cart_max_qty}\" data-max-items=\"{MAX_CART_ITEMS}\" data-max-units=\"{MAX_CART_TOTAL_UNITS}\"{req_c_attr}>\n\
 <button type=\"button\" class=\"btn cart-secondary-btn\" id=\"item-add-cart-btn\">Add to cart</button>\n\
+<p id=\"item-cart-req-hint\" class=\"cart-cap-hint hidden\" role=\"status\" aria-live=\"polite\"></p>\n\
 <div id=\"item-cart-feedback\" class=\"cart-added-box hidden\" role=\"status\" aria-live=\"polite\"></div>\n\
 </div>\n\
 <div id=\"item-solo-divider\" class=\"contact-or hidden\" aria-hidden=\"true\"><span>or buy just this item now</span></div>\n"
@@ -1038,6 +1054,7 @@ pub fn render_link_html_with_opts(
                 fields.push_str(&format!(
                     "<fieldset class=\"contact-box\">\n\
 <legend class=\"contact-legend\">How should the seller reach you? (enter at least one)</legend>\n\
+<p id=\"contact-saved-hint\" class=\"cart-saved-hint hidden\" role=\"status\"></p>\n\
 <label class=\"lbl\" for=\"contact_email\">Email address</label>\n\
 <input id=\"contact_email\" name=\"contact_email\" type=\"email\" maxlength=\"{MAX_CONTACT_EMAIL_LEN}\" autocomplete=\"email\" autocapitalize=\"none\" autocorrect=\"off\" placeholder=\"you@example.com\"{email_val}>\n\
 <div class=\"contact-or\" aria-hidden=\"true\"><span>or</span></div>\n\
@@ -1072,9 +1089,10 @@ pub fn render_link_html_with_opts(
         };
 
         if let Some(fixed) = &link.fixed_amount {
-            // Fixed-price Store items show Price, Shipping, Stock, Quantity, and
-            // (when enabled) Add to cart BEFORE Questions, Contact & Note so mobile
-            // buyers can add to cart without scrolling past the direct-buy form.
+            // Fixed-price Store items show Price, Shipping, Stock, Quantity,
+            // Order details (custom questions), Contact & Note BEFORE Add to
+            // cart so buyers fill in any required fields before adding to cart
+            // and never wonder whether those fields apply to cart checkout.
             let amt_label = escape_html(&format_display_amount(&link.currency, fixed));
             let ship_opt = link
                 .shipping_amount
@@ -1125,8 +1143,8 @@ pub fn render_link_html_with_opts(
                     body.push_str(&format!("<option value=\"{q}\"{sel}>{q}</option>\n"));
                 }
                 body.push_str("</select>\n");
-                body.push_str(&item_cart_html);
                 body.push_str(&build_contact_and_note());
+                body.push_str(&item_cart_html);
                 body.push_str(pow_status_html);
                 // Neutral SSR label avoids showing a stale 1-unit total when JS is disabled;
                 // pay-qty.js upgrades it to "Pay <total> with Bitcoin" immediately on load.
@@ -1146,8 +1164,8 @@ pub fn render_link_html_with_opts(
                 body.push_str(&format!(
                     "<div class=\"amt-box\"><div class=\"amt-lbl\">Price</div><div class=\"amt\">{amt_label}</div>{ship_html}{ship_reqs_html}<div class=\"amt-total\">Total: {total_1_label}</div>{stock_html}</div>\n"
                 ));
-                body.push_str(&item_cart_html);
                 body.push_str(&build_contact_and_note());
+                body.push_str(&item_cart_html);
                 body.push_str(pow_status_html);
                 body.push_str(&format!(
                     "<button class=\"btn primary\" id=\"pay-submit-btn\" type=\"submit\"{pow_disabled}>Pay {total_1_label} with Bitcoin</button>\n"
@@ -1156,8 +1174,8 @@ pub fn render_link_html_with_opts(
                 body.push_str(&format!(
                     "<div class=\"amt-box\"><div class=\"amt-lbl\">Amount</div><div class=\"amt\">{amt_label}</div>{ship_reqs_html}{stock_html}</div>\n"
                 ));
-                body.push_str(&item_cart_html);
                 body.push_str(&build_contact_and_note());
+                body.push_str(&item_cart_html);
                 body.push_str(pow_status_html);
                 body.push_str(&format!(
                     "<button class=\"btn primary\" id=\"pay-submit-btn\" type=\"submit\"{pow_disabled}>Pay {amt_label} with Bitcoin</button>\n"

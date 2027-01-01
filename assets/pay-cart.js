@@ -39,15 +39,71 @@
     }
   }
 
+  var QID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
+  var EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+  function sanitizeText(val, maxLen) {
+    if (typeof val !== "string") return "";
+    var s = val.trim();
+    if (!s) return "";
+    return s.length > maxLen ? s.slice(0, maxLen) : s;
+  }
+
+  function sanitizeAnswers(obj) {
+    var out = {};
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return out;
+    var keys = Object.keys(obj);
+    var count = 0;
+    for (var i = 0; i < keys.length; i++) {
+      if (count >= 5) break;
+      var k = keys[i];
+      if (!QID_RE.test(k)) continue;
+      var v = sanitizeText(obj[k], 200);
+      if (!v) continue;
+      out[k] = v;
+      count += 1;
+    }
+    return out;
+  }
+
+  function hasValidContact(email, handle) {
+    var e = typeof email === "string" ? email.trim() : "";
+    var h = typeof handle === "string" ? handle.trim() : "";
+    return (e.length > 0 && EMAIL_RE.test(e)) || h.length > 0;
+  }
+
+  function hasSavedContact(cart) {
+    return Boolean(cart && hasValidContact(cart.contact_email, cart.contact_handle));
+  }
+
+  function setFieldValueSafe(el, val) {
+    if (!el || !val) return false;
+    if (el.tagName === "SELECT") {
+      for (var i = 0; i < el.options.length; i++) {
+        if (el.options[i].value === val) {
+          el.value = val;
+          return true;
+        }
+      }
+      return false;
+    }
+    el.value = val;
+    return true;
+  }
+
+  function emptyCart() {
+    return { currency: "", items: [], contact_email: "", contact_handle: "", note: "" };
+  }
+
   function loadCart(maxItems, maxUnits) {
     var capItems = maxItems || DEFAULT_MAX_ITEMS;
     var capUnits = maxUnits || DEFAULT_MAX_UNITS;
     var raw = storageGet();
-    if (!raw) return { currency: "", items: [] };
+    if (!raw) return emptyCart();
     try {
       var parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.items)) {
-        return { currency: "", items: [] };
+        return emptyCart();
       }
       var cur = typeof parsed.currency === "string" ? parsed.currency.trim().toUpperCase() : "";
       if (!/^[A-Z]{3,4}$/.test(cur)) cur = "";
@@ -66,13 +122,19 @@
         if (avail <= 0) break;
         if (qty > avail) qty = avail;
         seen[slug] = true;
-        items.push({ slug: slug, qty: qty });
+        items.push({ slug: slug, qty: qty, answers: sanitizeAnswers(it.answers) });
         total += qty;
       }
-      if (!items.length) return { currency: "", items: [] };
-      return { currency: cur, items: items };
+      if (!items.length) return emptyCart();
+      return {
+        currency: cur,
+        items: items,
+        contact_email: sanitizeText(parsed.contact_email, 120),
+        contact_handle: sanitizeText(parsed.contact_handle, 120),
+        note: sanitizeText(parsed.note, 140)
+      };
     } catch (e) {
-      return { currency: "", items: [] };
+      return emptyCart();
     }
   }
 
@@ -82,10 +144,22 @@
       return;
     }
     try {
-      storageSet(JSON.stringify({
+      var payload = {
         currency: (cart.currency || "").toUpperCase(),
-        items: cart.items.map(function (it) { return { slug: it.slug, qty: it.qty }; })
-      }));
+        items: cart.items.map(function (it) {
+          var row = { slug: it.slug, qty: it.qty };
+          var ans = sanitizeAnswers(it.answers);
+          if (Object.keys(ans).length > 0) row.answers = ans;
+          return row;
+        })
+      };
+      var email = sanitizeText(cart.contact_email, 120);
+      var handle = sanitizeText(cart.contact_handle, 120);
+      var note = sanitizeText(cart.note, 140);
+      if (email) payload.contact_email = email;
+      if (handle) payload.contact_handle = handle;
+      if (note) payload.note = note;
+      storageSet(JSON.stringify(payload));
     } catch (e) {}
   }
 
@@ -212,7 +286,9 @@
         maxQty: maxQty,
         href: href,
         unitMinor: unitMinor,
-        shippingMinor: shippingMinor
+        shippingMinor: shippingMinor,
+        hasReqQuestions: el.getAttribute("data-has-req-questions") === "1",
+        requireContact: el.getAttribute("data-require-contact") === "1"
       };
       catalog.push(entry);
       bySlug[slug] = entry;
@@ -238,7 +314,7 @@
           cart.items[idx].qty = clamped;
         } else {
           if (cart.items.length >= maxItems) return;
-          cart.items.push({ slug: entry.slug, qty: clamped });
+          cart.items.push({ slug: entry.slug, qty: clamped, answers: {} });
         }
         cart.currency = entry.currency;
       }
@@ -336,13 +412,14 @@
             item.el.appendChild(mk("span", "cart-cap-hint", "Cart full (max " + String(maxUnits) + " items)"));
           }
         } else {
-          var addBtn = mk("button", "btn cart-add-btn", "+ Add to cart");
-          addBtn.type = "button";
-          addBtn.setAttribute("data-cart-act", "add");
+          var needsReqQ = item.hasReqQuestions;
+          var needsContact = item.requireContact && !hasSavedContact(cart);
           if (cart.items.length >= maxItems || totalUnits >= maxUnits) {
-            addBtn.disabled = true;
-            addBtn.textContent = "Cart full";
-            item.el.appendChild(addBtn);
+            var fullBtn = mk("button", "btn cart-add-btn", "Cart full");
+            fullBtn.type = "button";
+            fullBtn.disabled = true;
+            fullBtn.setAttribute("data-cart-act", "add");
+            item.el.appendChild(fullBtn);
             item.el.appendChild(mk(
               "span",
               "cart-cap-hint",
@@ -350,7 +427,22 @@
                 ? ("Max " + String(maxItems) + " different items")
                 : ("Max " + String(maxUnits) + " total items")
             ));
+          } else if (needsReqQ || needsContact) {
+            var optLink = mk(
+              "a",
+              "btn cart-add-btn cart-options-btn",
+              needsReqQ ? "Select options" : "View & add to cart"
+            );
+            optLink.href = item.href;
+            optLink.setAttribute("data-cart-act", "options");
+            item.el.appendChild(optLink);
+            if (!needsReqQ && needsContact) {
+              item.el.appendChild(mk("span", "cart-cap-hint", "Contact info required"));
+            }
           } else {
+            var addBtn = mk("button", "btn cart-add-btn", "+ Add to cart");
+            addBtn.type = "button";
+            addBtn.setAttribute("data-cart-act", "add");
             (function (it) {
               addBtn.addEventListener("click", function () { setItemQty(it, 1); });
             })(item);
@@ -362,12 +454,12 @@
       if (focusSlug && bySlug[focusSlug]) {
         var box = bySlug[focusSlug].el;
         var order = focusAct === "add"
-          ? ["inc", "dec", "remove", "add"]
+          ? ["inc", "dec", "remove", "add", "options"]
           : (focusAct === "inc"
-              ? ["inc", "dec", "remove", "add"]
+              ? ["inc", "dec", "remove", "add", "options"]
               : (focusAct === "dec" || focusAct === "remove"
-                  ? ["dec", "add", "remove", "inc"]
-                  : [focusAct, "add", "dec", "inc", "remove"]));
+                  ? ["dec", "add", "options", "remove", "inc"]
+                  : [focusAct, "add", "options", "dec", "inc", "remove"]));
         var nextFocus = null;
         for (var f = 0; f < order.length; f++) {
           if (!order[f]) continue;
@@ -441,14 +533,100 @@
     if (!SLUG_RE.test(slug) || unitMinor === null) return;
 
     var addBtn = document.getElementById("item-add-cart-btn");
+    var reqHint = document.getElementById("item-cart-req-hint");
     var feedback = document.getElementById("item-cart-feedback");
     var pill = document.getElementById("cart-header-pill");
     var qtySelect = document.getElementById("quantity");
     var paySubmitBtn = document.getElementById("pay-submit-btn");
     var soloDivider = document.getElementById("item-solo-divider");
+    var emailEl = document.getElementById("contact_email");
+    var handleEl = document.getElementById("contact_handle");
+    var noteEl = document.getElementById("note");
+    var contactSavedHint = document.getElementById("contact-saved-hint");
     if (!addBtn) return;
 
+    var form = box.closest ? box.closest("form") : null;
+    var requireContact = box.getAttribute("data-require-contact") === "1" || Boolean(emailEl || handleEl);
+    var qFields = [];
+    if (form) {
+      var rawQ = form.querySelectorAll('select[name^="q_"], input[name^="q_"]');
+      for (var qi = 0; qi < rawQ.length; qi++) {
+        var f = rawQ[qi];
+        if (f.type === "hidden") continue;
+        var nm = f.getAttribute("name") || "";
+        if (nm.indexOf("q_") !== 0 || nm === "q_ver") continue;
+        qFields.push({ el: f, id: nm.slice(2) });
+      }
+    }
+
     box.classList.remove("hidden");
+
+    function readPageAnswers() {
+      var ans = {};
+      for (var i = 0; i < qFields.length; i++) {
+        var v = sanitizeText(qFields[i].el.value, 200);
+        if (v) ans[qFields[i].id] = v;
+      }
+      return ans;
+    }
+
+    function getMissingRequired() {
+      var missingQ = 0;
+      for (var i = 0; i < qFields.length; i++) {
+        if (qFields[i].el.hasAttribute("required") && !sanitizeText(qFields[i].el.value, 200)) {
+          missingQ += 1;
+        }
+      }
+      var missingC = false;
+      if (requireContact) {
+        var eVal = emailEl ? emailEl.value : "";
+        var hVal = handleEl ? handleEl.value : "";
+        if (!hasValidContact(eVal, hVal)) missingC = true;
+      }
+      return { missingQ: missingQ, missingC: missingC, blocked: missingQ > 0 || missingC };
+    }
+
+    function applyDraftToCart(cart, idx) {
+      if (idx >= 0 && cart.items[idx]) {
+        cart.items[idx].answers = readPageAnswers();
+      }
+      if (emailEl) cart.contact_email = sanitizeText(emailEl.value, 120);
+      if (handleEl) cart.contact_handle = sanitizeText(handleEl.value, 120);
+      if (noteEl && sanitizeText(noteEl.value, 140)) {
+        cart.note = sanitizeText(noteEl.value, 140);
+      }
+    }
+
+    function hydrateFromCart() {
+      var cart = loadCart(maxItems, maxUnits);
+      var idx = findItemIdx(cart, slug);
+      if (idx >= 0 && cart.items[idx].answers) {
+        var savedAns = cart.items[idx].answers;
+        for (var i = 0; i < qFields.length; i++) {
+          if (!sanitizeText(qFields[i].el.value, 200) && savedAns[qFields[i].id]) {
+            setFieldValueSafe(qFields[i].el, savedAns[qFields[i].id]);
+          }
+        }
+      }
+      var prefilledContact = false;
+      if (emailEl && !sanitizeText(emailEl.value, 120) && cart.contact_email) {
+        emailEl.value = cart.contact_email;
+        prefilledContact = true;
+      }
+      if (handleEl && !sanitizeText(handleEl.value, 120) && cart.contact_handle) {
+        handleEl.value = cart.contact_handle;
+        prefilledContact = true;
+      }
+      if (contactSavedHint) {
+        if (prefilledContact) {
+          contactSavedHint.textContent = "\u2713 Saved from your cart \u2014 no need to enter again.";
+          contactSavedHint.classList.remove("hidden");
+        } else if (!hasSavedContact(cart)) {
+          contactSavedHint.textContent = "";
+          contactSavedHint.classList.add("hidden");
+        }
+      }
+    }
 
     function updateSoloEmphasis(hasPrimaryCartCta) {
       if (paySubmitBtn) {
@@ -505,10 +683,20 @@
       var resetBtn = mk("button", "btn cart-secondary-btn", "Clear cart & add this");
       resetBtn.type = "button";
       resetBtn.addEventListener("click", function () {
+        if (getMissingRequired().blocked) {
+          syncView(false);
+          return;
+        }
         var desired = qtySelect ? parseInt(qtySelect.value, 10) : 1;
         if (!isFinite(desired) || desired < 1) desired = 1;
         var clamped = Math.min(maxQty, Math.min(maxUnits, desired));
-        var fresh = { currency: currency, items: [{ slug: slug, qty: clamped }] };
+        var fresh = {
+          currency: currency,
+          items: [{ slug: slug, qty: clamped, answers: readPageAnswers() }],
+          contact_email: emailEl ? sanitizeText(emailEl.value, 120) : "",
+          contact_handle: handleEl ? sanitizeText(handleEl.value, 120) : "",
+          note: noteEl ? sanitizeText(noteEl.value, 140) : ""
+        };
         saveCart(fresh);
         syncView(true, "\u2713 Added to cart");
       });
@@ -541,15 +729,15 @@
       var totalUnits = totalCartUnits(cart);
       var otherUnits = totalUnits - inCart;
       var capForThis = Math.min(maxQty, Math.max(0, maxUnits - otherUnits));
+      var capDisabled = false;
 
       if (inCart > 0 && cart.currency === currency) {
         if (inCart >= capForThis) {
-          addBtn.disabled = true;
+          capDisabled = true;
           addBtn.textContent = inCart >= maxQty
             ? (maxQty === 1 ? "\u2713 In cart" : ("In cart (" + String(inCart) + " max)"))
             : ("In cart (" + String(inCart) + " \u00b7 cart full)");
         } else {
-          addBtn.disabled = false;
           addBtn.textContent = "Add more to cart (" + String(inCart) + " in cart)";
         }
         var lead = noteText
@@ -560,14 +748,13 @@
                   : ("In your cart: " + String(inCart))));
         showAddedFeedback(cart, lead);
       } else if (cart.items.length > 0 && cart.currency === currency && (cart.items.length >= maxItems || totalUnits >= maxUnits)) {
-        addBtn.disabled = true;
+        capDisabled = true;
         addBtn.textContent = "Cart full";
         var fullLead = noteText || (cart.items.length >= maxItems
           ? ("Cart is limited to " + String(maxItems) + " different items.")
           : ("Cart is limited to " + String(maxUnits) + " total items."));
         showAddedFeedback(cart, fullLead);
       } else {
-        addBtn.disabled = false;
         addBtn.textContent = "Add to cart";
         if (noteText) {
           showAddedFeedback(cart, noteText);
@@ -577,9 +764,64 @@
           updateSoloEmphasis(false);
         }
       }
+
+      var req = getMissingRequired();
+      if (!capDisabled && req.blocked) {
+        addBtn.disabled = true;
+        if (reqHint) {
+          var hintMsg = req.missingQ > 0 && req.missingC
+            ? (req.missingQ === 1
+                ? "Answer the required question and enter your contact info above to add to cart."
+                : "Answer the required questions and enter your contact info above to add to cart.")
+            : (req.missingQ === 1
+                ? "Answer the required question above to add to cart."
+                : (req.missingQ > 1
+                    ? "Answer the required questions above to add to cart."
+                    : "Enter a valid email or X / Nostr handle above to add to cart."));
+          reqHint.textContent = hintMsg;
+          reqHint.classList.remove("hidden");
+        }
+      } else {
+        addBtn.disabled = capDisabled;
+        if (reqHint) {
+          reqHint.textContent = "";
+          reqHint.classList.add("hidden");
+        }
+      }
+    }
+
+    function onFieldChanged() {
+      var cart = loadCart(maxItems, maxUnits);
+      var idx = findItemIdx(cart, slug);
+      if (idx >= 0) {
+        applyDraftToCart(cart, idx);
+        saveCart(cart);
+      }
+      syncView(false);
+    }
+
+    for (var qi2 = 0; qi2 < qFields.length; qi2++) {
+      qFields[qi2].el.addEventListener("input", onFieldChanged);
+      qFields[qi2].el.addEventListener("change", onFieldChanged);
+    }
+    if (emailEl) {
+      emailEl.addEventListener("input", onFieldChanged);
+      emailEl.addEventListener("change", onFieldChanged);
+    }
+    if (handleEl) {
+      handleEl.addEventListener("input", onFieldChanged);
+      handleEl.addEventListener("change", onFieldChanged);
+    }
+    if (noteEl) {
+      noteEl.addEventListener("input", onFieldChanged);
+      noteEl.addEventListener("change", onFieldChanged);
     }
 
     addBtn.addEventListener("click", function () {
+      if (getMissingRequired().blocked) {
+        syncView(false);
+        return;
+      }
       var cart = loadCart(maxItems, maxUnits);
       if (cart.items.length > 0 && cart.currency && cart.currency !== currency) {
         showMismatchFeedback(cart);
@@ -604,9 +846,14 @@
       }
       var nextQty = Math.min(capForThis, curQty + desired);
       var clamped = nextQty < curQty + desired;
-      if (idx >= 0) cart.items[idx].qty = nextQty;
-      else cart.items.push({ slug: slug, qty: nextQty });
+      if (idx >= 0) {
+        cart.items[idx].qty = nextQty;
+      } else {
+        cart.items.push({ slug: slug, qty: nextQty, answers: {} });
+        idx = cart.items.length - 1;
+      }
       cart.currency = currency;
+      applyDraftToCart(cart, idx);
       saveCart(cart);
       var addedNote = clamped
         ? ("\u2713 Added \u2014 cart capped at " + String(nextQty) + " (maximum available)")
@@ -614,7 +861,11 @@
       syncView(true, addedNote);
     });
 
-    window.addEventListener("pageshow", function () { syncView(false); });
+    window.addEventListener("pageshow", function () {
+      hydrateFromCart();
+      syncView(false);
+    });
+    hydrateFromCart();
     syncView(false);
   }
 
@@ -678,8 +929,35 @@
     if (initialRows.length === 0) {
       // Server evaluated ?i= and zero items survived (e.g. all sold out): sync
       // sessionStorage to empty so stale items don't loop back later.
-      saveCart({ currency: "", items: [] });
+      saveCart(emptyCart());
       return;
+    }
+
+    var initialStored = loadCart(maxItems, maxUnits);
+    var storedAnswersBySlug = {};
+    for (var si = 0; si < initialStored.items.length; si++) {
+      storedAnswersBySlug[initialStored.items[si].slug] = initialStored.items[si].answers || {};
+    }
+    var emailInput = document.getElementById("contact_email");
+    var handleInput = document.getElementById("contact_handle");
+
+    if (emailInput && !sanitizeText(emailInput.value, 120) && initialStored.contact_email) {
+      emailInput.value = initialStored.contact_email;
+    }
+    if (handleInput && !sanitizeText(handleInput.value, 120) && initialStored.contact_handle) {
+      handleInput.value = initialStored.contact_handle;
+    }
+    if (noteInput && !sanitizeText(noteInput.value, 140) && initialStored.note) {
+      noteInput.value = initialStored.note;
+    }
+
+    function readRowAnswers(rowQFields) {
+      var ans = {};
+      for (var i = 0; i < rowQFields.length; i++) {
+        var v = sanitizeText(rowQFields[i].el.value, 200);
+        if (v) ans[rowQFields[i].id] = v;
+      }
+      return ans;
     }
 
     var rows = [];
@@ -706,6 +984,22 @@
       var lineTotalEl = rowEl.querySelector("[data-cart-line-total]");
       var remBtn = rowEl.querySelector("[data-cart-remove]");
 
+      var rowQFields = [];
+      var qPrefix = "q_" + slug + "__";
+      var rawRowQ = rowEl.querySelectorAll('select[name^="q_"], input[name^="q_"]');
+      var savedRowAns = storedAnswersBySlug[slug] || {};
+      for (var rqi = 0; rqi < rawRowQ.length; rqi++) {
+        var rqf = rawRowQ[rqi];
+        if (rqf.type === "hidden") continue;
+        var rqName = rqf.getAttribute("name") || "";
+        if (rqName.indexOf(qPrefix) !== 0) continue;
+        var qId = rqName.slice(qPrefix.length);
+        if (!sanitizeText(rqf.value, 200) && savedRowAns[qId]) {
+          setFieldValueSafe(rqf, savedRowAns[qId]);
+        }
+        rowQFields.push({ el: rqf, id: qId });
+      }
+
       if (step) {
         step.classList.remove("hidden");
         if (staticQty) staticQty.classList.add("hidden");
@@ -727,11 +1021,16 @@
         decBtn: decBtn,
         incBtn: incBtn,
         qtySpan: qtySpan,
-        lineTotalEl: lineTotalEl
+        lineTotalEl: lineTotalEl,
+        qFields: rowQFields
       };
       rows.push(model);
 
       (function (m) {
+        for (var qi = 0; qi < m.qFields.length; qi++) {
+          m.qFields[qi].el.addEventListener("input", persistCartDraft);
+          m.qFields[qi].el.addEventListener("change", persistCartDraft);
+        }
         if (m.decBtn) {
           m.decBtn.addEventListener("click", function () {
             if (m.qty > 1) {
@@ -772,6 +1071,41 @@
       })(model);
     }
 
+    function persistCartDraft() {
+      var items = [];
+      for (var i = 0; i < rows.length; i++) {
+        items.push({
+          slug: rows[i].slug,
+          qty: rows[i].qty,
+          answers: readRowAnswers(rows[i].qFields)
+        });
+      }
+      if (items.length === 0) {
+        saveCart(emptyCart());
+        return;
+      }
+      saveCart({
+        currency: currency,
+        items: items,
+        contact_email: emailInput ? sanitizeText(emailInput.value, 120) : initialStored.contact_email,
+        contact_handle: handleInput ? sanitizeText(handleInput.value, 120) : initialStored.contact_handle,
+        note: noteInput ? sanitizeText(noteInput.value, 140) : initialStored.note
+      });
+    }
+
+    if (emailInput) {
+      emailInput.addEventListener("input", persistCartDraft);
+      emailInput.addEventListener("change", persistCartDraft);
+    }
+    if (handleInput) {
+      handleInput.addEventListener("input", persistCartDraft);
+      handleInput.addEventListener("change", persistCartDraft);
+    }
+    if (noteInput) {
+      noteInput.addEventListener("input", persistCartDraft);
+      noteInput.addEventListener("change", persistCartDraft);
+    }
+
     function syncCartDom() {
       var totalUnits = 0;
       var subtotalMinor = 0;
@@ -799,7 +1133,7 @@
         }
         if (m.requireContact) anyContact = true;
         if (m.allowNote) anyNote = true;
-        items.push({ slug: m.slug, qty: m.qty });
+        items.push({ slug: m.slug, qty: m.qty, answers: readRowAnswers(m.qFields) });
       }
 
       for (var j = 0; j < rows.length; j++) {
@@ -812,7 +1146,7 @@
       }
 
       if (items.length === 0) {
-        saveCart({ currency: "", items: [] });
+        saveCart(emptyCart());
         if (itemsInput) itemsInput.value = "";
         if (form) form.classList.add("hidden");
         if (emptyState) emptyState.classList.remove("hidden");
@@ -820,7 +1154,13 @@
         return;
       }
 
-      saveCart({ currency: currency, items: items });
+      saveCart({
+        currency: currency,
+        items: items,
+        contact_email: emailInput ? sanitizeText(emailInput.value, 120) : initialStored.contact_email,
+        contact_handle: handleInput ? sanitizeText(handleInput.value, 120) : initialStored.contact_handle,
+        note: noteInput ? sanitizeText(noteInput.value, 140) : initialStored.note
+      });
       var spec = encodeSpec(items);
       if (itemsInput) itemsInput.value = spec;
       var grandMinor = subtotalMinor + maxShipMinor;

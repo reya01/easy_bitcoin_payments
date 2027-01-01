@@ -653,7 +653,7 @@ fn walk_repo_text_files(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            if rel == "tests/repo_safety.rs" {
+            if rel == "tests/repo_safety.rs" || rel == "scripts/test_check_secrets_pii.py" {
                 continue;
             }
             out.push(path);
@@ -684,6 +684,114 @@ fn looks_like_wif_key(tok: &str) -> bool {
     has_digit && has_upper && has_lower
 }
 
+fn looks_like_nostr_nsec(tok: &str) -> bool {
+    let Some(rest) = tok.strip_prefix("nsec1") else {
+        return false;
+    };
+    rest.len() == 58
+        && rest
+            .bytes()
+            .all(|b| b"qpzry9x8gf2tvdw0s3jn54khce6mua7l".contains(&b))
+}
+
+fn looks_like_extended_privkey(tok: &str) -> bool {
+    let Some(rest) = tok
+        .strip_prefix("xprv")
+        .or_else(|| tok.strip_prefix("yprv"))
+        .or_else(|| tok.strip_prefix("zprv"))
+        .or_else(|| tok.strip_prefix("tprv"))
+    else {
+        return false;
+    };
+    let is_base58 = |b: u8| matches!(b, b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z');
+    rest.len() >= 90 && rest.bytes().all(is_base58)
+}
+
+fn looks_like_provider_token(tok: &str) -> bool {
+    if let Some(rest) = tok.strip_prefix("github_pat_") {
+        return rest.len() >= 20 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+        if let Some(rest) = tok.strip_prefix(prefix) {
+            return rest.len() >= 20 && rest.bytes().all(|b| b.is_ascii_alphanumeric());
+        }
+    }
+    for prefix in ["dop_v1_", "doo_v1_"] {
+        if let Some(rest) = tok.strip_prefix(prefix) {
+            return rest.len() >= 32 && rest.bytes().all(|b| b.is_ascii_hexdigit());
+        }
+    }
+    if let Some(rest) = tok.strip_prefix("AKIA") {
+        return rest.len() == 16
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    }
+    false
+}
+
+fn has_nwc_secret_uri(line: &str) -> bool {
+    let Some(pos) = line.find("nostr+walletconnect://") else {
+        return false;
+    };
+    let uri = line[pos..]
+        .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        .next()
+        .unwrap_or("");
+    for needle in ["?secret=", "&secret="] {
+        if let Some(sp) = uri.find(needle) {
+            let val: String = uri[sp + needle.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .collect();
+            if val.len() >= 32 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_consumer_email_pii(line: &str) -> bool {
+    const DOMAINS: &[&str] = &[
+        "@gmail.com",
+        "@googlemail.com",
+        "@proton.me",
+        "@protonmail.com",
+        "@pm.me",
+        "@icloud.com",
+        "@me.com",
+        "@yahoo.com",
+        "@outlook.com",
+        "@hotmail.com",
+        "@live.com",
+        "@msn.com",
+        "@fastmail.com",
+        "@hey.com",
+        "@tuta.io",
+        "@tutanota.com",
+        "@aol.com",
+    ];
+    let lower = line.to_ascii_lowercase();
+    for dom in DOMAINS {
+        let mut offset = 0;
+        while let Some(pos) = lower[offset..].find(dom) {
+            let abs = offset + pos;
+            let after = abs + dom.len();
+            let before_ok = abs > 0 && lower.as_bytes()[abs - 1].is_ascii_alphanumeric();
+            let after_ok = after == lower.len()
+                || !(lower.as_bytes()[after].is_ascii_alphanumeric()
+                    || lower.as_bytes()[after] == b'.'
+                    || lower.as_bytes()[after] == b'-');
+            if before_ok && after_ok {
+                return true;
+            }
+            offset = abs + 1;
+        }
+    }
+    false
+}
+
 #[test]
 fn no_live_private_keys_or_tokens_committed() {
     let root = repo_root();
@@ -695,6 +803,14 @@ fn no_live_private_keys_or_tokens_committed() {
         "-----BEGIN RSA PRIVATE KEY-----",
         "-----BEGIN EC PRIVATE KEY-----",
         "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+    ];
+    let env_secret_vars = [
+        "EBP_BARKD_TOKEN=",
+        "EBP_KEY_ENCRYPTION_KEY=",
+        "EBP_ADMIN_TOKEN=",
+        "EBP_BRANTA_HMAC_SECRET=",
+        "EBP_SETUP_TOKEN=",
     ];
     let mut hits = Vec::new();
 
@@ -713,24 +829,62 @@ fn no_live_private_keys_or_tokens_committed() {
                     hits.push(format!("{rel}:{}: private key marker ({marker})", idx + 1));
                 }
             }
-            if let Some(pos) = line.find("EBP_BARKD_TOKEN=") {
-                let after = &line[pos + "EBP_BARKD_TOKEN=".len()..];
-                let token_part: String = after
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                    .collect();
-                if token_part.len() >= 16 {
-                    hits.push(format!(
-                        "{rel}:{}: literal EBP_BARKD_TOKEN value committed",
-                        idx + 1
-                    ));
+            for var_eq in env_secret_vars {
+                if let Some(pos) = line.find(var_eq) {
+                    let after = &line[pos + var_eq.len()..];
+                    let token_part: String = after
+                        .trim_start_matches(['\'', '"'])
+                        .chars()
+                        .take_while(|c| {
+                            c.is_ascii_alphanumeric() || matches!(*c, '_' | '-' | '/' | '+' | '=')
+                        })
+                        .collect();
+                    let low = token_part.to_ascii_lowercase();
+                    let is_placeholder = low.contains("example")
+                        || low.contains("placeholder")
+                        || low.contains("changeme")
+                        || low.contains("your_");
+                    if token_part.len() >= 16 && !is_placeholder {
+                        let name = var_eq.trim_end_matches('=');
+                        hits.push(format!("{rel}:{}: literal {name} value committed", idx + 1));
+                    }
                 }
             }
+            if has_nwc_secret_uri(line) {
+                hits.push(format!(
+                    "{rel}:{}: Nostr Wallet Connect URI with secret committed",
+                    idx + 1
+                ));
+            }
+            if contains_consumer_email_pii(line) {
+                hits.push(format!(
+                    "{rel}:{}: personal email address (PII) committed",
+                    idx + 1
+                ));
+            }
             if rel != "Cargo.lock" {
+                for tok in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                    if looks_like_provider_token(tok) {
+                        hits.push(format!(
+                            "{rel}:{}: possible provider API token committed",
+                            idx + 1
+                        ));
+                    }
+                }
                 for tok in line.split(|c: char| !c.is_ascii_alphanumeric()) {
                     if looks_like_wif_key(tok) {
                         hits.push(format!(
                             "{rel}:{}: possible Bitcoin WIF private key committed",
+                            idx + 1
+                        ));
+                    } else if looks_like_nostr_nsec(tok) {
+                        hits.push(format!(
+                            "{rel}:{}: possible Nostr nsec private key committed",
+                            idx + 1
+                        ));
+                    } else if looks_like_extended_privkey(tok) {
+                        hits.push(format!(
+                            "{rel}:{}: possible Bitcoin extended private key committed",
                             idx + 1
                         ));
                     }
@@ -741,7 +895,7 @@ fn no_live_private_keys_or_tokens_committed() {
 
     assert!(
         hits.is_empty(),
-        "Potential committed secret(s) detected:\n{}",
+        "Potential committed secret(s) or PII detected:\n{}",
         hits.join("\n")
     );
 }
@@ -762,6 +916,32 @@ fn repo_safety_guards_detect_synthetic_violations() {
     assert!(!looks_like_wif_key(&format!("5H0{}", &body49[1..])));
     assert!(!looks_like_wif_key(&format!("K{}", "a".repeat(51))));
     assert!(!looks_like_wif_key("short_token"));
+
+    // Synthetic Nostr nsec, extended private key, provider tokens, NWC URI, and consumer email PII.
+    let nsec = format!("nsec1{}2tvdw0s3", "qpzry9x8gf".repeat(5));
+    assert!(looks_like_nostr_nsec(&nsec));
+    assert!(!looks_like_nostr_nsec("npub1short"));
+    let xprv = format!("xprv{}", "9s21ZrQH143K".repeat(9));
+    assert!(looks_like_extended_privkey(&xprv));
+    assert!(looks_like_provider_token(&format!(
+        "ghp_{}",
+        "Ab12Cd34Ef".repeat(3)
+    )));
+    assert!(looks_like_provider_token(&format!(
+        "dop_v1_{}",
+        "a1b2c3d4".repeat(8)
+    )));
+    assert!(has_nwc_secret_uri(&format!(
+        "nostr+walletconnect://{}?relay=wss://r.example&secret={}",
+        "a".repeat(64),
+        "f".repeat(64)
+    )));
+    assert!(!has_nwc_secret_uri("nostr+walletconnect:// URI docs"));
+    assert!(contains_consumer_email_pii(&format!(
+        "email: alice{}gmail.com",
+        "@"
+    )));
+    assert!(!contains_consumer_email_pii("email: buyer@example.com"));
 
     // SQL interpolation guard flags dynamic format placeholders while allowing clean parameter numbers.
     let bad_sql = "SELECT * FROM invoices WHERE id = '{}'";

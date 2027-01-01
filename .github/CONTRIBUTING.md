@@ -207,9 +207,16 @@ it against the Rust server in CI.
 - **Out of scope by design:** refund tooling, watch-only/external-signing
   custody, Lightning send, Shopify, standalone storefront mode (see the
   spec's "Explicitly not v1.0" list). Don't build these in PRs.
-- **No secrets in logs, ever.** API keys, webhook secrets, and seeds must
-  never appear in log lines, error messages, or test output. If a change
-  touches secret handling, call it out in the PR description.
+- **Never commit secrets or PII, and never log secrets.** Never commit `.env`
+  files, `ebp.key`, `nwc.json`, `.ebpbackup` bundles, API keys, webhook/HMAC
+  secrets, tokens, recovery words, private keys, real Bitcoin/Ark addresses, or
+  personally identifiable information (real names, personal emails, physical
+  addresses, phone numbers, personal IPs/domains) to this public repo, and
+  never print secrets in log lines, error messages, or test output. Always
+  check your staged diff (`python3 scripts/check_secrets_pii.py --staged`)
+  before committing; CI runs `scripts/check_secrets_pii.py` on every PR
+  (including docs-only PRs). If a change touches secret handling, call it out
+  in the PR description.
 - **No hand-rolled cryptography or custom third-party protocol clients.** Use
   vetted crypto crates and official SDKs (such as `branta`) rather than
   reimplementing encryption, signing, or wire formats by hand.

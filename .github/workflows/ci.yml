@@ -50,6 +50,15 @@ jobs:
           else
             echo "Full checks run." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Check for committed secrets and PII
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 scripts/check_secrets_pii.py
+          if [ "$EVENT" = "pull_request" ] && [ -n "$BASE" ]; then
+            python3 scripts/check_secrets_pii.py --diff "$BASE"
+          fi
 
   test:
     name: build + test + clippy
@@ -575,6 +584,8 @@ jobs:
         run: bash scripts/test_is_docs_only.sh
       - name: Release artifact hygiene checker self-test
         run: python3 scripts/test_release_artifacts.py
+      - name: Secrets and PII scanner self-test
+        run: python3 scripts/test_check_secrets_pii.py
       - name: The pinned cosign (if any) still matches its fingerprint
         run: bash scripts/get-cosign.sh --check
       - name: install.sh pins the same cosign as get-cosign.sh

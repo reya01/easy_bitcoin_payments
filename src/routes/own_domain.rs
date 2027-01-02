@@ -487,16 +487,47 @@ pub async fn cancel(
 
 /// `GET /.well-known/ebp-check/{token}` — answers with the server-side check
 /// proof while a check is running, so the server can tell a name really reaches
-/// it (never echoing the URL token). Public; random, single purpose, 30 min TTL.
-pub async fn check_page(State(state): State<AppState>, Path(token): Path<String>) -> Response {
+/// it (never echoing the URL token). Requires the `Host` header to match the
+/// domain currently being checked so an attacker cannot relay a raw-IP or
+/// backup-host request to harvest the proof.
+pub async fn check_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> Response {
     if token.len() != 32 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let Some(req_host) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .map(|h| {
+            h.split(':')
+                .next()
+                .unwrap_or(h)
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
+        .filter(|h| !h.is_empty())
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let given = token.clone();
     let proof = state
         .db
         .call(move |c| {
             let st = od::load(c)?;
+            let expected_host = st.name.as_deref().map(|n| {
+                n.split(':')
+                    .next()
+                    .unwrap_or(n)
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+            });
+            if expected_host.as_deref() != Some(req_host.as_str()) {
+                return Ok(None);
+            }
             Ok(od::token_proof_for(&st, &given, now_unix()).map(str::to_string))
         })
         .await

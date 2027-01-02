@@ -1745,6 +1745,20 @@ async fn use_your_own_address_is_off_until_turned_on_and_checks_before_changing_
         .unwrap();
     assert_eq!(page.status(), 200);
     assert_eq!(page.text().await.unwrap(), proof);
+    // Relaying the valid token with a mismatched or raw-IP Host header must return 404.
+    for bad_host in ["127.0.0.1", "203-0-113-7.sslip.io", "evil.example.com"] {
+        let relayed = client
+            .get(format!("{base}/.well-known/ebp-check/{token}"))
+            .header("host", bad_host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            relayed.status(),
+            404,
+            "mismatched Host {bad_host:?} must not harvest check proof"
+        );
+    }
     for wrong in [
         "0123456789abcdef0123456789abcdef",
         "nope",

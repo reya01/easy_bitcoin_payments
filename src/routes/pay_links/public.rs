@@ -524,9 +524,11 @@ pub async fn public_waitlist_submit(
         .await?;
     match outcome {
         pay_links::WaitlistSubmitOutcome::Joined(join_res, final_slug) => {
+            // Return the same observable redirect for new and already-joined
+            // contacts so external callers cannot probe waitlist membership (L5).
             let param = match join_res {
-                pay_links::WaitlistJoinOutcome::Added => "joined",
-                pay_links::WaitlistJoinOutcome::AlreadyJoined => "already",
+                pay_links::WaitlistJoinOutcome::Added
+                | pay_links::WaitlistJoinOutcome::AlreadyJoined => "joined",
                 pay_links::WaitlistJoinOutcome::Full => "full",
             };
             Ok(Redirect::to(&format!("/pay/{final_slug}?waitlist={param}")).into_response())

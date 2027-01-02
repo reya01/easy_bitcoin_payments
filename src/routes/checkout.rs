@@ -1098,6 +1098,9 @@ pub async fn invoice_json(
         None
     };
 
+    let remaining_sats = is_underpaid.then(|| inv.amount_sats.saturating_sub(inv.paid_sats).max(0));
+    let topup_window_open = is_underpaid.then_some(topup_open && inv.amount_sats > inv.paid_sats);
+
     Ok((
         [(CACHE_CONTROL, HeaderValue::from_static("private, no-store"))],
         Json(serde_json::json!({
@@ -1109,6 +1112,9 @@ pub async fn invoice_json(
             "has_contact": meta.had_contact,
             "payable": payable,
             "store_name": store_name, "status": inv.status.as_str(), "amount_sats": inv.amount_sats,
+            "paid_sats": inv.paid_sats,
+            "remaining_sats": remaining_sats,
+            "topup_window_open": topup_window_open,
             "fiat_currency": inv.fiat_currency, "fiat_amount": inv.fiat_amount,
             "ark_address": ark_address,
             "ark_qr_svg": ark_qr_svg.as_deref().and_then(|s| std::str::from_utf8(s).ok()),

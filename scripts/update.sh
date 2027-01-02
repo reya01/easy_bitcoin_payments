@@ -197,7 +197,8 @@ record_installed_version() {
 # trigger a downgrade (H2). When both host state and container health answer,
 # return the higher version so neither can hide a newer installation.
 running_version() {
-  local host_ver="" file_ver="" tag_ver="" http_ver="" body=""
+  local require_host="${1:-}"
+  local host_ver="" file_ver="" tag_ver="" cargo_ver="" http_ver="" body=""
   local ver_file="${EBP_UPDATES_DIR:-$PWD/updates}/status/installed-version"
   if [ -f "$ver_file" ] && [ ! -L "$ver_file" ]; then
     file_ver="$(head -n 1 "$ver_file" 2>/dev/null | tr -d '\r' || true)"
@@ -205,12 +206,25 @@ running_version() {
   fi
   tag_ver="$(safe_git describe --tags --exact-match HEAD 2>/dev/null | sed 's/^v//' || true)"
   printf '%s' "$tag_ver" | grep -Eq "$VERSION_RE" || tag_ver=""
+  if [ -f "$PWD/Cargo.toml" ] && [ ! -L "$PWD/Cargo.toml" ]; then
+    cargo_ver="$(sed -n 's/^version *= *"\([^"]*\)"/\1/p' "$PWD/Cargo.toml" 2>/dev/null | head -n 1 || true)"
+    printf '%s' "$cargo_ver" | grep -Eq "$VERSION_RE" || cargo_ver=""
+  fi
 
   host_ver="$file_ver"
-  if [ -n "$tag_ver" ]; then
-    if [ -z "$host_ver" ] || [ "$(version_cmp "$tag_ver" "$host_ver")" = 1 ]; then
-      host_ver="$tag_ver"
+  for candidate in "$tag_ver" "$cargo_ver"; do
+    if [ -n "$candidate" ]; then
+      if [ -z "$host_ver" ] || [ "$(version_cmp "$candidate" "$host_ver")" = 1 ]; then
+        host_ver="$candidate"
+      fi
     fi
+  done
+
+  # In helper-mode check/apply, never fall back solely to the container-controlled
+  # /api/v1/health response when no host-owned version anchor exists (M2).
+  if [ "$require_host" = "--require-host-anchor" ] && [ -z "$host_ver" ]; then
+    printf ''
+    return 0
   fi
 
   body="$(docker compose exec -T ebp curl -fsS -m 5 http://127.0.0.1:8080/api/v1/health 2>/dev/null || true)"
@@ -388,7 +402,11 @@ main() {
 
   # 1. Never go backwards.
   local now
-  now="$(running_version)"
+  if [ -n "$STATUS_FILE" ]; then
+    now="$(running_version --require-host-anchor)"
+  else
+    now="$(running_version)"
+  fi
   S_RUNNING="$now"
   if [ -z "$now" ]; then
     if [ -z "$allow_unknown" ]; then

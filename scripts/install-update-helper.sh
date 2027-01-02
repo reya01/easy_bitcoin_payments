@@ -92,6 +92,24 @@ main() {
   install -d -m 0755 -o root -g root "$dir/updates" "$dir/updates/status" "$dir/updates/bin"
   install -d -m 0770 -o "$ebp_uid" -g "$ebp_uid" "$dir/updates/inbox"
 
+  # Anchor the downgrade floor to host-owned state before enabling the helper
+  # (covers fresh `main` checkouts with no exact git tag; M2).
+  local ver_file="$dir/updates/status/installed-version"
+  if [ ! -f "$ver_file" ] && [ ! -L "$ver_file" ]; then
+    local seed_ver=""
+    seed_ver="$(git -c safe.directory="$real_dir" describe --tags --exact-match HEAD 2>/dev/null | sed 's/^v//' || true)"
+    if [ -z "$seed_ver" ] && [ -f "$real_dir/Cargo.toml" ] && [ ! -L "$real_dir/Cargo.toml" ]; then
+      seed_ver="$(sed -n 's/^version *= *"\([^"]*\)"/\1/p' "$real_dir/Cargo.toml" | head -n 1 || true)"
+    fi
+    if printf '%s' "$seed_ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
+      local vtmp=""
+      vtmp="$(mktemp "$dir/updates/status/.ver.XXXXXX")"
+      printf '%s\n' "$seed_ver" > "$vtmp"
+      chmod 0644 "$vtmp"
+      mv -f -T "$vtmp" "$ver_file"
+    fi
+  fi
+
   # Refresh the compiled Rust host helper from the verified Docker image layer
   # (self-tested before atomic install; safe no-op if Docker hasn't started yet).
   if [ -x ./scripts/extract-host-helper.sh ]; then

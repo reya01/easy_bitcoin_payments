@@ -1891,13 +1891,12 @@ impl ConnectedStatus {
         }
     }
 
-    /// One-line human summary for `WalletHealth::detail`. No secrets.
+    /// One-line human summary for `WalletHealth::detail`. No secrets or private URLs.
     fn describe(&self) -> String {
-        match (&self.connected, &self.asp_url) {
-            (Some(true), Some(url)) => format!("connected to the ASP at {url}"),
-            (Some(true), None) => "connected to the ASP".to_string(),
-            (Some(false), _) => "not connected to the ASP".to_string(),
-            (None, _) => "ASP connection unknown".to_string(),
+        match self.connected {
+            Some(true) => "connected to the ASP".to_string(),
+            Some(false) => "not connected to the ASP".to_string(),
+            None => "ASP connection unknown".to_string(),
         }
     }
 }

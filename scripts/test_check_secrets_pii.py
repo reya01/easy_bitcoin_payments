@@ -130,10 +130,40 @@ def test_staged_mode_in_temp_git_repo() -> None:
         bad_email = "owner" + "@" + "proton.me"
         (repo / "notes.md").write_text(f"Reach me at {bad_email}\n", encoding="utf-8")
         subprocess.run(["git", "add", "notes.md"], cwd=repo, check=True)
+        for cfg in (
+            ["diff.mnemonicPrefix", "true"],
+            ["diff.noprefix", "true"],
+            ["diff.mnemonicPrefix", "false"],
+        ):
+            subprocess.run(["git", "config", *cfg], cwd=repo, check=True)
+            hits = scanner.check_staged(repo)
+            assert_true(
+                any("personal email" in h for h in hits) and bad_email not in "\n".join(hits),
+                f"staged PII email must fail under {cfg}, got {hits}",
+            )
+        subprocess.run(["git", "config", "--unset-all", "diff.noprefix"], cwd=repo, check=True)
+        subprocess.run(["git", "reset", "-q", "notes.md"], cwd=repo, check=True)
+        (repo / "notes.md").unlink()
+
+        # NUL-prefixed file containing a live secret marker must still be caught.
+        nul_secret = b"\x00\x00" + ("-----BEGIN " + "PRIVATE KEY-----\n").encode("ascii")
+        (repo / "blob.txt").write_bytes(nul_secret)
+        subprocess.run(["git", "add", "blob.txt"], cwd=repo, check=True)
+        hits = scanner.check_staged(repo)
+        assert_true(any("blob.txt" in h for h in hits), f"NUL-prefixed secret must fail, got {hits}")
+        all_hits = scanner.check_all_tracked(repo)
+        assert_true(any("blob.txt" in h for h in all_hits), f"NUL-prefixed tracked secret must fail, got {all_hits}")
+        subprocess.run(["git", "reset", "-q", "blob.txt"], cwd=repo, check=True)
+        (repo / "blob.txt").unlink()
+
+        # `.gitattributes` `-diff` file with PII email must still be caught in staged mode.
+        (repo / ".gitattributes").write_text("*.opaque -diff\n", encoding="utf-8")
+        (repo / "leak.opaque").write_text(f"Contact: {bad_email}\n", encoding="utf-8")
+        subprocess.run(["git", "add", ".gitattributes", "leak.opaque"], cwd=repo, check=True)
         hits = scanner.check_staged(repo)
         assert_true(
-            any("personal email" in h for h in hits) and bad_email not in "\n".join(hits),
-            f"staged PII email must fail without echoing secret/PII value, got {hits}",
+            any("leak.opaque" in h and "personal email" in h for h in hits),
+            f"-diff file PII must fail staged scan, got {hits}",
         )
 
 

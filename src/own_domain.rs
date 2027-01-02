@@ -423,9 +423,10 @@ fn dns_precheck(resolved: &[IpAddr], expected: Option<IpAddr>) -> Option<Finding
         return Some(classify(resolved, expected));
     }
     if let Some(exp) = expected {
-        match classify(resolved, Some(exp)) {
-            f @ (Finding::Elsewhere { .. } | Finding::Ipv6Elsewhere { .. }) => return Some(f),
-            _ => {}
+        if let f @ (Finding::Elsewhere { .. } | Finding::Ipv6Elsewhere { .. }) =
+            classify(resolved, Some(exp))
+        {
+            return Some(f);
         }
     }
     None

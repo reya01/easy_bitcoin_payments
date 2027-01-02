@@ -361,10 +361,12 @@ async fn wizard_backup_restore_supports_env_key_mode_and_rejects_mismatched_keys
                 "UPDATE stores SET webhook_secret = 'enc:v1:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' WHERE id = ?1",
                 [&s.id],
             )?;
+            c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
             Ok(())
         })
         .await
         .unwrap();
+    drop(bad_db);
     let bad_db_bytes = std::fs::read(&bad_db_path).unwrap();
     let keyless_wrong_secret = seal_with(
         &[Entry {

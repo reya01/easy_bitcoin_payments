@@ -2533,7 +2533,7 @@ async fn fresh_same_address_multi_destination_credits_both_outputs_across_restar
     let (status, paid_sats): (String, i64) = db
         .call(|conn| {
             Ok(conn.query_row(
-                "SELECT status, amount_paid_sats FROM invoices WHERE id = 'inv_1'",
+                "SELECT status, paid_sats FROM invoices WHERE id = 'inv_1'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?)

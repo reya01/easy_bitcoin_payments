@@ -700,16 +700,9 @@ async fn simulated_upgrade_rescan_with_reordered_barkd_history_never_double_cred
         }
         let bolt11 = format!("lntbs4500n1simcase{case}qqqqqq");
         let bolt11_db = bolt11.clone();
-        db.call(move |conn| {
-            conn.execute(
-                "INSERT INTO ln_invoices (invoice_id, bolt11, identifier, created_at)
-                 VALUES ('inv_ln', ?1, NULL, ?2)",
-                rusqlite::params![bolt11_db, now],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+        db.call(move |conn| invoice::set_lightning_invoice(conn, "inv_ln", &bolt11_db, None))
+            .await
+            .unwrap();
 
         let mut part_vtxos = vec![format!("zz99_{case}:1"), format!("aa11_{case}:0")];
         let mut multi_vtxos = vec![format!("ff88_{case}:1"), format!("bb22_{case}:0")];

@@ -718,6 +718,14 @@ impl Challenges {
         let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         p.retain(|x| x.purpose != purpose);
     }
+
+    /// Drop every pending passkey step-up and passwordless step-up ticket/challenge
+    /// (called when a passkey is removed or passkeys are disabled so no issued
+    /// approval ticket outlives its passkey).
+    pub fn clear_stepup(&self) {
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        p.retain(|x| !matches!(x.purpose, Purpose::StepUp | Purpose::PasswordlessStepUp));
+    }
 }
 
 /// The one challenge store for this server (they only live two minutes, in memory).

@@ -197,8 +197,9 @@ pub async fn check(
         };
     }
     let token = od::new_token(&mut st, now);
+    let proof = st.token_proof.clone().unwrap_or_else(|| token.clone());
     store_state(&state, st).await?;
-    let finding = od::precheck(&name, &token, server_ip(&cur)).await;
+    let finding = od::precheck_with_proof(&name, &token, &proof, server_ip(&cur)).await;
     let words = finding.words();
     let (store_id, detail) = (auth.store.id.clone(), format!("{name}: {words}"));
     let expected_token = token;
@@ -240,8 +241,9 @@ pub async fn serve(
     let cur = current(&state);
     // Check again right now: DNS may have changed since.
     let token = od::new_token(&mut st, now_unix());
+    let proof = st.token_proof.clone().unwrap_or_else(|| token.clone());
     store_state(&state, st).await?;
-    let finding = od::precheck(&name, &token, server_ip(&cur)).await;
+    let finding = od::precheck_with_proof(&name, &token, &proof, server_ip(&cur)).await;
     if finding != Finding::Ready {
         let expected_token = token;
         state
@@ -317,13 +319,14 @@ pub async fn make_main(
         return Err(AppError::BadRequest(NO_HELPER.into()));
     }
     check_second_step(&state, &headers, req.code).await?;
+    let cur = current(&state);
     let token = od::new_token(&mut st, now_unix());
+    let proof = st.token_proof.clone().unwrap_or_else(|| token.clone());
     store_state(&state, st).await?;
-    if !od::token_answers("https", &name, &token).await {
+    if !od::https_reaches_this_server(&name, &token, &proof, server_ip(&cur)).await {
         let f = Finding::NoCertificate;
         return Ok(Json(json!({ "finding": f, "words": f.words() })));
     }
-    let cur = current(&state);
     let old_main = cur
         .main
         .clone()
@@ -407,27 +410,32 @@ pub async fn keep_backup(
     State(state): State<AppState>,
     auth: OwnerAuth,
 ) -> Result<Json<Value>, AppError> {
-    let (_, mut st) = load_state(&state).await?;
-    let Some(switched) = st.switched_at.filter(|_| st.step == Step::Main) else {
-        return Err(AppError::BadRequest(
-            "There is no backup waiting to be given up.".into(),
-        ));
-    };
+    let cur = current(&state);
     let now = now_unix();
-    let base = st
-        .keep_backup_until
-        .unwrap_or(0)
-        .max(now)
-        .max(switched + od::RETIRE_DAYS * 86_400);
-    st.keep_backup_until = Some(base + od::POSTPONE_DAYS * 86_400);
-    st.told.retain(|t| t != "own_address_backup_soon");
-    let until = st.keep_backup_until;
     let store_id = auth.store.id.clone();
-    state
+    let until = state
         .db
         .call(move |c| {
+            let mut st = od::load(c)?;
+            od::reconcile(&mut st, &cur, now);
+            let helper_ok = st.request_id.as_deref().and_then(od::helper_result);
+            od::reconcile_helper(&mut st, helper_ok);
+            let Some(switched) = st.switched_at.filter(|_| st.step == Step::Main) else {
+                return Err(AppError::BadRequest(
+                    "There is no backup waiting to be given up.".into(),
+                ));
+            };
+            let base = st
+                .keep_backup_until
+                .unwrap_or(0)
+                .max(now)
+                .max(switched + od::RETIRE_DAYS * 86_400);
+            st.keep_backup_until = Some(base + od::POSTPONE_DAYS * 86_400);
+            st.told.retain(|t| t != "own_address_backup_soon");
+            let until = st.keep_backup_until;
             od::save(c, &st)?;
-            crate::audit::record(c, &store_id, "address.backup_kept", None)
+            crate::audit::record(c, &store_id, "address.backup_kept", None)?;
+            Ok(until)
         })
         .await?;
     Ok(Json(json!({ "keep_backup_until": until })))
@@ -477,21 +485,25 @@ pub async fn cancel(
     Ok(Json(json!({ "cancelled": true })))
 }
 
-/// `GET /.well-known/ebp-check/{token}` — answers with the token while a check
-/// is running, so the server can tell a name really reaches it. Public; the
-/// token is random, single purpose and expires in 30 minutes.
+/// `GET /.well-known/ebp-check/{token}` — answers with the server-side check
+/// proof while a check is running, so the server can tell a name really reaches
+/// it (never echoing the URL token). Public; random, single purpose, 30 min TTL.
 pub async fn check_page(State(state): State<AppState>, Path(token): Path<String>) -> Response {
     if token.len() != 32 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let given = token.clone();
-    let ok = state
+    let proof = state
         .db
-        .call(move |c| Ok(od::token_matches(&od::load(c)?, &given, now_unix())))
+        .call(move |c| {
+            let st = od::load(c)?;
+            Ok(od::token_proof_for(&st, &given, now_unix()).map(str::to_string))
+        })
         .await
-        .unwrap_or(false);
-    if ok {
-        (StatusCode::OK, [("cache-control", "no-store")], token).into_response()
+        .ok()
+        .flatten();
+    if let Some(body) = proof {
+        (StatusCode::OK, [("cache-control", "no-store")], body).into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
     }

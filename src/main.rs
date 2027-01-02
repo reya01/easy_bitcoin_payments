@@ -535,6 +535,10 @@ async fn admin_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             // Passkeys are a second step too: lost phone or lost passkey, this
             // is the way back in, so it removes them as well.
             easy_bitcoin_payments::passkey::remove_all(conn)?;
+            // Revoke all existing admin sessions so a stolen session never
+            // outlives factor recovery and gains password-less access to
+            // second-step-only routes.
+            conn.execute("DELETE FROM admin_sessions", [])?;
             // Not "declined": the admin page will offer to turn it on again.
             easy_bitcoin_payments::totp::set_declined(conn, false)?;
             if let Some(store) = easy_bitcoin_payments::store::first(conn)? {
@@ -548,7 +552,8 @@ async fn admin_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             Ok(())
         })
         .await?;
-        println!("Two-step sign-in is off. Sign in with your password, then turn it on again in Settings.");
+        easy_bitcoin_payments::passkey::challenges().clear_stepup();
+        println!("Two-step sign-in is off and all existing dashboard sessions were signed out. Sign in with your password, then turn it on again in Settings.");
         return Ok(());
     }
     eprintln!("New admin password (at least 16 characters; it will be visible as you type):");

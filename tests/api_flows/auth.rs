@@ -1039,6 +1039,66 @@ async fn the_second_step_guards_resume_the_address_lock_and_alerts_but_never_pau
         .call(|c| easy_bitcoin_payments::settings::set(c, "alerts_server", "not-a-server"))
         .await
         .unwrap();
+    // M8: POST /admin/alerts/enable {} must keep the stored custom server unchanged,
+    // and resetting it with {"server": ""} requires a second-step code.
+    assert_eq!(
+        code_of(
+            post("/admin/alerts/enable", serde_json::json!({}))
+                .await
+                .unwrap()
+        ),
+        200
+    );
+    let kept_server = state
+        .db
+        .call(|c| easy_bitcoin_payments::settings::get(c, "alerts_server"))
+        .await
+        .unwrap();
+    assert_eq!(
+        kept_server.as_deref(),
+        Some("not-a-server"),
+        "enable {{}} must not silently reset a custom alerts server to default"
+    );
+    assert_eq!(
+        code_of(
+            post("/admin/alerts/enable", serde_json::json!({"server": ""}))
+                .await
+                .unwrap()
+        ),
+        400,
+        "resetting a custom alerts server back to default requires a second step"
+    );
+    // M8: turning off activity or weekly summaries while alerts are on requires a code;
+    // switching to a non-off activity mode needs no code.
+    assert_eq!(
+        code_of(
+            post("/admin/alerts/activity", serde_json::json!({"mode": "off"}))
+                .await
+                .unwrap()
+        ),
+        400,
+        "silencing payment activity alerts requires a code"
+    );
+    assert_eq!(
+        code_of(
+            post(
+                "/admin/alerts/activity",
+                serde_json::json!({"mode": "each"})
+            )
+            .await
+            .unwrap()
+        ),
+        200
+    );
+    assert_eq!(
+        code_of(
+            post("/admin/alerts/weekly", serde_json::json!({"on": false}))
+                .await
+                .unwrap()
+        ),
+        400,
+        "silencing Monday weekly summary alerts requires a code"
+    );
     assert_eq!(
         code_of(
             post(

@@ -67,11 +67,18 @@ pub async fn enable(
     headers: HeaderMap,
     Json(req): Json<EnableRequest>,
 ) -> Result<Json<Value>, AppError> {
-    // Sending alerts to another server is the one change here that could
-    // hide trouble from the owner, so it asks for the second step. Turning
-    // alerts on with the default server never does.
-    let own_server = req.server.as_deref().is_some_and(|s| !s.trim().is_empty());
-    if own_server {
+    // Changing the alerts server (including resetting a custom server back to
+    // the default) could redirect or hide alerts from the owner, so it asks for
+    // the second step. Turning alerts on without changing the server never does.
+    let current_server: String = state
+        .db
+        .call(|c| Ok(crate::settings::get(c, "alerts_server")?.unwrap_or_default()))
+        .await?;
+    let server_changing = match req.server.as_deref() {
+        None => false,
+        Some(raw) => raw.trim() != current_server.trim(),
+    };
+    if server_changing {
         check_second_step(&state, &headers, req.code.clone()).await?;
     }
     let server = req.server;
@@ -85,14 +92,27 @@ pub async fn enable(
 #[derive(Deserialize)]
 pub struct ActivityRequest {
     pub mode: String,
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 /// `POST /admin/alerts/activity` — `daily`, `each` or `off`.
 pub async fn activity(
     State(state): State<AppState>,
     _session: AdminSession,
+    headers: HeaderMap,
     Json(req): Json<ActivityRequest>,
 ) -> Result<Json<Value>, AppError> {
+    let turning_off = req.mode.trim().eq_ignore_ascii_case("off");
+    if turning_off {
+        let working = state
+            .db
+            .call(|c| Ok(al::state(c)? == al::State::On))
+            .await?;
+        if working {
+            check_second_step(&state, &headers, req.code.clone()).await?;
+        }
+    }
     state
         .db
         .call(move |c| al::set_activity(c, &req.mode))
@@ -103,14 +123,26 @@ pub async fn activity(
 #[derive(Deserialize)]
 pub struct WeeklyRequest {
     pub on: bool,
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 /// `POST /admin/alerts/weekly` — `{"on": true}` or `{"on": false}`: the Monday summary.
 pub async fn weekly(
     State(state): State<AppState>,
     _session: AdminSession,
+    headers: HeaderMap,
     Json(req): Json<WeeklyRequest>,
 ) -> Result<Json<Value>, AppError> {
+    if !req.on {
+        let working = state
+            .db
+            .call(|c| Ok(al::state(c)? == al::State::On))
+            .await?;
+        if working {
+            check_second_step(&state, &headers, req.code.clone()).await?;
+        }
+    }
     state.db.call(move |c| al::set_weekly(c, req.on)).await?;
     view(&state).await
 }

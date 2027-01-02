@@ -643,13 +643,19 @@ fn new_topic() -> String {
 }
 
 /// Turn alerts on (keeps an existing topic so the phone stays subscribed).
+/// When `own_server` is `None`, any previously stored custom server is kept;
+/// pass `Some("")` explicitly to reset back to the default server.
 pub fn enable(conn: &Connection, own_server: Option<&str>) -> Result<(), AppError> {
     if topic(conn)?.is_none() {
         settings::set(conn, "alerts_topic", &new_topic())?;
     }
-    match own_server.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => settings::set(conn, "alerts_server", &validate_server(s)?)?,
-        None => settings::set(conn, "alerts_server", "")?,
+    if let Some(raw) = own_server {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            settings::set(conn, "alerts_server", "")?;
+        } else {
+            settings::set(conn, "alerts_server", &validate_server(trimmed)?)?;
+        }
     }
     // Turning alerts back on after a pause starts counting from now, so the
     // first summary never reports payments from the time they were off.

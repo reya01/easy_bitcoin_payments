@@ -1507,7 +1507,7 @@ function renderPhone(box, a, onHome) {
   }));
   // Turning working alerts off asks for a code, but only while two-step sign-in is on (the box is
   // hidden otherwise, like the others). The own-server row has its own code box.
-  var cw = field("phone-code", "Code from your authenticator app (needed to turn alerts off)", "tel", "6 digits");
+  var cw = field("phone-code", "Code from your authenticator app (needed to turn alerts or summaries off)", "tel", "6 digits");
   cw.className = "needcode" + (twofaOn ? "" : " hidden");
   function phoneCode() { var i = $("phone-code"); return i ? i.value : ""; }
   m.appendChild(cw);
@@ -1523,10 +1523,17 @@ function renderPhone(box, a, onHome) {
   [["daily", "Once a day (recommended)"], ["each", "Every payment or invoice"], ["off", "Not at all"]].forEach(function (o) {
     var op = document.createElement("option"); op.value = o[0]; op.textContent = o[1]; if (a.activity === o[0]) op.selected = true; sel.appendChild(op);
   });
+  var prevActivity = sel.value;
   sel.addEventListener("change", function () {
-    phoneAct("/admin/alerts/activity", { mode: sel.value }, function (e) {
+    var nextVal = sel.value;
+    var body = { mode: nextVal };
+    var c = phoneCode().trim();
+    if (nextVal === "off" && c) body.code = c;
+    phoneAct("/admin/alerts/activity", body, function (e) {
       msg.classList.remove("hidden"); msg.className = "msg " + (e ? "bad" : "ok");
       msg.textContent = e ? e.message : "Saved. These messages only say how many payments arrived, never amounts.";
+      if (e) sel.value = prevActivity;
+      else prevActivity = nextVal;
     });
   });
   m.appendChild(sel);
@@ -1535,7 +1542,10 @@ function renderPhone(box, a, onHome) {
   var wb = document.createElement("input"); wb.type = "checkbox"; wb.id = "phone-weekly"; wb.checked = a.weekly !== "off";
   wk.appendChild(wb); wk.appendChild(document.createTextNode(" A short summary every Monday: how many payments and transfers, and whether anything needs you"));
   wb.addEventListener("change", function () {
-    phoneAct("/admin/alerts/weekly", { on: wb.checked }, function (e) {
+    var body = { on: wb.checked };
+    var c = phoneCode().trim();
+    if (!wb.checked && c) body.code = c;
+    phoneAct("/admin/alerts/weekly", body, function (e) {
       msg.classList.remove("hidden"); msg.className = "msg " + (e ? "bad" : "ok");
       msg.textContent = e ? e.message : (wb.checked ? "Saved. The summary comes on Monday afternoon (UTC), counts only." : "Saved. No Monday summary.");
       if (e) wb.checked = !wb.checked;

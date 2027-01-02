@@ -853,12 +853,33 @@ fn is_unauth_admin_entry_path(path: &str) -> bool {
     )
 }
 
+fn is_admin_entry_fetch_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/admin/session"
+            | "/admin/login"
+            | "/admin/login/passkey"
+            | "/admin/login/passkey/begin"
+            | "/admin/login/passkey/finish"
+    )
+}
+
+fn is_cross_site_fetch(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+}
+
 /// Per-IP and global request caps for the admin and API route families.
 ///
 /// Enforces per-IP limits strictly BEFORE global limits so one IP can never
-/// drain the shared global bucket, and isolates unauthenticated traffic (plus
-/// forged-credential `401`/`404`/`405` floods) from the authenticated
-/// owner/shop budget.
+/// drain the shared global bucket, rejects cross-site browser requests to
+/// `/admin/session` and `/admin/login*` before charging any rate-limit bucket,
+/// exempts admin-entry paths from the shared `anon_global` cap so multi-IP
+/// unauthenticated floods cannot lock the owner out of loading `/admin` or
+/// signing in, and isolates unauthenticated traffic (plus forged-credential
+/// `401`/`404`/`405` floods) from the authenticated owner/shop budget.
 pub async fn limit_admin_and_api(
     State(limiters): State<AdminApiLimiters>,
     req: Request,
@@ -867,10 +888,20 @@ pub async fn limit_admin_and_api(
     let path = req.uri().path();
     let is_probe = path == "/api/v1/health" || path.starts_with("/.well-known/ebp-check/");
     if !is_probe && (path.starts_with("/admin") || path.starts_with("/api/")) {
+        // Cross-site browser requests to `/admin/session` or `/admin/login*`
+        // (e.g. a malicious webpage trying to burn the owner's per-IP login or
+        // session rate limit) are turned away before touching any limiter.
+        if is_admin_entry_fetch_path(path) && is_cross_site_fetch(req.headers()) {
+            return (
+                StatusCode::FORBIDDEN,
+                "cross-site requests to admin entry endpoints are not allowed",
+            )
+                .into_response();
+        }
         let key = limiters.cred_per_ip.client_key(&req);
         let now = now_unix();
-        let has_cred =
-            !is_unauth_admin_entry_path(path) && has_admin_or_api_credential(req.headers());
+        let entry_path = is_unauth_admin_entry_path(path);
+        let has_cred = !entry_path && has_admin_or_api_credential(req.headers());
         if has_cred {
             if limiters.forged_per_ip.is_exhausted(&key, now)
                 || !limiters.cred_per_ip.allow(&key, now)
@@ -919,7 +950,9 @@ pub async fn limit_admin_and_api(
             }
             return resp;
         }
-        if !limiters.anon_per_ip.allow(&key, now) || !limiters.anon_global.allow("global", now) {
+        if !limiters.anon_per_ip.allow(&key, now)
+            || (!entry_path && !limiters.anon_global.allow("global", now))
+        {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 [(

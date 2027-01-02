@@ -1071,4 +1071,47 @@ async fn pre_release_security_hardening_shared_nat_concurrent_burst_and_q_ver() 
             "unauthenticated POST /admin/backup attempt {attempt} must return 401 before limit_failed_tries and JSON parsing"
         );
     }
+
+    // 7. M7: Cross-site browser requests to `/admin/session` or `/admin/login`
+    //    must be rejected with 403 BEFORE consuming the victim IP's anon_per_ip
+    //    or login rate-limit buckets.
+    let victim_ip = "198.51.100.73";
+    for _ in 0..(ratelimit::ADMIN_API_ANON_PER_IP_PER_MINUTE + 10) {
+        let r = client
+            .get(format!("{base}/admin/session"))
+            .header("host", "localhost")
+            .header("x-forwarded-for", victim_ip)
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "cross-site /admin/session must return 403");
+    }
+    let legit_session = client
+        .get(format!("{base}/admin/session"))
+        .header("host", "localhost")
+        .header("x-forwarded-for", victim_ip)
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        legit_session.status(),
+        200,
+        "cross-site flood must NOT exhaust victim IP's /admin/session bucket"
+    );
+    let cross_login = client
+        .post(format!("{base}/admin/login"))
+        .header("host", "localhost")
+        .header("x-forwarded-for", victim_ip)
+        .header("sec-fetch-site", "cross-site")
+        .json(&serde_json::json!({"password": "wrong"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        cross_login.status(),
+        403,
+        "cross-site POST /admin/login must return 403 before rate-limit accounting"
+    );
 }

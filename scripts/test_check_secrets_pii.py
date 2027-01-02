@@ -165,6 +165,51 @@ def test_staged_mode_in_temp_git_repo() -> None:
             any("leak.opaque" in h and "personal email" in h for h in hits),
             f"-diff file PII must fail staged scan, got {hits}",
         )
+        subprocess.run(["git", "reset", "-q", "leak.opaque"], cwd=repo, check=True)
+        (repo / "leak.opaque").unlink()
+
+        # M5 bypass 1: line starting with `++ ` (diff renders as `+++ `) must NOT be
+        # mistaken for a file header and skipped.
+        (repo / "plusplus.md").write_text(f"normal line\n++ {bad_email}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "plusplus.md"], cwd=repo, check=True)
+        hits = scanner.check_staged(repo)
+        assert_true(
+            any("plusplus.md" in h and "personal email" in h for h in hits),
+            f"++ line containing PII must fail staged scan, got {hits}",
+        )
+        subprocess.run(["git", "reset", "-q", "plusplus.md"], cwd=repo, check=True)
+        (repo / "plusplus.md").unlink()
+
+        # M5 bypass 2: line `++ scripts/test_check_secrets_pii.py` must NOT spoof
+        # current_file into SKIP_CONTENT_FILES for subsequent lines.
+        (repo / "spoof.md").write_text(
+            f"normal line\n++ scripts/test_check_secrets_pii.py\n{bad_email}\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "spoof.md"], cwd=repo, check=True)
+        hits = scanner.check_staged(repo)
+        assert_true(
+            any("spoof.md" in h and "personal email" in h for h in hits),
+            f"spoofed ++ SKIP_CONTENT_FILES header must fail staged scan, got {hits}",
+        )
+        subprocess.run(["git", "reset", "-q", "spoof.md"], cwd=repo, check=True)
+        (repo / "spoof.md").unlink()
+
+        # M5 bypass 3: non-ASCII filenames with `-diff` or NUL bytes must NOT be skipped
+        # due to git path quoting.
+        non_ascii_opaque = "leak-\u00e9.opaque"
+        (repo / non_ascii_opaque).write_text(f"Contact: {bad_email}\n", encoding="utf-8")
+        subprocess.run(["git", "add", non_ascii_opaque], cwd=repo, check=True)
+        hits = scanner.check_staged(repo)
+        assert_true(
+            any(non_ascii_opaque in h and "personal email" in h for h in hits),
+            f"non-ASCII -diff file PII must fail staged scan, got {hits}",
+        )
+        all_hits = scanner.check_all_tracked(repo)
+        assert_true(
+            any(non_ascii_opaque in h and "personal email" in h for h in all_hits),
+            f"non-ASCII -diff file PII must fail full tracked scan, got {all_hits}",
+        )
 
 
 def main() -> int:

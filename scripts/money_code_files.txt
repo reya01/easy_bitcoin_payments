@@ -85,3 +85,8 @@ src/wallet/barkd/live_shapes.rs
 src/wallet/mod.rs
 src/wallet/notifications.rs
 src/wallet/settlement.rs
+src/util.rs
+src/routes/mod.rs
+src/main.rs
+src/audit.rs
+src/doctor.rs

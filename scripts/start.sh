@@ -39,13 +39,16 @@ if [ "$(id -u)" = 0 ]; then
     fi
     _uid="$(stat -c %u "$_p" 2>/dev/null || echo "$_ebp_uid")"
     [ "$_uid" != "$_ebp_uid" ] || { echo "start: refusing container-owned $_p" >&2; exit 1; }
+    if [ "${EBP_ALLOW_NONROOT_OWNER:-0}" != 1 ] && [ "$_uid" != 0 ]; then
+      echo "start: refusing non-root-owned $_p (uid $_uid); run 'sudo chown -R root:root $_base_dir'" >&2; exit 1
+    fi
     if [ -z "$_base_uid" ]; then
       _base_uid="$_uid"
     elif [ "$_uid" != "$_base_uid" ] && [ "$_uid" != 0 ]; then
       echo "start: refusing mixed-owner $_p" >&2; exit 1
     fi
     _mode="$(stat -c %a "$_p" 2>/dev/null || echo 777)"
-    if [ "$_uid" = 0 ]; then
+    if [ "${EBP_ALLOW_NONROOT_OWNER:-0}" != 1 ] || [ "$_uid" = 0 ]; then
       (( (8#$_mode & 8#022) == 0 )) || { echo "start: $_p must not be group/world-writable" >&2; exit 1; }
     else
       (( (8#$_mode & 8#002) == 0 )) || { echo "start: $_p must not be world-writable" >&2; exit 1; }
@@ -57,7 +60,7 @@ fi
 source "$_host_lib"
 cd "$(dirname "$0")/.."
 unset _script_dir _base_dir _host_lib_dir _host_lib
-verify_root_dir "start" "$PWD" || exit 1
+verify_root_dir "start" "$PWD" --require-root || exit 1
 
 # Test hook only: extra curl flags for the https wait (CI uses -k because a
 # local test certificate is not publicly trusted). Empty for everyone else.

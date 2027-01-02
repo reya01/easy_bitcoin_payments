@@ -362,7 +362,12 @@ jobs:
 
       - name: Host helper installs and runs compiled Rust binary from Docker image
         run: |
-          sudo /opt/ebp/scripts/install-update-helper.sh
+          # M3: root helper installer refuses a non-root-owned checkout by default.
+          if sudo /opt/ebp/scripts/install-update-helper.sh >/dev/null 2>&1; then
+            echo "install-update-helper.sh should refuse non-root-owned checkout" >&2
+            exit 1
+          fi
+          sudo EBP_ALLOW_NONROOT_OWNER=1 /opt/ebp/scripts/install-update-helper.sh
           test -f /opt/ebp/updates/bin/ebp
           test ! -L /opt/ebp/updates/bin/ebp
           test "$(stat -c %u:%g:%a /opt/ebp/updates/bin/ebp)" = "0:0:755"
@@ -373,7 +378,7 @@ jobs:
           EBP_HOST_BIN=/opt/ebp/updates/bin/ebp bash scripts/test_address_helper.sh
           EBP_HOST_BIN=/opt/ebp/updates/bin/ebp bash scripts/test_update_helper.sh
           # Upgrade refresh keeps the extracted Rust binary working
-          sudo /opt/ebp/scripts/install-update-helper.sh --refresh
+          sudo EBP_ALLOW_NONROOT_OWNER=1 /opt/ebp/scripts/install-update-helper.sh --refresh
           test "$(/opt/ebp/updates/bin/ebp host-helper self-test)" = "ok"
 
       # 1 GB RAM beginner VPS budget check: print real idle memory of the

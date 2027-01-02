@@ -823,7 +823,8 @@ async fn health_maps_the_asp_connection() {
     let health = wallet.health();
     assert!(health.reachable);
     assert_eq!(health.asp, AspStatus::Ok);
-    assert!(health.detail.contains("ark.example"));
+    assert_eq!(health.detail, "connected to the ASP");
+    assert!(!health.detail.contains("ark.example"));
 }
 
 #[tokio::test]

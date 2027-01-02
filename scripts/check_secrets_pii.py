@@ -268,11 +268,14 @@ def parse_unified_diff_added_lines(diff_text: str) -> Iterable[Tuple[str, int, s
     current_file: Optional[str] = None
     new_lineno = 0
     for raw in diff_text.splitlines():
-        if raw.startswith("+++ b/"):
-            current_file = raw[6:]
-            continue
-        if raw.startswith("+++ /dev/null"):
-            current_file = None
+        if raw.startswith("+++ "):
+            target = raw[4:]
+            if target == "/dev/null":
+                current_file = None
+            elif target.startswith(("b/", "w/", "i/", "c/", "o/")):
+                current_file = target[2:]
+            else:
+                current_file = target
             continue
         if raw.startswith("@@ "):
             m = re.search(r"\+(\d+)", raw)
@@ -299,6 +302,34 @@ def git_output(args: List[str], root: Path) -> str:
     return proc.stdout
 
 
+def git_bytes(args: List[str], root: Path) -> bytes:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=root,
+        capture_output=True,
+        check=True,
+    )
+    return proc.stdout
+
+
+DETERMINISTIC_DIFF_PREFIX = [
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "diff.noprefix=false",
+    "diff",
+    "--no-ext-diff",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+]
+
+
+def scan_raw_blob(rel: str, raw: bytes, strict_emails: bool) -> List[str]:
+    cleaned = raw.replace(b"\x00", b"\n")
+    text = cleaned.decode("utf-8", errors="replace")
+    return scan_text(rel, text, strict_emails=strict_emails)
+
+
 def check_staged(root: Path) -> List[str]:
     hits: List[str] = []
     names = git_output(["diff", "--cached", "--name-only", "--diff-filter=ACMR"], root).splitlines()
@@ -306,11 +337,23 @@ def check_staged(root: Path) -> List[str]:
         reason = is_forbidden_path(rel)
         if reason:
             hits.append(f"{rel}: forbidden {reason} staged for commit")
-    diff_text = git_output(["diff", "--cached", "-U0", "--no-color"], root)
+    diff_text = git_output([*DETERMINISTIC_DIFF_PREFIX, "--cached", "-U0", "--no-color"], root)
+    seen_files = set()
     for rel, lineno, line in parse_unified_diff_added_lines(diff_text):
+        seen_files.add(rel)
         if Path(rel).suffix.lower() in SKIP_EXTENSIONS:
             continue
         hits.extend(scan_line(rel, lineno, line, strict_emails=True))
+    # Also scan staged blobs that produced no text hunks (e.g. NUL bytes or
+    # `.gitattributes` `-diff` files) unless their extension is a known binary asset.
+    for rel in names:
+        if rel in seen_files or Path(rel).suffix.lower() in SKIP_EXTENSIONS:
+            continue
+        try:
+            raw = git_bytes(["show", f":{rel}"], root)
+        except subprocess.CalledProcessError:
+            continue
+        hits.extend(scan_raw_blob(rel, raw, strict_emails=True))
     return hits
 
 
@@ -323,11 +366,23 @@ def check_diff(root: Path, base_ref: str) -> List[str]:
         reason = is_forbidden_path(rel)
         if reason:
             hits.append(f"{rel}: forbidden {reason} in diff")
-    diff_text = git_output(["diff", "-U0", "--no-color", f"{base_ref}...HEAD"], root)
+    diff_text = git_output(
+        [*DETERMINISTIC_DIFF_PREFIX, "-U0", "--no-color", f"{base_ref}...HEAD"], root
+    )
+    seen_files = set()
     for rel, lineno, line in parse_unified_diff_added_lines(diff_text):
+        seen_files.add(rel)
         if Path(rel).suffix.lower() in SKIP_EXTENSIONS:
             continue
         hits.extend(scan_line(rel, lineno, line, strict_emails=True))
+    for rel in names:
+        if rel in seen_files or Path(rel).suffix.lower() in SKIP_EXTENSIONS:
+            continue
+        try:
+            raw = git_bytes(["show", f"HEAD:{rel}"], root)
+        except subprocess.CalledProcessError:
+            continue
+        hits.extend(scan_raw_blob(rel, raw, strict_emails=True))
     return hits
 
 
@@ -348,10 +403,7 @@ def check_all_tracked(root: Path) -> List[str]:
             raw = full.read_bytes()
         except OSError:
             continue
-        if b"\x00" in raw[:4096]:
-            continue
-        text = raw.decode("utf-8", errors="replace")
-        hits.extend(scan_text(rel, text, strict_emails=False))
+        hits.extend(scan_raw_blob(rel, raw, strict_emails=False))
     return hits
 
 

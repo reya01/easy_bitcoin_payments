@@ -2686,7 +2686,7 @@ async fn pay_link_scheduled_drop_and_encrypted_waitlist_http_flow() {
     assert_eq!(join2.status(), 303);
     assert_eq!(
         join2.headers()["location"].to_str().unwrap(),
-        "/pay/friday-drop?waitlist=already"
+        "/pay/friday-drop?waitlist=joined"
     );
 
     let confirm_html = client

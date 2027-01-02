@@ -66,10 +66,28 @@
     return out;
   }
 
+  var HANDLE_X_RE = /^@?[A-Za-z0-9_]{1,15}$/;
+  var HANDLE_X_URL_RE = /^(?:https?:\/\/)?(?:www\.|mobile\.)?(?:x\.com|twitter\.com)\/@?[A-Za-z0-9_]{1,15}(?:\/)?(?:\?.*)?$/i;
+  var HANDLE_NPUB_RE = /^(?:nostr:)?npub1[023456789acdefghjklmnpqrstuvwxyz]{58}$/i;
+
+  function isValidHandle(raw) {
+    var h = typeof raw === "string" ? raw.trim() : "";
+    if (!h || h.length > 120 || /\s/.test(h)) return false;
+    return HANDLE_X_RE.test(h) || HANDLE_X_URL_RE.test(h) || HANDLE_NPUB_RE.test(h);
+  }
+
+  function isValidEmail(raw) {
+    var e = typeof raw === "string" ? raw.trim() : "";
+    return e.length > 0 && e.length <= 120 && EMAIL_RE.test(e) && !/[?&#%]/.test(e);
+  }
+
   function hasValidContact(email, handle) {
     var e = typeof email === "string" ? email.trim() : "";
     var h = typeof handle === "string" ? handle.trim() : "";
-    return (e.length > 0 && EMAIL_RE.test(e)) || h.length > 0;
+    if (!e && !h) return false;
+    if (e && !isValidEmail(e)) return false;
+    if (h && !isValidHandle(h)) return false;
+    return true;
   }
 
   function hasSavedContact(cart) {

@@ -148,7 +148,42 @@ pub fn issue_for_client(slug: &str, client_ip: &str, now: i64, difficulty: u32) 
 #[derive(Default)]
 struct UsedChallenges {
     map: HashMap<[u8; 24], u64>,
+    order: std::collections::VecDeque<[u8; 24]>,
     last_prune: Option<u64>,
+}
+
+impl UsedChallenges {
+    fn prune_expired(&mut self, now_u64: u64) {
+        self.last_prune = Some(now_u64);
+        self.map.retain(|_, exp| *exp > now_u64);
+        let map = &self.map;
+        self.order.retain(|k| map.contains_key(k));
+    }
+
+    fn record(&mut self, payload: [u8; 24], expiry: u64, now_u64: u64) -> bool {
+        let prune_due = self.last_prune.is_none_or(|prev| {
+            now_u64 < prev || now_u64.saturating_sub(prev) >= PRUNE_INTERVAL_SECS as u64
+        });
+        if prune_due {
+            self.prune_expired(now_u64);
+        }
+        if self.map.contains_key(&payload) {
+            return false;
+        }
+        if self.map.len() >= MAX_USED_CHALLENGES {
+            self.prune_expired(now_u64);
+            while self.map.len() >= MAX_USED_CHALLENGES {
+                let Some(oldest) = self.order.pop_front() else {
+                    self.map.clear();
+                    break;
+                };
+                self.map.remove(&oldest);
+            }
+        }
+        self.map.insert(payload, expiry);
+        self.order.push_back(payload);
+        true
+    }
 }
 
 fn used_challenges() -> &'static Mutex<UsedChallenges> {
@@ -243,20 +278,9 @@ fn verify_outcome_bound(
     }
 
     let mut used = used_challenges().lock().unwrap_or_else(|e| e.into_inner());
-    let prune_due = used.last_prune.is_none_or(|prev| {
-        now_u64 < prev || now_u64.saturating_sub(prev) >= PRUNE_INTERVAL_SECS as u64
-    });
-    if prune_due {
-        used.last_prune = Some(now_u64);
-        used.map.retain(|_, exp| *exp > now_u64);
-    }
-    if used.map.contains_key(&payload) {
+    if !used.record(payload, expiry, now_u64) {
         return VerifyOutcome::Invalid;
     }
-    if used.map.len() >= MAX_USED_CHALLENGES {
-        return VerifyOutcome::Invalid;
-    }
-    used.map.insert(payload, expiry);
     VerifyOutcome::Valid
 }
 
@@ -1190,5 +1214,32 @@ mod tests {
             assert!(tracker.allow_global_waitlist());
         }
         assert!(!tracker.allow_global_waitlist());
+    }
+
+    #[test]
+    fn used_challenges_evicts_oldest_when_full_instead_of_rejecting_fresh_entries() {
+        let mut store = UsedChallenges::default();
+        let now = 1_700_000_000u64;
+        let exp = now + 600;
+        for i in 0..MAX_USED_CHALLENGES {
+            let mut key = [0u8; 24];
+            key[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            assert!(store.record(key, exp, now));
+        }
+        assert_eq!(store.map.len(), MAX_USED_CHALLENGES);
+
+        // Fresh valid challenge must still succeed (evicting the oldest entry),
+        // and the newly recorded entry must still reject an immediate replay.
+        let mut fresh = [0xffu8; 24];
+        fresh[0] = 0x42;
+        assert!(
+            store.record(fresh, exp, now),
+            "fresh challenge must not be rejected when UsedChallenges is at capacity"
+        );
+        assert!(
+            !store.record(fresh, exp, now),
+            "immediate replay of the newly admitted challenge must still be rejected"
+        );
+        assert!(store.map.len() <= MAX_USED_CHALLENGES);
     }
 }

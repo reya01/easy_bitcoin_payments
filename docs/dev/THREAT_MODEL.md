@@ -185,21 +185,26 @@ checking the exact pushed digest before Cosign signing and `IMAGE_DIGEST` public
 with Sigstore (keyless). `update.sh` checks, with a pinned `cosign`, that the image was signed by
 this repository's `release.yml` at the exact tag asked for, that the files in the folder come from
 the commit the image was built from, that the version never goes backwards (anchored to host-owned
-`updates/status/installed-version` and git tags so a compromised container cannot spoof a low
-health version), rewrites `.env` atomically with `0600` permissions, disables git hooks/fsmonitor,
-and asks the owner to type yes (`scripts/update.sh`). The Home tab update goes through a small root
-helper (`scripts/update-helper.sh`, serialized with `scripts/address-helper.sh` on a shared lock
-and verifying root ownership on the install folder): EBP, which runs as an ordinary user, can only
-drop a request file into one folder, and the helper accepts only a version number, a digest and an
-id that match strict patterns, requires a fresh root-owned `last-check.json` receipt before
-allowing `apply`, and runs the same `update.sh`. Nothing updates by itself. The `ebp` binary and
-the download can be rebuilt byte for byte ([REPRODUCIBLE_BUILDS.md](REPRODUCIBLE_BUILDS.md));
-dependencies are pinned by `Cargo.lock`, audited for known vulnerabilities in CI (`cargo audit`),
-and `cargo deny` checks where crates come from and bans some (`.cargo/deny.toml`).
-*Left:* the single point of trust is the GitHub account and the release workflow; the signature
-proves "this project's workflow built it", not that a named person vouches for it. Planned (0.5): an
-outside rebuild and a maintainer-held signing key. The update check and the installer talk to
-GitHub and Sigstore over https.
+`updates/status/installed-version`, git tags, and root-owned `Cargo.toml` — refusing container-only
+health fallback in helper mode so a compromised container cannot spoof a low health version),
+rewrites `.env` atomically with `0600` permissions, disables git hooks/fsmonitor, and asks the owner
+to type yes (`scripts/update.sh`). The Home tab update goes through a small root helper
+(`scripts/update-helper.sh`, serialized with `scripts/address-helper.sh` on a shared lock and
+requiring root ownership with no group/world write on the install folder, scripts, and systemd unit
+templates): EBP, which runs as an ordinary user, can only drop a request file into one folder, and
+the helper accepts only a version number, a digest and an id that match strict patterns, requires a
+fresh root-owned `last-check.json` receipt before allowing `apply`, and runs the same `update.sh`.
+Nothing updates by itself. The `ebp` binary and the download can be rebuilt byte for byte
+([REPRODUCIBLE_BUILDS.md](REPRODUCIBLE_BUILDS.md)); dependencies are pinned by `Cargo.lock`,
+audited for known vulnerabilities in CI (`cargo audit`), and `cargo deny` checks where crates come
+from and bans some (`.cargo/deny.toml`).
+*Left:* because the one-tap browser update flow intentionally requires no SSH access for beginners,
+a compromised EBP container could still drive `check` then `apply` through `updates/inbox` to
+advance to a **newer** Cosign-signed official release (never a downgrade, never unsigned code, and
+never arbitrary host commands). The single point of trust for releases is the GitHub account and
+the release workflow; the signature proves "this project's workflow built it", not that a named
+person vouches for it. Planned (0.5): an outside rebuild and a maintainer-held signing key. The
+update check and the installer talk to GitHub and Sigstore over https.
 
 **G, the Ark server.**
 The till is small and swept often, so little sits there. The emergency withdrawal can move money

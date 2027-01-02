@@ -56,7 +56,7 @@ HELPER_VERSION=1
 
 main() {
   cd "$(dirname "$0")/.."
-  verify_root_dir "address helper" "$PWD" || exit 1
+  verify_root_dir "address helper" "$PWD" --require-root || exit 1
   local dir="${EBP_UPDATES_DIR:-$PWD/updates}"
   local inbox="$dir/inbox" outdir="$dir/status"
   local req="$inbox/address-request.json" status_file="$outdir/address-status.json"

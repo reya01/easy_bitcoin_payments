@@ -55,6 +55,7 @@ echo "[{\"critical\":{},\"optional\":{\"githubWorkflowSha\":\"${FAKE_SHA}\",\"1.
 F
   chmod +x "$work/bin/"*
   export FAKE_WORK="$work" FAKE_SHA="$sha" FAKE_REF="$REF_OK" FAKE_RUNNING="0.2.0-rc5"
+  printf '0.2.0-rc5\n' > updates/status/installed-version
   unset FAKE_COSIGN_FAIL FAKE_START_FAILS
 }
 done_sandbox() { cd /; rm -rf "$work"; }
@@ -103,17 +104,22 @@ no_change check
 echo "ok  check shows running and new version, digest, commit and workflow run; changes nothing"
 done_sandbox
 
-# 3. Never backwards, never the same version, never when the running version is unknown.
+# 3. Never backwards, never the same version, never when the running version is unknown
+#    or missing a host-owned version anchor (even if container health spoofs 0.0.0; M2).
 new_sandbox; export FAKE_RUNNING=0.3.0
 request "{\"action\":\"check\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper
 expect refused older downgrade; no_change downgrade
 export FAKE_RUNNING=0.2.1-rc1
 request "{\"action\":\"check\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper
 expect refused same_version same; no_change same
+rm -f updates/status/installed-version
+export FAKE_RUNNING="0.0.0"
+request "{\"action\":\"check\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper
+expect refused no_running_version "spoofed health without host anchor"; no_change "spoofed health"
 export FAKE_RUNNING=""
 request "{\"action\":\"check\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper
 expect refused no_running_version unknown; no_change unknown
-echo "ok  older, same and unknown running versions are refused, with no override"
+echo "ok  older, same, unanchored-spoofed and unknown running versions are refused, with no override"
 done_sandbox
 
 # 3b. Direct apply without a prior root-verified check is refused (H2).

@@ -468,6 +468,13 @@ function loadInvoice() {
       }
       s.data = d;
       var open = d.payable !== undefined ? !!d.payable : (d.status === "pending" || d.status === "underpaid");
+      if (d.status === "underpaid" && open && !s.part && (d.remaining_sats != null || d.paid_sats != null)) {
+        var paidN = Number(d.paid_sats) || 0;
+        var remN = d.remaining_sats != null ? Number(d.remaining_sats) : Math.max(0, Number(d.amount_sats) - paidN);
+        if (remN > 0) {
+          s.part = { received: paidN, remaining: remN };
+        }
+      }
       if (!s.done && open) {
         s.deadline = d.expires_at_unix || 0;
         saveLastOpenInvoice(s.deadline);

@@ -25,28 +25,50 @@ verify_updates_dirs() {
   return 0
 }
 
-# When running as root, verify the install folder, scripts, scripts/lib, and
-# optionally .git are not owned by the container uid (10001), symlinked,
-# mixed-owner, or world-writable (and not group-writable when root-owned)
-# before running scripts or git (M9). Sets EBP_ROOT_DIR_UID to the base owner.
-# Usage: verify_root_dir <label> <base> [--with-git]
+# When running as root, verify the install folder, scripts, scripts/lib,
+# deploy/systemd, individual shell/systemd files, and optionally .git are not
+# owned by the container uid (10001), symlinked, mixed-owner, or world-writable
+# (and not group-writable when root-owned). Pass --require-root in root-privileged
+# systemd helpers/updaters to additionally require uid 0 ownership and no group
+# write (M3); set EBP_ALLOW_NONROOT_OWNER=1 only for explicit local dev testing.
+# Usage: verify_root_dir <label> <base> [--with-git] [--require-root]
 verify_root_dir() {
   EBP_ROOT_DIR_UID=0
   [ "$(id -u)" = 0 ] || return 0
-  local label="$1" base="$2" with_git="${3:-}" real_base ebp_uid="${EBP_CONTAINER_UID:-10001}" p uid base_uid="" mode
+  local label="$1" base="$2"
+  shift 2
+  local with_git="" require_root="" arg
+  for arg in "$@"; do
+    case "$arg" in
+      --with-git) with_git=1 ;;
+      --require-root) require_root=1 ;;
+    esac
+  done
+  local real_base ebp_uid="${EBP_CONTAINER_UID:-10001}" p uid base_uid="" mode
   real_base="$(cd -P "$base" && pwd -P)"
   local paths=("$real_base" "$real_base/scripts" "$real_base/scripts/lib")
-  if [ "$with_git" = "--with-git" ]; then
+  if [ -e "$real_base/deploy/systemd" ]; then
+    paths+=("$real_base/deploy/systemd")
+  fi
+  if [ -n "$with_git" ]; then
     paths+=("$real_base/.git")
   fi
+  for p in "$real_base/scripts"/*.sh "$real_base/scripts/lib"/*.sh "$real_base/deploy/systemd"/*; do
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    paths+=("$p")
+  done
   for p in "${paths[@]}"; do
-    [ -e "$p" ] || continue
+    [ -e "$p" ] || [ -L "$p" ] || continue
     [ ! -L "$p" ] || { echo "$label: refusing symlink $p" >&2; return 1; }
-    if [ "$p" != "$real_base/.git" ]; then
+    if [ "$p" = "$real_base" ] || [ "$p" = "$real_base/scripts" ] || [ "$p" = "$real_base/scripts/lib" ] || [ "$p" = "$real_base/deploy/systemd" ]; then
       [ -d "$p" ] || { echo "$label: $p is not a directory" >&2; return 1; }
     fi
     uid="$(stat -c %u "$p" 2>/dev/null || echo "$ebp_uid")"
     [ "$uid" != "$ebp_uid" ] || { echo "$label: refusing container-owned $p" >&2; return 1; }
+    if [ -n "$require_root" ] && [ "${EBP_ALLOW_NONROOT_OWNER:-0}" != 1 ] && [ "$uid" != 0 ]; then
+      echo "$label: refusing non-root-owned $p (uid $uid); run 'sudo chown -R root:root $real_base'" >&2
+      return 1
+    fi
     if [ -z "$base_uid" ]; then
       base_uid="$uid"
     elif [ "$uid" != "$base_uid" ] && [ "$uid" != 0 ]; then
@@ -54,7 +76,7 @@ verify_root_dir() {
       return 1
     fi
     mode="$(stat -c %a "$p" 2>/dev/null || echo 777)"
-    if [ "$uid" = 0 ]; then
+    if [ -n "$require_root" ] || [ "$uid" = 0 ]; then
       (( (8#$mode & 8#022) == 0 )) || { echo "$label: $p must not be group/world-writable" >&2; return 1; }
     else
       (( (8#$mode & 8#002) == 0 )) || { echo "$label: $p must not be world-writable" >&2; return 1; }

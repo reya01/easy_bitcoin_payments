@@ -602,6 +602,10 @@ function clearSensitiveOnSignOut() {
   if ($("pw-new-show")) $("pw-new-show").textContent = "Show";
   if ($("po-pool-file")) $("po-pool-file").value = "";
   if ($("po-pool-file-info")) $("po-pool-file-info").textContent = "";
+  if ($("ck-file")) $("ck-file").value = "";
+  ["inv-cust", "inv-note", "inv-q", "inv-amt", "inv-num", "wh-url", "hook-url"].forEach(function (id) {
+    if ($(id)) $(id).value = "";
+  });
   if ($("doc-text")) { $("doc-text").value = ""; $("doc-text").classList.add("hidden"); }
   if ($("doc-btns")) $("doc-btns").classList.add("hidden");
   if ($("ex-addr")) $("ex-addr").textContent = "";
@@ -609,7 +613,7 @@ function clearSensitiveOnSignOut() {
   if ($("exl-dest")) $("exl-dest").value = "";
   if ($("ex-box")) $("ex-box").open = false;
   if (typeof resetPkInputs === "function") resetPkInputs();
-  ["phone-home", "phone-set", "orders", "inv-list", "inv-out", "inv-links-body", "wh-list", "deliveries", "unmatched", "sweeps", "upkeep", "audit", "branta-card", "health", "balance", "home-analytics", "attention", "recon", "update", "twofa-prompt", "pause-card", "paused-card", "milestone", "cheer", "ex-facts", "ex-checks", "ex-qr", "ex-list", "ex-fee-rows"].forEach(function (id) {
+  ["phone-home", "phone-set", "orders", "inv-list", "inv-out", "inv-links-body", "inv-names", "wh-list", "deliveries", "unmatched", "sweeps", "upkeep", "audit", "branta-card", "health", "balance", "home-analytics", "attention", "recon", "update", "twofa-prompt", "pause-card", "paused-card", "milestone", "cheer", "ex-facts", "ex-checks", "ex-qr", "ex-list", "ex-fee-rows"].forEach(function (id) {
     if ($(id)) clear($(id));
   });
   ["milestone", "cheer", "paused-card", "twofa-prompt", "phone-home", "update", "test-prompt", "balance", "home-analytics", "recon", "attention-sec"].forEach(function (id) {
@@ -1459,14 +1463,13 @@ function renderPhone(box, a, onHome) {
   // saving a server, a new topic), so a screenshot or a shared screen does not give it away. While
   // it is hidden the name is not on the page at all, only dots; Copy uses the name kept here.
   var topicDots = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
-  var topicShown = false;
   var t = el("div", topicDots, "secret"); t.id = "phone-topic"; m.appendChild(t);
   var trow = el("div", "", "btns");
   var showTopic = el("button", "Show topic name"); showTopic.type = "button"; showTopic.id = "phone-topic-show";
   showTopic.addEventListener("click", function () {
-    topicShown = !topicShown;
-    t.textContent = topicShown ? a.topic : topicDots;
-    showTopic.textContent = topicShown ? "Hide topic name" : "Show topic name";
+    var nextShown = t.textContent === topicDots;
+    t.textContent = nextShown ? a.topic : topicDots;
+    showTopic.textContent = nextShown ? "Hide topic name" : "Show topic name";
   });
   var c = el("button", "Copy"); c.type = "button"; c.id = "phone-topic-copy";
   c.addEventListener("click", function () {
@@ -1628,10 +1631,13 @@ function applyPhone(a, openSteps) {
   }
 }
 function loadPhone(openSteps) {
+  var epoch = SESSION_EPOCH;
   return api("POST", "/admin/alerts/status", {}).then(function (a) {
+    if (epoch !== SESSION_EPOCH) return;
     FRESH.phone = Date.now();
     applyPhone(a, openSteps);
   }).catch(function () {
+    if (epoch !== SESSION_EPOCH) return;
     delete FRESH.phone;
     retryCard($("phone-home"), "We couldn't check your alert settings.", loadPhone);
     retryCard($("phone-set"), "We couldn't check your alert settings.", loadPhone);
@@ -3376,7 +3382,7 @@ function loadPayout() {
     if (pend) { var m = $("po-pending"); m.className = "msg bad"; m.textContent = "A change to " + pend + " takes effect " + when(p.pending_effective_at * 1000) + ". Until then the current address is used."; }
     $("po-form").classList.toggle("hidden", !!p.set_by_server_config);
     if (p.set_by_server_config) $("po-now").textContent += " (set in the server's configuration; change it there)";
-  }).catch(function (e) { $("po-now").textContent = e.message; });
+  }).catch(function (e) { if (g !== GEN.payout) return; $("po-now").textContent = e.message; });
 }
 // Step 1 of the payout form: two cards, Ark or on-chain. Pasting an address picks the
 // matching card by itself, so the card shown can never disagree with the address.

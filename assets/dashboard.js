@@ -849,11 +849,13 @@ function updLink(text, href) { var a = el("a", text); a.href = href; a.target = 
 function updStop() { if (UPD.timer) { clearTimeout(UPD.timer); UPD.timer = null; } }
 
 function loadVersion() {
+  var epoch = SESSION_EPOCH;
   return api("GET", "/api/v1/admin/version").then(function (v) {
+    if (epoch !== SESSION_EPOCH || !csrf) return;
     LAST_VERSION = v;
     renderVersionRow(v);
     if (!UPD.busy) renderUpdate(v);
-  }).catch(function () { delete FRESH.version; if (!UPD.busy) retryCard($("update"), "We couldn't check for updates.", loadVersion); });
+  }).catch(function () { if (epoch !== SESSION_EPOCH || !csrf) return; delete FRESH.version; if (!UPD.busy) retryCard($("update"), "We couldn't check for updates.", loadVersion); });
 }
 
 function renderVersionRow(v) {
@@ -1338,7 +1340,9 @@ function fmtSats(n) {
   return txt ? out + " (" + txt + ")" : out;
 }
 function loadRecon() {
+  var epoch = SESSION_EPOCH;
   return api("POST", "/admin/reconcile/status", {}).then(function (r) {
+    if (epoch !== SESSION_EPOCH || !csrf) return;
     var box = $("recon"); clear(box);
     // Stay completely hidden until a weekly check is actually due so Home stays calm.
     if (!r.due || (!r.paid_orders && !r.swept_sats)) { box.classList.add("hidden"); return; }
@@ -1367,7 +1371,7 @@ function loadRecon() {
     p3.appendChild(document.createTextNode(" before you do anything else. Never type your recovery words anywhere while fixing this."));
     d.appendChild(p3);
     box.appendChild(d);
-  }).catch(function () { delete FRESH.recon; retryCard($("recon"), "We couldn't load your weekly wallet check.", loadRecon); });
+  }).catch(function () { if (epoch !== SESSION_EPOCH || !csrf) return; delete FRESH.recon; retryCard($("recon"), "We couldn't load your weekly wallet check.", loadRecon); });
 }
 
 // ---- Phone alerts (optional, via the free ntfy app) ----
@@ -1565,7 +1569,21 @@ function renderPhone(box, a, onHome) {
   var obtn = el("div", "", "btns");
   obtn.appendChild(phoneBtn("Save server", function (b) {
     omsg.className = "msg hidden";
-    phoneAct("/admin/alerts/enable", { server: $("phone-server").value, code: $("phone-server-code").value }, function (e) {
+    var val = ($("phone-server").value || "").trim();
+    if (!val) {
+      b.disabled = false;
+      omsg.className = "msg bad";
+      omsg.textContent = "Enter your ntfy server URL to save, or press \"Use default server\" to switch back.";
+      return;
+    }
+    phoneAct("/admin/alerts/enable", { server: val, code: $("phone-server-code").value }, function (e) {
+      b.disabled = false;
+      if (e) { omsg.className = "msg bad"; omsg.textContent = e.message; } else loadPhone();
+    });
+  }, true));
+  obtn.appendChild(phoneBtn("Use default server", function (b) {
+    omsg.className = "msg hidden";
+    phoneAct("/admin/alerts/enable", { server: "", code: $("phone-server-code").value }, function (e) {
       b.disabled = false;
       if (e) { omsg.className = "msg bad"; omsg.textContent = e.message; } else loadPhone();
     });
@@ -2127,9 +2145,9 @@ function renderHomeAnalytics(an) {
 }
 
 function loadHome() {
-  var g = ++GEN.home;
+  var g = ++GEN.home, epoch = SESSION_EPOCH;
   api("GET", "/api/v1/admin/status").then(function (s) {
-    if (g !== GEN.home) return;
+    if (g !== GEN.home || epoch !== SESSION_EPOCH || !csrf) return;
     var prevDetails = $("health-details");
     var keepHealthOpen = !!(prevDetails && prevDetails.open && !prevDetails.dataset.hasWarn);
     var h = $("health"); clear(h);
@@ -2388,7 +2406,7 @@ function loadHome() {
     }
     updateInvBadge(openPlOrders);
     loadSettlementLists();
-  }).catch(function (e) { var h = $("health"); clear(h); h.appendChild(el("span", e.message, "bad")); });
+  }).catch(function (e) { if (g !== GEN.home || epoch !== SESSION_EPOCH || !csrf) return; var h = $("health"); clear(h); h.appendChild(el("span", e.message, "bad")); });
 }
 
 // When the Ark server's next round starts (set by loadHome while a renewal is waiting for one).
@@ -3649,7 +3667,11 @@ function renderPause() {
 
 // ---- Limit the shop's key to the shop's address ----
 function loadKeylock() {
-  api("POST", "/admin/keylock/status", {}).then(showKeylock).catch(function () {});
+  var epoch = SESSION_EPOCH;
+  api("POST", "/admin/keylock/status", {}).then(function (r) {
+    if (epoch !== SESSION_EPOCH || !csrf) return;
+    showKeylock(r);
+  }).catch(function () {});
 }
 function showKeylock(r) {
   if (document.activeElement !== $("kl-addr")) $("kl-addr").value = (r.addresses || []).join(", ");
@@ -4609,7 +4631,9 @@ function updateInvTab() {
   renderPayLinksSettings();
 }
 function loadInvSettings() {
+  var epoch = SESSION_EPOCH;
   return api("GET", "/api/v1/admin/invoices/settings").then(function (s) {
+    if (epoch !== SESSION_EPOCH || !csrf) return;
     INV.s = s; INV.enabled = !!s.enabled;
     if (!INV.enabled) invStopWatch();
     var wantManualButOff = !INV.enabled && invRequestedFold === "fold-manual-inv"
@@ -4629,7 +4653,7 @@ function loadInvSettings() {
     var dl = $("inv-names"); clear(dl);
     (s.customer_names || []).forEach(function (n) { var o = el("option"); o.value = n; dl.appendChild(o); });
     return s;
-  }).catch(function () { delete FRESH.invSettings; });
+  }).catch(function () { if (epoch !== SESSION_EPOCH || !csrf) return; delete FRESH.invSettings; });
 }
 function renderInvSettings() {
   var box = $("inv-set");
@@ -7511,16 +7535,19 @@ var OD = { st: null, poll: null, typed: "" };
 var OD_BUSY = ["serve_requested", "main_requested", "back_requested", "retire_requested"];
 function odStopPoll() { if (OD.poll) { clearInterval(OD.poll); OD.poll = null; } }
 function loadAddress() {
+  var epoch = SESSION_EPOCH;
   return api("GET", "/api/v1/admin/address").then(function (st) {
+    if (epoch !== SESSION_EPOCH || !csrf) return;
     OD.st = st; renderAddress(st);
     odStopPoll();
     if (OD_BUSY.indexOf(st.step) >= 0) OD.poll = setInterval(function () {
-      if ($("v-set").classList.contains("hidden")) { odStopPoll(); return; }
+      if (epoch !== SESSION_EPOCH || !csrf || $("v-set").classList.contains("hidden")) { odStopPoll(); return; }
       api("GET", "/api/v1/admin/address").then(function (x) {
+        if (epoch !== SESSION_EPOCH || !csrf) { odStopPoll(); return; }
         if (x.step !== OD.st.step) { odStopPoll(); OD.st = x; renderAddress(x); }
       }).catch(function () {});
     }, 5000);
-  }).catch(function () { delete FRESH.address; });
+  }).catch(function () { if (epoch !== SESSION_EPOCH || !csrf) return; delete FRESH.address; });
 }
 function odCopyRow(box, label, value, noCopy) {
   var r = el("div", "", "odrow");

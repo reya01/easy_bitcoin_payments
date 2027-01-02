@@ -103,15 +103,10 @@ pub async fn activity(
     headers: HeaderMap,
     Json(req): Json<ActivityRequest>,
 ) -> Result<Json<Value>, AppError> {
-    let turning_off = req.mode.trim().eq_ignore_ascii_case("off");
-    if turning_off {
-        let working = state
-            .db
-            .call(|c| Ok(al::state(c)? == al::State::On))
-            .await?;
-        if working {
-            check_second_step(&state, &headers, req.code.clone()).await?;
-        }
+    if req.mode.trim().eq_ignore_ascii_case("off") {
+        // Require second-step even while alerts are currently off so a stolen
+        // session cannot pre-silence payment summaries before alerts turn on.
+        check_second_step(&state, &headers, req.code.clone()).await?;
     }
     state
         .db
@@ -135,13 +130,9 @@ pub async fn weekly(
     Json(req): Json<WeeklyRequest>,
 ) -> Result<Json<Value>, AppError> {
     if !req.on {
-        let working = state
-            .db
-            .call(|c| Ok(al::state(c)? == al::State::On))
-            .await?;
-        if working {
-            check_second_step(&state, &headers, req.code.clone()).await?;
-        }
+        // Require second-step even while alerts are currently off so a stolen
+        // session cannot pre-silence weekly summaries before alerts turn on.
+        check_second_step(&state, &headers, req.code.clone()).await?;
     }
     state.db.call(move |c| al::set_weekly(c, req.on)).await?;
     view(&state).await

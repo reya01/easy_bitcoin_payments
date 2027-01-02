@@ -1072,21 +1072,45 @@ async fn pre_release_security_hardening_shared_nat_concurrent_burst_and_q_ver() 
         );
     }
 
-    // 7. M7: Cross-site browser requests to `/admin/session` or `/admin/login`
-    //    must be rejected with 403 BEFORE consuming the victim IP's anon_per_ip
-    //    or login rate-limit buckets.
+    // 7. M7: Cross-site subresource/fetch requests to `/admin`, `/admin/x`,
+    //    `/admin/session`, `/admin/login`, and `/api/v1/x` must be rejected
+    //    with 403 BEFORE consuming the victim IP's anon_per_ip bucket, while
+    //    legitimate top-level `GET /admin` document navigations stay allowed.
     let victim_ip = "198.51.100.73";
-    for _ in 0..(ratelimit::ADMIN_API_ANON_PER_IP_PER_MINUTE + 10) {
+    let flood_paths = [
+        "/admin",
+        "/admin/",
+        "/admin/x",
+        "/admin/session",
+        "/api/v1/x",
+    ];
+    for idx in 0..(ratelimit::ADMIN_API_ANON_PER_IP_PER_MINUTE + 25) {
+        let p = flood_paths[idx as usize % flood_paths.len()];
         let r = client
-            .get(format!("{base}/admin/session"))
+            .get(format!("{base}{p}"))
             .header("host", "localhost")
             .header("x-forwarded-for", victim_ip)
             .header("sec-fetch-site", "cross-site")
             .send()
             .await
             .unwrap();
-        assert_eq!(r.status(), 403, "cross-site /admin/session must return 403");
+        assert_eq!(r.status(), 403, "cross-site {p} must return 403");
     }
+    let legit_admin_nav = client
+        .get(format!("{base}/admin"))
+        .header("host", "localhost")
+        .header("x-forwarded-for", victim_ip)
+        .header("sec-fetch-site", "cross-site")
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-dest", "document")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        legit_admin_nav.status(),
+        200,
+        "top-level cross-site GET /admin document navigation must remain allowed"
+    );
     let legit_session = client
         .get(format!("{base}/admin/session"))
         .header("host", "localhost")
@@ -1098,7 +1122,7 @@ async fn pre_release_security_hardening_shared_nat_concurrent_burst_and_q_ver() 
     assert_eq!(
         legit_session.status(),
         200,
-        "cross-site flood must NOT exhaust victim IP's /admin/session bucket"
+        "cross-site flood across /admin* and /api/* must NOT exhaust victim IP's /admin/session bucket"
     );
     let cross_login = client
         .post(format!("{base}/admin/login"))
@@ -1113,5 +1137,61 @@ async fn pre_release_security_hardening_shared_nat_concurrent_burst_and_q_ver() 
         cross_login.status(),
         403,
         "cross-site POST /admin/login must return 403 before rate-limit accounting"
+    );
+
+    // 8. M6 + L7: Distributed wrong password logins across many distinct IPs
+    //    fill the global failure budget (so further wrong guesses get 429), yet
+    //    the legitimate owner can STILL sign in with the right password (200);
+    //    and unauthenticated `/admin/login/passkey/begin` is never refunded.
+    for ip_idx in 1..=(ratelimit::PASSWORD_TRIES_ALL_CLIENTS_PER_MINUTE + 2) {
+        let r = client
+            .post(format!("{base}/admin/login"))
+            .header("host", "localhost")
+            .header("x-forwarded-for", format!("198.51.101.{ip_idx}"))
+            .json(&serde_json::json!({"password": "wrong password guess"}))
+            .send()
+            .await
+            .unwrap();
+        if ip_idx > ratelimit::PASSWORD_TRIES_ALL_CLIENTS_PER_MINUTE {
+            assert_eq!(
+                r.status(),
+                429,
+                "wrong login past global failure cap must return 429"
+            );
+        }
+    }
+    let owner_login_under_attack = client
+        .post(format!("{base}/admin/login"))
+        .header("host", "localhost")
+        .header("x-forwarded-for", "198.51.101.200")
+        .json(&serde_json::json!({"password": "a good long password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        owner_login_under_attack.status(),
+        200,
+        "owner with valid password must NOT be locked out by distributed failed logins (M6)"
+    );
+
+    // Unauthenticated passkey/begin challenges must be capped globally without refund (L7).
+    let mut begin_hit_429 = false;
+    for ip_idx in 1..=(ratelimit::PASSWORD_TRIES_ALL_CLIENTS_PER_MINUTE + 3) {
+        let r = client
+            .post(format!("{base}/admin/login/passkey/begin"))
+            .header("host", "localhost")
+            .header("x-forwarded-for", format!("198.51.102.{ip_idx}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 429 {
+            begin_hit_429 = true;
+            break;
+        }
+    }
+    assert!(
+        begin_hit_429,
+        "unauthenticated POST /admin/login/passkey/begin must hit global 429 cap (L7)"
     );
 }

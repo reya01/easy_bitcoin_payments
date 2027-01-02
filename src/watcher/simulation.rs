@@ -628,3 +628,258 @@ async fn fuzz_simulated_shop_survives_crashes_outages_and_database_faults() {
         check(&db, &wallet, &invs, &mut seen, true, &ctx).await;
     }
 }
+
+/// Whole-watcher upgrade-rescan simulation: persists pre-#750 unsorted/array-first
+/// dedupe keys across multi-VTXO underpaid Ark, multi-destination Ark, Lightning
+/// MPP, and unmatched stranger receives, then wipes `watcher.history_cursor`,
+/// shuffles `output_vtxos` / `received_on` / `htlc_vtxos` across repeated
+/// restarts and parses every entry through `HistoryEntry::into_wallet_payments`.
+///
+/// Proves zero duplicate payment credits, zero false unmatched rows, zero
+/// duplicate webhook deliveries, and continued crediting of genuinely new top-ups.
+#[tokio::test]
+async fn simulated_upgrade_rescan_with_reordered_barkd_history_never_double_credits() {
+    use crate::wallet::barkd::HistoryEntry;
+
+    fn shuffle<T>(rng: &mut crate::fuzz::Rng, items: &mut [T]) {
+        for k in (1..items.len()).rev() {
+            let j = rng.below(k as u64 + 1) as usize;
+            items.swap(k, j);
+        }
+    }
+
+    for case in 0..crate::fuzz::cases(20).min(5_000) {
+        let mut rng = crate::fuzz::Rng::for_case(0x51D_0756, case);
+        let db = Db::open(":memory:").unwrap();
+        let (store, _, _) = db
+            .call(|conn| store::create(conn, "Upgrade Sim Shop", None))
+            .await
+            .unwrap();
+        let store_id = store.id.clone();
+        db.call(move |c| {
+            store::set_webhook(c, &store_id, Some("https://shop.example.com/hook"), true)
+                .map(|_| ())
+        })
+        .await
+        .unwrap();
+
+        let now = now_unix();
+        let specs = [
+            ("inv_part", format!("tark1qpart_{case}"), 10_000i64),
+            ("inv_d1", format!("tark1qdest_z_{case}"), 2_200i64),
+            ("inv_d2", format!("tark1qdest_a_{case}"), 1_800i64),
+            ("inv_ln", format!("tark1qln_ark_{case}"), 4_500i64),
+        ];
+        for (idx, (id, ark_address, amount_sats)) in specs.iter().enumerate() {
+            let sid = store.id.clone();
+            let id = (*id).to_string();
+            let ark_address = ark_address.clone();
+            let amount_sats = *amount_sats;
+            db.call(move |conn| {
+                invoice::insert(
+                    conn,
+                    &NewInvoice {
+                        id,
+                        store_id: sid,
+                        order_id: Some(format!("upg-{case}-{idx}")),
+                        amount_sats,
+                        fiat_currency: None,
+                        fiat_amount: None,
+                        rate: None,
+                        rate_source: None,
+                        rate_locked_at: None,
+                        ark_address,
+                        expires_at: now + 3600,
+                        confs_required: 1,
+                        metadata_json: "{}".to_string(),
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        }
+        let bolt11 = format!("lntbs4500n1simcase{case}qqqqqq");
+        let bolt11_db = bolt11.clone();
+        db.call(move |conn| invoice::set_lightning_invoice(conn, "inv_ln", &bolt11_db, None))
+            .await
+            .unwrap();
+
+        let mut part_vtxos = vec![format!("zz99_{case}:1"), format!("aa11_{case}:0")];
+        let mut multi_vtxos = vec![format!("ff88_{case}:1"), format!("bb22_{case}:0")];
+        let mut ln_vtxos = vec![format!("zz77_{case}:1"), format!("aa33_{case}:0")];
+        let mut stranger_vtxos = vec![format!("ee66_{case}:1"), format!("cc44_{case}:0")];
+        let mut multi_dests = vec![
+            (specs[1].1.clone(), 2_200i64),
+            (specs[2].1.clone(), 1_800i64),
+        ];
+        // Randomize initial "pre-upgrade" array ordering so some cases already
+        // match canonical order and others exercise every legacy permutation.
+        shuffle(&mut rng, &mut part_vtxos);
+        shuffle(&mut rng, &mut multi_vtxos);
+        shuffle(&mut rng, &mut ln_vtxos);
+        shuffle(&mut rng, &mut stranger_vtxos);
+        shuffle(&mut rng, &mut multi_dests);
+
+        // Phase 1: pre-#750 legacy keys (first element of vtxo array, original dest index).
+        let legacy_wallet = SimWallet::new(case);
+        legacy_wallet.receive(WalletPayment {
+            address: specs[0].1.clone(),
+            rail: Rail::Ark,
+            amount_sats: 4_000,
+            vtxo_id: Some(format!("{}:0", part_vtxos[0])),
+            legacy_vtxo_ids: Vec::new(),
+            txid: None,
+            detected_at: now - 30,
+            confirmed_at: None,
+        });
+        for (orig_idx, (addr, amt)) in multi_dests.iter().enumerate() {
+            legacy_wallet.receive(WalletPayment {
+                address: addr.clone(),
+                rail: Rail::Ark,
+                amount_sats: *amt,
+                vtxo_id: Some(format!("{}:{orig_idx}", multi_vtxos[0])),
+                legacy_vtxo_ids: Vec::new(),
+                txid: None,
+                detected_at: now - 20,
+                confirmed_at: None,
+            });
+        }
+        legacy_wallet.receive(WalletPayment {
+            address: bolt11.clone(),
+            rail: Rail::Lightning,
+            amount_sats: 4_500,
+            vtxo_id: Some(format!("{}:0", ln_vtxos[0])),
+            legacy_vtxo_ids: Vec::new(),
+            txid: None,
+            detected_at: now - 10,
+            confirmed_at: None,
+        });
+        let stranger_addr = format!("tark1qstranger_{case}");
+        legacy_wallet.receive(WalletPayment {
+            address: stranger_addr.clone(),
+            rail: Rail::Ark,
+            amount_sats: 777,
+            vtxo_id: Some(format!("{}:0", stranger_vtxos[0])),
+            legacy_vtxo_ids: Vec::new(),
+            txid: None,
+            detected_at: now - 5,
+            confirmed_at: None,
+        });
+
+        let old_watcher = new_watcher(&db, &legacy_wallet);
+        old_watcher.tick().await.unwrap();
+
+        let before_counted = counted_rows(&db).await;
+        let before_parked = parked_rows(&db).await;
+        let before_invoices = invoice_rows(&db).await;
+        let before_webhooks: i64 = db
+            .call(|c| Ok(c.query_row("SELECT COUNT(*) FROM webhook_deliveries", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(before_counted.len(), 4, "case {case}: pre-upgrade payments");
+        assert_eq!(before_parked.len(), 1, "case {case}: pre-upgrade unmatched");
+
+        // Phase 2: wipe watcher.history_cursor and replay shuffled HistoryEntries
+        // through the upgraded parser + fresh PollingWatcher across 3 restarts.
+        db.call(|c| {
+            c.execute(
+                "DELETE FROM settings WHERE key = 'watcher.history_cursor'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        for round in 0..3 {
+            shuffle(&mut rng, &mut part_vtxos);
+            shuffle(&mut rng, &mut multi_vtxos);
+            shuffle(&mut rng, &mut ln_vtxos);
+            shuffle(&mut rng, &mut stranger_vtxos);
+            shuffle(&mut rng, &mut multi_dests);
+
+            let entries = [
+                serde_json::json!({
+                    "id": 1, "status": "successful",
+                    "subsystem": {"name": "bark.arkoor", "kind": "receive"},
+                    "received_on": [{"destination": {"type": "ark", "value": &specs[0].1}, "amount_sat": 4000}],
+                    "output_vtxos": &part_vtxos,
+                    "time": {"created_at": "2026-11-05T10:00:00Z"}
+                }),
+                serde_json::json!({
+                    "id": 2, "status": "successful",
+                    "subsystem": {"name": "bark.arkoor", "kind": "receive"},
+                    "received_on": multi_dests.iter().map(|(a, s)| serde_json::json!({
+                        "destination": {"type": "ark", "value": a},
+                        "amount_sat": s
+                    })).collect::<Vec<_>>(),
+                    "output_vtxos": &multi_vtxos,
+                    "time": {"created_at": "2026-11-05T10:00:01Z"}
+                }),
+                serde_json::json!({
+                    "id": 3, "status": "successful",
+                    "subsystem": {"name": "bark.lightning_receive", "kind": "receive"},
+                    "received_on": [{"destination": {"type": "invoice", "value": &bolt11}, "amount_sat": 4500}],
+                    "metadata": {"htlc_vtxos": &ln_vtxos},
+                    "time": {"created_at": "2026-11-05T10:00:02Z"}
+                }),
+                serde_json::json!({
+                    "id": 4, "status": "successful",
+                    "subsystem": {"name": "bark.arkoor", "kind": "receive"},
+                    "received_on": [{"destination": {"type": "ark", "value": &stranger_addr}, "amount_sat": 777}],
+                    "output_vtxos": &stranger_vtxos,
+                    "time": {"created_at": "2026-11-05T10:00:03Z"}
+                }),
+            ];
+
+            let upgraded_wallet = SimWallet::new(case + 10_000 + round);
+            for raw in entries {
+                let entry: HistoryEntry = serde_json::from_value(raw).unwrap();
+                for p in entry.into_wallet_payments().unwrap() {
+                    upgraded_wallet.receive(p);
+                }
+            }
+            let new_w = new_watcher(&db, &upgraded_wallet);
+            let applied = new_w.tick().await.unwrap();
+            assert_eq!(applied, 0, "case {case} round {round}: replay must apply 0");
+            assert_eq!(counted_rows(&db).await, before_counted);
+            assert_eq!(parked_rows(&db).await, before_parked);
+            assert_eq!(invoice_rows(&db).await, before_invoices);
+            let after_webhooks: i64 = db
+                .call(|c| {
+                    Ok(c.query_row("SELECT COUNT(*) FROM webhook_deliveries", [], |r| r.get(0))?)
+                })
+                .await
+                .unwrap();
+            assert_eq!(after_webhooks, before_webhooks);
+        }
+
+        // Phase 3: a genuinely new top-up after the upgrade still completes inv_part.
+        let topup_entry: HistoryEntry = serde_json::from_value(serde_json::json!({
+            "id": 5, "status": "successful",
+            "subsystem": {"name": "bark.arkoor", "kind": "receive"},
+            "received_on": [{"destination": {"type": "ark", "value": &specs[0].1}, "amount_sat": 6000}],
+            "output_vtxos": [format!("topup_{case}:0")],
+            "time": {"created_at": "2026-11-05T10:01:00Z"}
+        }))
+        .unwrap();
+        let topup_wallet = SimWallet::new(case + 20_000);
+        for p in topup_entry.into_wallet_payments().unwrap() {
+            topup_wallet.receive(p);
+        }
+        let topup_watcher = new_watcher(&db, &topup_wallet);
+        assert_eq!(topup_watcher.tick().await.unwrap(), 1);
+        let (status, paid_sats): (String, i64) = db
+            .call(|c| {
+                Ok(c.query_row(
+                    "SELECT status, paid_sats FROM invoices WHERE id = 'inv_part'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(status, "paid", "case {case}: top-up must complete inv_part");
+        assert_eq!(paid_sats, 10_000, "case {case}: exact total after top-up");
+    }
+}

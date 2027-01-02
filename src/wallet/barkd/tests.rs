@@ -1182,6 +1182,121 @@ fn dedupe_keys_are_invariant_to_htlc_output_and_destination_reordering() {
     );
 }
 
+/// Golden persisted-key contract for `HistoryEntry::into_wallet_payments`.
+///
+/// Existing upgraded servers already store these exact `vtxo_id` / `txid`
+/// strings in SQLite (`payments` and `unmatched_payments`). Never change an
+/// existing key format here without preserving every previously emitted key in
+/// `legacy_vtxo_ids` and verifying cross-release replay in `tests/upgrade/run_upgrade.py`.
+#[test]
+fn golden_dedupe_key_contract_preserves_backwards_compatibility() {
+    // 1. Single-VTXO Ark receive: byte-identical `{vtxo}:0`, no legacy variants needed.
+    let single_ark: HistoryEntry = serde_json::from_str(
+        r#"{"id": 101, "status": "successful",
+            "subsystem": {"name": "bark.arkoor", "kind": "receive"},
+            "received_on": [{"destination": {"type": "ark", "value": "tark1qsingle"}, "amount_sat": 1000}],
+            "output_vtxos": ["aa11:0"],
+            "time": {"created_at": "2026-11-05T10:00:00Z"}}"#,
+    )
+    .unwrap();
+    let p = single_ark.into_wallet_payments().unwrap();
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].address, "tark1qsingle");
+    assert_eq!(p[0].rail, Rail::Ark);
+    assert_eq!(p[0].vtxo_id.as_deref(), Some("aa11:0:0"));
+    assert_eq!(p[0].txid, None);
+    assert!(p[0].legacy_vtxo_ids.is_empty());
+
+    // 2. Unsorted multi-VTXO Ark receive: canonical min key + pre-#750 first-element legacy key.
+    let multi_vtxo_ark: HistoryEntry = serde_json::from_str(
+        r#"{"id": 102, "status": "successful",
+            "subsystem": {"name": "bark.arkoor", "kind": "receive"},
+            "received_on": [{"destination": {"type": "ark", "value": "tark1qmultivtxo"}, "amount_sat": 4000}],
+            "output_vtxos": ["zz99:1", "aa11:0"],
+            "time": {"created_at": "2026-11-05T10:00:00Z"}}"#,
+    )
+    .unwrap();
+    let p = multi_vtxo_ark.into_wallet_payments().unwrap();
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].vtxo_id.as_deref(), Some("aa11:0:0"));
+    assert_eq!(p[0].legacy_vtxo_ids, vec!["zz99:1:0"]);
+
+    // 3. Unsorted multi-destination + multi-VTXO Ark receive: canonical sorted index
+    //    plus every pre-#750 base/index combination for address-scoped matching.
+    let multi_dest_ark: HistoryEntry = serde_json::from_str(
+        r#"{"id": 103, "status": "successful",
+            "subsystem": {"name": "bark.arkoor", "kind": "receive"},
+            "received_on": [
+                {"destination": {"type": "ark", "value": "tark1qsecond"}, "amount_sat": 3000},
+                {"destination": {"type": "ark", "value": "tark1qfirst"}, "amount_sat": 1500}
+            ],
+            "output_vtxos": ["ff88:1", "bb22:0"],
+            "time": {"created_at": "2026-11-05T10:00:00Z"}}"#,
+    )
+    .unwrap();
+    let p = multi_dest_ark.into_wallet_payments().unwrap();
+    assert_eq!(p.len(), 2);
+    assert_eq!(p[0].address, "tark1qfirst");
+    assert_eq!(p[0].vtxo_id.as_deref(), Some("bb22:0:0"));
+    assert_eq!(
+        p[0].legacy_vtxo_ids,
+        vec!["bb22:0:1", "ff88:1:0", "ff88:1:1"]
+    );
+    assert_eq!(p[1].address, "tark1qsecond");
+    assert_eq!(p[1].vtxo_id.as_deref(), Some("bb22:0:1"));
+    assert_eq!(
+        p[1].legacy_vtxo_ids,
+        vec!["bb22:0:0", "ff88:1:0", "ff88:1:1"]
+    );
+
+    // 4. Single-HTLC Lightning receive: byte-identical `{htlc}:0`, no legacy variants.
+    let single_ln: HistoryEntry = serde_json::from_str(
+        r#"{"id": 104, "status": "successful",
+            "subsystem": {"name": "bark.lightning_receive", "kind": "receive"},
+            "received_on": [{"destination": {"type": "invoice", "value": "lnbc1single"}, "amount_sat": 2000}],
+            "metadata": {"htlc_vtxos": ["cc33:0"]},
+            "time": {"created_at": "2026-11-05T10:00:00Z"}}"#,
+    )
+    .unwrap();
+    let p = single_ln.into_wallet_payments().unwrap();
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].rail, Rail::Lightning);
+    assert_eq!(p[0].vtxo_id.as_deref(), Some("cc33:0:0"));
+    assert!(p[0].legacy_vtxo_ids.is_empty());
+
+    // 5. Unsorted multi-HTLC Lightning receive (MPP): canonical min + legacy first-element key.
+    let multi_ln: HistoryEntry = serde_json::from_str(
+        r#"{"id": 105, "status": "successful",
+            "subsystem": {"name": "bark.lightning_receive", "kind": "receive"},
+            "received_on": [{"destination": {"type": "invoice", "value": "lnbc1mpp"}, "amount_sat": 5000}],
+            "metadata": {"htlc_vtxos": ["zz88:1", "aa22:0"]},
+            "time": {"created_at": "2026-11-05T10:00:00Z"}}"#,
+    )
+    .unwrap();
+    let p = multi_ln.into_wallet_payments().unwrap();
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].rail, Rail::Lightning);
+    assert_eq!(p[0].vtxo_id.as_deref(), Some("aa22:0:0"));
+    assert_eq!(p[0].legacy_vtxo_ids, vec!["zz88:1:0"]);
+
+    // 6. Legacy entry-level on-chain txid fallback shape.
+    let legacy_onchain: HistoryEntry = serde_json::from_str(
+        r#"{"id": 106, "status": "successful",
+            "direction": "receive",
+            "address": "tb1qlegacyonchain",
+            "amount_sats": 9000,
+            "txid": "tx_legacy_abc",
+            "detected_at": 1762000000}"#,
+    )
+    .unwrap();
+    let p = legacy_onchain.into_wallet_payments().unwrap();
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].rail, Rail::Onchain);
+    assert_eq!(p[0].vtxo_id, None);
+    assert_eq!(p[0].txid.as_deref(), Some("tx_legacy_abc"));
+    assert!(p[0].legacy_vtxo_ids.is_empty());
+}
+
 #[tokio::test]
 async fn http_408_maps_to_wallet_unavailable() {
     let (base, _) = mock::spawn(|_| (408, "request timeout".to_string()));

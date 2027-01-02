@@ -173,6 +173,82 @@ def main():
             assert c in (200, 201), (c, m)
             state.update(m=m["id"])
 
+        @step("OLD build: real watcher credits multi-VTXO underpaid, multi-dest, Lightning MPP and unmatched receives")
+        def _():
+            # Exercise OLD's real watcher on the gnarliest barkd history shapes so
+            # any future dedupe-key drift between releases fails the upgrade job.
+            c, _, r_part = jhttp("POST", f"{base}/api/v1/invoices", {"order_id": "up-replay-part", "sats": 10000}, auth)
+            assert c in (200, 201), (c, r_part)
+            c, _, r_d1 = jhttp("POST", f"{base}/api/v1/invoices", {"order_id": "up-replay-d1", "sats": 2100}, auth)
+            assert c in (200, 201), (c, r_d1)
+            c, _, r_d2 = jhttp("POST", f"{base}/api/v1/invoices", {"order_id": "up-replay-d2", "sats": 1700}, auth)
+            assert c in (200, 201), (c, r_d2)
+            c, _, r_ln = jhttp("POST", f"{base}/api/v1/invoices", {"order_id": "up-replay-ln", "sats": 4321}, auth)
+            assert c in (200, 201), (c, r_ln)
+            bolt11 = r_ln.get("lightning_invoice")
+            assert bolt11, ("expected lightning_invoice from OLD build", r_ln)
+
+            # 1) Unsorted multi-VTXO partial payment (leaves invoice underpaid so a
+            #    re-credit after upgrade would visibly bump paid_sats 4000 -> 8000).
+            fake(
+                action="pay_ark_multi",
+                destinations=[{"address": r_part["ark_address"], "sats": 4000}],
+                vtxos=["zz990001:1", "aa110001:0"],
+            )
+            # 2) Unsorted multi-destination + multi-VTXO receive (reverse address order).
+            pair = sorted(
+                [(r_d1["ark_address"], 2100), (r_d2["ark_address"], 1700)],
+                key=lambda x: x[0],
+                reverse=True,
+            )
+            fake(
+                action="pay_ark_multi",
+                destinations=[{"address": addr, "sats": amt} for addr, amt in pair],
+                vtxos=["ff880002:1", "bb220002:0"],
+            )
+            # 3) Lightning MPP receive with unsorted htlc_vtxos.
+            fake(
+                action="pay_lightning",
+                bolt11=bolt11,
+                sats=4321,
+                htlc_vtxos=["zz770003:1", "aa330003:0"],
+            )
+            # 4) Stranger/unmatched Ark receive with unsorted output_vtxos.
+            fake(
+                action="pay_ark_multi",
+                destinations=[{"address": "tark1qupgradestranger000000000000000000000000000000", "sats": 999}],
+                vtxos=["ee660004:1", "cc440004:0"],
+            )
+
+            wait_for(
+                lambda: inv(r_part["id"])["status"] == "underpaid" and inv(r_part["id"])["paid_sats"] == 4000,
+                "OLD watcher credits multi-VTXO underpaid invoice",
+            )
+            wait_for(
+                lambda: inv(r_d1["id"])["status"] == "paid" and inv(r_d2["id"])["status"] == "paid",
+                "OLD watcher credits multi-destination Ark invoices",
+            )
+            wait_for(
+                lambda: inv(r_ln["id"])["status"] == "paid",
+                "OLD watcher credits Lightning MPP invoice",
+            )
+
+            def stranger_parked():
+                c_db = sqlite3.connect(os.path.join(data, "ebp.sqlite3"))
+                n = c_db.execute(
+                    "SELECT COUNT(*) FROM unmatched_payments WHERE amount_sats = 999"
+                ).fetchone()[0]
+                c_db.close()
+                return n >= 1
+
+            wait_for(stranger_parked, "OLD watcher parks unmatched multi-VTXO receive")
+            state.update(
+                replay_part=r_part["id"],
+                replay_d1=r_d1["id"],
+                replay_d2=r_d2["id"],
+                replay_ln=r_ln["id"],
+            )
+
     stop(old)
     dbc = sqlite3.connect(os.path.join(data, "ebp.sqlite3"))
     dbc.execute("UPDATE invoices SET status='paid', paid_sats=2000, paid_at=strftime('%s','now') WHERE id=?", (state["a"],))
@@ -189,6 +265,13 @@ def main():
         dbc.execute("INSERT INTO unmatched_payments (id, address, invoice_id, rail, amount_sats, vtxo_id, reason, detected_at, created_at) "
                     "VALUES ('unm_up', 'x', ?, 'ark', 2500, 'up_late', 'paid_after_expiry', strftime('%s','now'), strftime('%s','now'))",
                     (state["m"],))
+        # Record pre-upgrade payment/unmatched counts and clear watcher.history_cursor
+        # so NEW is forced to re-scan the entire wallet history on startup.
+        state["pre_payments"] = dbc.execute("SELECT COUNT(*) FROM payments").fetchone()[0]
+        state["pre_unmatched"] = dbc.execute("SELECT COUNT(*) FROM unmatched_payments").fetchone()[0]
+        assert state["pre_payments"] == 4, ("expected 4 payments credited by OLD watcher", state["pre_payments"])
+        assert state["pre_unmatched"] == 2, ("expected 2 unmatched rows before upgrade", state["pre_unmatched"])
+        dbc.execute("DELETE FROM settings WHERE key = 'watcher.history_cursor'")
     state["count"] = dbc.execute("SELECT COUNT(*) FROM invoices").fetchone()[0]
     dbc.commit()
     dbc.close()
@@ -238,6 +321,44 @@ def main():
         c, _, n = jhttp("POST", f"{base}/api/v1/invoices", {"order_id": "up-c", "sats": 1500}, auth)
         fake(action="pay_ark", address=n["ark_address"], sats=1500)
         wait_for(lambda: inv(n["id"])["status"] == "paid", "invoice C paid")
+
+    if state["manual"]:
+        @step("NEW watcher re-scanning OLD history (and reordered arrays) neither double-credits nor parks duplicates")
+        def _():
+            # Reverse every history array in fake_barkd and trigger one more fresh
+            # invoice payment so we know NEW polled the full reordered history.
+            fake(action="reorder_history_arrays")
+            c, _, d = jhttp("POST", f"{base}/api/v1/invoices", {"order_id": "up-d", "sats": 1234}, auth)
+            assert c in (200, 201), (c, d)
+            fake(action="pay_ark", address=d["ark_address"], sats=1234)
+            wait_for(lambda: inv(d["id"])["status"] == "paid", "invoice D paid after reordered history scan")
+
+            r_part = inv(state["replay_part"])
+            assert r_part["status"] == "underpaid" and r_part["paid_sats"] == 4000, (
+                "pre-upgrade underpaid invoice was re-credited after upgrade",
+                r_part,
+            )
+            assert inv(state["replay_d1"])["status"] == "paid" and inv(state["replay_d1"])["paid_sats"] == 2100
+            assert inv(state["replay_d2"])["status"] == "paid" and inv(state["replay_d2"])["paid_sats"] == 1700
+            assert inv(state["replay_ln"])["status"] == "paid" and inv(state["replay_ln"])["paid_sats"] == 4321
+
+            c_db = sqlite3.connect(os.path.join(data, "ebp.sqlite3"))
+            post_payments = c_db.execute("SELECT COUNT(*) FROM payments").fetchone()[0]
+            post_unmatched = c_db.execute("SELECT COUNT(*) FROM unmatched_payments").fetchone()[0]
+            c_db.close()
+            # Exactly 3 new payments arrived after upgrade (up-b, up-c, up-d).
+            assert post_payments == state["pre_payments"] + 3, (
+                "unexpected payment count after upgrade replay",
+                state["pre_payments"],
+                post_payments,
+            )
+            assert post_unmatched == state["pre_unmatched"], (
+                "upgrade replay parked false unmatched payment(s)",
+                state["pre_unmatched"],
+                post_unmatched,
+            )
+            _, _, violations = jhttp("GET", f"http://127.0.0.1:{FAKE_PORT}/__ctl/violations")
+            assert violations == [], ("fake_barkd OpenAPI violations", violations)
 
     @step("a paid invoice gets a buyer receipt link that serves printable HTML")
     def _():

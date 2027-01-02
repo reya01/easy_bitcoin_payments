@@ -348,7 +348,7 @@ usage() {
 
 main() {
   cd "$(dirname "$0")/.."
-  verify_root_dir "update" "$PWD" --with-git || exit 1
+  verify_root_dir "update" "$PWD" --with-git --require-root || exit 1
 
   local check_only="" assume_yes="" from_source="" allow_unknown="" version="" expect_digest="" verify_running="" prepare_only=""
   while [ "$#" -gt 0 ]; do

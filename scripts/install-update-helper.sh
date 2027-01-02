@@ -65,7 +65,7 @@ main() {
   # existing non-root installs (M9).
   local real_dir
   real_dir="$(cd -P "$dir" && pwd -P)"
-  verify_root_dir "install-update-helper" "$dir" --with-git || exit 1
+  verify_root_dir "install-update-helper" "$dir" --with-git --require-root || exit 1
   if [ "${EBP_ROOT_DIR_UID:-0}" != 0 ] && [ "${1:-}" != "--refresh" ] && [ "${1:-}" != "--uninstall" ]; then
     echo "Note: $real_dir is owned by uid $EBP_ROOT_DIR_UID; for strongest host isolation, keep it owned by root:root." >&2
   fi

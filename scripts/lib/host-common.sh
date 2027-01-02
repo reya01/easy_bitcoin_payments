@@ -26,21 +26,31 @@ verify_updates_dirs() {
 }
 
 # When running as root, verify the install folder, scripts, scripts/lib,
-# deploy/systemd, individual shell/systemd files, and optionally .git are owned
-# by root (uid 0), not symlinks, and not group/world-writable before running
-# scripts or git (M3). Set EBP_ALLOW_NONROOT_OWNER=1 only for explicit local
-# dev testing on a non-root checkout (still refuses uid 10001 and group/world write).
-# Usage: verify_root_dir <label> <base> [--with-git]
+# deploy/systemd, individual shell/systemd files, and optionally .git are not
+# owned by the container uid (10001), symlinked, mixed-owner, or world-writable
+# (and not group-writable when root-owned). Pass --require-root in root-privileged
+# systemd helpers/updaters to additionally require uid 0 ownership and no group
+# write (M3); set EBP_ALLOW_NONROOT_OWNER=1 only for explicit local dev testing.
+# Usage: verify_root_dir <label> <base> [--with-git] [--require-root]
 verify_root_dir() {
   EBP_ROOT_DIR_UID=0
   [ "$(id -u)" = 0 ] || return 0
-  local label="$1" base="$2" with_git="${3:-}" real_base ebp_uid="${EBP_CONTAINER_UID:-10001}" p uid base_uid="" mode
+  local label="$1" base="$2"
+  shift 2
+  local with_git="" require_root="" arg
+  for arg in "$@"; do
+    case "$arg" in
+      --with-git) with_git=1 ;;
+      --require-root) require_root=1 ;;
+    esac
+  done
+  local real_base ebp_uid="${EBP_CONTAINER_UID:-10001}" p uid base_uid="" mode
   real_base="$(cd -P "$base" && pwd -P)"
   local paths=("$real_base" "$real_base/scripts" "$real_base/scripts/lib")
   if [ -e "$real_base/deploy/systemd" ]; then
     paths+=("$real_base/deploy/systemd")
   fi
-  if [ "$with_git" = "--with-git" ]; then
+  if [ -n "$with_git" ]; then
     paths+=("$real_base/.git")
   fi
   for p in "$real_base/scripts"/*.sh "$real_base/scripts/lib"/*.sh "$real_base/deploy/systemd"/*; do
@@ -55,7 +65,7 @@ verify_root_dir() {
     fi
     uid="$(stat -c %u "$p" 2>/dev/null || echo "$ebp_uid")"
     [ "$uid" != "$ebp_uid" ] || { echo "$label: refusing container-owned $p" >&2; return 1; }
-    if [ "${EBP_ALLOW_NONROOT_OWNER:-0}" != 1 ] && [ "$uid" != 0 ]; then
+    if [ -n "$require_root" ] && [ "${EBP_ALLOW_NONROOT_OWNER:-0}" != 1 ] && [ "$uid" != 0 ]; then
       echo "$label: refusing non-root-owned $p (uid $uid); run 'sudo chown -R root:root $real_base'" >&2
       return 1
     fi
@@ -66,7 +76,11 @@ verify_root_dir() {
       return 1
     fi
     mode="$(stat -c %a "$p" 2>/dev/null || echo 777)"
-    (( (8#$mode & 8#022) == 0 )) || { echo "$label: $p must not be group/world-writable" >&2; return 1; }
+    if [ -n "$require_root" ] || [ "$uid" = 0 ]; then
+      (( (8#$mode & 8#022) == 0 )) || { echo "$label: $p must not be group/world-writable" >&2; return 1; }
+    else
+      (( (8#$mode & 8#002) == 0 )) || { echo "$label: $p must not be world-writable" >&2; return 1; }
+    fi
   done
   # shellcheck disable=SC2034
   EBP_ROOT_DIR_UID="${base_uid:-0}"

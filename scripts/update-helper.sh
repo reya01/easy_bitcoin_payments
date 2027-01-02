@@ -71,7 +71,7 @@ HELPER_VERSION=2
 
 main() {
   cd "$(dirname "$0")/.."
-  verify_root_dir "update helper" "$PWD" --with-git || exit 1
+  verify_root_dir "update helper" "$PWD" --with-git --require-root || exit 1
   local dir="${EBP_UPDATES_DIR:-$PWD/updates}"
   local inbox="$dir/inbox" outdir="$dir/status"
   local req="$inbox/request.json" status_file="$outdir/status.json" verify_file="$outdir/verify.json"

@@ -412,14 +412,18 @@ impl PollingWatcher {
         let mut first_error: Option<AppError> = None;
         let mut failed_addresses: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        let mut candidates: Vec<(String, Option<String>, Option<String>)> =
-            Vec::with_capacity(payments.len());
+        let mut candidates: Vec<HandledCandidate> = Vec::with_capacity(payments.len());
         for payment in payments {
             newest = newest.max(payment.detected_at);
             let wallet_seen_at = payment.detected_at;
             let payment_address = payment.address.clone();
-            let candidate = handled_key(&payment)
-                .map(|key| (key, payment.vtxo_id.clone(), payment.txid.clone()));
+            let candidate = handled_key(&payment).map(|key| HandledCandidate {
+                key,
+                address: payment.address.clone(),
+                vtxo_id: payment.vtxo_id.clone(),
+                txid: payment.txid.clone(),
+                legacy_vtxo_ids: payment.legacy_vtxo_ids.clone(),
+            });
             match self.handle_payment(payment).await {
                 Ok(true) => {
                     applied += 1;
@@ -560,6 +564,22 @@ impl PollingWatcher {
     /// held). An error means THIS payment could not be saved right now; the
     /// caller carries on with the others and tries this one again next tick.
     async fn handle_payment(&self, payment: WalletPayment) -> Result<bool, AppError> {
+        // Pre-#750 upgrade safety: if an older release already recorded this
+        // multi-HTLC / multi-output receive under its pre-canonical array-order
+        // key for this same address, treat it as already handled (neither
+        // re-credited nor falsely parked in unmatched_payments).
+        if !payment.legacy_vtxo_ids.is_empty() {
+            let addr = payment.address.clone();
+            let legacy = payment.legacy_vtxo_ids.clone();
+            let already_seen = self
+                .db
+                .call(move |conn| invoice::any_legacy_vtxo_recorded(conn, &addr, &legacy))
+                .await?;
+            if already_seen {
+                return Ok(false);
+            }
+        }
+
         // EBP takes no regular (on-chain) Bitcoin payments. Money that still
         // arrives that way (for example sent to an old invoice address) is
         // never credited to an order: it is parked for the merchant to see.
@@ -1335,8 +1355,16 @@ fn gap_fill_recent_events(
     Ok(queued)
 }
 
-/// Return the subset of `(handled_key, vtxo_id, txid)` candidates already held
-/// in `payments` or `unmatched_payments`.
+struct HandledCandidate {
+    key: String,
+    address: String,
+    vtxo_id: Option<String>,
+    txid: Option<String>,
+    legacy_vtxo_ids: Vec<String>,
+}
+
+/// Return the subset of handled candidates already held in `payments` or
+/// `unmatched_payments` (including pre-#750 legacy keys for the same address).
 ///
 /// Prepared once inside a single `Db::call` and split into separate `vtxo_id`
 /// and `txid` statements so SQLite uses the covering partial indexes
@@ -1344,7 +1372,7 @@ fn gap_fill_recent_events(
 /// `SCAN payments` on an `OR` predicate.
 fn recorded_keys(
     conn: &Connection,
-    candidates: &[(String, Option<String>, Option<String>)],
+    candidates: &[HandledCandidate],
 ) -> Result<Vec<String>, AppError> {
     if candidates.is_empty() {
         return Ok(Vec::new());
@@ -1358,17 +1386,17 @@ fn recorded_keys(
              OR EXISTS(SELECT 1 FROM unmatched_payments WHERE txid = ?1)",
     )?;
     let mut held_keys = Vec::new();
-    for (key, vtxo, txid) in candidates {
-        let vtxo_clean = invoice::clean_dedupe_id(vtxo.as_deref());
-        let txid_clean = invoice::clean_dedupe_id(txid.as_deref());
-        if vtxo_clean.is_none() && txid_clean.is_none() {
+    for cand in candidates {
+        let vtxo_clean = invoice::clean_dedupe_id(cand.vtxo_id.as_deref());
+        let txid_clean = invoice::clean_dedupe_id(cand.txid.as_deref());
+        if vtxo_clean.is_none() && txid_clean.is_none() && cand.legacy_vtxo_ids.is_empty() {
             continue;
         }
         let held_by_vtxo = match vtxo_clean {
             Some(v) => stmt_vtxo.query_row(params![v], |row| row.get(0))?,
             None => false,
         };
-        let held = if held_by_vtxo {
+        let held_by_txid = if held_by_vtxo {
             true
         } else {
             match txid_clean {
@@ -1376,8 +1404,13 @@ fn recorded_keys(
                 None => false,
             }
         };
+        let held = if held_by_txid {
+            true
+        } else {
+            invoice::any_legacy_vtxo_recorded(conn, &cand.address, &cand.legacy_vtxo_ids)?
+        };
         if held {
-            held_keys.push(key.clone());
+            held_keys.push(cand.key.clone());
         }
     }
     Ok(held_keys)

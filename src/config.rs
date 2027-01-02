@@ -640,13 +640,36 @@ impl Config {
         Ok(())
     }
 
+    /// Validate `settlement_destination` against the server's final `mode`
+    /// (`test` vs `live`). Called at startup after any saved setup mode from
+    /// the database overrides the default `EBP_MODE`.
+    pub fn validate_settlement_destination(&self) -> Result<(), ConfigError> {
+        if let Some(dest) = self.settlement_destination.as_deref() {
+            if let Err(why) = crate::payout::check(dest, &self.mode) {
+                return Err(ConfigError::Invalid {
+                    key: "settlement_destination".into(),
+                    value: format!("{dest} ({why})"),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         // The payout address from the server's own configuration gets the same
         // checks as one typed into the admin page: a typo here would send every
         // sweep to a wrong or unspendable address, and a mainnet address on a
-        // test server (or the reverse) must never start up.
-        if let Some(dest) = self.settlement_destination.as_deref() {
-            if let Err(why) = crate::payout::check(dest, &self.mode) {
+        // test server (or the reverse) must never start up. When `EBP_MODE` is
+        // not explicitly set, the database may still hold a saved `live` mode
+        // (applied right after DB open), so accept an address valid for either
+        // network here and re-check against the final mode once the DB opens.
+        if self.mode_explicit {
+            self.validate_settlement_destination()?;
+        } else if let Some(dest) = self.settlement_destination.as_deref() {
+            if crate::payout::check(dest, "test").is_err()
+                && crate::payout::check(dest, "live").is_err()
+            {
+                let why = crate::payout::check(dest, &self.mode).unwrap_err();
                 return Err(ConfigError::Invalid {
                     key: "settlement_destination".into(),
                     value: format!("{dest} ({why})"),
@@ -1040,5 +1063,32 @@ mod rates_sources_tests {
             let err = Config::default().apply_file(file).unwrap_err().to_string();
             assert!(err.contains("rates_sources"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn settlement_destination_defers_network_check_until_saved_mode_when_mode_implicit() {
+        let mainnet_addr = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        let mut c = Config::default();
+        c.settlement_destination = Some(mainnet_addr.into());
+        assert!(!c.mode_explicit);
+        assert_eq!(c.mode, "test");
+        // Implicit default mode allows startup to read saved_mode from SQLite.
+        assert!(c.validate().is_ok());
+        // Final post-DB check rejects a mainnet address on a test server...
+        assert!(c.validate_settlement_destination().is_err());
+        // ...and accepts it once saved_mode = "live" is applied.
+        c.mode = "live".into();
+        assert!(c.validate_settlement_destination().is_ok());
+
+        // Explicit EBP_MODE=test still fails immediately in validate().
+        let mut explicit_test = Config::default();
+        explicit_test.mode_explicit = true;
+        explicit_test.settlement_destination = Some(mainnet_addr.into());
+        assert!(explicit_test.validate().is_err());
+
+        // A garbage address fails immediately even when mode is implicit.
+        let mut garbage = Config::default();
+        garbage.settlement_destination = Some("not-a-bitcoin-address".into());
+        assert!(garbage.validate().is_err());
     }
 }

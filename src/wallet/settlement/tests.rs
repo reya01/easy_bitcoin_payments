@@ -2456,3 +2456,71 @@ fn expiry_conversion_handles_heights_and_unknowns() {
     assert_eq!(vtxo_expiry_unix(&mk(Some(900), None), None), None);
     assert_eq!(vtxo_expiry_unix(&mk(None, None), Some(&tip)), None);
 }
+
+#[tokio::test]
+async fn malformed_200_exits_and_rounds_json_fail_closed() {
+    let later = now_unix() + 20 * 86_400;
+    let vtxos_body = coins(&[("c1", 25_000, later)]);
+    let exits_body = Arc::new(std::sync::Mutex::new("{}".to_string()));
+    let exits_body_2 = exits_body.clone();
+    let (base, rec) = spawn_settlement(move |req| {
+        match req.route() {
+        "/api/v1/exits/status/live" => (200, exits_body_2.lock().unwrap().clone()),
+        "/api/v1/wallet/vtxos" => (200, vtxos_body.clone()),
+        "/api/v1/wallet/balance" => (
+            200,
+            r#"{"spendable_sat": 25000, "needs_refresh_sat": 0, "pending_in_round_sat": 0, "claimable_lightning_receive_sat": 0, "pending_board_sat": 0}"#
+                .to_string(),
+        ),
+        "/api/v1/wallet/rounds" => (200, "{}".to_string()),
+        "/api/v1/wallet/send" => (200, r#"{"message": "sent"}"#.to_string()),
+        _ => (200, "{}".to_string()),
+    }
+    });
+    let dest = "tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh";
+    let client =
+        crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(&base, "t"))
+            .unwrap();
+    let db = Db::open(":memory:").unwrap();
+    let started = (now_unix() - 600).to_string();
+    db.call(move |c| {
+        crate::settings::set(c, crate::emergency_exit::EXIT_STARTED_AT_KEY, &started)?;
+        crate::settings::set(c, crate::emergency_exit::EXIT_DESTINATION_KEY, "tb1qexit")
+    })
+    .await
+    .unwrap();
+    let engine = test_engine(client, db.clone(), Some(dest));
+
+    // HTTP 200 `{}` from exits/status/live must NOT clear exit markers or unpause sweeps.
+    let rep = engine.sweep_now().await.unwrap();
+    assert!(rep.swept_sats.is_none());
+    assert!(rep
+        .sweep_refused
+        .as_deref()
+        .is_some_and(|m| m.contains("emergency withdrawal")));
+    let kept = db
+        .call(|c| crate::settings::get(c, crate::emergency_exit::EXIT_STARTED_AT_KEY))
+        .await
+        .unwrap();
+    assert!(
+        kept.is_some(),
+        "malformed 200 exits_live must not clear exit_started_at"
+    );
+
+    // Once exits_live returns an empty array, exit markers clear — then HTTP 200 `{}`
+    // from /wallet/rounds must still fail closed and refuse to send.
+    *exits_body.lock().unwrap() = "[]".to_string();
+    let rep2 = engine.sweep_now().await.unwrap();
+    assert!(rep2.swept_sats.is_none());
+    assert!(rep2
+        .sweep_refused
+        .as_deref()
+        .is_some_and(|m| m.contains("Could not check whether your coins are being renewed")));
+    assert!(
+        !rec.lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.route() == "/api/v1/wallet/send"),
+        "malformed 200 /wallet/rounds must never permit a send"
+    );
+}

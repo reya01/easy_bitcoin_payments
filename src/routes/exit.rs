@@ -157,7 +157,13 @@ async fn fetch_exit_wallet_status(
     let ark_sats = balances.ok().map(|b| b.offchain_sats);
     let connected = connected.ok().and_then(|x| x.connected);
     let (live, live_error) = match live_raw {
-        Ok(v) => (ee::parse_live(&v), false),
+        Ok(v) => match ee::parse_live(&v) {
+            Ok(parsed) => (parsed, false),
+            Err(err) => {
+                tracing::warn!(error = %err, "exit status: unreadable exits_live payload from barkd");
+                (Vec::new(), true)
+            }
+        },
         Err(_) => (Vec::new(), true),
     };
     let vtxos = vtxos.ok();
@@ -236,7 +242,7 @@ async fn exit_is_still_running(
         return Ok(true);
     };
     match c.exits_live().await {
-        Ok(v) if ee::parse_live(&v).is_empty() => {
+        Ok(v) if ee::parse_live(&v).is_ok_and(|l| l.is_empty()) => {
             clear_exit_markers(state).await?;
             Ok(false)
         }
@@ -640,7 +646,8 @@ pub async fn cancel(
 ) -> Result<Json<Value>, AppError> {
     authorize(&state, &headers, req.admin_password, req.code).await?;
     let c = client(&state)?;
-    let live = ee::parse_live(&c.exits_live().await?);
+    let live =
+        ee::parse_live(&c.exits_live().await?).map_err(crate::wallet::WalletError::Unavailable)?;
     let (mut stopped, mut refused) = (0usize, 0usize);
     for e in live
         .iter()
@@ -654,7 +661,12 @@ pub async fn cancel(
             }
         }
     }
-    let still = c.exits_live().await.ok().map(|v| ee::parse_live(&v).len());
+    let still = c
+        .exits_live()
+        .await
+        .ok()
+        .and_then(|v| ee::parse_live(&v).ok())
+        .map(|l| l.len());
     let over = still == Some(0);
     state
         .db
@@ -705,7 +717,8 @@ pub async fn claim(
     let (destination, typed_now) = settled_destination(&req, saved, &state.config.mode)?;
     authorize(&state, &headers, req.admin_password, req.code).await?;
     let c = client(&state)?;
-    let live = ee::parse_live(&c.exits_live().await?);
+    let live =
+        ee::parse_live(&c.exits_live().await?).map_err(crate::wallet::WalletError::Unavailable)?;
     if !ee::any_claimable(&live) {
         return Err(AppError::BadRequest(
             "Nothing is ready to claim yet. The page says when it is.".into(),
@@ -852,7 +865,8 @@ pub async fn leftover(
     if let Some(off) = switched_off(&state, &c, true).await {
         return Err(AppError::BadRequest(off.into()));
     }
-    let live = ee::parse_live(&c.exits_live().await?);
+    let live =
+        ee::parse_live(&c.exits_live().await?).map_err(crate::wallet::WalletError::Unavailable)?;
     if live.iter().any(|e| e.state != "claim-in-progress") {
         return Err(AppError::BadRequest(
             "Wait until the emergency withdrawal has finished: it may still need this money for fees.".into(),

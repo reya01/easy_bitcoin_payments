@@ -78,6 +78,7 @@ async fn tick_applies_matching_payment() {
         rail: Rail::Ark,
         amount_sats: 1000,
         vtxo_id: Some("vtxo_1".to_string()),
+        legacy_vtxo_ids: Vec::new(),
         txid: None,
         detected_at: now_unix(),
         confirmed_at: None,
@@ -91,6 +92,7 @@ async fn tick_applies_matching_payment() {
                 rail: Rail::Ark,
                 amount_sats: 1000,
                 vtxo_id: Some("vtxo_1".to_string()),
+                legacy_vtxo_ids: Vec::new(),
                 txid: None,
                 detected_at: now_unix(),
                 confirmed_at: None,
@@ -134,6 +136,7 @@ async fn a_payment_to_a_replaced_lightning_invoice_still_finds_its_order() {
                 rail: Rail::Ark,
                 amount_sats: 1000,
                 vtxo_id: Some("ln_old:0".to_string()),
+                legacy_vtxo_ids: Vec::new(),
                 txid: None,
                 detected_at: now_unix(),
                 confirmed_at: None,
@@ -169,6 +172,7 @@ async fn a_lightning_payment_of_our_own_invoice_pays_the_order_in_full() {
                 rail: Rail::Ark,
                 amount_sats: 998,
                 vtxo_id: Some("ln_1:0".to_string()),
+                legacy_vtxo_ids: Vec::new(),
                 txid: None,
                 detected_at: now_unix(),
                 confirmed_at: None,
@@ -238,6 +242,7 @@ fn a_lightning_amount_far_from_the_order_is_counted_as_what_arrived() {
         rail: Rail::Ark,
         amount_sats: sats,
         vtxo_id: None,
+        legacy_vtxo_ids: Vec::new(),
         txid: None,
         detected_at: 0,
         confirmed_at: None,
@@ -278,6 +283,7 @@ fn onchain_payment() -> WalletPayment {
         rail: Rail::Onchain,
         amount_sats: 1000,
         vtxo_id: None,
+        legacy_vtxo_ids: Vec::new(),
         txid: Some("tx_onchain_1".to_string()),
         detected_at: now_unix(),
         confirmed_at: Some(now_unix()),
@@ -379,6 +385,7 @@ async fn repeated_ticks_do_not_report_a_credited_payment_as_unmatched() {
         rail: Rail::Ark,
         amount_sats: 1000,
         vtxo_id: Some("vtxo_1".to_string()),
+        legacy_vtxo_ids: Vec::new(),
         txid: None,
         detected_at: now_unix(),
         confirmed_at: None,
@@ -416,6 +423,7 @@ async fn payment_completed_after_the_deadline_is_parked_even_if_still_pending() 
         rail: Rail::Ark,
         amount_sats: 1000,
         vtxo_id: Some("vtxo_late".to_string()),
+        legacy_vtxo_ids: Vec::new(),
         txid: None,
         detected_at: now_unix() + 30 * 86_400,
         confirmed_at: None,
@@ -697,6 +705,7 @@ fn ark_payment(vtxo: &str, sats: i64) -> WalletPayment {
         rail: Rail::Ark,
         amount_sats: sats,
         vtxo_id: Some(vtxo.to_string()),
+        legacy_vtxo_ids: Vec::new(),
         txid: None,
         detected_at: now_unix(),
         confirmed_at: None,
@@ -777,6 +786,7 @@ async fn fuzz_payment_streams_are_counted_once_and_only_to_their_own_invoice() {
                     rail: Rail::Ark,
                     amount_sats: sats,
                     vtxo_id: Some(format!("v{case}_{step}")),
+                    legacy_vtxo_ids: Vec::new(),
                     txid: None,
                     detected_at: now_unix(),
                     confirmed_at: None,
@@ -788,6 +798,7 @@ async fn fuzz_payment_streams_are_counted_once_and_only_to_their_own_invoice() {
                     rail: Rail::Ark,
                     amount_sats: 1 + rng.below(10_000) as i64,
                     vtxo_id: Some(format!("v{case}_{step}")),
+                    legacy_vtxo_ids: Vec::new(),
                     txid: None,
                     detected_at: now_unix(),
                     confirmed_at: None,
@@ -1512,6 +1523,7 @@ async fn tick_records_money_from_elsewhere_without_crediting() {
                 rail: Rail::Ark,
                 amount_sats: 5000,
                 vtxo_id: Some("vtxo_x".to_string()),
+                legacy_vtxo_ids: Vec::new(),
                 txid: None,
                 detected_at: now_unix(),
                 confirmed_at: None,
@@ -1538,6 +1550,7 @@ async fn tick_is_idempotent_for_repeated_polls() {
         rail: Rail::Ark,
         amount_sats: 1000,
         vtxo_id: Some("vtxo_1".to_string()),
+        legacy_vtxo_ids: Vec::new(),
         txid: None,
         detected_at: now_unix(),
         confirmed_at: None,
@@ -1584,6 +1597,7 @@ async fn an_entry_the_database_holds_is_remembered_and_then_skipped() {
         rail: Rail::Ark,
         amount_sats: 1000,
         vtxo_id: Some("vtxo_1".to_string()),
+        legacy_vtxo_ids: Vec::new(),
         txid: None,
         detected_at: now_unix(),
         confirmed_at: None,
@@ -1606,6 +1620,7 @@ async fn an_entry_the_database_does_not_hold_is_never_remembered() {
         rail: Rail::Ark,
         amount_sats: 5000,
         vtxo_id: None,
+        legacy_vtxo_ids: Vec::new(),
         txid: None,
         detected_at: now_unix(),
         confirmed_at: None,
@@ -1629,6 +1644,7 @@ async fn money_from_elsewhere_is_written_down_and_then_remembered() {
         rail: Rail::Ark,
         amount_sats: 5000,
         vtxo_id: Some("vtxo_x".to_string()),
+        legacy_vtxo_ids: Vec::new(),
         txid: None,
         detected_at: now_unix(),
         confirmed_at: None,
@@ -1654,6 +1670,7 @@ async fn the_remembered_set_is_emptied_for_a_full_pass_after_an_hour() {
         rail: Rail::Ark,
         amount_sats: 1000,
         vtxo_id: Some("vtxo_1".to_string()),
+        legacy_vtxo_ids: Vec::new(),
         txid: None,
         detected_at: now_unix(),
         confirmed_at: None,
@@ -1679,6 +1696,7 @@ async fn tick_persists_the_history_cursor() {
                 rail: Rail::Ark,
                 amount_sats: 1000,
                 vtxo_id: Some("vtxo_1".to_string()),
+                legacy_vtxo_ids: Vec::new(),
                 txid: None,
                 detected_at: now_unix(),
                 confirmed_at: None,
@@ -2010,6 +2028,7 @@ async fn watcher_above_handled_max_does_not_clear_entire_cache_every_tick() {
             rail: Rail::Ark,
             amount_sats: 1000 + i,
             vtxo_id: Some(format!("vtxo_cap_{i}")),
+            legacy_vtxo_ids: Vec::new(),
             txid: None,
             detected_at: now + i,
             confirmed_at: None,
@@ -2060,28 +2079,111 @@ async fn recorded_keys_batches_vtxo_and_txid_lookups_across_both_tables() {
             recorded_keys(
                 conn,
                 &[
-                    (
-                        "k_vtxo".to_string(),
-                        Some("vtxo_in_payments".to_string()),
-                        None,
-                    ),
-                    (
-                        "k_txid".to_string(),
-                        None,
-                        Some("txid_in_unmatched".to_string()),
-                    ),
-                    (
-                        "k_missing".to_string(),
-                        Some("vtxo_nope".to_string()),
-                        Some("txid_nope".to_string()),
-                    ),
-                    ("k_empty".to_string(), None, None),
+                    HandledCandidate {
+                        key: "k_vtxo".to_string(),
+                        address: "ark1test".to_string(),
+                        vtxo_id: Some("vtxo_in_payments".to_string()),
+                        txid: None,
+                        legacy_vtxo_ids: Vec::new(),
+                    },
+                    HandledCandidate {
+                        key: "k_txid".to_string(),
+                        address: "bc1q".to_string(),
+                        vtxo_id: None,
+                        txid: Some("txid_in_unmatched".to_string()),
+                        legacy_vtxo_ids: Vec::new(),
+                    },
+                    HandledCandidate {
+                        key: "k_missing".to_string(),
+                        address: "ark1test".to_string(),
+                        vtxo_id: Some("vtxo_nope".to_string()),
+                        txid: Some("txid_nope".to_string()),
+                        legacy_vtxo_ids: Vec::new(),
+                    },
+                    HandledCandidate {
+                        key: "k_empty".to_string(),
+                        address: "ark1test".to_string(),
+                        vtxo_id: None,
+                        txid: None,
+                        legacy_vtxo_ids: Vec::new(),
+                    },
                 ],
             )
         })
         .await
         .unwrap();
     assert_eq!(held, vec!["k_vtxo".to_string(), "k_txid".to_string()]);
+}
+
+#[tokio::test]
+async fn upgrade_legacy_dedupe_key_does_not_recredit_or_park() {
+    let (db, _store_id) = setup(vec![]).await;
+    let now = now_unix();
+    let ark_addr = "tark1qlegacyupgradeinvoice000000000000000000000000000000000000";
+    // Seed an underpaid invoice (5_000 / 10_000 paid) whose pre-#750 payment
+    // row was recorded under the old array-first key `zz99:1:0` (not the new
+    // canonical minimum `aa11:0:0`).
+    db.call(move |conn| {
+        conn.execute(
+            "UPDATE invoices SET status = 'underpaid', amount_sats = 10000, paid_sats = 5000,
+                    ark_address = ?1, expires_at = ?2 WHERE id = 'inv_1'",
+            params![ark_addr, now + 3600],
+        )?;
+        conn.execute(
+            "INSERT INTO payments (id, invoice_id, rail, amount_sats, received_sats, vtxo_id, txid, detected_at)
+             VALUES ('pay_pre750', 'inv_1', 'ark', 5000, 5000, 'zz99:1:0', NULL, ?1)",
+            params![now - 10],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Replay the exact barkd history entry through HistoryEntry so we
+    // exercise both canonical key derivation and legacy_vtxo_ids generation.
+    let entry: crate::wallet::barkd::HistoryEntry = serde_json::from_value(serde_json::json!({
+        "id": 10,
+        "status": "successful",
+        "subsystem": {"name": "bark.arkoor", "kind": "receive"},
+        "received_on": [{"destination": {"type": "ark", "value": ark_addr}, "amount_sat": 5000}],
+        "output_vtxos": ["zz99:1", "aa11:0"],
+        "time": {"created_at": "2026-11-05T10:00:00Z"}
+    }))
+    .unwrap();
+    let payments = entry.into_wallet_payments().unwrap();
+    assert_eq!(payments.len(), 1);
+    assert_eq!(payments[0].vtxo_id.as_deref(), Some("aa11:0:0"));
+    assert_eq!(payments[0].legacy_vtxo_ids, vec!["zz99:1:0".to_string()]);
+
+    let watcher = quiet_watcher(db.clone(), payments);
+    let applied = watcher.tick().await.unwrap();
+    assert_eq!(applied, 0, "legacy-recorded receive must not re-credit");
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM payments").await,
+        1,
+        "no duplicate payment row may be inserted"
+    );
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM unmatched_payments").await,
+        0,
+        "no false unmatched_payments alert row may be inserted"
+    );
+    let paid_sats: i64 = db
+        .call(|conn| {
+            Ok(conn.query_row(
+                "SELECT paid_sats FROM invoices WHERE id = 'inv_1'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(paid_sats, 5000, "paid_sats must remain unchanged");
+    assert_eq!(
+        remembered(&watcher),
+        1,
+        "legacy-matched entry should be cached as handled after first pass"
+    );
 }
 
 #[tokio::test]

@@ -1013,6 +1013,54 @@ pub struct ObservedPayment {
     pub confirmed_at: Option<i64>,
 }
 
+/// True if any pre-canonical (`legacy_vtxo_ids`) dedupe key for this payment's
+/// `address` is already recorded in `payments` (via the invoice's Ark address
+/// or BOLT11) or in `unmatched_payments`.
+///
+/// Prevents a server upgraded across the `#750` canonical dedupe-key change
+/// (`min()` base key + sorted `received_on` destinations) from re-crediting or
+/// falsely parking a multi-HTLC / multi-output receive that an older release
+/// already recorded under its original array-order key.
+pub fn any_legacy_vtxo_recorded(
+    conn: &Connection,
+    address: &str,
+    legacy_vtxo_ids: &[String],
+) -> Result<bool, AppError> {
+    if legacy_vtxo_ids.is_empty() {
+        return Ok(false);
+    }
+    let mut stmt_pay = conn.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1
+               FROM payments p
+               JOIN invoices i ON i.id = p.invoice_id
+          LEFT JOIN ln_invoices l ON l.invoice_id = i.id
+              WHERE p.vtxo_id = ?1
+                AND (i.ark_address = ?2 OR l.bolt11 = ?2)
+         )",
+    )?;
+    let mut stmt_unmatched = conn.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1
+               FROM unmatched_payments
+              WHERE vtxo_id = ?1
+                AND address = ?2
+         )",
+    )?;
+    for raw in legacy_vtxo_ids {
+        let Some(v) = clean_dedupe_id(Some(raw.as_str())) else {
+            continue;
+        };
+        if stmt_pay.query_row(params![v, address], |r| r.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+        if stmt_unmatched.query_row(params![v, address], |r| r.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Record an observed payment and advance the invoice state machine.
 ///
 /// Returns `Ok(None)` when the invoice does not exist, is not pending, or the

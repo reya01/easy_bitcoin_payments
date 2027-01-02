@@ -101,6 +101,7 @@ impl WalletAdapter for FixedPaymentWallet {
             rail: easy_bitcoin_payments::models::Rail::Ark,
             amount_sats: self.amount_sats,
             vtxo_id: Some(self.vtxo_id.clone()),
+            legacy_vtxo_ids: Vec::new(),
             txid: None,
             detected_at: now,
             confirmed_at: Some(now),

@@ -789,7 +789,13 @@ impl SettlementEngine {
             .await?
             .and_then(|v| v.parse().ok());
         let live = match self.client.exits_live().await {
-            Ok(v) => Some(ee::parse_live(&v)),
+            Ok(v) => match ee::parse_live(&v) {
+                Ok(parsed) => Some(parsed),
+                Err(err) => {
+                    tracing::warn!(error = %err, "settlement: unreadable exit status from barkd; staying paused");
+                    None
+                }
+            },
             Err(err) => {
                 if started.is_some() {
                     tracing::warn!(error = %err, "settlement: exit status unavailable; staying paused");
@@ -1211,6 +1217,10 @@ impl SettlementEngine {
                     {
                         Ok(()) => {
                             marked = true;
+                            break;
+                        }
+                        Err(err @ AppError::Conflict(_)) => {
+                            last_err = Some(err);
                             break;
                         }
                         Err(err) => {

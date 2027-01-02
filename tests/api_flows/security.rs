@@ -1360,6 +1360,7 @@ async fn custom_webhook_endpoints_deliver_signed_pay_link_paid_without_touching_
                 rail: easy_bitcoin_payments::models::Rail::Ark,
                 amount_sats: 5_000,
                 vtxo_id: Some("vtxo_pl_hook_1".into()),
+                legacy_vtxo_ids: Vec::new(),
                 txid: None,
                 detected_at: now_unix(),
                 confirmed_at: Some(now_unix()),

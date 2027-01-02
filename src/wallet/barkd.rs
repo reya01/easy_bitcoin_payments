@@ -865,11 +865,11 @@ impl BarkdClient {
 
     /// Round participations barkd is still working on (pinned OpenAPI
     /// `PendingRoundInfo`: `state` plus `participation.inputs`, the coins
-    /// being refreshed). Entries are removed once the round confirms or
-    /// fails. Odd entries are skipped, never an error.
+    /// being refreshed). Fails closed on non-array JSON or malformed entries
+    /// so sweeps never treat an unreadable response as "no coins locked".
     pub async fn round_participations(&self) -> Result<Vec<RoundParticipation>, WalletError> {
         let v: Json = self.get(PATH_ROUNDS).await?;
-        Ok(parse_round_participations(&v))
+        parse_round_participations(&v).map_err(WalletError::Unavailable)
     }
 
     /// When the Ark server's next round starts, as Unix seconds (`start_time`
@@ -1308,46 +1308,67 @@ impl HistoryEntry {
                 .is_some_and(|all| all.contains(&want))
     }
 
-    /// The dedupe key for a receive entry: the lexicographically smallest HTLC
-    /// outpoint (pinned on LN receives), else an entry-level vtxo_id/txid, else
-    /// the lexicographically smallest output VTXO. Sorting/min makes multi-HTLC
-    /// (MPP) and multi-output keys invariant to array reordering while staying
-    /// byte-identical for single-element arrays. Payments without ANY of these
-    /// cannot be deduped and are never credited (the unique index needs a key).
-    fn dedupe_key(&self) -> Option<String> {
-        self.metadata
+    /// All distinct candidate base keys from the highest-precedence tier
+    /// (`htlc_vtxos`, else `vtxo_id`, else `txid`, else `output_vtxos`),
+    /// sorted lexicographically so element `0` is the canonical key.
+    fn dedupe_base_keys(&self) -> Vec<String> {
+        if let Some(arr) = self
+            .metadata
             .as_ref()
             .and_then(|m| m.get("htlc_vtxos"))
             .and_then(Json::as_array)
-            .and_then(|a| {
-                a.iter()
-                    .filter_map(Json::as_str)
-                    .map(str::trim)
-                    .filter(|k| !k.is_empty())
-                    .min()
-            })
-            .map(str::to_string)
-            // NO fallback to the destination value (a bolt11): that is
-            // unique per INVOICE, not per payment — an MPP split (two HTLCs
-            // paying one invoice) would dedupe-swallow the second payment.
-            // No htlc/output key means we cannot dedupe safely: fail closed.
-            .or_else(|| self.vtxo_id.clone().filter(|k| !k.trim().is_empty()))
-            .or_else(|| self.txid.clone().filter(|k| !k.trim().is_empty()))
-            // A plain Ark-address receive carries no HTLC metadata and (per
-            // the pinned OpenAPI) no entry-level vtxo_id/txid; the VTXO it
-            // created is unique per payment and survives a wallet restore.
-            .or_else(|| {
-                self.output_vtxos
-                    .as_ref()
-                    .and_then(|o| {
-                        o.iter()
-                            .map(String::as_str)
-                            .map(str::trim)
-                            .filter(|v| !v.is_empty())
-                            .min()
-                    })
-                    .map(str::to_string)
-            })
+        {
+            let mut keys: Vec<String> = arr
+                .iter()
+                .filter_map(Json::as_str)
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(str::to_string)
+                .collect();
+            keys.sort();
+            keys.dedup();
+            if !keys.is_empty() {
+                return keys;
+            }
+        }
+        // NO fallback to the destination value (a bolt11): that is
+        // unique per INVOICE, not per payment — an MPP split (two HTLCs
+        // paying one invoice) would dedupe-swallow the second payment.
+        // No htlc/output key means we cannot dedupe safely: fail closed.
+        if let Some(v) = self
+            .vtxo_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            return vec![v.to_string()];
+        }
+        if let Some(t) = self
+            .txid
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            return vec![t.to_string()];
+        }
+        // A plain Ark-address receive carries no HTLC metadata and (per
+        // the pinned OpenAPI) no entry-level vtxo_id/txid; the VTXO it
+        // created is unique per payment and survives a wallet restore.
+        if let Some(o) = self.output_vtxos.as_ref() {
+            let mut keys: Vec<String> = o
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .collect();
+            keys.sort();
+            keys.dedup();
+            if !keys.is_empty() {
+                return keys;
+            }
+        }
+        Vec::new()
     }
 
     /// Map a receive entry to the watcher's payment shape — ONE payment per
@@ -1383,13 +1404,15 @@ impl HistoryEntry {
             return None;
         }
         let detected_at = self.detected_at_unix()?;
-        let dedupe = self.dedupe_key()?;
+        let base_keys = self.dedupe_base_keys();
+        let dedupe = base_keys.first()?.clone();
 
         if let Some(mut destinations) = self.receive_destinations() {
+            let dest_count = destinations.len();
             // Canonicalize multi-destination order so array reordering across
             // barkd polls/restarts never swaps `{dedupe}:{index}` keys. For a
             // single destination (the normal case) this is a no-op (`:0`).
-            if destinations.len() > 1 {
+            if dest_count > 1 {
                 destinations.sort_by(|a, b| {
                     a.kind
                         .cmp(&b.kind)
@@ -1397,6 +1420,7 @@ impl HistoryEntry {
                         .then_with(|| a.amount_sats.cmp(&b.amount_sats))
                 });
             }
+            let has_legacy_variants = base_keys.len() > 1 || dest_count > 1;
             let payments = destinations
                 .into_iter()
                 .enumerate()
@@ -1412,6 +1436,21 @@ impl HistoryEntry {
                     } else {
                         rail_from_address(&d.value)
                     };
+                    let primary = format!("{dedupe}:{index}");
+                    let mut legacy_vtxo_ids = Vec::new();
+                    if has_legacy_variants {
+                        'outer: for base in &base_keys {
+                            for j in 0..dest_count {
+                                let cand = format!("{base}:{j}");
+                                if cand != primary {
+                                    legacy_vtxo_ids.push(cand);
+                                    if legacy_vtxo_ids.len() >= 64 {
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     WalletPayment {
                         // For LN the "address" is the BOLT11 string this
                         // server issued; find_pending_by_address joins
@@ -1425,7 +1464,8 @@ impl HistoryEntry {
                         // the entry-level key for all of them would credit
                         // only the first destination and silently drop the
                         // rest.
-                        vtxo_id: Some(format!("{dedupe}:{index}")),
+                        vtxo_id: Some(primary),
+                        legacy_vtxo_ids,
                         txid: None,
                         detected_at,
                         confirmed_at: self.confirmed_at,
@@ -1476,6 +1516,7 @@ impl HistoryEntry {
             },
             amount_sats: self.amount_sats,
             vtxo_id,
+            legacy_vtxo_ids: Vec::new(),
             txid,
             detected_at,
             confirmed_at: self.confirmed_at,
@@ -1628,32 +1669,51 @@ impl RoundParticipation {
     }
 }
 
-pub fn parse_round_participations(v: &Json) -> Vec<RoundParticipation> {
+pub fn parse_round_participations(v: &Json) -> Result<Vec<RoundParticipation>, String> {
     let Some(rows) = v.as_array() else {
-        return Vec::new();
+        return Err("barkd wallet/rounds response was not a JSON array".into());
     };
-    rows.iter()
-        .filter_map(|row| {
-            let state = row.get("state")?.as_str()?.to_lowercase();
-            let inputs = row
-                .get("participation")
-                .and_then(|p| p.get("inputs"))
-                .and_then(Json::as_array)
-                .map(|ids| {
-                    ids.iter()
-                        .filter_map(Json::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let scheduled_height = row.get("scheduled_height").and_then(Json::as_u64);
-            Some(RoundParticipation {
-                state,
-                inputs,
-                scheduled_height,
-            })
-        })
-        .collect()
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(state) = row
+            .get("state")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase)
+        else {
+            return Err("barkd wallet/rounds entry missing string state".into());
+        };
+        let inputs = match row.get("participation").and_then(|p| p.get("inputs")) {
+            None => Vec::new(),
+            Some(raw_inputs) => {
+                let Some(ids) = raw_inputs.as_array() else {
+                    return Err(
+                        "barkd wallet/rounds entry participation.inputs was not a JSON array"
+                            .into(),
+                    );
+                };
+                let mut parsed_ids = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let Some(s) = id.as_str() else {
+                        return Err(
+                            "barkd wallet/rounds entry participation.inputs held non-string item"
+                                .into(),
+                        );
+                    };
+                    parsed_ids.push(s.to_string());
+                }
+                parsed_ids
+            }
+        };
+        let scheduled_height = row.get("scheduled_height").and_then(Json::as_u64);
+        out.push(RoundParticipation {
+            state,
+            inputs,
+            scheduled_height,
+        });
+    }
+    Ok(out)
 }
 
 /// A duration as the Ark server writes it in ark-info (`"5m"`, `"1h"`,

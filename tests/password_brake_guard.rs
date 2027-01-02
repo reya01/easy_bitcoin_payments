@@ -91,8 +91,9 @@ struct Route {
     braked: bool,
 }
 
-/// Every `.route("/path", post(module::handler))` in src/routes/mod.rs, and whether it
-/// sits between the brake markers.
+/// Every `.route("/path", ...)` handler in `src/routes/mod.rs` (including
+/// `get`, `post`, `put`, `patch`, `delete` and chained method handlers), and
+/// whether it sits between the brake markers.
 fn routes(mod_rs: &str) -> Vec<Route> {
     let start = mod_rs
         .find("BRAKED-GROUP-START")
@@ -101,6 +102,8 @@ fn routes(mod_rs: &str) -> Vec<Route> {
         .find("BRAKED-GROUP-END")
         .expect("the BRAKED-GROUP-END marker is missing from src/routes/mod.rs");
     assert!(start < end, "the brake markers are the wrong way round");
+
+    const VERBS: &[&str] = &["get(", "post(", "put(", "patch(", "delete("];
 
     let mut out = Vec::new();
     let mut at = 0;
@@ -116,62 +119,138 @@ fn routes(mod_rs: &str) -> Vec<Route> {
         };
         let path = window[q1 + 1..q1 + 1 + q2].to_string();
         let after = &window[q1 + q2 + 2..];
-        let Some(verb) = [after.find("post("), after.find("put("), after.find("get(")]
-            .into_iter()
-            .flatten()
-            .min()
-        else {
-            continue;
-        };
-        let call = &after[verb..];
-        let Some(sep) = call.find("::") else { continue };
-        let ident = |s: &str| -> String {
-            s.chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect()
-        };
-        let module: String = {
-            let before: String = call[..sep]
-                .chars()
-                .rev()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            before.chars().rev().collect()
-        };
-        let handler = ident(&call[sep + 2..]);
-        if module.is_empty() || handler.is_empty() {
-            continue;
+        let braked = pos > start && pos < end;
+
+        // Collect every HTTP verb handler on this route (e.g. `patch(a::b).delete(a::c)`).
+        let mut verb_matches: Vec<(usize, usize)> = Vec::new();
+        for verb in VERBS {
+            for (idx, _) in after.match_indices(verb) {
+                let preceded_by_ident = after[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                if !preceded_by_ident {
+                    verb_matches.push((idx, verb.len()));
+                }
+            }
         }
-        out.push(Route {
-            path,
-            module,
-            handler,
-            braked: pos > start && pos < end,
-        });
+        verb_matches.sort_unstable();
+
+        for (idx, vlen) in verb_matches {
+            let call = &after[idx + vlen..];
+            let Some(close) = call.find(')') else {
+                continue;
+            };
+            let arg = call[..close].trim();
+            if arg.is_empty()
+                || !arg
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+            {
+                continue;
+            }
+            let Some(sep) = arg.rfind("::") else {
+                continue;
+            };
+            let handler = &arg[sep + 2..];
+            let before = &arg[..sep];
+            let module = before.rsplit("::").next().unwrap_or("");
+            if module.is_empty() || handler.is_empty() {
+                continue;
+            }
+            out.push(Route {
+                path: path.clone(),
+                module: module.to_string(),
+                handler: handler.to_string(),
+                braked,
+            });
+        }
     }
     out
+}
+
+fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
+            && path.file_name().and_then(|n| n.to_str()) != Some("tests.rs")
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// Collect top-level functions per route module, recursing into module
+/// subdirectories (such as `src/routes/pay_links/*.rs` and `src/routes/setup/*.rs`).
+fn collect_route_module_functions(
+    dir: &std::path::Path,
+) -> BTreeMap<String, Vec<(String, String)>> {
+    let mut module_fns: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            let Some(module) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let mut subfiles = Vec::new();
+            collect_rs_files(&path, &mut subfiles);
+            let list = module_fns.entry(module.to_string()).or_default();
+            for file in subfiles {
+                let src = fs::read_to_string(&file).unwrap();
+                list.extend(functions(&src));
+            }
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let module = path.file_stem().unwrap().to_string_lossy().to_string();
+            let src = fs::read_to_string(&path).unwrap();
+            module_fns
+                .entry(module)
+                .or_default()
+                .extend(functions(&src));
+        }
+    }
+    module_fns
 }
 
 #[test]
 fn every_route_that_checks_the_admin_password_sits_behind_the_brake() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/routes");
 
-    // module (file name) -> its functions that check the password
-    let mut checkers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for entry in fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let module = path.file_stem().unwrap().to_string_lossy().to_string();
-        let src = fs::read_to_string(&path).unwrap();
-        checkers.insert(module, password_checkers(&functions(&src)));
-    }
+    // module (file or directory name) -> its functions that check the password
+    let module_fns = collect_route_module_functions(&dir);
+    assert!(
+        module_fns
+            .get("pay_links")
+            .is_some_and(|fns| fns.iter().any(|(name, _)| name == "admin_update")),
+        "guard must recurse into src/routes/pay_links/*.rs submodules"
+    );
+    let checkers: BTreeMap<String, BTreeSet<String>> = module_fns
+        .into_iter()
+        .map(|(module, fns)| (module, password_checkers(&fns)))
+        .collect();
     let routes = routes(&fs::read_to_string(dir.join("mod.rs")).unwrap());
     assert!(
         routes.len() > 40,
         "only {} routes were read from src/routes/mod.rs; has the way routes are written changed? Fix this test.",
         routes.len()
+    );
+    assert!(
+        routes
+            .iter()
+            .any(|r| r.module == "pay_links" && r.handler == "admin_update")
+            && routes
+                .iter()
+                .any(|r| r.module == "pay_links" && r.handler == "admin_delete"),
+        "guard must parse chained PATCH and DELETE handlers in src/routes/mod.rs"
     );
 
     // The guard itself still sees the password checks it exists to catch.
@@ -233,19 +312,28 @@ fn every_route_that_checks_the_admin_password_sits_behind_the_brake() {
 
 #[test]
 fn the_guard_catches_a_password_route_left_outside() {
-    // A pretend router file: one route inside the markers, one outside.
+    // A pretend router file: single and chained PATCH/DELETE routes outside the markers, one inside.
     let mod_rs = r#"
         .route("/a/open", post(screens::open_one))
+        .route("/a/item", axum::routing::patch(screens::patch_one).delete(screens::delete_one))
         // BRAKED-GROUP-START
         .route("/a/inside", post(screens::inside))
         // BRAKED-GROUP-END
     "#;
     let found = routes(mod_rs);
-    assert_eq!(found.len(), 2);
-    assert!(!found[0].braked && found[1].braked);
+    assert_eq!(found.len(), 4);
+    assert!(!found[0].braked && !found[1].braked && !found[2].braked && found[3].braked);
     assert_eq!(
         (found[0].module.as_str(), found[0].handler.as_str()),
         ("screens", "open_one")
+    );
+    assert_eq!(
+        (found[1].module.as_str(), found[1].handler.as_str()),
+        ("screens", "patch_one")
+    );
+    assert_eq!(
+        (found[2].module.as_str(), found[2].handler.as_str()),
+        ("screens", "delete_one")
     );
 
     // A handler that reaches the password check through a helper counts as checking it.

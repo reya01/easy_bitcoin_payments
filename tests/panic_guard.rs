@@ -22,3 +22,21 @@ async fn panics_become_500_responses() {
         reqwest::StatusCode::INTERNAL_SERVER_ERROR
     );
 }
+
+#[test]
+fn production_router_keeps_catch_panic_layer_inside_security_headers() {
+    let mod_rs = std::fs::read_to_string(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/routes/mod.rs"),
+    )
+    .expect("read src/routes/mod.rs");
+    let catch_pos = mod_rs
+        .find("CatchPanicLayer::new()")
+        .expect("src/routes/mod.rs must install CatchPanicLayer::new() on the production router");
+    let sec_pos = mod_rs
+        .find("middleware::from_fn(security_headers)")
+        .expect("src/routes/mod.rs must install security_headers middleware");
+    assert!(
+        catch_pos < sec_pos,
+        "CatchPanicLayer must sit inside security_headers so 500 panic responses still carry security headers"
+    );
+}

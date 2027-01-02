@@ -70,6 +70,16 @@ src/routes/passkeys.rs
 src/routes/unmatched.rs
 src/routes/update_helper.rs
 src/routes/webhook_endpoints.rs
+src/routes/alerts.rs
+src/routes/deliveries.rs
+src/routes/reconcile.rs
+src/routes/setup.rs
+src/config.rs
+src/db.rs
+src/invoice_ident.rs
+src/managed_barkd.rs
+src/retention.rs
+src/settings.rs
 src/wallet/barkd.rs
 src/wallet/barkd/live_shapes.rs
 src/wallet/mod.rs

@@ -740,6 +740,42 @@ fn build_payment(
     Some(builder.set_ttl(ttl).build())
 }
 
+/// Disambiguate a `false` return from `BrantaService::is_api_key_valid`: the
+/// SDK collapses non-2xx HTTP statuses into `Ok(false)`, which would otherwise
+/// report temporary HTTP 429/5xx outages as a rejected API key.
+async fn classify_non_ok_health_check(environment: BrantaEnvironment, api_key: &str) -> KeyCheck {
+    let base = if environment == BrantaEnvironment::Production {
+        "https://guardrail.branta.pro"
+    } else if environment == BrantaEnvironment::Staging {
+        "https://staging.guardrail.branta.pro"
+    } else if environment == BrantaEnvironment::Localhost {
+        "http://localhost:3000"
+    } else {
+        return KeyCheck::Invalid;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(CHECK_KEY_TIMEOUT)
+        .build()
+    else {
+        return KeyCheck::Invalid;
+    };
+    let url = format!("{base}/v2/api-keys/health-check");
+    let req = client.get(&url).bearer_auth(api_key.trim()).send();
+    let Ok(res) = tokio::time::timeout(CHECK_KEY_TIMEOUT, req).await else {
+        return KeyCheck::Unreachable("Branta did not respond in time".into());
+    };
+    match res {
+        Ok(resp) => match resp.status().as_u16() {
+            200..=299 => KeyCheck::Valid,
+            401 | 403 => KeyCheck::Invalid,
+            429 => KeyCheck::Unreachable("Branta is rate-limiting requests (HTTP 429)".into()),
+            code => KeyCheck::Unreachable(format!("Branta returned HTTP {code}")),
+        },
+        Err(err) => KeyCheck::Unreachable(format!("Could not reach Branta ({err})")),
+    }
+}
+
 /// Check an API key through the official SDK's `is_api_key_valid` call.
 pub async fn check_api_key(environment: BrantaEnvironment, api_key: &str) -> KeyCheck {
     let service = sdk_service(environment, api_key, None);
@@ -749,7 +785,17 @@ pub async fn check_api_key(environment: BrantaEnvironment, api_key: &str) -> Key
     };
     match res {
         Ok(true) => KeyCheck::Valid,
-        Ok(false) | Err(BrantaError::Unauthorized) => KeyCheck::Invalid,
+        Err(BrantaError::Unauthorized) => KeyCheck::Invalid,
+        Err(BrantaError::RequestFailed { status }) if status == 401 || status == 403 => {
+            KeyCheck::Invalid
+        }
+        Err(BrantaError::RequestFailed { status: 429 }) => {
+            KeyCheck::Unreachable("Branta is rate-limiting requests (HTTP 429)".into())
+        }
+        Err(BrantaError::RequestFailed { status }) => {
+            KeyCheck::Unreachable(format!("Branta returned HTTP {status}"))
+        }
+        Ok(false) => classify_non_ok_health_check(environment, api_key).await,
         Err(BrantaError::Transport(err)) => {
             KeyCheck::Unreachable(format!("Could not reach Branta ({err})"))
         }

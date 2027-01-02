@@ -421,7 +421,12 @@ class EBP_Gateway extends WC_Payment_Gateway {
 
 	/** Called by the payment server: verify, re-check with the server, update the order. */
 	public function handle_webhook() {
-		$body   = file_get_contents( 'php://input' );
+		$content_length = isset( $_SERVER['CONTENT_LENGTH'] ) ? $_SERVER['CONTENT_LENGTH'] : null;
+		$body           = EBP_Core::read_bounded_body( 'php://input', $content_length );
+		if ( false === $body ) {
+			$this->log( 'warning', 'Payment notice refused: request body exceeded the 64 KiB size limit.' );
+			$this->reply( 413, 'payload too large' );
+		}
 		$header = isset( $_SERVER['HTTP_X_EBP_SIGNATURE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_EBP_SIGNATURE'] ) ) : '';
 
 		if ( ! EBP_Core::verify_signature( $this->get_option( 'webhook_secret' ), $header, $body, time() ) ) {

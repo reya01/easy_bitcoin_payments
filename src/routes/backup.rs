@@ -167,10 +167,15 @@ pub async fn download(
         tokio::task::spawn_blocking(move || crate::backup::scrub_database_snapshot_to_file(raw_db))
             .await
             .map_err(|_| AppError::Internal("backup task failed".into()))??;
-    let mut items = vec![
-        crate::backup::BackupItem::from_scrubbed_db(scrubbed_db)?,
-        crate::backup::BackupItem::from_entry(crate::backup::key_entry()),
-    ];
+    let mut items = vec![crate::backup::BackupItem::from_scrubbed_db(scrubbed_db)?];
+    // Include `ebp.key` only when the server manages its own key file; when the
+    // operator supplied `EBP_KEY_ENCRYPTION_KEY` via the environment, keep that
+    // master key out of downloadable backup archives.
+    if !state.config.key_encryption_key_configured {
+        items.push(crate::backup::BackupItem::from_entry(
+            crate::backup::key_entry(),
+        ));
+    }
     let wallet_included = match crate::managed_barkd::get() {
         Some(m) => {
             let dir = m.datadir().to_path_buf();

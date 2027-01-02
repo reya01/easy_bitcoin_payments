@@ -23,6 +23,95 @@ const PASSWORD_CHECKS: &[&str] = &[
     "require_password_and_second_step(",
 ];
 
+/// If `bytes[i..]` starts a Rust comment, raw string literal, normal string literal,
+/// or char/byte literal (like `'"'`, `b'{'`), return the byte index immediately
+/// after it; otherwise return `None`.
+fn skip_rust_non_code(bytes: &[u8], i: usize) -> Option<usize> {
+    let len = bytes.len();
+    // Line comment `//...\n`
+    if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+        let mut j = i + 2;
+        while j < len && bytes[j] != b'\n' {
+            j += 1;
+        }
+        return Some(j);
+    }
+    // Nested block comment `/* ... */`
+    if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        let mut j = i + 2;
+        let mut depth = 1usize;
+        while j + 1 < len && depth > 0 {
+            if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                depth += 1;
+                j += 2;
+            } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                depth -= 1;
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        return Some(j);
+    }
+    // Raw string literal: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+    let raw_start = if bytes[i] == b'r' {
+        let prev_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        (!prev_ident).then_some(i + 1)
+    } else if (bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < len && bytes[i + 1] == b'r' {
+        let prev_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        (!prev_ident).then_some(i + 2)
+    } else {
+        None
+    };
+    if let Some(mut j) = raw_start {
+        let mut hashes = 0usize;
+        while j < len && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j < len && bytes[j] == b'"' {
+            j += 1;
+            while j < len {
+                if bytes[j] == b'"' {
+                    let mut h = 0usize;
+                    while h < hashes && j + 1 + h < len && bytes[j + 1 + h] == b'#' {
+                        h += 1;
+                    }
+                    if h == hashes {
+                        return Some(j + 1 + hashes);
+                    }
+                }
+                j += 1;
+            }
+            return Some(len);
+        }
+    }
+    // Normal string literal `"..."`
+    if bytes[i] == b'"' {
+        let mut j = i + 1;
+        while j < len {
+            if bytes[j] == b'\\' {
+                j = (j + 2).min(len);
+            } else if bytes[j] == b'"' {
+                return Some(j + 1);
+            } else {
+                j += 1;
+            }
+        }
+        return Some(len);
+    }
+    // Single-quoted char/byte literal (`'"'`, `'\\'`, `'\''`, `b'{'`), NOT lifetimes (`'a`).
+    if bytes[i] == b'\'' {
+        if i + 2 < len && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+            return Some(i + 3);
+        }
+        if i + 3 < len && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+            return Some(i + 4);
+        }
+    }
+    None
+}
+
 /// Remove only `#[cfg(test)]`-annotated items (e.g. `#[cfg(test)] mod tests { ... }`,
 /// `#[cfg(test)] mod tests;`, or `#[cfg(test)] fn helper() { ... }`) without
 /// truncating production items that may appear later in the same file.
@@ -33,50 +122,9 @@ fn strip_cfg_test_items(src: &str) -> String {
     let mut i = 0;
 
     while i < len {
-        // Preserve line comments verbatim.
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            let start = i;
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push_str(&src[start..i]);
-            continue;
-        }
-        // Preserve block comments verbatim.
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            let mut depth = 1usize;
-            while i + 1 < len && depth > 0 {
-                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push_str(&src[start..i]);
-            continue;
-        }
-        // Preserve normal string literals verbatim so `#[cfg(test)]` inside a string does not strip code.
-        if bytes[i] == b'"' {
-            let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(len);
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push_str(&src[start..i]);
+        if let Some(next_i) = skip_rust_non_code(bytes, i) {
+            out.push_str(&src[i..next_i]);
+            i = next_i;
             continue;
         }
         // Detect `#[cfg(test)]` (allowing whitespace inside the attribute).
@@ -88,46 +136,13 @@ fn strip_cfg_test_items(src: &str) -> String {
                     .collect();
                 if inner == "cfg(test)" {
                     i += attr_end + 1;
-                    // Skip any stacked outer attributes (`#[allow(...)]`, etc.) and whitespace,
-                    // then skip the single following item (`... { ... }` or `...;`).
+                    // Skip any stacked outer attributes and the single following item
+                    // (`... { ... }` or `...;`).
                     let mut brace_depth = 0usize;
                     let mut entered_block = false;
                     while i < len {
-                        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                            i += 2;
-                            while i < len && bytes[i] != b'\n' {
-                                i += 1;
-                            }
-                            continue;
-                        }
-                        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                            i += 2;
-                            let mut cdepth = 1usize;
-                            while i + 1 < len && cdepth > 0 {
-                                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                                    cdepth += 1;
-                                    i += 2;
-                                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                                    cdepth -= 1;
-                                    i += 2;
-                                } else {
-                                    i += 1;
-                                }
-                            }
-                            continue;
-                        }
-                        if bytes[i] == b'"' {
-                            i += 1;
-                            while i < len {
-                                if bytes[i] == b'\\' {
-                                    i = (i + 2).min(len);
-                                } else if bytes[i] == b'"' {
-                                    i += 1;
-                                    break;
-                                } else {
-                                    i += 1;
-                                }
-                            }
+                        if let Some(next_i) = skip_rust_non_code(bytes, i) {
+                            i = next_i;
                             continue;
                         }
                         if bytes[i] == b'{' {

@@ -1068,8 +1068,10 @@ mod rates_sources_tests {
     #[test]
     fn settlement_destination_defers_network_check_until_saved_mode_when_mode_implicit() {
         let mainnet_addr = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
-        let mut c = Config::default();
-        c.settlement_destination = Some(mainnet_addr.into());
+        let mut c = Config {
+            settlement_destination: Some(mainnet_addr.into()),
+            ..Config::default()
+        };
         assert!(!c.mode_explicit);
         assert_eq!(c.mode, "test");
         // Implicit default mode allows startup to read saved_mode from SQLite.
@@ -1081,14 +1083,18 @@ mod rates_sources_tests {
         assert!(c.validate_settlement_destination().is_ok());
 
         // Explicit EBP_MODE=test still fails immediately in validate().
-        let mut explicit_test = Config::default();
-        explicit_test.mode_explicit = true;
-        explicit_test.settlement_destination = Some(mainnet_addr.into());
+        let explicit_test = Config {
+            mode_explicit: true,
+            settlement_destination: Some(mainnet_addr.into()),
+            ..Config::default()
+        };
         assert!(explicit_test.validate().is_err());
 
         // A garbage address fails immediately even when mode is implicit.
-        let mut garbage = Config::default();
-        garbage.settlement_destination = Some("not-a-bitcoin-address".into());
+        let garbage = Config {
+            settlement_destination: Some("not-a-bitcoin-address".into()),
+            ..Config::default()
+        };
         assert!(garbage.validate().is_err());
     }
 }

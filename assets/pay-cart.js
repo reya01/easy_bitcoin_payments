@@ -40,7 +40,14 @@
   }
 
   var QID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
-  var EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  var HANDLE_X_RE = /^@[A-Za-z0-9_]{1,15}$/;
+  var HANDLE_X_URL_RE = /^(?:https?:\/\/)?(?:www\.|mobile\.)?(?:x\.com|twitter\.com)\/@?[A-Za-z0-9_]{1,15}(?:\/)?(?:\?.*)?$/i;
+  var HANDLE_NPUB_RE = /^(?:nostr:)?npub1[023456789acdefghjklmnpqrstuvwxyz]{58}$/i;
+  var EMAIL_LOCAL_RE = /^[\x21-\x7e]+$/;
+  var EMAIL_LOCAL_BAD_RE = /[<>()[\]\\,;:"@?&#%]/;
+  var DOMAIN_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+  var TLD_ALPHA_RE = /^[A-Za-z]{2,}$/;
+  var TLD_PUNY_RE = /^xn--[A-Za-z0-9-]{2,}$/i;
 
   function sanitizeText(val, maxLen) {
     if (typeof val !== "string") return "";
@@ -66,19 +73,36 @@
     return out;
   }
 
-  var HANDLE_X_RE = /^@?[A-Za-z0-9_]{1,15}$/;
-  var HANDLE_X_URL_RE = /^(?:https?:\/\/)?(?:www\.|mobile\.)?(?:x\.com|twitter\.com)\/@?[A-Za-z0-9_]{1,15}(?:\/)?(?:\?.*)?$/i;
-  var HANDLE_NPUB_RE = /^(?:nostr:)?npub1[023456789acdefghjklmnpqrstuvwxyz]{58}$/i;
-
   function isValidHandle(raw) {
     var h = typeof raw === "string" ? raw.trim() : "";
     if (!h || h.length > 120 || /\s/.test(h)) return false;
     return HANDLE_X_RE.test(h) || HANDLE_X_URL_RE.test(h) || HANDLE_NPUB_RE.test(h);
   }
 
+  function isValidAsciiDomain(domain) {
+    if (!domain || domain.length > 253 || domain.indexOf(".") < 0) return false;
+    if (domain[0] === "." || domain[domain.length - 1] === "." || domain.indexOf("..") >= 0) return false;
+    var labels = domain.split(".");
+    if (labels.length < 2) return false;
+    for (var i = 0; i < labels.length; i++) {
+      if (!DOMAIN_LABEL_RE.test(labels[i])) return false;
+    }
+    var tld = labels[labels.length - 1];
+    return TLD_ALPHA_RE.test(tld) || TLD_PUNY_RE.test(tld);
+  }
+
   function isValidEmail(raw) {
     var e = typeof raw === "string" ? raw.trim() : "";
-    return e.length > 0 && e.length <= 120 && EMAIL_RE.test(e) && !/[?&#%]/.test(e);
+    if (!e || e.length > 254 || !EMAIL_LOCAL_RE.test(e)) return false;
+    var at = e.indexOf("@");
+    if (at <= 0 || at !== e.lastIndexOf("@")) return false;
+    var local = e.slice(0, at);
+    var domain = e.slice(at + 1);
+    if (!local || local.length > 64 || local[0] === "." || local[local.length - 1] === "." || local.indexOf("..") >= 0) {
+      return false;
+    }
+    if (EMAIL_LOCAL_BAD_RE.test(local)) return false;
+    return isValidAsciiDomain(domain);
   }
 
   function hasValidContact(email, handle) {

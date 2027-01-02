@@ -6,8 +6,9 @@
 //! small browser WebCrypto SHA-256 solver. The server verifies the returned
 //! nonce with one SHA-256 hash; challenges are single-use and short-lived.
 
+use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -26,7 +27,9 @@ pub const HIGH_PRESSURE_DIFFICULTY_BITS: u32 = 18;
 /// Nostr npub from White Noise, and write a note before submitting.
 const CHALLENGE_LIFETIME_SECS: i64 = 600;
 const CHALLENGE_FUTURE_SLACK_SECS: i64 = 780;
-const MAX_USED_CHALLENGES: usize = 10_000;
+/// Bounded live-replay table (~2.5 MiB worst case, safe on a 1 GB VPS) covering
+/// 50,000 single-use PoW solves within any 10-minute lifetime window.
+const MAX_USED_CHALLENGES: usize = 50_000;
 
 /// Start asking for PoW once this many public Pay Page invoices are open
 /// (30% of `pay_links::MAX_OPEN_INVOICES`).
@@ -147,41 +150,36 @@ pub fn issue_for_client(slug: &str, client_ip: &str, now: i64, difficulty: u32) 
 
 #[derive(Default)]
 struct UsedChallenges {
-    map: HashMap<[u8; 24], u64>,
-    order: std::collections::VecDeque<[u8; 24]>,
-    last_prune: Option<u64>,
+    set: HashSet<[u8; 24]>,
+    by_expiry: BinaryHeap<Reverse<(u64, [u8; 24])>>,
 }
 
 impl UsedChallenges {
-    fn prune_expired(&mut self, now_u64: u64) {
-        self.last_prune = Some(now_u64);
-        self.map.retain(|_, exp| *exp > now_u64);
-        let map = &self.map;
-        self.order.retain(|k| map.contains_key(k));
+    /// Pop genuinely expired entries in O(log n) amortized per inserted challenge
+    /// (zero full-map O(n) scans at capacity).
+    fn evict_expired(&mut self, now_u64: u64) {
+        while let Some(&Reverse((exp, key))) = self.by_expiry.peek() {
+            if exp > now_u64 {
+                break;
+            }
+            self.by_expiry.pop();
+            self.set.remove(&key);
+        }
     }
 
     fn record(&mut self, payload: [u8; 24], expiry: u64, now_u64: u64) -> bool {
-        let prune_due = self.last_prune.is_none_or(|prev| {
-            now_u64 < prev || now_u64.saturating_sub(prev) >= PRUNE_INTERVAL_SECS as u64
-        });
-        if prune_due {
-            self.prune_expired(now_u64);
-        }
-        if self.map.contains_key(&payload) {
+        self.evict_expired(now_u64);
+        if self.set.contains(&payload) {
             return false;
         }
-        if self.map.len() >= MAX_USED_CHALLENGES {
-            self.prune_expired(now_u64);
-            while self.map.len() >= MAX_USED_CHALLENGES {
-                let Some(oldest) = self.order.pop_front() else {
-                    self.map.clear();
-                    break;
-                };
-                self.map.remove(&oldest);
-            }
+        // Strict single-use: every entry remaining in `set` after `evict_expired`
+        // is still live (`exp > now_u64`), so refuse rather than evicting live
+        // entries and allowing replay within the challenge lifetime.
+        if self.set.len() >= MAX_USED_CHALLENGES {
+            return false;
         }
-        self.map.insert(payload, expiry);
-        self.order.push_back(payload);
+        self.set.insert(payload);
+        self.by_expiry.push(Reverse((expiry, payload)));
         true
     }
 }
@@ -1217,29 +1215,50 @@ mod tests {
     }
 
     #[test]
-    fn used_challenges_evicts_oldest_when_full_instead_of_rejecting_fresh_entries() {
+    fn used_challenges_evicts_expired_in_expiry_order_and_preserves_strict_single_use_at_capacity()
+    {
         let mut store = UsedChallenges::default();
         let now = 1_700_000_000u64;
-        let exp = now + 600;
+        let soon_exp = now + 10;
+        let later_exp = now + 600;
         for i in 0..MAX_USED_CHALLENGES {
             let mut key = [0u8; 24];
             key[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            let exp = if i < 100 { soon_exp } else { later_exp };
             assert!(store.record(key, exp, now));
         }
-        assert_eq!(store.map.len(), MAX_USED_CHALLENGES);
+        assert_eq!(store.set.len(), MAX_USED_CHALLENGES);
 
-        // Fresh valid challenge must still succeed (evicting the oldest entry),
-        // and the newly recorded entry must still reject an immediate replay.
+        // At capacity with all entries still live: strict single-use refuses both
+        // replays of existing live entries AND new entries (no live-entry eviction).
+        let mut live_key = [0u8; 24];
+        live_key[..8].copy_from_slice(&(100u64).to_be_bytes());
+        assert!(
+            !store.record(live_key, later_exp, now),
+            "live entry must never be replayed"
+        );
         let mut fresh = [0xffu8; 24];
         fresh[0] = 0x42;
         assert!(
-            store.record(fresh, exp, now),
-            "fresh challenge must not be rejected when UsedChallenges is at capacity"
+            !store.record(fresh, later_exp, now),
+            "at live capacity, table must refuse rather than evicting unexpired entries"
+        );
+        assert_eq!(store.set.len(), MAX_USED_CHALLENGES);
+
+        // Once the first 100 entries expire, the min-expiry heap pops only them
+        // in O(log n), freeing slots for fresh challenges while keeping live keys blocked.
+        assert!(
+            store.record(fresh, later_exp, soon_exp),
+            "fresh challenge succeeds once expired entries pop from min-expiry heap"
         );
         assert!(
-            !store.record(fresh, exp, now),
-            "immediate replay of the newly admitted challenge must still be rejected"
+            !store.record(fresh, later_exp, soon_exp),
+            "immediate replay of newly admitted challenge must be rejected"
         );
-        assert!(store.map.len() <= MAX_USED_CHALLENGES);
+        assert!(
+            !store.record(live_key, later_exp, soon_exp),
+            "still-live entry from the later cohort must remain protected against replay"
+        );
+        assert_eq!(store.set.len(), MAX_USED_CHALLENGES - 100 + 1);
     }
 }

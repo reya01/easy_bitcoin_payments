@@ -1099,6 +1099,37 @@ async fn the_second_step_guards_resume_the_address_lock_and_alerts_but_never_pau
         400,
         "silencing Monday weekly summary alerts requires a code"
     );
+    // L6: turning off activity or weekly summaries STILL requires a second-step
+    // code even while phone alerts are currently turned off (prevents pre-silencing).
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::alerts::disable(c))
+        .await
+        .unwrap();
+    assert_eq!(
+        code_of(
+            post("/admin/alerts/activity", serde_json::json!({"mode": "off"}))
+                .await
+                .unwrap()
+        ),
+        400,
+        "silencing activity alerts while alerts are off must still require a code (L6)"
+    );
+    assert_eq!(
+        code_of(
+            post("/admin/alerts/weekly", serde_json::json!({"on": false}))
+                .await
+                .unwrap()
+        ),
+        400,
+        "silencing weekly summary while alerts are off must still require a code (L6)"
+    );
+    // Re-enable alerts for the remaining topic-rotation assertions below.
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::alerts::enable(c, None))
+        .await
+        .unwrap();
     assert_eq!(
         code_of(
             post(

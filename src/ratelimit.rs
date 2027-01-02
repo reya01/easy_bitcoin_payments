@@ -853,15 +853,21 @@ fn is_unauth_admin_entry_path(path: &str) -> bool {
     )
 }
 
-fn is_admin_entry_fetch_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/admin/session"
-            | "/admin/login"
-            | "/admin/login/passkey"
-            | "/admin/login/passkey/begin"
-            | "/admin/login/passkey/finish"
-    )
+fn is_top_level_admin_document_nav(
+    method: &axum::http::Method,
+    path: &str,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    *method == axum::http::Method::GET
+        && matches!(path, "/admin" | "/admin/")
+        && headers
+            .get("sec-fetch-mode")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("navigate"))
+        && headers
+            .get("sec-fetch-dest")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("document"))
 }
 
 fn is_cross_site_fetch(headers: &axum::http::HeaderMap) -> bool {
@@ -875,11 +881,12 @@ fn is_cross_site_fetch(headers: &axum::http::HeaderMap) -> bool {
 ///
 /// Enforces per-IP limits strictly BEFORE global limits so one IP can never
 /// drain the shared global bucket, rejects cross-site browser requests to
-/// `/admin/session` and `/admin/login*` before charging any rate-limit bucket,
-/// exempts admin-entry paths from the shared `anon_global` cap so multi-IP
-/// unauthenticated floods cannot lock the owner out of loading `/admin` or
-/// signing in, and isolates unauthenticated traffic (plus forged-credential
-/// `401`/`404`/`405` floods) from the authenticated owner/shop budget.
+/// `/admin*` (except legitimate top-level `GET /admin` document navigations)
+/// and `/api/*` before charging any rate-limit bucket (M7), exempts admin-entry
+/// paths from the shared `anon_global` cap so multi-IP unauthenticated floods
+/// cannot lock the owner out of loading `/admin` or signing in, and isolates
+/// unauthenticated traffic (plus forged-credential `401`/`404`/`405` floods)
+/// from the authenticated owner/shop budget.
 pub async fn limit_admin_and_api(
     State(limiters): State<AdminApiLimiters>,
     req: Request,
@@ -888,13 +895,18 @@ pub async fn limit_admin_and_api(
     let path = req.uri().path();
     let is_probe = path == "/api/v1/health" || path.starts_with("/.well-known/ebp-check/");
     if !is_probe && (path.starts_with("/admin") || path.starts_with("/api/")) {
-        // Cross-site browser requests to `/admin/session` or `/admin/login*`
-        // (e.g. a malicious webpage trying to burn the owner's per-IP login or
-        // session rate limit) are turned away before touching any limiter.
-        if is_admin_entry_fetch_path(path) && is_cross_site_fetch(req.headers()) {
+        // Cross-site subresource/fetch requests to any `/admin*` or `/api/*`
+        // path (e.g. a malicious webpage sending 120 `<img>` or no-cors fetches
+        // to `/admin`, `/admin/x`, `/admin/session`, or `/api/v1/x` to exhaust
+        // the victim's `anon_per_ip` bucket) are turned away before touching any
+        // rate limiter. Legitimate top-level link clicks (`navigate` + `document`)
+        // to `/admin` or `/admin/` remain allowed.
+        if is_cross_site_fetch(req.headers())
+            && !is_top_level_admin_document_nav(req.method(), path, req.headers())
+        {
             return (
                 StatusCode::FORBIDDEN,
-                "cross-site requests to admin entry endpoints are not allowed",
+                "cross-site requests to admin and API endpoints are not allowed",
             )
                 .into_response();
         }

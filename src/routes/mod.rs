@@ -137,28 +137,45 @@ async fn overall_brake(
     if signed_in {
         return next.run(request).await;
     }
-    let limiter = match request.uri().path() {
-        "/admin/login" => &password_limiter,
-        "/admin/login/passkey" | "/admin/login/passkey/begin" | "/admin/login/passkey/finish" => {
-            &passkey_limiter
-        }
+    let path = request.uri().path();
+    let (limiter, is_begin_challenge) = match path {
+        "/admin/login" => (&password_limiter, false),
+        "/admin/login/passkey/begin" => (&passkey_limiter, true),
+        "/admin/login/passkey" | "/admin/login/passkey/finish" => (&passkey_limiter, false),
         _ => return crate::error::AppError::Unauthorized.into_response(),
     };
-    let (ok, bucket, start) = limiter.take("global", crate::util::now_unix());
-    if ok {
-        let resp = next.run(request).await;
-        if resp.status().is_success() {
-            limiter.refund(&bucket, start);
+    let now = crate::util::now_unix();
+    if is_begin_challenge {
+        // Challenge minting does not verify any credential, so charge before
+        // calling the handler and never refund on 200 (L7).
+        if !limiter.allow("global", now) {
+            return (
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                [(axum::http::header::RETRY_AFTER, "60")],
+                "rate limit exceeded",
+            )
+                .into_response();
         }
-        resp
-    } else {
-        (
+        return next.run(request).await;
+    }
+    // M6: Do not hard-reject unverified login requests BEFORE running the
+    // handler — per-IP brakes (5/min, 30/hr) and the 2-slot Argon2 concurrency
+    // cap already bound per-IP guesses and CPU. Running the handler first lets
+    // the legitimate owner sign in even during a distributed multi-IP flood,
+    // while failed attempts still charge the global failure bucket.
+    let resp = next.run(request).await;
+    if resp.status().is_success() {
+        return resp;
+    }
+    if !limiter.allow("global", now) {
+        return (
             axum::http::StatusCode::TOO_MANY_REQUESTS,
             [(axum::http::header::RETRY_AFTER, "60")],
             "rate limit exceeded",
         )
-            .into_response()
+            .into_response();
     }
+    resp
 }
 
 /// Tag braked-group requests once with whether they carry a valid admin session,

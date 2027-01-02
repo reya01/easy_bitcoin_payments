@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Cross-release upgrade watcher-replay & dedupe-key contract tests (`tests/upgrade/run_upgrade.py`, `tests/e2e/fake_barkd.py`, `src/wallet/barkd/tests.rs`, `src/watcher/simulation.rs`):** adds three test layers to catch any future backwards-incompatible payment dedupe-key change before release:
+  - **Live two-binary upgrade watcher replay (`tests/upgrade/run_upgrade.py`, `tests/e2e/fake_barkd.py`):** lets the real previous release binary's watcher ingest unsorted multi-VTXO underpaid Ark, unsorted multi-destination Ark, Lightning MPP (`htlc_vtxos`), and unmatched stranger receives, clears `watcher.history_cursor`, and proves the new build neither double-credits nor parks duplicate unmatched rows across both original and reversed wallet history arrays (with zero OpenAPI schema violations).
+  - **Golden dedupe-key contract (`src/wallet/barkd/tests.rs`):** pins exact `(vtxo_id, txid, legacy_vtxo_ids)` outputs for all 6 canonical and legacy `barkd` history shapes.
+  - **Seeded upgrade-rescan simulation (`src/watcher/simulation.rs`):** fuzzes randomized pre-upgrade unsorted keys → cursor wipe → repeated post-upgrade shuffled `HistoryEntry` rescans → post-upgrade top-up completion. Test-only change; zero production code or schema changes.
 - **Backup key separation, Branta key-check status handling, WooCommerce webhook body cap & guard coverage (`src/routes/backup.rs`, `src/backup.rs`, `src/branta.rs`, `integrations/woocommerce/`, `tests/password_brake_guard.rs`, `tests/panic_guard.rs`, `scripts/money_code_files.txt`):**
   - **Environment-key backup separation:** omits `ebp.key` from downloadable backup bundles when `EBP_KEY_ENCRYPTION_KEY` is configured in the environment (keeping `ebp.key` included for default self-managed key files) and clarifies `src/backup.rs`'s header documentation.
   - **Branta API key check (`429`/`5xx`):** disambiguates non-2xx health-check failures so temporary Branta rate limits (`HTTP 429`) and server errors (`HTTP 5xx`) report `KeyCheck::Unreachable` instead of falsely rejecting the merchant's API key as invalid.

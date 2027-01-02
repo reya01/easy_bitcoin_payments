@@ -393,6 +393,44 @@ def control(body):
                 outs=[vid],
             )
         )
+    elif act == "pay_ark_multi":
+        dests = body["destinations"]
+        total = sum(int(d["sats"]) for d in dests)
+        vtxos = list(body.get("vtxos") or [add_vtxo(int(d["sats"])) for d in dests])
+        S["moves"].append(
+            new_move(
+                "bark.arkoor",
+                "receive",
+                total,
+                received_on=[
+                    {"destination": {"type": "ark", "value": d["address"]}, "amount_sat": int(d["sats"])}
+                    for d in dests
+                ],
+                outs=vtxos,
+            )
+        )
+    elif act == "pay_lightning":
+        sats = int(body["sats"])
+        htlc_vtxos = list(body.get("htlc_vtxos") or [add_vtxo(sats)])
+        S["moves"].append(
+            new_move(
+                "bark.lightning_receive",
+                "receive",
+                sats,
+                received_on=[{"destination": {"type": "invoice", "value": body["bolt11"]}, "amount_sat": sats}],
+                outs=[],
+                meta={"htlc_vtxos": htlc_vtxos},
+            )
+        )
+    elif act == "reorder_history_arrays":
+        for m in S["moves"]:
+            if isinstance(m.get("output_vtxos"), list):
+                m["output_vtxos"] = list(reversed(m["output_vtxos"]))
+            if isinstance(m.get("received_on"), list):
+                m["received_on"] = list(reversed(m["received_on"]))
+            meta = m.get("metadata")
+            if isinstance(meta, dict) and isinstance(meta.get("htlc_vtxos"), list):
+                meta["htlc_vtxos"] = list(reversed(meta["htlc_vtxos"]))
     elif act == "pay_onchain":
         txid = body.get("txid") or txid_for("tx%d" % len(S["txs"]))
         S["txs"] = [t for t in S["txs"] if t["txid"] != body.get("replaces")]

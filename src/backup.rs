@@ -2578,7 +2578,8 @@ mod tests {
         let src_db = crate::db::Db::open(&src_db_path.to_string_lossy()).unwrap();
         let (store, _api_key, wh_secret) = src_db
             .call(|c| {
-                let created = crate::store::create(c, "EnvKey Shop", None)?;
+                let created =
+                    crate::store::create(c, "EnvKey Shop", Some("https://shop.example.com/hook"))?;
                 crate::settings::set(c, "setup_complete", "true")?;
                 c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
                 Ok(created)

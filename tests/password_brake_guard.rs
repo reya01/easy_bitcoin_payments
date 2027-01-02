@@ -23,11 +23,150 @@ const PASSWORD_CHECKS: &[&str] = &[
     "require_password_and_second_step(",
 ];
 
-/// (function name, its text) for each top-level function of a file, test module left out.
+/// Remove only `#[cfg(test)]`-annotated items (e.g. `#[cfg(test)] mod tests { ... }`,
+/// `#[cfg(test)] mod tests;`, or `#[cfg(test)] fn helper() { ... }`) without
+/// truncating production items that may appear later in the same file.
+fn strip_cfg_test_items(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        // Preserve line comments verbatim.
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        // Preserve block comments verbatim.
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < len && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        // Preserve normal string literals verbatim so `#[cfg(test)]` inside a string does not strip code.
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        // Detect `#[cfg(test)]` (allowing whitespace inside the attribute).
+        if bytes[i] == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
+            if let Some(attr_end) = src[i..].find(']') {
+                let inner: String = src[i + 2..i + attr_end]
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if inner == "cfg(test)" {
+                    i += attr_end + 1;
+                    // Skip any stacked outer attributes (`#[allow(...)]`, etc.) and whitespace,
+                    // then skip the single following item (`... { ... }` or `...;`).
+                    let mut brace_depth = 0usize;
+                    let mut entered_block = false;
+                    while i < len {
+                        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                            i += 2;
+                            while i < len && bytes[i] != b'\n' {
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                            i += 2;
+                            let mut cdepth = 1usize;
+                            while i + 1 < len && cdepth > 0 {
+                                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                                    cdepth += 1;
+                                    i += 2;
+                                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                                    cdepth -= 1;
+                                    i += 2;
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            while i < len {
+                                if bytes[i] == b'\\' {
+                                    i = (i + 2).min(len);
+                                } else if bytes[i] == b'"' {
+                                    i += 1;
+                                    break;
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            continue;
+                        }
+                        if bytes[i] == b'{' {
+                            brace_depth += 1;
+                            entered_block = true;
+                            i += 1;
+                            continue;
+                        }
+                        if bytes[i] == b'}' && brace_depth > 0 {
+                            brace_depth -= 1;
+                            i += 1;
+                            if entered_block && brace_depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        if bytes[i] == b';' && !entered_block {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    out.push('\n');
+                    continue;
+                }
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// (function name, its text) for each top-level function of a file, `#[cfg(test)]` items omitted.
 fn functions(src: &str) -> Vec<(String, String)> {
-    let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+    let cleaned = strip_cfg_test_items(src);
     let mut out: Vec<(String, String)> = Vec::new();
-    for line in src.lines() {
+    for line in cleaned.lines() {
         let head = line
             .strip_prefix("pub(crate) ")
             .or_else(|| line.strip_prefix("pub "))
@@ -337,13 +476,28 @@ fn the_guard_catches_a_password_route_left_outside() {
     );
 
     // A handler that reaches the password check through a helper counts as checking it.
-    let src = "
+    let src = r#"
+#[cfg(test)]
+fn test_only_helper() { verify_login_slow(None, String::new()); }
+
+#[cfg(test)]
+mod early_tests {
+    fn dummy() { let _ = "{ nested }"; }
+}
+
 async fn helper(p: String) { verify_login_slow(None, p).await; }
 pub async fn open_one() { helper(String::new()).await; }
 pub async fn inside() {}
 pub async fn unrelated() { restart_helper(); }
-";
+"#;
     let set = password_checkers(&functions(src));
-    assert!(set.contains("helper") && set.contains("open_one"));
+    assert!(
+        set.contains("helper") && set.contains("open_one"),
+        "production handlers after early #[cfg(test)] items must still be inspected: {set:?}"
+    );
+    assert!(
+        !set.contains("test_only_helper") && !set.contains("dummy"),
+        "#[cfg(test)] items must be excluded: {set:?}"
+    );
     assert!(!set.contains("inside") && !set.contains("unrelated"));
 }

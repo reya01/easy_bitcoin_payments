@@ -316,9 +316,24 @@ jobs:
         run: |
           sudo mkdir -p /opt
           sudo ln -sfn "$PWD" /opt/ebp
+          # M4: start.sh must refuse a non-root-owned checkout BEFORE sourcing host-common.sh.
+          _probe_dir="$(mktemp -d)"
+          mkdir -p "$_probe_dir/scripts/lib"
+          cp scripts/start.sh "$_probe_dir/scripts/start.sh"
+          chmod +x "$_probe_dir/scripts/start.sh"
+          printf 'touch %q\n' "$_probe_dir/sourced_marker" > "$_probe_dir/scripts/lib/host-common.sh"
+          if sudo "$_probe_dir/scripts/start.sh" --domain localhost >/dev/null 2>&1; then
+            echo "start.sh should refuse non-root-owned checkout" >&2
+            exit 1
+          fi
+          if [ -e "$_probe_dir/sourced_marker" ]; then
+            echo "start.sh sourced user-owned host-common.sh before root-ownership check!" >&2
+            exit 1
+          fi
+          rm -rf "$_probe_dir"
           rm -rf "$RUNNER_TEMP/docker-config-root"
           cp -a "$HOME/.docker" "$RUNNER_TEMP/docker-config-root"
-          sudo DOCKER_CONFIG="$RUNNER_TEMP/docker-config-root" EBP_SKIP_SYSTEM=1 EBP_CURL_OPTS=-k \
+          sudo DOCKER_CONFIG="$RUNNER_TEMP/docker-config-root" EBP_ALLOW_NONROOT_OWNER=1 EBP_SKIP_SYSTEM=1 EBP_CURL_OPTS=-k \
             EBP_START_CMD="./scripts/start.sh --domain localhost" \
             EBP_INFO_FILE=/tmp/ebp-info.txt EBP_ISSUE_FILE=/tmp/issue EBP_MOTD_FILE=/tmp/motd \
             EBP_LOG_FILE=/tmp/ebp-start.log /opt/ebp/scripts/vps-setup.sh
@@ -355,7 +370,7 @@ jobs:
 
       - name: Re-running keeps the saved address
         run: |
-          sudo DOCKER_CONFIG="$RUNNER_TEMP/docker-config-root" EBP_SKIP_SYSTEM=1 EBP_CURL_OPTS=-k EBP_INFO_FILE=/tmp/ebp-info2.txt \
+          sudo DOCKER_CONFIG="$RUNNER_TEMP/docker-config-root" EBP_ALLOW_NONROOT_OWNER=1 EBP_SKIP_SYSTEM=1 EBP_CURL_OPTS=-k EBP_INFO_FILE=/tmp/ebp-info2.txt \
             EBP_ISSUE_FILE=/tmp/issue2 EBP_MOTD_FILE=/tmp/motd2 EBP_LOG_FILE=/tmp/ebp-start2.log \
             /opt/ebp/scripts/vps-setup.sh
           sudo grep -q '^EBP_DOMAIN=localhost' .env

@@ -53,7 +53,13 @@ verify_root_dir() {
   if [ -n "$with_git" ]; then
     paths+=("$real_base/.git")
   fi
-  for p in "$real_base/scripts"/*.sh "$real_base/scripts/lib"/*.sh "$real_base/deploy/systemd"/*; do
+  for p in \
+    "$real_base/Cargo.toml" \
+    "$real_base/docker-compose.yml" \
+    "$real_base/Dockerfile" \
+    "$real_base/scripts"/*.sh \
+    "$real_base/scripts/lib"/*.sh \
+    "$real_base/deploy/systemd"/*; do
     [ -e "$p" ] || [ -L "$p" ] || continue
     paths+=("$p")
   done

@@ -34,13 +34,16 @@ if [ "$(id -u)" = 0 ]; then
     fi
     _uid="$(stat -c %u "$_p" 2>/dev/null || echo "$_ebp_uid")"
     [ "$_uid" != "$_ebp_uid" ] || { echo "address helper: refusing container-owned $_p" >&2; exit 1; }
+    if [ "${EBP_ALLOW_NONROOT_OWNER:-0}" != 1 ] && [ "$_uid" != 0 ]; then
+      echo "address helper: refusing non-root-owned $_p (uid $_uid); run 'sudo chown -R root:root $_base_dir'" >&2; exit 1
+    fi
     if [ -z "$_base_uid" ]; then
       _base_uid="$_uid"
     elif [ "$_uid" != "$_base_uid" ] && [ "$_uid" != 0 ]; then
       echo "address helper: refusing mixed-owner $_p" >&2; exit 1
     fi
     _mode="$(stat -c %a "$_p" 2>/dev/null || echo 777)"
-    if [ "$_uid" = 0 ]; then
+    if [ "${EBP_ALLOW_NONROOT_OWNER:-0}" != 1 ] || [ "$_uid" = 0 ]; then
       (( (8#$_mode & 8#022) == 0 )) || { echo "address helper: $_p must not be group/world-writable" >&2; exit 1; }
     else
       (( (8#$_mode & 8#002) == 0 )) || { echo "address helper: $_p must not be world-writable" >&2; exit 1; }

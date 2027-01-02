@@ -264,31 +264,77 @@ def scan_text(rel_path: str, text: str, *, strict_emails: bool) -> List[str]:
     return hits
 
 
-def parse_unified_diff_added_lines(diff_text: str) -> Iterable[Tuple[str, int, str]]:
+HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def parse_unified_diff_added_lines(
+    diff_text: str,
+    header_files: Optional[set] = None,
+) -> Iterable[Tuple[str, int, str]]:
+    """Strict state-machine unified-diff parser.
+
+    Tracks per-hunk remaining old/new line counts so added file content starting
+    with ``++ `` (rendered as ``+++ `` in the diff), ``diff --git ``, or ``@@ ``
+    can never be mistaken for diff file/hunk headers.
+    """
     current_file: Optional[str] = None
+    in_header = False
+    saw_minus_header = False
+    old_rem = 0
+    new_rem = 0
     new_lineno = 0
+
     for raw in diff_text.splitlines():
-        if raw.startswith("+++ "):
-            target = raw[4:]
-            if target == "/dev/null":
-                current_file = None
-            elif target.startswith(("b/", "w/", "i/", "c/", "o/")):
-                current_file = target[2:]
-            else:
-                current_file = target
+        # While inside a hunk body, NEVER interpret lines as file or hunk headers.
+        if old_rem > 0 or new_rem > 0:
+            if raw.startswith("+"):
+                if current_file is not None:
+                    yield (current_file, new_lineno, raw[1:])
+                new_lineno += 1
+                new_rem -= 1
+            elif raw.startswith("-"):
+                old_rem -= 1
+            elif raw.startswith(" "):
+                new_lineno += 1
+                old_rem -= 1
+                new_rem -= 1
+            elif raw.startswith("\\"):
+                # "\ No newline at end of file" consumes zero lines.
+                pass
             continue
-        if raw.startswith("@@ "):
-            m = re.search(r"\+(\d+)", raw)
-            if m:
-                new_lineno = int(m.group(1))
+
+        if raw.startswith("diff --git "):
+            in_header = True
+            saw_minus_header = False
+            current_file = None
             continue
-        if current_file is None:
+
+        if in_header:
+            if raw.startswith("--- "):
+                saw_minus_header = True
+                continue
+            if saw_minus_header and raw.startswith("+++ "):
+                target = raw[4:]
+                if target == "/dev/null":
+                    current_file = None
+                elif target.startswith("b/"):
+                    current_file = target[2:]
+                else:
+                    current_file = target
+                if current_file is not None and header_files is not None:
+                    header_files.add(current_file)
+                in_header = False
+                saw_minus_header = False
+                continue
+            # Ignore extended header lines (index, mode, rename, Binary files, etc.)
             continue
-        if raw.startswith("+") and not raw.startswith("+++"):
-            yield (current_file, new_lineno, raw[1:])
-            new_lineno += 1
-        elif not raw.startswith("-"):
-            new_lineno += 1
+
+        m = HUNK_HEADER_RE.match(raw)
+        if m:
+            old_rem = int(m.group(2)) if m.group(2) is not None else 1
+            new_lineno = int(m.group(3))
+            new_rem = int(m.group(4)) if m.group(4) is not None else 1
+            continue
 
 
 def git_output(args: List[str], root: Path) -> str:
@@ -312,7 +358,17 @@ def git_bytes(args: List[str], root: Path) -> bytes:
     return proc.stdout
 
 
+def git_paths_z(args: List[str], root: Path) -> List[str]:
+    """Return exact, unquoted repository-relative paths via NUL-delimited git output."""
+    raw = git_bytes(["-c", "core.quotePath=false", *args, "-z"], root)
+    if not raw:
+        return []
+    return [chunk.decode("utf-8", errors="surrogateescape") for chunk in raw.split(b"\x00") if chunk]
+
+
 DETERMINISTIC_DIFF_PREFIX = [
+    "-c",
+    "core.quotePath=false",
     "-c",
     "diff.mnemonicPrefix=false",
     "-c",
@@ -332,22 +388,21 @@ def scan_raw_blob(rel: str, raw: bytes, strict_emails: bool) -> List[str]:
 
 def check_staged(root: Path) -> List[str]:
     hits: List[str] = []
-    names = git_output(["diff", "--cached", "--name-only", "--diff-filter=ACMR"], root).splitlines()
+    names = git_paths_z(["diff", "--cached", "--name-only", "--diff-filter=ACMR"], root)
     for rel in names:
         reason = is_forbidden_path(rel)
         if reason:
             hits.append(f"{rel}: forbidden {reason} staged for commit")
     diff_text = git_output([*DETERMINISTIC_DIFF_PREFIX, "--cached", "-U0", "--no-color"], root)
-    seen_files = set()
-    for rel, lineno, line in parse_unified_diff_added_lines(diff_text):
-        seen_files.add(rel)
+    header_files: set = set()
+    for rel, lineno, line in parse_unified_diff_added_lines(diff_text, header_files=header_files):
         if Path(rel).suffix.lower() in SKIP_EXTENSIONS:
             continue
         hits.extend(scan_line(rel, lineno, line, strict_emails=True))
-    # Also scan staged blobs that produced no text hunks (e.g. NUL bytes or
-    # `.gitattributes` `-diff` files) unless their extension is a known binary asset.
+    # Also scan staged blobs that produced no text diff headers (e.g. NUL bytes
+    # or `.gitattributes` `-diff` files) unless their extension is a known binary asset.
     for rel in names:
-        if rel in seen_files or Path(rel).suffix.lower() in SKIP_EXTENSIONS:
+        if rel in header_files or Path(rel).suffix.lower() in SKIP_EXTENSIONS:
             continue
         try:
             raw = git_bytes(["show", f":{rel}"], root)
@@ -359,9 +414,9 @@ def check_staged(root: Path) -> List[str]:
 
 def check_diff(root: Path, base_ref: str) -> List[str]:
     hits: List[str] = []
-    names = git_output(
+    names = git_paths_z(
         ["diff", "--name-only", "--diff-filter=ACMR", f"{base_ref}...HEAD"], root
-    ).splitlines()
+    )
     for rel in names:
         reason = is_forbidden_path(rel)
         if reason:
@@ -369,14 +424,13 @@ def check_diff(root: Path, base_ref: str) -> List[str]:
     diff_text = git_output(
         [*DETERMINISTIC_DIFF_PREFIX, "-U0", "--no-color", f"{base_ref}...HEAD"], root
     )
-    seen_files = set()
-    for rel, lineno, line in parse_unified_diff_added_lines(diff_text):
-        seen_files.add(rel)
+    header_files: set = set()
+    for rel, lineno, line in parse_unified_diff_added_lines(diff_text, header_files=header_files):
         if Path(rel).suffix.lower() in SKIP_EXTENSIONS:
             continue
         hits.extend(scan_line(rel, lineno, line, strict_emails=True))
     for rel in names:
-        if rel in seen_files or Path(rel).suffix.lower() in SKIP_EXTENSIONS:
+        if rel in header_files or Path(rel).suffix.lower() in SKIP_EXTENSIONS:
             continue
         try:
             raw = git_bytes(["show", f"HEAD:{rel}"], root)
@@ -388,7 +442,7 @@ def check_diff(root: Path, base_ref: str) -> List[str]:
 
 def check_all_tracked(root: Path) -> List[str]:
     hits: List[str] = []
-    names = git_output(["ls-files"], root).splitlines()
+    names = git_paths_z(["ls-files"], root)
     for rel in names:
         reason = is_forbidden_path(rel)
         if reason:

@@ -103,5 +103,15 @@ check( 'a different currency does not match', ! EBP_Core::amounts_match( 'EUR', 
 check( 'missing invoice amount does not match', ! EBP_Core::amounts_match( '', '', 'USD', 10, 2 ) && ! EBP_Core::amounts_match( 'USD', null, 'USD', 10, 2 ) );
 check( 'currency_decimals handles zero, two, and three decimal currencies', 0 === EBP_Core::currency_decimals( 'JPY', 2 ) && 3 === EBP_Core::currency_decimals( 'KWD', 2 ) && 2 === EBP_Core::currency_decimals( 'USD', 2 ) );
 
+$tmp_ok = tempnam( sys_get_temp_dir(), 'ebp_ok_' );
+$tmp_big = tempnam( sys_get_temp_dir(), 'ebp_big_' );
+file_put_contents( $tmp_ok, str_repeat( 'a', EBP_Core::MAX_WEBHOOK_BODY_BYTES ) );
+file_put_contents( $tmp_big, str_repeat( 'b', EBP_Core::MAX_WEBHOOK_BODY_BYTES + 1 ) );
+check( 'bounded webhook reader accepts exact 64 KiB body', EBP_Core::MAX_WEBHOOK_BODY_BYTES === strlen( (string) EBP_Core::read_bounded_body( $tmp_ok, EBP_Core::MAX_WEBHOOK_BODY_BYTES ) ) );
+check( 'bounded webhook reader rejects oversized Content-Length before read', false === EBP_Core::read_bounded_body( $tmp_ok, EBP_Core::MAX_WEBHOOK_BODY_BYTES + 1 ) );
+check( 'bounded webhook reader rejects oversized stream even with small Content-Length', false === EBP_Core::read_bounded_body( $tmp_big, 10 ) );
+@unlink( $tmp_ok );
+@unlink( $tmp_big );
+
 echo $fail ? "\n$fail failed\n" : "\nall passed\n";
 exit( $fail ? 1 : 0 );

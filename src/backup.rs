@@ -3,12 +3,14 @@
 //! What a bundle holds:
 //! * `ebp.sqlite3` — a consistent snapshot of the EBP database (invoices,
 //!   stores, payment history, settings). Signed-in admin sessions are
-//!   removed from the copy. Secrets inside it (webhook secrets) stay
-//!   encrypted with the server's key-encryption key, which is NOT in the
-//!   bundle: keep that key separately.
-//! * `ebp.key` — the key that protects those stored secrets, so ONE file
-//!   restores everything (the bundle is itself locked with the admin
-//!   password, and it already holds the wallet folder, which matters more).
+//!   removed from the copy. Secrets inside it (webhook secrets, API keys)
+//!   stay encrypted with the server's key-encryption key.
+//! * `ebp.key` — included ONLY when the server manages its own `ebp.key`
+//!   file (the default), so ONE file restores everything (the bundle is
+//!   itself locked with the admin password, and it already holds the wallet
+//!   folder, which matters more). When `EBP_KEY_ENCRYPTION_KEY` is supplied
+//!   via the environment, `ebp.key` is omitted so the database snapshot
+//!   stays protected by the separately managed environment key.
 //! * `barkd/...` — the wallet's data folder, ONLY in managed-barkd mode
 //!   (when EBP runs barkd itself). With a separate barkd container EBP
 //!   cannot see those files; the bundle says so.

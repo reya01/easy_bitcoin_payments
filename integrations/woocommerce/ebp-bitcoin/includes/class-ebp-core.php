@@ -261,4 +261,32 @@ class EBP_Core {
 		}
 		return $issues;
 	}
+
+	const MAX_WEBHOOK_BODY_BYTES = 65536; // 64 KiB cap before HMAC verification.
+
+	/**
+	 * Read a webhook request body up to $max_bytes. Returns false when the
+	 * Content-Length header or actual stream exceeds the limit so oversized
+	 * unauthenticated POSTs cannot waste PHP memory/CPU before HMAC verification.
+	 *
+	 * @param string          $stream_path    Stream path (typically 'php://input').
+	 * @param int|string|null $content_length Optional Content-Length header value.
+	 * @param int             $max_bytes      Maximum permitted payload size in bytes.
+	 * @return string|false
+	 */
+	public static function read_bounded_body( $stream_path, $content_length = null, $max_bytes = self::MAX_WEBHOOK_BODY_BYTES ) {
+		if ( null !== $content_length && '' !== (string) $content_length ) {
+			if ( is_numeric( $content_length ) && (int) $content_length > $max_bytes ) {
+				return false;
+			}
+		}
+		$raw = file_get_contents( $stream_path, false, null, 0, $max_bytes + 1 );
+		if ( false === $raw ) {
+			return '';
+		}
+		if ( strlen( $raw ) > $max_bytes ) {
+			return false;
+		}
+		return $raw;
+	}
 }

@@ -62,6 +62,8 @@ async fn mock_health(State(st): State<MockState>, headers: HeaderMap) -> StatusC
         .unwrap_or("");
     match *st.mode.lock().unwrap() {
         MockMode::Ok if auth == "Bearer branta_test_key_9876" => StatusCode::OK,
+        MockMode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        MockMode::ServerError => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::UNAUTHORIZED,
     }
 }
@@ -132,7 +134,7 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
     let db = Db::open(":memory:").unwrap();
     let env = BrantaEnvironment::Localhost;
 
-    // 1. Health check validates good vs bad keys.
+    // 1. Health check validates good vs bad keys, and treats 429/5xx as Unreachable.
     assert_eq!(
         br::check_api_key(env, "branta_test_key_9876").await,
         br::KeyCheck::Valid
@@ -141,6 +143,23 @@ async fn branta_worker_uses_sdk_counts_destinations_enforces_cap_and_halts_on_40
         br::check_api_key(env, "wrong_key").await,
         br::KeyCheck::Invalid
     );
+    *mock.mode.lock().unwrap() = MockMode::RateLimited;
+    assert!(
+        matches!(
+            br::check_api_key(env, "branta_test_key_9876").await,
+            br::KeyCheck::Unreachable(_)
+        ),
+        "HTTP 429 during key check must report Unreachable, not Invalid"
+    );
+    *mock.mode.lock().unwrap() = MockMode::ServerError;
+    assert!(
+        matches!(
+            br::check_api_key(env, "branta_test_key_9876").await,
+            br::KeyCheck::Unreachable(_)
+        ),
+        "HTTP 500 during key check must report Unreachable, not Invalid"
+    );
+    *mock.mode.lock().unwrap() = MockMode::Ok;
 
     // 2. Disabled by default: worker makes zero outbound HTTP calls.
     let sent = br::process_once(&db, env, None).await.unwrap();

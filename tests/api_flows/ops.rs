@@ -568,6 +568,61 @@ async fn encrypted_backup_download_needs_session_admin_password_and_decrypts() {
 }
 
 #[tokio::test]
+async fn backup_omits_ebp_key_when_env_encryption_key_is_configured() {
+    let config = Config {
+        password_hash_iterations: 1_000,
+        key_encryption_key_configured: true,
+        ..Config::default()
+    };
+    let (base, state, _store_id, _key) = serve_with(config).await;
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::admin_auth::set_password(c, "a good long password", 1_000))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let ok = client
+        .post(format!("{base}/admin/login"))
+        .header("host", "localhost")
+        .json(&serde_json::json!({"password": "a good long password"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = ok.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let csrf = ok.json::<serde_json::Value>().await.unwrap()["csrf"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let r = client
+        .post(format!("{base}/admin/backup"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({"admin_password": "a good long password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let bytes = r.bytes().await.unwrap();
+    let entries = easy_bitcoin_payments::backup::open(&bytes, "a good long password").unwrap();
+    assert!(
+        entries.iter().any(|e| e.name == "ebp.sqlite3"),
+        "backup must still contain the database snapshot"
+    );
+    assert!(
+        !entries.iter().any(|e| e.name == "ebp.key"),
+        "backup must omit ebp.key when EBP_KEY_ENCRYPTION_KEY is supplied via the environment"
+    );
+}
+
+#[tokio::test]
 async fn payout_address_changes_wait_and_need_the_password() {
     let config = Config {
         password_hash_iterations: 1_000,

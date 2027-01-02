@@ -28,6 +28,12 @@ pub struct WalletPayment {
     pub rail: Rail,
     pub amount_sats: i64,
     pub vtxo_id: Option<String>,
+    /// Pre-canonical dedupe keys (e.g. non-minimum HTLC/output VTXO or pre-sort
+    /// destination index from releases before `#750`). Checked against
+    /// `payments` and `unmatched_payments` for this payment's address so
+    /// upgrading across the canonical key change never re-credits or falsely
+    /// parks an already-recorded receive.
+    pub legacy_vtxo_ids: Vec<String>,
     pub txid: Option<String>,
     pub detected_at: i64,
     pub confirmed_at: Option<i64>,

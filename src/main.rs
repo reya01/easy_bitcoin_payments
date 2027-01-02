@@ -152,6 +152,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             config.mode = saved;
         }
     }
+    // Re-check any configured settlement destination against the final
+    // authoritative mode (env/file or saved setup choice).
+    config.validate_settlement_destination()?;
     if config.payout_delay_is_floored() {
         tracing::warn!(
             asked_secs = config.payout_change_delay_secs,

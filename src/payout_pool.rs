@@ -508,12 +508,17 @@ pub fn mark_used(
     settlement_id: &str,
     now: i64,
 ) -> Result<(), AppError> {
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE payout_address_pool
          SET used_at = ?2, settlement_id = ?3
          WHERE id = ?1 AND used_at IS NULL",
         params![pool_id, now, settlement_id],
     )?;
+    if changed != 1 {
+        return Err(AppError::Conflict(
+            "pooled payout address is no longer active or was already used".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -1010,6 +1015,11 @@ mod tests {
             let (row_id, addr) = peek_next(conn, due + 2, "test")?.unwrap();
             assert_eq!(addr, TB1_A);
             mark_used(conn, row_id, "set_1", due + 2)?;
+            // Second mark_used on an already-used row must fail closed with Conflict.
+            assert!(matches!(
+                mark_used(conn, row_id, "set_2", due + 2),
+                Err(AppError::Conflict(_))
+            ));
             // Wrong settlement_id must not release it.
             assert!(!release_unused(conn, row_id, "set_other")?);
             // Matching settlement_id releases it so the next sweep reuses the fresh address.
@@ -1017,6 +1027,13 @@ mod tests {
             let (again_id, again_addr) = peek_next(conn, due + 3, "test")?.unwrap();
             assert_eq!(again_id, row_id);
             assert_eq!(again_addr, TB1_A);
+            // Clearing the pool between peek_next and mark_used must fail closed
+            // so settlement aborts before broadcasting to a retired address.
+            clear_all(conn)?;
+            assert!(matches!(
+                mark_used(conn, again_id, "set_3", due + 4),
+                Err(AppError::Conflict(_))
+            ));
             Ok(())
         })
         .await

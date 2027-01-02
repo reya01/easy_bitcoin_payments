@@ -312,23 +312,35 @@ pub struct LiveExit {
     pub state: String,
 }
 
-pub fn parse_live(v: &Json) -> Vec<LiveExit> {
+pub fn parse_live(v: &Json) -> Result<Vec<LiveExit>, String> {
     let Some(rows) = v.as_array() else {
-        return Vec::new();
+        return Err("barkd exits_live response was not a JSON array".into());
     };
-    rows.iter()
-        .filter_map(|row| {
-            Some(LiveExit {
-                vtxo_id: row.get("vtxo_id")?.as_str()?.to_string(),
-                state: row
-                    .get("state")
-                    .and_then(|s| s.get("type"))
-                    .and_then(Json::as_str)
-                    .unwrap_or("unknown")
-                    .to_string(),
-            })
-        })
-        .collect()
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(vtxo_id) = row
+            .get("vtxo_id")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err("barkd exits_live entry missing string vtxo_id".into());
+        };
+        let Some(state) = row
+            .get("state")
+            .and_then(|s| s.get("type"))
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err("barkd exits_live entry missing string state.type".into());
+        };
+        out.push(LiveExit {
+            vtxo_id: vtxo_id.to_string(),
+            state: state.to_string(),
+        });
+    }
+    Ok(out)
 }
 
 pub fn any_claimable(live: &[LiveExit]) -> bool {
@@ -606,16 +618,22 @@ mod tests {
     fn live_exits_are_listed_with_their_state() {
         let v: Json = serde_json::from_str(
             r#"[{"vtxo_id": "a:0", "state": {"type": "processing", "tip_height": 5}},
-                {"vtxo_id": "b:1", "state": {"type": "claimable"}},
-                {"state": {"type": "start"}}]"#,
+                {"vtxo_id": "b:1", "state": {"type": "claimable"}}]"#,
         )
         .unwrap();
-        let live = parse_live(&v);
+        let live = parse_live(&v).expect("valid exit list parses");
         assert_eq!(live.len(), 2);
         assert_eq!(live[0].state, "processing");
         assert!(any_claimable(&live));
         assert!(!any_claimable(&live[..1]));
         assert!(state_words("awaiting-delta").contains("delay"));
+
+        // Fail closed on non-array JSON or malformed rows so unreadable barkd
+        // answers can never look like "no active exits".
+        assert!(parse_live(&serde_json::json!({})).is_err());
+        assert!(parse_live(&serde_json::Value::Null).is_err());
+        assert!(parse_live(&serde_json::json!([{"state": {"type": "start"}}])).is_err());
+        assert!(parse_live(&serde_json::json!([{"vtxo_id": "a:0", "state": {}}])).is_err());
     }
 
     #[test]

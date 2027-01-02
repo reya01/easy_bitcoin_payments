@@ -1407,12 +1407,11 @@ mod ark_terms_tests {
               {"id": 4, "state": "delegated-pending", "scheduled_height": 900123,
                "participation": {"inputs": ["e:0"], "outputs": []}},
               {"id": 3, "state": "delegated-pending", "scheduled_height": null,
-               "participation": {"inputs": ["f:0"], "outputs": []}},
-              {"no": "state"}
+               "participation": {"inputs": ["f:0"], "outputs": []}}
             ]"#,
         )
         .unwrap();
-        let r = parse_round_participations(&v);
+        let r = parse_round_participations(&v).expect("valid rounds array parses");
         assert_eq!(r.len(), 5);
         assert_eq!(r[0].inputs, vec!["a:0", "b:1"]);
         assert!(r[0].is_locking());
@@ -1437,7 +1436,14 @@ mod ark_terms_tests {
         assert!(r[4].is_locking());
         assert!(r[4].is_covering_expiry());
 
-        assert!(parse_round_participations(&serde_json::json!({"x": 1})).is_empty());
+        // Fail closed on non-array JSON, missing state, or malformed inputs.
+        assert!(parse_round_participations(&serde_json::json!({"x": 1})).is_err());
+        assert!(parse_round_participations(&serde_json::Value::Null).is_err());
+        assert!(parse_round_participations(&serde_json::json!([{"no": "state"}])).is_err());
+        assert!(parse_round_participations(&serde_json::json!([
+            {"state": "pending", "participation": {"inputs": "not-an-array"}}
+        ]))
+        .is_err());
     }
 
     #[test]

@@ -581,7 +581,24 @@ async fn backup_omits_ebp_key_when_env_encryption_key_is_configured() {
         .await
         .unwrap();
     let client = reqwest::Client::new();
-    let (cookie, csrf) = admin_login(&client, &base, "a good long password").await;
+    let ok = client
+        .post(format!("{base}/admin/login"))
+        .header("host", "localhost")
+        .json(&serde_json::json!({"password": "a good long password"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = ok.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let csrf = ok.json::<serde_json::Value>().await.unwrap()["csrf"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let r = client
         .post(format!("{base}/admin/backup"))

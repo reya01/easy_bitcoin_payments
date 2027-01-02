@@ -1991,10 +1991,13 @@ mod tests {
     #[tokio::test]
     async fn retire_rechecks_keep_backup_until_atomically_before_dispatching_helper_request() {
         let db = crate::db::Db::open(":memory:").unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("inbox")).unwrap();
-        std::fs::create_dir_all(dir.path().join("status")).unwrap();
-        std::fs::write(dir.path().join("status/address-helper.json"), "{}").unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "ebp-own-domain-retire-{}",
+            crate::util::random_hex(8)
+        ));
+        std::fs::create_dir_all(dir.join("inbox")).unwrap();
+        std::fs::create_dir_all(dir.join("status")).unwrap();
+        std::fs::write(dir.join("status/address-helper.json"), "{}").unwrap();
 
         let now = now_unix();
         let due_state = MoveState {
@@ -2011,7 +2014,7 @@ mod tests {
         };
         db.call(move |c| save(c, &due_state)).await.unwrap();
 
-        let d1 = dir.path().to_path_buf();
+        let d1 = dir.clone();
         let retired = db
             .call(move |c| try_retire_if_still_due(c, Step::Main, now, &d1))
             .await
@@ -2021,7 +2024,7 @@ mod tests {
             "concurrent keep_backup extension must stop WatchAction::Retire before request_serve"
         );
         assert!(
-            !dir.path().join("inbox/address-request.json").exists(),
+            !dir.join("inbox/address-request.json").exists(),
             "helper request must not be written when backup was postponed"
         );
         let st = db.call(|c| load(c)).await.unwrap();
@@ -2041,15 +2044,16 @@ mod tests {
         })
         .await
         .unwrap();
-        let d2 = dir.path().to_path_buf();
+        let d2 = dir.clone();
         let retired_now = db
             .call(move |c| try_retire_if_still_due(c, Step::Main, now, &d2))
             .await
             .unwrap();
         assert!(retired_now);
-        assert!(dir.path().join("inbox/address-request.json").exists());
+        assert!(dir.join("inbox/address-request.json").exists());
         let st2 = db.call(|c| load(c)).await.unwrap();
         assert_eq!(st2.step, Step::RetireRequested);
         assert!(st2.request_id.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

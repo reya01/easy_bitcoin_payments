@@ -3304,7 +3304,8 @@ $("ck-go").addEventListener("click", function () {
     .then(function (j) {
       $("ck-pw").value = "";
       var holds = [j.has_database ? "your order history and settings" : null, j.has_key ? "the key that protects them" : null, j.wallet_included ? "your wallet files" : null].filter(Boolean).join(", ");
-      say("ck-msg", "This backup is good. It opens and holds " + j.file_count + " files: " + holds + "." + (j.wallet_included ? "" : " Your wallet runs outside this app, so its files are not inside; your recovery words are its backup."));
+      var keyNote = j.has_key ? "" : " Your encryption key is not inside this file (it is managed via EBP_KEY_ENCRYPTION_KEY) \u2014 keep that key saved separately to restore stored secrets.";
+      say("ck-msg", "This backup is good. It opens and holds " + j.file_count + " files: " + holds + "." + keyNote + (j.wallet_included ? "" : " Your wallet runs outside this app, so its files are not inside; your recovery words are its backup."));
       celebrate("mech", "Backup verified!", "Rock solid \u2014 every file inside opened cleanly.");
     })
     .catch(function (e) { say("ck-msg", e.message, true); })

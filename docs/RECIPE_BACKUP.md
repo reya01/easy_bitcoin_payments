@@ -16,11 +16,15 @@ Admin page → **Settings → Download a backup**. Type your admin password (and
 authenticator code, if two-step sign-in is on). Your browser saves one file ending
 in `.ebpbackup`, locked with that same password. EBP never stores it.
 
-- **What is inside:** your order history and settings, and the server's encryption
-  key, so this one file restores everything. When the server runs the wallet itself
-  (the normal setup) the wallet folder is inside too. If you run a separate wallet
-  container, the page says the wallet files are **not** inside; back up that
-  container's data folder instead.
+- **What is inside:** your order history and settings — and, on the default setup,
+  the server's encryption key (`ebp.key`) so this one file restores everything. If you
+  configured `EBP_KEY_ENCRYPTION_KEY` in your server's environment, `ebp.key` is
+  intentionally left out of the download so the key stays separate; keep that
+  environment key saved in your password manager and set the same
+  `EBP_KEY_ENCRYPTION_KEY` on the new server before restoring through the wizard. When
+  the server runs the wallet itself (the normal setup) the wallet folder is inside too.
+  If you run a separate wallet container, the page says the wallet files are **not**
+  inside; back up that container's data folder instead.
 - **Two-step sign-in and passkeys are not in the file.** The file opens with your password alone,
   so keeping the authenticator secret or passkeys in it would let the password undo the second
   lock. After a restore, two-step sign-in and **Passkey-only** mode are off; the admin page offers
@@ -113,8 +117,9 @@ is never used, because it may be out of date.
   words, the money cannot be recovered from the file alone.
 - **If the wizard's backup step does not work for you**, the older manual way is:
   stop EBP, run `ebp backup restore my-backup.ebpbackup ./restored`, copy only
-  `ebp.sqlite3` and `ebp.key` (**not** the `barkd` folder) into the data folder, and
-  start EBP again. Restore the wallet from the words first, either way.
+  `ebp.sqlite3` and `ebp.key` (or only `ebp.sqlite3` if you use `EBP_KEY_ENCRYPTION_KEY`,
+  with the same key set in the environment — never the `barkd` folder) into the data
+  folder, and start EBP again. Restore the wallet from the words first, either way.
 
 After a restore the old files the server replaced are kept in a folder called
 `restore-previous-<number>` inside the data folder, so nothing is ever thrown away.
@@ -138,8 +143,8 @@ Confirm, out loud if it helps, that both paper copies exist before you go on.
 | --- | --- | --- |
 | Recovery words | Rebuild the server's wallet on any machine | Paper, two copies, two places |
 | Your own payout wallet's seed (for example Arké) | That is where your money ends up: your keys | That wallet's own guidance |
-| The downloaded backup file | History, settings, encryption key, wallet folder | Off the server |
-| Settings you made yourself (`EBP_PUBLIC_BASE_URL`, and `EBP_BARKD_TOKEN` only with a separate wallet container) | Needed to start again | docker-compose environment |
+| The downloaded backup file | History, settings, `ebp.key` (default setup), wallet folder | Off the server |
+| Settings you made yourself (`EBP_PUBLIC_BASE_URL`, `EBP_KEY_ENCRYPTION_KEY` if you set one, and `EBP_BARKD_TOKEN` only with a separate wallet container) | Needed to start again | docker-compose environment / password manager |
 
 Never backed up, by design: the wallet container's access token (environment only;
 get it again with `barkd secret show`), the recovery words themselves (never

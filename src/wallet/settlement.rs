@@ -833,10 +833,13 @@ impl SettlementEngine {
                 Ok(())
             })
             .await?;
-        let paused = (started.is_some() && !over) || running;
+        let paused = live.is_none() || (started.is_some() && !over) || running;
         Ok(paused.then(|| ExitPause {
-            reason: "An emergency withdrawal is in progress, so normal transfers are paused."
-                .to_string(),
+            reason: if started.is_some() || running {
+                "An emergency withdrawal is in progress, so normal transfers are paused.".to_string()
+            } else {
+                "Could not confirm whether an emergency withdrawal is running, so normal transfers are paused until the wallet answers.".to_string()
+            },
         }))
     }
 

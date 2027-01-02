@@ -234,6 +234,14 @@ pub async fn download(
         "x-ebp-wallet-included",
         HeaderValue::from_static(if wallet_included { "true" } else { "false" }),
     );
+    h.insert(
+        "x-ebp-key-included",
+        HeaderValue::from_static(if state.config.key_encryption_key_configured {
+            "false"
+        } else {
+            "true"
+        }),
+    );
     Ok(resp)
 }
 

@@ -659,13 +659,12 @@ impl Config {
         // The payout address from the server's own configuration gets the same
         // checks as one typed into the admin page: a typo here would send every
         // sweep to a wrong or unspendable address, and a mainnet address on a
-        // test server (or the reverse) must never start up. When `EBP_MODE` is
-        // not explicitly set, the database may still hold a saved `live` mode
-        // (applied right after DB open), so accept an address valid for either
-        // network here and re-check against the final mode once the DB opens.
-        if self.mode_explicit {
-            self.validate_settlement_destination()?;
-        } else if let Some(dest) = self.settlement_destination.as_deref() {
+        // test server (or the reverse) must never start up. Because the saved
+        // setup mode in SQLite overrides `EBP_MODE` (even if a stale `EBP_MODE`
+        // was left in the environment), validate address syntax/checksum here
+        // and enforce the exact network match via `validate_settlement_destination`
+        // right after the DB opens.
+        if let Some(dest) = self.settlement_destination.as_deref() {
             if crate::payout::check(dest, "test").is_err()
                 && crate::payout::check(dest, "live").is_err()
             {
@@ -1082,15 +1081,20 @@ mod rates_sources_tests {
         c.mode = "live".into();
         assert!(c.validate_settlement_destination().is_ok());
 
-        // Explicit EBP_MODE=test still fails immediately in validate().
-        let explicit_test = Config {
+        // Even an explicit stale EBP_MODE=test defers the network match to
+        // post-DB validate_settlement_destination() so a live database can
+        // still boot and override the mode.
+        let mut explicit_test = Config {
             mode_explicit: true,
             settlement_destination: Some(mainnet_addr.into()),
             ..Config::default()
         };
-        assert!(explicit_test.validate().is_err());
+        assert!(explicit_test.validate().is_ok());
+        assert!(explicit_test.validate_settlement_destination().is_err());
+        explicit_test.mode = "live".into();
+        assert!(explicit_test.validate_settlement_destination().is_ok());
 
-        // A garbage address fails immediately even when mode is implicit.
+        // A garbage address still fails immediately.
         let garbage = Config {
             settlement_destination: Some("not-a-bitcoin-address".into()),
             ..Config::default()

@@ -1421,6 +1421,11 @@ impl HistoryEntry {
                 });
             }
             let has_legacy_variants = base_keys.len() > 1 || dest_count > 1;
+            let same_addr_primaries: Vec<(String, String)> = destinations
+                .iter()
+                .enumerate()
+                .map(|(j, dest)| (dest.value.clone(), format!("{dedupe}:{j}")))
+                .collect();
             let payments = destinations
                 .into_iter()
                 .enumerate()
@@ -1439,16 +1444,32 @@ impl HistoryEntry {
                     let primary = format!("{dedupe}:{index}");
                     let mut legacy_vtxo_ids = Vec::new();
                     if has_legacy_variants {
+                        const MAX_LEGACY_CANDIDATES: usize = 1024;
+                        let mut truncated = false;
                         'outer: for base in &base_keys {
                             for j in 0..dest_count {
                                 let cand = format!("{base}:{j}");
-                                if cand != primary {
-                                    legacy_vtxo_ids.push(cand);
-                                    if legacy_vtxo_ids.len() >= 64 {
+                                // Never include a sibling destination's canonical primary key
+                                // for the SAME address: otherwise destination 1 would match
+                                // destination 0's freshly inserted row and be silently dropped (M1).
+                                let is_same_addr_sibling_primary = same_addr_primaries
+                                    .iter()
+                                    .any(|(addr, pkey)| addr == &d.value && pkey == &cand);
+                                if cand != primary && !is_same_addr_sibling_primary {
+                                    if legacy_vtxo_ids.len() >= MAX_LEGACY_CANDIDATES {
+                                        truncated = true;
                                         break 'outer;
                                     }
+                                    legacy_vtxo_ids.push(cand);
                                 }
                             }
+                        }
+                        if truncated {
+                            tracing::warn!(
+                                base_keys = base_keys.len(),
+                                dest_count,
+                                "legacy_vtxo_ids exceeded cap ({MAX_LEGACY_CANDIDATES}) and was truncated"
+                            );
                         }
                     }
                     WalletPayment {
@@ -1684,28 +1705,21 @@ pub fn parse_round_participations(v: &Json) -> Result<Vec<RoundParticipation>, S
         else {
             return Err("barkd wallet/rounds entry missing string state".into());
         };
-        let inputs = match row.get("participation").and_then(|p| p.get("inputs")) {
-            None => Vec::new(),
-            Some(raw_inputs) => {
-                let Some(ids) = raw_inputs.as_array() else {
-                    return Err(
-                        "barkd wallet/rounds entry participation.inputs was not a JSON array"
-                            .into(),
-                    );
-                };
-                let mut parsed_ids = Vec::with_capacity(ids.len());
-                for id in ids {
-                    let Some(s) = id.as_str() else {
-                        return Err(
-                            "barkd wallet/rounds entry participation.inputs held non-string item"
-                                .into(),
-                        );
-                    };
-                    parsed_ids.push(s.to_string());
-                }
-                parsed_ids
-            }
+        let Some(participation) = row.get("participation").and_then(Json::as_object) else {
+            return Err("barkd wallet/rounds entry missing participation object".into());
         };
+        let Some(ids) = participation.get("inputs").and_then(Json::as_array) else {
+            return Err("barkd wallet/rounds entry missing participation.inputs JSON array".into());
+        };
+        let mut inputs = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(s) = id.as_str() else {
+                return Err(
+                    "barkd wallet/rounds entry participation.inputs held non-string item".into(),
+                );
+            };
+            inputs.push(s.to_string());
+        }
         let scheduled_height = row.get("scheduled_height").and_then(Json::as_u64);
         out.push(RoundParticipation {
             state,

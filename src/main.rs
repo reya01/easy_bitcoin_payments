@@ -90,7 +90,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 
     // A backup staged by the setup wizard is put in place now, before the key
     // or the database is opened. Nothing is deleted; a refusal only logs.
-    match easy_bitcoin_payments::backup::apply_pending_restore(&config.database_path) {
+    let env_key_configured = config
+        .key_encryption_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    match easy_bitcoin_payments::backup::apply_pending_restore_with_env_key(
+        &config.database_path,
+        env_key_configured,
+    ) {
         Ok(Some(done)) => tracing::warn!("{done}"),
         Ok(None) => {}
         Err(why) => {

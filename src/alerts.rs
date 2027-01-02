@@ -902,6 +902,16 @@ async fn flush_notices(db: &Db, server: &str, topic: &str) -> Result<bool, AppEr
     Ok(sent_late)
 }
 
+/// Observe how many unprotected near-expiry coins exist right now. Returns `None`
+/// whenever either `vtxos()` or `round_participations()` fails so a transient or
+/// malformed `/wallet/rounds` response never triggers a false expiry alert.
+fn observe_near_expiry(w: &dyn WalletAdapter, now: i64) -> Option<usize> {
+    let vtxos = w.vtxos().ok()?;
+    let rounds = w.round_participations().ok()?;
+    let tip = w.bitcoin_tip_height();
+    Some(count_unprotected_near_expiry(&vtxos, &rounds, tip, now))
+}
+
 async fn tick(
     db: &Db,
     wallet: &Arc<dyn WalletAdapter>,
@@ -928,17 +938,9 @@ async fn tick(
 
     let raw_near = if health.reachable {
         let w = wallet.clone();
-        tokio::task::spawn_blocking(move || {
-            let vtxos = w.vtxos()?;
-            let rounds = w.round_participations().unwrap_or_default();
-            let tip = w.bitcoin_tip_height();
-            Ok::<_, crate::wallet::WalletError>(count_unprotected_near_expiry(
-                &vtxos, &rounds, tip, now,
-            ))
-        })
-        .await
-        .map_err(|_| AppError::Internal("wallet check failed".into()))?
-        .ok()
+        tokio::task::spawn_blocking(move || observe_near_expiry(w.as_ref(), now))
+            .await
+            .map_err(|_| AppError::Internal("wallet check failed".into()))?
     } else {
         None
     };
@@ -1626,6 +1628,61 @@ mod tests {
         assert!(
             remaining.is_empty(),
             "notices queued while alerts are off must not linger until enabled"
+        );
+    }
+
+    #[test]
+    fn observe_near_expiry_returns_none_when_round_participations_fails() {
+        struct RoundsErrWallet {
+            now: i64,
+        }
+        impl WalletAdapter for RoundsErrWallet {
+            fn receive_addresses(
+                &self,
+                _invoice_id: &str,
+            ) -> Result<crate::wallet::ReceiveAddresses, crate::wallet::WalletError> {
+                unreachable!()
+            }
+            fn balance_sats(&self) -> Result<i64, crate::wallet::WalletError> {
+                Ok(50_000)
+            }
+            fn poll_payments(
+                &self,
+                _since: i64,
+            ) -> Result<Vec<crate::wallet::WalletPayment>, crate::wallet::WalletError> {
+                Ok(vec![])
+            }
+            fn health(&self) -> crate::wallet::WalletHealth {
+                crate::wallet::WalletHealth {
+                    reachable: true,
+                    balance_sats: Some(50_000),
+                    asp: crate::wallet::AspStatus::Ok,
+                    detail: "ok".into(),
+                }
+            }
+            fn vtxos(&self) -> Result<Vec<crate::wallet::WalletVtxo>, crate::wallet::WalletError> {
+                Ok(vec![crate::wallet::WalletVtxo {
+                    id: "near:0".into(),
+                    amount_sats: 50_000,
+                    expires_at: self.now + 3_600,
+                    likely_lightning: false,
+                }])
+            }
+            fn round_participations(
+                &self,
+            ) -> Result<Vec<crate::wallet::barkd::RoundParticipation>, crate::wallet::WalletError>
+            {
+                Err(crate::wallet::WalletError::Unavailable(
+                    "malformed rounds".into(),
+                ))
+            }
+        }
+        let now = 1_700_000_000;
+        let w = RoundsErrWallet { now };
+        assert_eq!(
+            observe_near_expiry(&w, now),
+            None,
+            "round_participations error must return None instead of false-alarming"
         );
     }
 }

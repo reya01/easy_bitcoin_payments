@@ -1655,7 +1655,8 @@ mod tests {
             fn health(&self) -> crate::wallet::WalletHealth {
                 crate::wallet::WalletHealth {
                     reachable: true,
-                    asp: crate::wallet::AspStatus::Connected,
+                    balance_sats: Some(50_000),
+                    asp: crate::wallet::AspStatus::Ok,
                     detail: "ok".into(),
                 }
             }

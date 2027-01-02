@@ -358,7 +358,7 @@ async fn wizard_backup_restore_supports_env_key_mode_and_rejects_mismatched_keys
         .call(|c| {
             let (s, _, _) = easy_bitcoin_payments::store::create(c, "OtherKey Shop", None)?;
             c.execute(
-                "UPDATE stores SET webhook_secret_hash = 'enc:v1:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' WHERE id = ?1",
+                "UPDATE stores SET webhook_secret = 'enc:v1:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' WHERE id = ?1",
                 [&s.id],
             )?;
             Ok(())

@@ -2448,19 +2448,22 @@ async fn legacy_dedupe_matches_replaced_lightning_bolt11_in_history() {
     let bolt11_old = "lnbc10u1poldreplacedbolt11";
     let bolt11_new = "lnbc10u1pnewreplacementbolt11";
     db.call(move |conn| {
-        crate::invoice::set_lightning_invoice(conn, "inv_1", bolt11_old, now_unix() + 3600)?;
+        crate::invoice::set_lightning_invoice(conn, "inv_1", bolt11_old, None)?;
         // Replacing the BOLT11 rotates ln_invoices while retaining bolt11_old in ln_invoice_history.
-        crate::invoice::set_lightning_invoice(conn, "inv_1", bolt11_new, now_unix() + 7200)?;
+        crate::invoice::set_lightning_invoice(conn, "inv_1", bolt11_new, None)?;
         // Simulate a pre-#750 payment recorded under the unsorted legacy HTLC key.
         crate::invoice::record_payment(
             conn,
-            "inv_1",
-            crate::invoice::Rail::Lightning,
-            500,
-            Some("htlc_zzz:1:0"),
-            None,
-            now_unix() - 60,
-            None,
+            &crate::invoice::ObservedPayment {
+                invoice_id: "inv_1".to_string(),
+                rail: "lightning".to_string(),
+                amount_sats: 500,
+                received_sats: Some(500),
+                vtxo_id: Some("htlc_zzz:1:0".to_string()),
+                txid: None,
+                detected_at: now_unix() - 60,
+                confirmed_at: None,
+            },
         )?;
         Ok(())
     })

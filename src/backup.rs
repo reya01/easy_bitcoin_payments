@@ -1019,7 +1019,7 @@ fn verify_env_key_unlocks_db(conn: &rusqlite::Connection) -> Result<(), AppError
 
     if table_exists("stores") {
         let mut stmt = conn
-            .prepare("SELECT id, webhook_secret_hash FROM stores WHERE webhook_secret_hash LIKE 'enc:v1:%' LIMIT 1")
+            .prepare("SELECT id, webhook_secret FROM stores WHERE webhook_secret LIKE 'enc:v1:%' LIMIT 1")
             .map_err(|_| mismatch())?;
         let mut rows = stmt.query([]).map_err(|_| mismatch())?;
         if let Some(row) = rows.next().map_err(|_| mismatch())? {
@@ -1030,7 +1030,7 @@ fn verify_env_key_unlocks_db(conn: &rusqlite::Connection) -> Result<(), AppError
     }
     if table_exists("webhook_endpoints") {
         let mut stmt = conn
-            .prepare("SELECT id, signing_secret FROM webhook_endpoints WHERE signing_secret LIKE 'enc:v1:%' LIMIT 1")
+            .prepare("SELECT id, secret_enc FROM webhook_endpoints WHERE secret_enc LIKE 'enc:v1:%' LIMIT 1")
             .map_err(|_| mismatch())?;
         let mut rows = stmt.query([]).map_err(|_| mismatch())?;
         if let Some(row) = rows.next().map_err(|_| mismatch())? {
@@ -1038,6 +1038,15 @@ fn verify_env_key_unlocks_db(conn: &rusqlite::Connection) -> Result<(), AppError
             let enc: String = row.get(1).map_err(|_| mismatch())?;
             box_.decrypt(&enc, &format!("webhook_endpoint:{id}"))
                 .map_err(|_| mismatch())?;
+        }
+    }
+    if table_exists("admin_totp") {
+        if let Ok(enc) = conn.query_row(
+            "SELECT secret_enc FROM admin_totp WHERE secret_enc LIKE 'enc:v1:%' LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            box_.decrypt(&enc, "admin_totp").map_err(|_| mismatch())?;
         }
     }
     if table_exists("settings") {
@@ -1052,13 +1061,27 @@ fn verify_env_key_unlocks_db(conn: &rusqlite::Connection) -> Result<(), AppError
     }
     if table_exists("pay_link_waitlist") {
         let mut stmt = conn
-            .prepare("SELECT id, contact_enc FROM pay_link_waitlist WHERE contact_enc LIKE 'enc:v1:%' LIMIT 1")
+            .prepare("SELECT store_id, link_id, contact_enc FROM pay_link_waitlist WHERE contact_enc LIKE 'enc:v1:%' LIMIT 1")
             .map_err(|_| mismatch())?;
         let mut rows = stmt.query([]).map_err(|_| mismatch())?;
         if let Some(row) = rows.next().map_err(|_| mismatch())? {
-            let id: String = row.get(0).map_err(|_| mismatch())?;
-            let enc: String = row.get(1).map_err(|_| mismatch())?;
-            box_.decrypt(&enc, &format!("pay_link_waitlist:{id}"))
+            let store_id: String = row.get(0).map_err(|_| mismatch())?;
+            let link_id: String = row.get(1).map_err(|_| mismatch())?;
+            let enc: String = row.get(2).map_err(|_| mismatch())?;
+            box_.decrypt(&enc, &format!("waitlist:{store_id}:{link_id}"))
+                .map_err(|_| mismatch())?;
+        }
+    }
+    if table_exists("invoice_contacts") {
+        let mut stmt = conn
+            .prepare("SELECT store_id, invoice_id, contact_enc FROM invoice_contacts WHERE contact_enc LIKE 'enc:v1:%' LIMIT 1")
+            .map_err(|_| mismatch())?;
+        let mut rows = stmt.query([]).map_err(|_| mismatch())?;
+        if let Some(row) = rows.next().map_err(|_| mismatch())? {
+            let store_id: String = row.get(0).map_err(|_| mismatch())?;
+            let invoice_id: String = row.get(1).map_err(|_| mismatch())?;
+            let enc: String = row.get(2).map_err(|_| mismatch())?;
+            box_.decrypt(&enc, &format!("invoice_contact:{store_id}:{invoice_id}"))
                 .map_err(|_| mismatch())?;
         }
     }
@@ -2604,14 +2627,20 @@ mod tests {
         let restored_db = crate::db::Db::open(&live_db.to_string_lossy()).unwrap();
         let store_id = store.id.clone();
         let loaded_store = restored_db
-            .call(move |c| crate::store::find_by_id(c, &store_id))
+            .call(move |c| crate::store::get(c, &store_id))
             .await
             .unwrap()
             .expect("restored store");
         let decrypted = crate::secrets::get()
-            .decrypt(&loaded_store.webhook_secret_hash, &loaded_store.id)
+            .decrypt(
+                loaded_store
+                    .webhook_secret
+                    .as_deref()
+                    .expect("restored encrypted webhook secret"),
+                &loaded_store.id,
+            )
             .unwrap();
-        assert_eq!(decrypted, wh_secret);
+        assert_eq!(decrypted, wh_secret.expect("original webhook secret"));
 
         // 5. A bundle with a *different* ebp.key is refused on an env-key server,
         //    while a bundle whose ebp.key matches the active env key is accepted.
@@ -2663,7 +2692,7 @@ mod tests {
             .call(|c| {
                 let (s, _, _) = crate::store::create(c, "WrongKey Shop", None)?;
                 c.execute(
-                    "UPDATE stores SET webhook_secret_hash = 'enc:v1:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' WHERE id = ?1",
+                    "UPDATE stores SET webhook_secret = 'enc:v1:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' WHERE id = ?1",
                     [&s.id],
                 )?;
                 c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;

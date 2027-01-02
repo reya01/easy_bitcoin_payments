@@ -341,36 +341,58 @@ pub async fn resolve(name: &str) -> Vec<IpAddr> {
     }
 }
 
-fn client_for_name(name: &str) -> Result<reqwest::Client, reqwest::Error> {
+fn client_for_name_pinned(
+    name: &str,
+    pinned: Option<std::net::SocketAddr>,
+) -> Result<reqwest::Client, reqwest::Error> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none());
-    // Domain names (the only host form accepted in production) connect only to
-    // public IPs at connect time so DNS rebinding cannot reach loopback, LAN,
-    // or cloud metadata endpoints (L7). Direct `ip:port` literals are only used
-    // by localhost unit tests.
-    let is_local_test_addr = cfg!(test) && name.parse::<std::net::SocketAddr>().is_ok();
-    if !is_local_test_addr {
-        builder = builder
-            .no_proxy()
-            .dns_resolver(std::sync::Arc::new(crate::webhook::PublicOnlyResolver));
+    if let Some(addr) = pinned {
+        // Pin the outbound connection directly to the already-validated IP so
+        // reqwest performs zero second DNS lookups (no DNS-rebinding TOCTOU).
+        let host = name.split(':').next().unwrap_or(name);
+        builder = builder.no_proxy().resolve(host, addr);
+    } else {
+        // Domain names (the only host form accepted in production) connect only to
+        // public IPs at connect time so DNS rebinding cannot reach loopback, LAN,
+        // or cloud metadata endpoints (L7). Direct `ip:port` literals are only used
+        // by localhost unit tests.
+        let is_local_test_addr = cfg!(test) && name.parse::<std::net::SocketAddr>().is_ok();
+        if !is_local_test_addr {
+            builder = builder
+                .no_proxy()
+                .dns_resolver(std::sync::Arc::new(crate::webhook::PublicOnlyResolver));
+        }
     }
     builder.build()
 }
 
+fn target_socket_addr(scheme: &str, name: &str, ip: IpAddr) -> std::net::SocketAddr {
+    let default_port: u16 = if scheme == "https" { 443 } else { 80 };
+    let port = match name.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => p.parse::<u16>().unwrap_or(default_port),
+        _ => default_port,
+    };
+    std::net::SocketAddr::new(ip, port)
+}
+
 const MAX_TOKEN_BODY_BYTES: usize = 256;
 
-/// Does `scheme://name/.well-known/ebp-check/<token>` answer with `expected_body`?
-/// Over https this also proves the certificate is valid for the name.
+/// Does `scheme://name/.well-known/ebp-check/<token>` answer with `expected_body`
+/// when connecting strictly to `pinned_ip` (when supplied)?
+/// Over https this also proves the certificate is valid for `name` (SNI + cert check).
 /// Using a separate `expected_body` (`token_proof`) ensures a reflection oracle
 /// that merely echoes the URL token can never spoof this server.
-pub async fn token_answers_with_proof(
+pub async fn token_answers_with_proof_pinned(
     scheme: &str,
     name: &str,
     token: &str,
     expected_body: &str,
+    pinned_ip: Option<IpAddr>,
 ) -> bool {
-    let Ok(client) = client_for_name(name) else {
+    let pinned = pinned_ip.map(|ip| target_socket_addr(scheme, name, ip));
+    let Ok(client) = client_for_name_pinned(name, pinned) else {
         return false;
     };
     let url = format!("{scheme}://{name}/.well-known/ebp-check/{token}");
@@ -400,15 +422,27 @@ pub async fn token_answers_with_proof(
         .unwrap_or(false)
 }
 
+/// Does `scheme://name/.well-known/ebp-check/<token>` answer with `expected_body`?
+/// Production DNS-validated callers use [`precheck_with_proof`] and
+/// [`https_reaches_this_server`], which pin the probe to the validated server IP.
+pub async fn token_answers_with_proof(
+    scheme: &str,
+    name: &str,
+    token: &str,
+    expected_body: &str,
+) -> bool {
+    token_answers_with_proof_pinned(scheme, name, token, expected_body, None).await
+}
+
 /// Does `scheme://name/.well-known/ebp-check/<token>` answer with the token?
-/// Kept for low-level unit tests; production callers use [`token_answers_with_proof`].
+/// Kept for low-level unit tests; production callers use [`token_answers_with_proof_pinned`].
 pub async fn token_answers(scheme: &str, name: &str, token: &str) -> bool {
     token_answers_with_proof(scheme, name, token, token).await
 }
 
-/// Check DNS records for `name` against `expected` IP (when known), rejecting
-/// missing records, Cloudflare proxies, unexpected private IPs, and mismatched
-/// A/AAAA records before any outbound HTTP probe.
+/// Check DNS records for `name` against `expected` IP, failing closed whenever
+/// `expected` is unknown (`None`) or records are missing, proxied via Cloudflare,
+/// private, or pointing elsewhere.
 fn dns_precheck(resolved: &[IpAddr], expected: Option<IpAddr>) -> Option<Finding> {
     if resolved.is_empty() {
         return Some(Finding::NotThereYet);
@@ -422,18 +456,21 @@ fn dns_precheck(resolved: &[IpAddr], expected: Option<IpAddr>) -> Option<Finding
     {
         return Some(classify(resolved, expected));
     }
-    if let Some(exp) = expected {
-        if let f @ (Finding::Elsewhere { .. } | Finding::Ipv6Elsewhere { .. }) =
-            classify(resolved, Some(exp))
-        {
-            return Some(f);
-        }
+    let Some(exp) = expected else {
+        // Without a known server IP anchor, refuse to probe or trust an arbitrary
+        // public host that could relay the check request back to this server.
+        return Some(classify(resolved, None));
+    };
+    if let f @ (Finding::Elsewhere { .. } | Finding::Ipv6Elsewhere { .. }) =
+        classify(resolved, Some(exp))
+    {
+        return Some(f);
     }
     None
 }
 
-/// The whole pre-check: does `name` resolve to this server's IP (when known)
-/// AND return our secret `expected_body` over plain http?
+/// The whole pre-check: does `name` resolve strictly to this server's `expected` IP
+/// AND return our secret `expected_body` over plain http pinned to that exact IP?
 pub async fn precheck_with_proof(
     name: &str,
     token: &str,
@@ -444,7 +481,10 @@ pub async fn precheck_with_proof(
     if let Some(bad) = dns_precheck(&resolved, expected) {
         return bad;
     }
-    if token_answers_with_proof("http", name, token, expected_body).await {
+    let Some(exp) = expected else {
+        return classify(&resolved, None);
+    };
+    if token_answers_with_proof_pinned("http", name, token, expected_body, Some(exp)).await {
         return Finding::Ready;
     }
     classify(&resolved, expected)
@@ -455,8 +495,8 @@ pub async fn precheck(name: &str, token: &str, expected: Option<IpAddr>) -> Find
     precheck_with_proof(name, token, token, expected).await
 }
 
-/// Verify over HTTPS that `name` still resolves to this server's IP (when
-/// known) and answers with our secret `expected_body` proof.
+/// Verify over HTTPS (pinned directly to `expected` IP) that `name` still resolves
+/// strictly to this server's IP and answers with our secret `expected_body` proof.
 pub async fn https_reaches_this_server(
     name: &str,
     token: &str,
@@ -467,7 +507,10 @@ pub async fn https_reaches_this_server(
     if dns_precheck(&resolved, expected).is_some() {
         return false;
     }
-    token_answers_with_proof("https", name, token, expected_body).await
+    let Some(exp) = expected else {
+        return false;
+    };
+    token_answers_with_proof_pinned("https", name, token, expected_body, Some(exp)).await
 }
 
 /// Is the check token right and still valid? (Constant-time compare via `ring`.)
@@ -787,6 +830,44 @@ pub fn note_shop_host(conn: &Connection, host: &str) -> Result<(), AppError> {
 
 // ---- The watch --------------------------------------------------------------
 
+/// Atomically re-check fresh DB state under the SQLite connection lock before
+/// telling the host helper to retire the backup address. Returns `Ok(true)` if
+/// retirement was dispatched and saved, or `Ok(false)` if a concurrent
+/// `keep_backup` postponement or step change made retirement no longer due.
+fn try_retire_if_still_due(
+    conn: &Connection,
+    expected_step: Step,
+    now: i64,
+    dir: &Path,
+) -> Result<bool, AppError> {
+    if !helper_installed_in(dir) {
+        return Ok(false);
+    }
+    let mut latest = load(conn)?;
+    if latest.step != expected_step {
+        return Ok(false);
+    }
+    let shop_now = settings::get(conn, SHOP_HOST_KEY)?;
+    if next_watch_action(&latest, shop_now.as_deref(), now) != WatchAction::Retire {
+        return Ok(false);
+    }
+    let Some(name) = latest.name.clone() else {
+        return Ok(false);
+    };
+    let id = request_serve_in(
+        dir,
+        &Serve {
+            main: name,
+            others: vec![],
+        },
+    )?;
+    latest.step = Step::RetireRequested;
+    latest.request_id = Some(id);
+    save(conn, &latest)?;
+    crate::alerts::queue_notice(conn, "own_address_backup_retired")?;
+    Ok(true)
+}
+
 /// One watch round: confirm requested changes, check the main name, warn, and
 /// give up the backup when it is time. Runs every few minutes; does real work
 /// only when [`next_watch_action`] says so.
@@ -808,7 +889,7 @@ pub async fn watch_once(db: &crate::db::Db, cur: &Current) -> Result<(), AppErro
             Ok((loaded, st, settings::get(c, SHOP_HOST_KEY)?))
         })
         .await?;
-    let mut expected_step = loaded_step;
+    let expected_step = loaded_step;
     let mut newly_told: Vec<String> = Vec::new();
     match next_watch_action(&st, shop.as_deref(), now) {
         WatchAction::Nothing => {}
@@ -819,7 +900,6 @@ pub async fn watch_once(db: &crate::db::Db, cur: &Current) -> Result<(), AppErro
             let token_expires = st.token_expires;
             let token_save = token.clone();
             let proof_save = proof.clone();
-            let step_before_check = st.step;
             db.call(move |c| {
                 let mut latest = load(c)?;
                 if latest.step == expected_step {
@@ -831,7 +911,6 @@ pub async fn watch_once(db: &crate::db::Db, cur: &Current) -> Result<(), AppErro
                 Ok(())
             })
             .await?;
-            expected_step = step_before_check;
             let ok = https_reaches_this_server(&name, &token, &proof, expected_ip).await;
             let problem = (!ok).then(|| {
                 format!("https://{name} did not answer as this server with a valid certificate")
@@ -849,18 +928,12 @@ pub async fn watch_once(db: &crate::db::Db, cur: &Current) -> Result<(), AppErro
                 .await?;
         }
         WatchAction::Retire => {
-            if helper_installed() {
-                if let Some(name) = st.name.clone() {
-                    let id = request_serve(&Serve {
-                        main: name,
-                        others: vec![],
-                    })?;
-                    st.step = Step::RetireRequested;
-                    st.request_id = Some(id);
-                    db.call(|c| crate::alerts::queue_notice(c, "own_address_backup_retired"))
-                        .await?;
-                }
-            }
+            let retire_now = now_unix();
+            let dir = updates_dir();
+            let _ = db
+                .call(move |c| try_retire_if_still_due(c, expected_step, retire_now, &dir))
+                .await?;
+            return Ok(());
         }
     }
     db.call(move |c| {
@@ -1810,5 +1883,173 @@ mod tests {
                 found: vec!["198.51.100.99".to_string()]
             })
         );
+        // dns_precheck must fail closed when expected IP is unknown (None).
+        assert_eq!(dns_precheck(&[other_pub], None), Some(Finding::NoAnswer));
+        assert_ne!(
+            precheck_with_proof("127.0.0.1", "cl256", "cl256", None).await,
+            Finding::Ready,
+            "unknown expected server IP must never report Ready"
+        );
+        assert!(
+            !https_reaches_this_server("127.0.0.1", "cl256", "cl256", None).await,
+            "unknown expected server IP must fail closed on HTTPS reachability check"
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_probe_connects_only_to_validated_ip_without_second_dns_lookup() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_host = format!("rebind-test.invalid:{}", addr.port());
+        let expected_host_srv = expected_host.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let want_host = expected_host_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let host_ok = req.lines().any(|l| {
+                        l.to_ascii_lowercase()
+                            .starts_with(&format!("host: {}", want_host.to_ascii_lowercase()))
+                    });
+                    let resp = if host_ok {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nsecret-proof"
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        // `rebind-test.invalid` does not resolve in DNS at all; pinning to 127.0.0.1
+        // proves reqwest connects directly to the validated IP with the original Host header
+        // and performs zero second DNS lookup.
+        let pinned_loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        assert!(
+            token_answers_with_proof_pinned(
+                "http",
+                &expected_host,
+                "tok999",
+                "secret-proof",
+                Some(pinned_loopback),
+            )
+            .await
+        );
+        // Without IP pinning, the unresolvable name fails.
+        assert!(
+            !token_answers_with_proof_pinned(
+                "http",
+                &expected_host,
+                "tok999",
+                "secret-proof",
+                None,
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_once_persists_main_requested_to_main_transition_and_first_check() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        let name = "127.0.0.1:1";
+        let st = MoveState {
+            step: Step::MainRequested,
+            name: Some(name.into()),
+            backup: Some("203-0-113-7.sslip.io".into()),
+            request_id: Some("req-main-1".into()),
+            ..Default::default()
+        };
+        db.call(move |c| save(c, &st)).await.unwrap();
+        // Server restarted with the new name now active as main.
+        let cur = Current {
+            main: Some(name.into()),
+            backups: vec!["203-0-113-7.sslip.io".into()],
+        };
+        watch_once(&db, &cur).await.unwrap();
+        let after = db.call(|c| load(c)).await.unwrap();
+        assert_eq!(
+            after.step,
+            Step::Main,
+            "watch_once must persist MainRequested -> Main transition"
+        );
+        assert!(after.switched_at.is_some(), "switched_at must be saved");
+        assert_eq!(after.request_id, None, "request_id must be cleared");
+        assert!(after.last_check_at.is_some(), "first check must be saved");
+        assert_eq!(after.failures, 1);
+    }
+
+    #[tokio::test]
+    async fn retire_rechecks_keep_backup_until_atomically_before_dispatching_helper_request() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("inbox")).unwrap();
+        std::fs::create_dir_all(dir.path().join("status")).unwrap();
+        std::fs::write(dir.path().join("status/address-helper.json"), "{}").unwrap();
+
+        let now = now_unix();
+        let due_state = MoveState {
+            step: Step::Main,
+            name: Some("pay.myshop.com".into()),
+            backup: Some("203-0-113-7.sslip.io".into()),
+            switched_at: Some(now - (RETIRE_DAYS + 2) * DAY),
+            last_check_at: Some(now - 60),
+            last_ok_at: Some(now - 60),
+            failures: 0,
+            // Simulate a concurrent keep_backup extension written right before Retire runs.
+            keep_backup_until: Some(now + 14 * DAY),
+            ..Default::default()
+        };
+        db.call(move |c| save(c, &due_state)).await.unwrap();
+
+        let d1 = dir.path().to_path_buf();
+        let retired = db
+            .call(move |c| try_retire_if_still_due(c, Step::Main, now, &d1))
+            .await
+            .unwrap();
+        assert!(
+            !retired,
+            "concurrent keep_backup extension must stop WatchAction::Retire before request_serve"
+        );
+        assert!(
+            !dir.path().join("inbox/address-request.json").exists(),
+            "helper request must not be written when backup was postponed"
+        );
+        let st = db.call(|c| load(c)).await.unwrap();
+        assert_eq!(st.step, Step::Main);
+        let notices = db
+            .call(|c| settings::get(c, "alert_notices"))
+            .await
+            .unwrap()
+            .unwrap_or_default();
+        assert!(notices.is_empty(), "no retired notice when postponed");
+
+        // Once the postponement has elapsed (or is unset), retirement proceeds atomically.
+        db.call(move |c| {
+            let mut s = load(c)?;
+            s.keep_backup_until = None;
+            save(c, &s)
+        })
+        .await
+        .unwrap();
+        let d2 = dir.path().to_path_buf();
+        let retired_now = db
+            .call(move |c| try_retire_if_still_due(c, Step::Main, now, &d2))
+            .await
+            .unwrap();
+        assert!(retired_now);
+        assert!(dir.path().join("inbox/address-request.json").exists());
+        let st2 = db.call(|c| load(c)).await.unwrap();
+        assert_eq!(st2.step, Step::RetireRequested);
+        assert!(st2.request_id.is_some());
     }
 }

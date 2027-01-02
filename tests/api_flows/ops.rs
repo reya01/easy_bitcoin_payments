@@ -1669,12 +1669,17 @@ async fn use_your_own_address_is_off_until_turned_on_and_checks_before_changing_
         assert_eq!(res.status(), 400, "{path} allowed without a check");
     }
 
-    // The check page answers only the current token, and nothing else.
-    let token = state
+    // The check page answers only the current token with its distinct secret
+    // proof (not echoing the URL token), and returns 404 for everything else.
+    let (token, proof) = state
         .db
-        .call(|c| Ok(easy_bitcoin_payments::own_domain::load(c)?.token.unwrap()))
+        .call(|c| {
+            let st = easy_bitcoin_payments::own_domain::load(c)?;
+            Ok((st.token.unwrap(), st.token_proof.unwrap()))
+        })
         .await
         .unwrap();
+    assert_ne!(token, proof, "proof body must differ from URL token");
     let page = client
         .get(format!("{base}/.well-known/ebp-check/{token}"))
         .header("host", "pay.does-not-exist.invalid")
@@ -1682,7 +1687,7 @@ async fn use_your_own_address_is_off_until_turned_on_and_checks_before_changing_
         .await
         .unwrap();
     assert_eq!(page.status(), 200);
-    assert_eq!(page.text().await.unwrap(), token);
+    assert_eq!(page.text().await.unwrap(), proof);
     for wrong in [
         "0123456789abcdef0123456789abcdef",
         "nope",

@@ -211,6 +211,7 @@ pub async fn remove(
             Ok((passkey::list(c)?, passkey::is_passkey_first(c)?))
         })
         .await?;
+    passkey::challenges().clear_stepup();
     Ok(Json(json!({
         "passkeys": views(&keys),
         "passkey_first": passkey_first,
@@ -241,6 +242,7 @@ pub async fn disable(
             Ok(())
         })
         .await?;
+    passkey::challenges().clear_stepup();
     Ok(Json(json!({
         "passkeys": Vec::<Value>::new(),
         "passkey_first": false,

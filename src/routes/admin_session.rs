@@ -164,6 +164,12 @@ pub(crate) async fn check_second_step(
                 .trim()
                 .strip_prefix(crate::routes::passkeys::TICKET_PREFIX)
             {
+                if !crate::passkey::any(c)? {
+                    return Err(AppError::BadRequest(
+                        "No passkeys are set up. Enter your 6-digit authenticator code instead."
+                            .into(),
+                    ));
+                }
                 return match crate::passkey::challenges().take(
                     ticket,
                     crate::passkey::Purpose::StepUp,

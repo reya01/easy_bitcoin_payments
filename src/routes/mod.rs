@@ -144,8 +144,13 @@ async fn overall_brake(
         }
         _ => return crate::error::AppError::Unauthorized.into_response(),
     };
-    if limiter.allow("global", crate::util::now_unix()) {
-        next.run(request).await
+    let (ok, bucket, start) = limiter.take("global", crate::util::now_unix());
+    if ok {
+        let resp = next.run(request).await;
+        if resp.status().is_success() {
+            limiter.refund(&bucket, start);
+        }
+        resp
     } else {
         (
             axum::http::StatusCode::TOO_MANY_REQUESTS,

@@ -91,6 +91,10 @@ pub struct MoveState {
     pub backup: Option<String>,
     /// One-time token for the checks (the `/.well-known/ebp-check/` page).
     pub token: Option<String>,
+    /// Separate random body returned by `/.well-known/ebp-check/{token}` so an
+    /// external reflection oracle echoing the URL token can never pass as this server.
+    #[serde(default)]
+    pub token_proof: Option<String>,
     pub token_expires: i64,
     /// When the new name became the main address.
     pub switched_at: Option<i64>,
@@ -356,9 +360,16 @@ fn client_for_name(name: &str) -> Result<reqwest::Client, reqwest::Error> {
 
 const MAX_TOKEN_BODY_BYTES: usize = 256;
 
-/// Does `scheme://name/.well-known/ebp-check/<token>` answer with the token?
+/// Does `scheme://name/.well-known/ebp-check/<token>` answer with `expected_body`?
 /// Over https this also proves the certificate is valid for the name.
-pub async fn token_answers(scheme: &str, name: &str, token: &str) -> bool {
+/// Using a separate `expected_body` (`token_proof`) ensures a reflection oracle
+/// that merely echoes the URL token can never spoof this server.
+pub async fn token_answers_with_proof(
+    scheme: &str,
+    name: &str,
+    token: &str,
+    expected_body: &str,
+) -> bool {
     let Ok(client) = client_for_name(name) else {
         return false;
     };
@@ -382,35 +393,81 @@ pub async fn token_answers(scheme: &str, name: &str, token: &str) -> bool {
         buf.extend_from_slice(&chunk);
     }
     std::str::from_utf8(&buf)
-        .map(|t| crate::auth::ct_eq(t.trim(), token))
+        .map(|t| {
+            let trimmed = t.trim();
+            trimmed.len() == expected_body.len() && crate::auth::ct_eq(trimmed, expected_body)
+        })
         .unwrap_or(false)
 }
 
-/// The whole pre-check: does `name` reach this server over plain http?
-pub async fn precheck(name: &str, token: &str, expected: Option<IpAddr>) -> Finding {
-    let resolved = resolve(name).await;
+/// Does `scheme://name/.well-known/ebp-check/<token>` answer with the token?
+/// Kept for low-level unit tests; production callers use [`token_answers_with_proof`].
+pub async fn token_answers(scheme: &str, name: &str, token: &str) -> bool {
+    token_answers_with_proof(scheme, name, token, token).await
+}
+
+/// Check DNS records for `name` against `expected` IP (when known), rejecting
+/// missing records, Cloudflare proxies, unexpected private IPs, and mismatched
+/// A/AAAA records before any outbound HTTP probe.
+fn dns_precheck(resolved: &[IpAddr], expected: Option<IpAddr>) -> Option<Finding> {
     if resolved.is_empty() {
-        return Finding::NotThereYet;
+        return Some(Finding::NotThereYet);
     }
     if resolved.iter().any(|ip| is_cloudflare_proxy(*ip)) {
-        return Finding::CloudflareProxy;
+        return Some(Finding::CloudflareProxy);
     }
     if resolved
         .iter()
         .any(|ip| crate::webhook::ip_is_private(*ip) && expected != Some(*ip))
     {
-        return classify(&resolved, expected);
+        return Some(classify(resolved, expected));
     }
-    if token_answers("http", name, token).await {
-        // An IPv6 record elsewhere would make Let's Encrypt fail later.
-        if let Some(exp) = expected {
-            if let f @ Finding::Ipv6Elsewhere { .. } = classify(&resolved, Some(exp)) {
-                return f;
-            }
+    if let Some(exp) = expected {
+        if let f @ (Finding::Elsewhere { .. } | Finding::Ipv6Elsewhere { .. }) =
+            classify(resolved, Some(exp))
+        {
+            return Some(f);
         }
+    }
+    None
+}
+
+/// The whole pre-check: does `name` resolve to this server's IP (when known)
+/// AND return our secret `expected_body` over plain http?
+pub async fn precheck_with_proof(
+    name: &str,
+    token: &str,
+    expected_body: &str,
+    expected: Option<IpAddr>,
+) -> Finding {
+    let resolved = resolve(name).await;
+    if let Some(bad) = dns_precheck(&resolved, expected) {
+        return bad;
+    }
+    if token_answers_with_proof("http", name, token, expected_body).await {
         return Finding::Ready;
     }
     classify(&resolved, expected)
+}
+
+/// Compatibility wrapper used by existing unit tests.
+pub async fn precheck(name: &str, token: &str, expected: Option<IpAddr>) -> Finding {
+    precheck_with_proof(name, token, token, expected).await
+}
+
+/// Verify over HTTPS that `name` still resolves to this server's IP (when
+/// known) and answers with our secret `expected_body` proof.
+pub async fn https_reaches_this_server(
+    name: &str,
+    token: &str,
+    expected_body: &str,
+    expected: Option<IpAddr>,
+) -> bool {
+    let resolved = resolve(name).await;
+    if dns_precheck(&resolved, expected).is_some() {
+        return false;
+    }
+    token_answers_with_proof("https", name, token, expected_body).await
 }
 
 /// Is the check token right and still valid? (Constant-time compare via `ring`.)
@@ -423,9 +480,21 @@ pub fn token_matches(st: &MoveState, given: &str, now: i64) -> bool {
     }
 }
 
+/// Return the secret response proof for `given` when the check token matches
+/// and is unexpired (falling back to the token only for legacy in-flight state
+/// written before `token_proof` existed).
+pub fn token_proof_for<'a>(st: &'a MoveState, given: &str, now: i64) -> Option<&'a str> {
+    if !token_matches(st, given, now) {
+        return None;
+    }
+    st.token_proof.as_deref().or(st.token.as_deref())
+}
+
 pub fn new_token(st: &mut MoveState, now: i64) -> String {
     let t = crate::util::random_hex(16);
+    let proof = crate::util::random_hex(16);
     st.token = Some(t.clone());
+    st.token_proof = Some(proof);
     st.token_expires = now + TOKEN_SECS;
     t
 }
@@ -724,6 +793,11 @@ pub fn note_shop_host(conn: &Connection, host: &str) -> Result<(), AppError> {
 pub async fn watch_once(db: &crate::db::Db, cur: &Current) -> Result<(), AppError> {
     let now = now_unix();
     let cur2 = cur.clone();
+    let expected_ip = cur
+        .main
+        .iter()
+        .chain(cur.backups.iter())
+        .find_map(|h| sslip_ip(h));
     let (loaded_step, mut st, shop) = db
         .call(move |c| {
             let mut st = load(c)?;
@@ -735,27 +809,42 @@ pub async fn watch_once(db: &crate::db::Db, cur: &Current) -> Result<(), AppErro
         })
         .await?;
     let mut expected_step = loaded_step;
+    let mut newly_told: Vec<String> = Vec::new();
     match next_watch_action(&st, shop.as_deref(), now) {
         WatchAction::Nothing => {}
         WatchAction::Check => {
             let name = st.name.clone().unwrap_or_default();
             let token = new_token(&mut st, now);
-            let saved = st.clone();
-            db.call(move |c| save(c, &saved)).await?;
-            expected_step = st.step;
-            let ok = token_answers("https", &name, &token).await;
+            let proof = st.token_proof.clone().unwrap_or_else(|| token.clone());
+            let token_expires = st.token_expires;
+            let token_save = token.clone();
+            let proof_save = proof.clone();
+            let step_before_check = st.step;
+            db.call(move |c| {
+                let mut latest = load(c)?;
+                if latest.step == expected_step {
+                    latest.token = Some(token_save);
+                    latest.token_proof = Some(proof_save);
+                    latest.token_expires = token_expires;
+                    save(c, &latest)?;
+                }
+                Ok(())
+            })
+            .await?;
+            expected_step = step_before_check;
+            let ok = https_reaches_this_server(&name, &token, &proof, expected_ip).await;
             let problem = (!ok).then(|| {
                 format!("https://{name} did not answer as this server with a valid certificate")
             });
             record_check(&mut st, ok, problem, now_unix());
             if !ok && !st.told.iter().any(|t| t == "own_address_problem") {
-                st.told.push("own_address_problem".into());
+                newly_told.push("own_address_problem".into());
                 db.call(|c| crate::alerts::queue_notice(c, "own_address_problem"))
                     .await?;
             }
         }
         WatchAction::WarnRetire => {
-            st.told.push("own_address_backup_soon".into());
+            newly_told.push("own_address_backup_soon".into());
             db.call(|c| crate::alerts::queue_notice(c, "own_address_backup_soon"))
                 .await?;
         }
@@ -776,9 +865,26 @@ pub async fn watch_once(db: &crate::db::Db, cur: &Current) -> Result<(), AppErro
     }
     db.call(move |c| {
         // Only save when nobody changed the move meanwhile (the owner may have
-        // pressed Go back while this round was checking).
-        if load(c)?.step == expected_step {
-            save(c, &st)?;
+        // pressed Go back while this round was checking). Merge into freshly
+        // loaded state so a concurrent `keep_backup` update is never clobbered.
+        let mut latest = load(c)?;
+        if latest.step == expected_step {
+            let keep_until = latest.keep_backup_until.max(st.keep_backup_until);
+            let backup_postponed = latest.keep_backup_until != st.keep_backup_until
+                && !latest.told.iter().any(|t| t == "own_address_backup_soon");
+            let existing_told = latest.told;
+            latest = st;
+            latest.keep_backup_until = keep_until;
+            latest.told = existing_told;
+            for tag in newly_told {
+                if backup_postponed && tag == "own_address_backup_soon" {
+                    continue;
+                }
+                if !latest.told.iter().any(|t| t == &tag) {
+                    latest.told.push(tag);
+                }
+            }
+            save(c, &latest)?;
         }
         Ok(())
     })
@@ -1688,6 +1794,21 @@ mod tests {
             Finding::Elsewhere {
                 found: vec!["a private network address".to_string()]
             }
+        );
+
+        // Reflection oracle (echoing URL token instead of separate secret proof)
+        // must never pass token_answers_with_proof or precheck_with_proof.
+        assert!(
+            !token_answers_with_proof("http", &host, "cl256", "different_secret_proof").await,
+            "echoing the URL token must fail non-echo proof verification"
+        );
+        // dns_precheck must reject public Elsewhere IPs (no fallback to Ready).
+        let other_pub = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 99));
+        assert_eq!(
+            dns_precheck(&[other_pub], Some(expected)),
+            Some(Finding::Elsewhere {
+                found: vec!["198.51.100.99".to_string()]
+            })
         );
     }
 }

@@ -951,6 +951,17 @@ fn clear_purpose_drops_only_matching_purpose_and_keeps_others() {
             .is_some(),
         "unrelated purpose must remain intact"
     );
+
+    // clear_stepup drops both StepUp and PasswordlessStepUp while keeping SignIn.
+    let s1 = b64url_encode(&store.issue(Purpose::StepUp, "sess1", now));
+    let s2 = b64url_encode(&store.issue(Purpose::PasswordlessStepUp, "sess1", now));
+    let login = b64url_encode(&store.issue(Purpose::SignIn, "", now));
+    store.clear_stepup();
+    assert!(store.take(&s1, Purpose::StepUp, "sess1", now).is_none());
+    assert!(store
+        .take(&s2, Purpose::PasswordlessStepUp, "sess1", now)
+        .is_none());
+    assert!(store.take(&login, Purpose::SignIn, "", now).is_some());
 }
 
 #[tokio::test]

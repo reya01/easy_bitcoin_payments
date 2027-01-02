@@ -188,7 +188,7 @@ impl RateLimiter {
     /// (which may be a sharded overflow bucket when > `PRUNE_ABOVE` live keys
     /// are active) and window start, so that a request that turns out fine can
     /// be given back to the exact same bucket with [`refund`](Self::refund).
-    fn take(&self, key: &str, now: i64) -> (bool, String, i64) {
+    pub(crate) fn take(&self, key: &str, now: i64) -> (bool, String, i64) {
         if self.per_minute == 0 {
             return (true, String::new(), now);
         }
@@ -215,7 +215,7 @@ impl RateLimiter {
 
     /// Give back one request counted in `bucket` during the window that began
     /// at `window_start`. Does nothing if that window is over.
-    fn refund(&self, bucket: &str, window_start: i64) {
+    pub(crate) fn refund(&self, bucket: &str, window_start: i64) {
         if self.per_minute == 0 {
             return;
         }

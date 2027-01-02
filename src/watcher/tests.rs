@@ -2441,3 +2441,112 @@ async fn upsert_vtxo_expiry_is_idempotent_and_skips_rewriting_unchanged_rows() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn legacy_dedupe_matches_replaced_lightning_bolt11_in_history() {
+    let (db, _) = setup(vec![]).await;
+    let bolt11_old = "lnbc10u1poldreplacedbolt11";
+    let bolt11_new = "lnbc10u1pnewreplacementbolt11";
+    db.call(move |conn| {
+        crate::invoice::set_lightning_invoice(conn, "inv_1", bolt11_old, now_unix() + 3600)?;
+        // Replacing the BOLT11 rotates ln_invoices while retaining bolt11_old in ln_invoice_history.
+        crate::invoice::set_lightning_invoice(conn, "inv_1", bolt11_new, now_unix() + 7200)?;
+        // Simulate a pre-#750 payment recorded under the unsorted legacy HTLC key.
+        crate::invoice::record_payment(
+            conn,
+            "inv_1",
+            crate::invoice::Rail::Lightning,
+            500,
+            Some("htlc_zzz:1:0"),
+            None,
+            now_unix() - 60,
+            None,
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Post-upgrade watcher sees canonical min key `htlc_aaa:0:0` with legacy alias `htlc_zzz:1:0`
+    // paid against the replaced BOLT11 (`bolt11_old`).
+    let replayed = WalletPayment {
+        address: bolt11_old.to_string(),
+        rail: Rail::Lightning,
+        amount_sats: 500,
+        vtxo_id: Some("htlc_aaa:0:0".to_string()),
+        legacy_vtxo_ids: vec!["htlc_zzz:1:0".to_string()],
+        txid: None,
+        detected_at: now_unix() - 60,
+        confirmed_at: None,
+    };
+    let watcher = quiet_watcher(db.clone(), vec![replayed]);
+    assert_eq!(
+        watcher.tick().await.unwrap(),
+        0,
+        "legacy key on replaced BOLT11 must be recognized as already recorded"
+    );
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM payments").await, 1);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM unmatched_payments").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn fresh_same_address_multi_destination_credits_both_outputs_across_restart_and_replay() {
+    let (db, _) = setup(vec![]).await;
+    // Parse a real barkd HistoryEntry with two received_on outputs to the same invoice address
+    // (`ark1qinv_1`, total 1000 sats = 400 + 600) and unsorted multi-VTXOs.
+    let entry: crate::wallet::barkd::HistoryEntry = serde_json::from_str(
+        r#"{"id": 501, "status": "successful",
+            "subsystem": {"name": "bark.arkoor", "kind": "receive"},
+            "received_on": [
+                {"destination": {"type": "ark", "value": "ark1qinv_1"}, "amount_sat": 600},
+                {"destination": {"type": "ark", "value": "ark1qinv_1"}, "amount_sat": 400}
+            ],
+            "output_vtxos": ["zzz_out:1", "aaa_out:0"],
+            "time": {"created_at": "2026-11-05T10:00:00Z"}}"#,
+    )
+    .unwrap();
+    let mut payments = entry.into_wallet_payments().unwrap();
+    assert_eq!(payments.len(), 2);
+    for p in &mut payments {
+        p.detected_at = now_unix();
+    }
+
+    // Simulate a crash right after crediting the first destination: only payments[0] ran first.
+    let first_watcher = quiet_watcher(db.clone(), vec![payments[0].clone()]);
+    assert_eq!(first_watcher.tick().await.unwrap(), 1);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM payments").await, 1);
+
+    // After restart, a fresh watcher replays both destinations from barkd history.
+    // Destination 0 is deduped by primary key, and destination 1 MUST be credited (not dropped).
+    let restarted = quiet_watcher(db.clone(), payments.clone());
+    assert_eq!(
+        restarted.tick().await.unwrap(),
+        1,
+        "second same-address destination must still credit after restart"
+    );
+    let (status, paid_sats): (String, i64) = db
+        .call(|conn| {
+            Ok(conn.query_row(
+                "SELECT status, amount_paid_sats FROM invoices WHERE id = 'inv_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(status, "paid");
+    assert_eq!(paid_sats, 1000);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM payments").await, 2);
+
+    // Subsequent full replay on a brand-new watcher is a complete no-op.
+    let replay_watcher = quiet_watcher(db.clone(), payments);
+    assert_eq!(replay_watcher.tick().await.unwrap(), 0);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM payments").await, 2);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM unmatched_payments").await,
+        0
+    );
+}

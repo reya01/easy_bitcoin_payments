@@ -2,8 +2,9 @@ use super::*;
 use crate::wallet::barkd::mock;
 
 /// Most tests only mock the calls their scenario needs; an unmocked
-/// `/wallet/rounds` answers 200 `[]` (the old "no repeating rounds" shape),
-/// while any test that mocks it explicitly (including an error) is untouched.
+/// `/wallet/rounds` or `/exits/status/live` answers 200 `[]` (no active rounds
+/// or exits), while any test that mocks it explicitly (including an error) is
+/// untouched.
 fn spawn_settlement<F>(
     respond: F,
 ) -> (
@@ -15,7 +16,11 @@ where
 {
     mock::spawn(move |req| {
         let answer = respond(req);
-        if req.route() == "/api/v1/wallet/rounds" && answer.0 == 404 {
+        if matches!(
+            req.route(),
+            "/api/v1/wallet/rounds" | "/api/v1/exits/status/live"
+        ) && answer.0 == 404
+        {
             (200, "[]".to_string())
         } else {
             answer
@@ -2522,5 +2527,75 @@ async fn malformed_200_exits_and_rounds_json_fail_closed() {
             .iter()
             .any(|r| r.route() == "/api/v1/wallet/send"),
         "malformed 200 /wallet/rounds must never permit a send"
+    );
+}
+
+#[tokio::test]
+async fn unreadable_exits_live_without_exit_marker_and_missing_round_inputs_fail_closed() {
+    let later = now_unix() + 20 * 86_400;
+    let vtxos_body = coins(&[("c1", 25_000, later)]);
+    let exits_resp = Arc::new(std::sync::Mutex::new((200u16, "{}".to_string())));
+    let exits_resp_2 = exits_resp.clone();
+    let rounds_resp = Arc::new(std::sync::Mutex::new((
+        200u16,
+        r#"[{"state": "pending"}]"#.to_string(),
+    )));
+    let rounds_resp_2 = rounds_resp.clone();
+    let (base, rec) = spawn_settlement(move |req| {
+        match req.route() {
+        "/api/v1/exits/status/live" => exits_resp_2.lock().unwrap().clone(),
+        "/api/v1/wallet/vtxos" => (200, vtxos_body.clone()),
+        "/api/v1/wallet/balance" => (
+            200,
+            r#"{"spendable_sat": 25000, "needs_refresh_sat": 0, "pending_in_round_sat": 0, "claimable_lightning_receive_sat": 0, "pending_board_sat": 0}"#
+                .to_string(),
+        ),
+        "/api/v1/wallet/rounds" => rounds_resp_2.lock().unwrap().clone(),
+        "/api/v1/wallet/send" => (200, r#"{"message": "sent"}"#.to_string()),
+        _ => (200, "{}".to_string()),
+    }
+    });
+    let dest = "tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh";
+    let client =
+        crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(&base, "t"))
+            .unwrap();
+    // Fresh DB with NO exit_started_at marker: unreadable exits/status/live must still pause.
+    let db = Db::open(":memory:").unwrap();
+    let engine = test_engine(client, db, Some(dest));
+
+    // 1. Malformed HTTP 200 `{}` on /exits/status/live pauses automatic and manual sweeps.
+    let auto1 = engine.tick().await.unwrap();
+    assert!(auto1.swept_sats.is_none());
+    let man1 = engine.sweep_now().await.unwrap();
+    assert!(man1.swept_sats.is_none());
+    assert!(man1
+        .sweep_refused
+        .as_deref()
+        .is_some_and(|m| m.contains("emergency withdrawal")));
+
+    // 2. HTTP 500 on /exits/status/live also pauses sweeps with no exit marker.
+    *exits_resp.lock().unwrap() = (500, "internal error".to_string());
+    let man2 = engine.sweep_now().await.unwrap();
+    assert!(man2.swept_sats.is_none());
+    assert!(man2
+        .sweep_refused
+        .as_deref()
+        .is_some_and(|m| m.contains("emergency withdrawal")));
+
+    // 3. Once /exits/status/live returns [], /wallet/rounds missing `participation` fails closed.
+    *exits_resp.lock().unwrap() = (200, "[]".to_string());
+    let man3 = engine.sweep_now().await.unwrap();
+    assert!(man3.swept_sats.is_none());
+    assert!(man3
+        .sweep_refused
+        .as_deref()
+        .is_some_and(|m| m.contains("Could not check whether your coins are being renewed")));
+
+    assert!(
+        !rec.lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.route() == "/api/v1/wallet/send"),
+        "none of the fail-closed conditions may broadcast a sweep"
     );
 }

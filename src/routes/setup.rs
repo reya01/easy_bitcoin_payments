@@ -1872,11 +1872,6 @@ async fn restore_backup_inner(
             "Restore your wallet from its 12 recovery words first (the step before this one). The backup file brings back orders and settings; the money always comes back from the words.".into(),
         ));
     }
-    if state.config.key_encryption_key_configured {
-        return Err(AppError::BadRequest(
-            "This server keeps its encryption key in EBP_KEY_ENCRYPTION_KEY, so the key inside the backup could not take effect. Remove that setting (or set it to the key you used before) and try again.".into(),
-        ));
-    }
     if state.config.database_path == ":memory:" {
         return Err(AppError::BadRequest(
             "This server keeps its data in memory only, so there is nothing to restore into."
@@ -1903,21 +1898,23 @@ async fn restore_backup_inner(
     let file_offset = 4 + pw_preview.len();
     let password = zeroize::Zeroizing::new(pw_preview.to_string());
     let data_dir = crate::backup::data_dir_of(&state.config.database_path);
+    let env_key_configured = state.config.key_encryption_key_configured;
     let staged = crate::admin_auth::run_slow(move || match body.try_into_mut() {
         Ok(mutable) => {
             use zeroize::Zeroize;
             let mut guarded = crate::routes::backup::ZeroizeBufOnDrop(mutable);
             let slice: &mut [u8] = &mut guarded.0;
             slice[..file_offset].zeroize();
-            crate::backup::open_and_stage_restore_in_place(
+            crate::backup::open_and_stage_restore_in_place_with_env_key(
                 &mut slice[file_offset..],
                 password.as_str(),
                 &data_dir,
+                env_key_configured,
             )
         }
         Err(shared) => {
             let entries = crate::backup::open(&shared[file_offset..], password.as_str())?;
-            crate::backup::stage_restore(&entries, &data_dir)
+            crate::backup::stage_restore_with_env_key(&entries, &data_dir, env_key_configured)
         }
     })
     .await??;

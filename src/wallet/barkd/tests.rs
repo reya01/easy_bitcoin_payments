@@ -1552,14 +1552,66 @@ mod ark_terms_tests {
         assert!(r[4].is_locking());
         assert!(r[4].is_covering_expiry());
 
-        // Fail closed on non-array JSON, missing state, or malformed inputs.
+        // Fail closed on non-array JSON, missing state, missing participation, or malformed inputs.
         assert!(parse_round_participations(&serde_json::json!({"x": 1})).is_err());
         assert!(parse_round_participations(&serde_json::Value::Null).is_err());
         assert!(parse_round_participations(&serde_json::json!([{"no": "state"}])).is_err());
+        assert!(parse_round_participations(&serde_json::json!([{"state": "pending"}])).is_err());
+        assert!(parse_round_participations(&serde_json::json!([
+            {"state": "pending", "participation": null}
+        ]))
+        .is_err());
+        assert!(parse_round_participations(&serde_json::json!([
+            {"state": "pending", "participation": {}}
+        ]))
+        .is_err());
         assert!(parse_round_participations(&serde_json::json!([
             {"state": "pending", "participation": {"inputs": "not-an-array"}}
         ]))
         .is_err());
+        assert!(parse_round_participations(&serde_json::json!([
+            {"state": "pending", "participation": {"inputs": [123]}}
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn same_address_multi_destination_entry_excludes_sibling_primary_keys_from_legacy_aliases() {
+        // Two destinations to the same Ark address in one movement with unsorted VTXOs.
+        let entry: HistoryEntry = serde_json::from_str(
+            r#"{"id": 99, "status": "successful",
+                "subsystem": {"name": "bark.arkoor", "kind": "receive"},
+                "received_on": [
+                    {"destination": {"type": "ark", "value": "tark1qsame"}, "amount_sat": 600},
+                    {"destination": {"type": "ark", "value": "tark1qsame"}, "amount_sat": 400}
+                ],
+                "output_vtxos": ["zzz_vtxo:1", "aaa_vtxo:0"],
+                "time": {"created_at": "2026-04-01T12:00:00Z"}}"#,
+        )
+        .unwrap();
+        let payments = entry.into_wallet_payments().unwrap();
+        assert_eq!(payments.len(), 2);
+        let k0 = payments[0].vtxo_id.as_deref().expect("primary key 0");
+        let k1 = payments[1].vtxo_id.as_deref().expect("primary key 1");
+        assert_eq!(k0, "aaa_vtxo:0:0");
+        assert_eq!(k1, "aaa_vtxo:0:1");
+        assert!(
+            !payments[0].legacy_vtxo_ids.iter().any(|k| k == k1),
+            "first destination legacy aliases must not contain sibling primary key {k1}"
+        );
+        assert!(
+            !payments[1].legacy_vtxo_ids.iter().any(|k| k == k0),
+            "second destination legacy aliases must not contain sibling primary key {k0}"
+        );
+        // Non-canonical VTXO IDs remain in legacy_vtxo_ids for pre-#750 upgrade dedupe.
+        assert_eq!(
+            payments[0].legacy_vtxo_ids,
+            vec!["zzz_vtxo:1:0", "zzz_vtxo:1:1"]
+        );
+        assert_eq!(
+            payments[1].legacy_vtxo_ids,
+            vec!["zzz_vtxo:1:0", "zzz_vtxo:1:1"]
+        );
     }
 
     #[test]

@@ -979,6 +979,7 @@ pub fn restore_refused_reason() -> Option<&'static str> {
 /// Folder beside the database where a staged restore waits for the next start.
 pub const PENDING_DIR: &str = "restore-pending";
 const READY_MARKER: &str = "ready";
+const ENV_KEY_MARKER: &str = "env-key-restore";
 
 /// What a staged backup holds, for the wizard to show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -996,10 +997,79 @@ pub fn data_dir_of(database_path: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Verify that the server's active encryption key (`crate::secrets::get()`)
+/// can decrypt at least one `enc:v1:` secret in each table that holds
+/// encrypted secrets in the staged database. Prevents staging a keyless
+/// env-key backup onto a server configured with the wrong `EBP_KEY_ENCRYPTION_KEY`.
+fn verify_env_key_unlocks_db(conn: &rusqlite::Connection) -> Result<(), AppError> {
+    let mismatch = || {
+        AppError::BadRequest(
+            "This backup does not include an encryption key, and EBP_KEY_ENCRYPTION_KEY on this server could not unlock the secrets inside it. Set EBP_KEY_ENCRYPTION_KEY to the exact key from the server that made the backup and try again.".into(),
+        )
+    };
+    let table_exists = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [name],
+            |r| Ok(r.get::<_, i64>(0)? != 0),
+        )
+        .unwrap_or(false)
+    };
+    let box_ = crate::secrets::get();
+
+    if table_exists("stores") {
+        let mut stmt = conn
+            .prepare("SELECT id, webhook_secret_hash FROM stores WHERE webhook_secret_hash LIKE 'enc:v1:%' LIMIT 1")
+            .map_err(|_| mismatch())?;
+        let mut rows = stmt.query([]).map_err(|_| mismatch())?;
+        if let Some(row) = rows.next().map_err(|_| mismatch())? {
+            let id: String = row.get(0).map_err(|_| mismatch())?;
+            let enc: String = row.get(1).map_err(|_| mismatch())?;
+            box_.decrypt(&enc, &id).map_err(|_| mismatch())?;
+        }
+    }
+    if table_exists("webhook_endpoints") {
+        let mut stmt = conn
+            .prepare("SELECT id, signing_secret FROM webhook_endpoints WHERE signing_secret LIKE 'enc:v1:%' LIMIT 1")
+            .map_err(|_| mismatch())?;
+        let mut rows = stmt.query([]).map_err(|_| mismatch())?;
+        if let Some(row) = rows.next().map_err(|_| mismatch())? {
+            let id: String = row.get(0).map_err(|_| mismatch())?;
+            let enc: String = row.get(1).map_err(|_| mismatch())?;
+            box_.decrypt(&enc, &format!("webhook_endpoint:{id}"))
+                .map_err(|_| mismatch())?;
+        }
+    }
+    if table_exists("settings") {
+        if let Ok(enc) = conn.query_row(
+            "SELECT value FROM settings WHERE key = 'branta_api_key_enc' AND value LIKE 'enc:v1:%' LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            box_.decrypt(&enc, "branta:api_key")
+                .map_err(|_| mismatch())?;
+        }
+    }
+    if table_exists("pay_link_waitlist") {
+        let mut stmt = conn
+            .prepare("SELECT id, contact_enc FROM pay_link_waitlist WHERE contact_enc LIKE 'enc:v1:%' LIMIT 1")
+            .map_err(|_| mismatch())?;
+        let mut rows = stmt.query([]).map_err(|_| mismatch())?;
+        if let Some(row) = rows.next().map_err(|_| mismatch())? {
+            let id: String = row.get(0).map_err(|_| mismatch())?;
+            let enc: String = row.get(1).map_err(|_| mismatch())?;
+            box_.decrypt(&enc, &format!("pay_link_waitlist:{id}"))
+                .map_err(|_| mismatch())?;
+        }
+    }
+    Ok(())
+}
+
 /// Open a database file on disk and verify its integrity, schema version, and
 /// core tables. Refuses a file that is damaged, is not an EBP database, or was
-/// written by a newer version.
-fn check_database_file(path: &Path) -> Result<Staged, AppError> {
+/// written by a newer version. When `verify_current_key` is true, also checks
+/// that `crate::secrets::get()` unlocks stored `enc:v1:` secrets inside it.
+fn check_database_file_inner(path: &Path, verify_current_key: bool) -> Result<Staged, AppError> {
     let not_ours = || {
         AppError::BadRequest(
             "that backup does not hold an Easy Bitcoin Payments database; nothing was changed"
@@ -1029,14 +1099,26 @@ fn check_database_file(path: &Path) -> Result<Staged, AppError> {
         conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
             .map_err(|_| not_ours())
     };
-    Ok(Staged {
+    let staged = Staged {
         stores: count("stores")?,
         orders: count("invoices")?,
-    })
+    };
+    if verify_current_key {
+        verify_env_key_unlocks_db(&conn)?;
+    }
+    Ok(staged)
 }
 
-/// Write database bytes to a private temporary file and verify via [`check_database_file`].
-fn check_database(bytes: &[u8], scratch_dir: &Path) -> Result<Staged, AppError> {
+fn check_database_file(path: &Path) -> Result<Staged, AppError> {
+    check_database_file_inner(path, false)
+}
+
+/// Write database bytes to a private temporary file and verify via [`check_database_file_inner`].
+fn check_database(
+    bytes: &[u8],
+    scratch_dir: &Path,
+    verify_current_key: bool,
+) -> Result<Staged, AppError> {
     let tmp = scratch_dir.join(format!(
         ".ebp-restore-check-{}.tmp",
         crate::util::random_hex(8)
@@ -1044,7 +1126,7 @@ fn check_database(bytes: &[u8], scratch_dir: &Path) -> Result<Staged, AppError> 
     let result = (|| -> Result<Staged, AppError> {
         write_private(&tmp, bytes)
             .map_err(|e| AppError::Internal(format!("could not check the backup: {e}")))?;
-        check_database_file(&tmp)
+        check_database_file_inner(&tmp, verify_current_key)
     })();
     // Our private copy (never the real database), with any side files SQLite
     // made while looking at it.
@@ -1054,28 +1136,52 @@ fn check_database(bytes: &[u8], scratch_dir: &Path) -> Result<Staged, AppError> 
     result
 }
 
-fn stage_restore_refs(entries: &[(&str, &[u8])], data_dir: &Path) -> Result<Staged, AppError> {
+fn stage_restore_refs(
+    entries: &[(&str, &[u8])],
+    data_dir: &Path,
+    env_key_configured: bool,
+) -> Result<Staged, AppError> {
     let find = |name: &str| entries.iter().find(|(n, _)| *n == name).map(|(_, d)| *d);
     let Some(db_bytes) = find("ebp.sqlite3") else {
         return Err(AppError::BadRequest(
             "that backup has no order history and settings inside it; nothing was changed".into(),
         ));
     };
-    let Some(key_bytes) = find("ebp.key") else {
-        return Err(AppError::BadRequest(
-            "that backup has no encryption key inside it, so your stored secrets could not be read back; nothing was changed".into(),
-        ));
+
+    let staged_key_text: Option<zeroize::Zeroizing<String>> = match find("ebp.key") {
+        Some(key_bytes) => {
+            let key_text =
+                zeroize::Zeroizing::new(String::from_utf8(key_bytes.to_vec()).unwrap_or_default());
+            crate::secrets::parse_key_hex(&key_text).map_err(|_| {
+                AppError::BadRequest(
+                    "the encryption key inside that backup is damaged; nothing was changed".into(),
+                )
+            })?;
+            if env_key_configured {
+                let current_hex = zeroize::Zeroizing::new(crate::secrets::get().key_hex());
+                if !crate::auth::ct_eq(key_text.trim(), current_hex.as_str()) {
+                    return Err(AppError::BadRequest(
+                        "This server uses EBP_KEY_ENCRYPTION_KEY, which does not match the encryption key inside that backup file. Set EBP_KEY_ENCRYPTION_KEY to the key from your old server (or unset it to restore the key from the backup) and try again.".into(),
+                    ));
+                }
+                None
+            } else {
+                Some(key_text)
+            }
+        }
+        None => {
+            if !env_key_configured {
+                return Err(AppError::BadRequest(
+                    "that backup has no encryption key inside it, so your stored secrets could not be read back; if that server used EBP_KEY_ENCRYPTION_KEY, set the same key on this server and try again; nothing was changed".into(),
+                ));
+            }
+            None
+        }
     };
-    let key_text =
-        zeroize::Zeroizing::new(String::from_utf8(key_bytes.to_vec()).unwrap_or_default());
-    crate::secrets::parse_key_hex(&key_text).map_err(|_| {
-        AppError::BadRequest(
-            "the encryption key inside that backup is damaged; nothing was changed".into(),
-        )
-    })?;
+
     let io = |e: std::io::Error| AppError::Internal(format!("could not stage the restore: {e}"));
     crate::db::create_private_dir(data_dir).map_err(io)?;
-    let staged = check_database(db_bytes, data_dir)?;
+    let staged = check_database(db_bytes, data_dir, env_key_configured)?;
 
     let pending = data_dir.join(PENDING_DIR);
     if pending.exists() {
@@ -1083,7 +1189,11 @@ fn stage_restore_refs(entries: &[(&str, &[u8])], data_dir: &Path) -> Result<Stag
     }
     crate::db::create_private_dir(&pending).map_err(io)?;
     write_private(&pending.join("ebp.sqlite3"), db_bytes).map_err(io)?;
-    write_private(&pending.join("ebp.key"), key_text.trim().as_bytes()).map_err(io)?;
+    if let Some(key_text) = staged_key_text {
+        write_private(&pending.join("ebp.key"), key_text.trim().as_bytes()).map_err(io)?;
+    } else {
+        write_private(&pending.join(ENV_KEY_MARKER), b"env").map_err(io)?;
+    }
     // Written last: a half-staged folder is never applied.
     write_private(&pending.join(READY_MARKER), b"ok").map_err(io)?;
     Ok(staged)
@@ -1093,11 +1203,21 @@ fn stage_restore_refs(entries: &[(&str, &[u8])], data_dir: &Path) -> Result<Stag
 /// beside the database for the next start. Never touches the live database,
 /// key or wallet. Any wallet files in the bundle are ignored on purpose.
 pub fn stage_restore(entries: &[Entry], data_dir: &Path) -> Result<Staged, AppError> {
+    stage_restore_with_env_key(entries, data_dir, false)
+}
+
+/// Like [`stage_restore`], allowing keyless bundles (or bundles whose `ebp.key`
+/// matches the configured environment key) when `env_key_configured` is true.
+pub fn stage_restore_with_env_key(
+    entries: &[Entry],
+    data_dir: &Path,
+    env_key_configured: bool,
+) -> Result<Staged, AppError> {
     let refs: Vec<(&str, &[u8])> = entries
         .iter()
         .map(|e| (e.name.as_str(), e.data.as_slice()))
         .collect();
-    stage_restore_refs(&refs, data_dir)
+    stage_restore_refs(&refs, data_dir, env_key_configured)
 }
 
 /// Decrypt an uploaded backup bundle in place and stage its database and key
@@ -1107,9 +1227,20 @@ pub fn open_and_stage_restore_in_place(
     password: &str,
     data_dir: &Path,
 ) -> Result<Staged, AppError> {
+    open_and_stage_restore_in_place_with_env_key(bytes, password, data_dir, false)
+}
+
+/// Like [`open_and_stage_restore_in_place`], supporting keyless bundles when
+/// `EBP_KEY_ENCRYPTION_KEY` is configured on this server.
+pub fn open_and_stage_restore_in_place_with_env_key(
+    bytes: &mut [u8],
+    password: &str,
+    data_dir: &Path,
+    env_key_configured: bool,
+) -> Result<Staged, AppError> {
     let plain = ZeroizeOnDrop(decrypt_in_place(bytes, password)?);
     let refs = decode_refs(plain.0)?;
-    stage_restore_refs(&refs, data_dir)
+    stage_restore_refs(&refs, data_dir, env_key_configured)
 }
 
 fn unix_now() -> u64 {
@@ -1129,6 +1260,15 @@ fn unix_now() -> u64 {
 /// Returns a plain sentence about what happened, `Ok(None)` when nothing was
 /// waiting.
 pub fn apply_pending_restore(database_path: &str) -> Result<Option<String>, String> {
+    apply_pending_restore_with_env_key(database_path, false)
+}
+
+/// Like [`apply_pending_restore`], allowing a staged keyless restore when
+/// `EBP_KEY_ENCRYPTION_KEY` is configured and `ENV_KEY_MARKER` was written.
+pub fn apply_pending_restore_with_env_key(
+    database_path: &str,
+    env_key_configured: bool,
+) -> Result<Option<String>, String> {
     if database_path == ":memory:" {
         return Ok(None);
     }
@@ -1148,7 +1288,18 @@ pub fn apply_pending_restore(database_path: &str) -> Result<Option<String>, Stri
 
     let staged_db = pending.join("ebp.sqlite3");
     let staged_key = pending.join("ebp.key");
-    if !pending.join(READY_MARKER).is_file() || !staged_db.is_file() || !staged_key.is_file() {
+    let env_key_marker = pending.join(ENV_KEY_MARKER).is_file();
+    let keyless_env_restore = env_key_configured && env_key_marker && !staged_key.is_file();
+    if !pending.join(READY_MARKER).is_file()
+        || !staged_db.is_file()
+        || (!staged_key.is_file() && !keyless_env_restore)
+    {
+        if env_key_marker && !env_key_configured {
+            return refuse(
+                "the staged backup expects EBP_KEY_ENCRYPTION_KEY to be set in the environment"
+                    .into(),
+            );
+        }
         return refuse("the staged files were incomplete".into());
     }
     if let Err(e) = check_database_file(&staged_db) {
@@ -1232,13 +1383,17 @@ pub fn apply_pending_restore(database_path: &str) -> Result<Option<String>, Stri
     let wal = PathBuf::from(format!("{database_path}-wal"));
     let shm = PathBuf::from(format!("{database_path}-shm"));
     let live_key = dir.join("ebp.key");
+    let mut originals = vec![live_db.to_path_buf(), wal, shm];
+    if staged_key.is_file() {
+        originals.push(live_key.clone());
+    }
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     let undo = |moved: &[(PathBuf, PathBuf)]| {
         for (from, to) in moved.iter().rev() {
             let _ = std::fs::rename(to, from);
         }
     };
-    for original in [live_db.to_path_buf(), wal, shm, live_key.clone()] {
+    for original in originals {
         if !original.exists() {
             continue;
         }
@@ -1256,10 +1411,12 @@ pub fn apply_pending_restore(database_path: &str) -> Result<Option<String>, Stri
         undo(&moved);
         return Err(format!("could not put the restored database in place: {e}"));
     }
-    if let Err(e) = std::fs::rename(&staged_key, &live_key) {
-        let _ = std::fs::rename(live_db, &staged_db);
-        undo(&moved);
-        return Err(format!("could not put the restored key in place: {e}"));
+    if staged_key.is_file() {
+        if let Err(e) = std::fs::rename(&staged_key, &live_key) {
+            let _ = std::fs::rename(live_db, &staged_db);
+            undo(&moved);
+            return Err(format!("could not put the restored key in place: {e}"));
+        }
     }
     if let (Some(chosen), None) = (&chosen_mode, &backup_mode) {
         if let Ok(conn) = rusqlite::Connection::open(live_db) {
@@ -1267,10 +1424,17 @@ pub fn apply_pending_restore(database_path: &str) -> Result<Option<String>, Stri
         }
     }
     let _ = std::fs::remove_dir_all(&pending);
-    Ok(Some(format!(
-        "restored your order history, settings and encryption key from the backup; the files they replaced are kept in {}",
-        aside.display()
-    )))
+    if keyless_env_restore {
+        Ok(Some(format!(
+            "restored your order history and settings from the backup (keeping EBP_KEY_ENCRYPTION_KEY); the files they replaced are kept in {}",
+            aside.display()
+        )))
+    } else {
+        Ok(Some(format!(
+            "restored your order history, settings and encryption key from the backup; the files they replaced are kept in {}",
+            aside.display()
+        )))
+    }
 }
 
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -2379,6 +2543,149 @@ mod tests {
                 inspect_plain(&raw).is_err(),
                 "inspect_plain must reject count={count} (> MAX_ENTRIES)"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn env_key_keyless_backup_stages_verifies_secrets_and_applies_cleanly() {
+        // Build a real EBP DB containing an encrypted store webhook secret
+        // encrypted with the process's active `secrets::get()` key.
+        let src_dir = tmpdir("env-key-src");
+        let src_db_path = src_dir.join("ebp.sqlite3");
+        let src_db = crate::db::Db::open(&src_db_path.to_string_lossy()).unwrap();
+        let (store, _api_key, wh_secret) = src_db
+            .call(|c| {
+                let created = crate::store::create(c, "EnvKey Shop", None)?;
+                crate::settings::set(c, "setup_complete", "true")?;
+                c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+                Ok(created)
+            })
+            .await
+            .unwrap();
+        drop(src_db);
+        let raw_db = std::fs::read(&src_db_path).unwrap();
+        let keyless_entries = vec![Entry {
+            name: "ebp.sqlite3".into(),
+            data: raw_db.clone(),
+        }];
+
+        // 1. Without env_key_configured, a keyless bundle MUST still be refused.
+        let dst_dir = tmpdir("env-key-dst");
+        let err = stage_restore_with_env_key(&keyless_entries, &dst_dir, false).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("EBP_KEY_ENCRYPTION_KEY"),
+            "{err:?}"
+        );
+
+        // 2. With env_key_configured = true, a keyless bundle whose secrets unlock
+        //    with the active key stages cleanly (with ENV_KEY_MARKER, no ebp.key).
+        let staged = stage_restore_with_env_key(&keyless_entries, &dst_dir, true).unwrap();
+        assert_eq!(staged.stores, 1);
+        assert!(dst_dir.join(PENDING_DIR).join(ENV_KEY_MARKER).is_file());
+        assert!(!dst_dir.join(PENDING_DIR).join("ebp.key").exists());
+
+        // 3. Applying WITHOUT env_key_configured refuses and sets pending aside.
+        let live_db = dst_dir.join("ebp.sqlite3");
+        let err =
+            apply_pending_restore_with_env_key(&live_db.to_string_lossy(), false).unwrap_err();
+        assert!(err.contains("EBP_KEY_ENCRYPTION_KEY"), "{err}");
+        assert!(!live_db.exists());
+
+        // 4. Re-stage and apply WITH env_key_configured = true: succeeds, installs
+        //    ebp.sqlite3, never writes ebp.key, and the encrypted webhook secret
+        //    decrypts back to the exact original plaintext.
+        stage_restore_with_env_key(&keyless_entries, &dst_dir, true).unwrap();
+        let msg = apply_pending_restore_with_env_key(&live_db.to_string_lossy(), true)
+            .unwrap()
+            .expect("should apply");
+        assert!(msg.contains("EBP_KEY_ENCRYPTION_KEY"), "{msg}");
+        assert!(live_db.is_file());
+        assert!(!dst_dir.join("ebp.key").exists());
+        let restored_db = crate::db::Db::open(&live_db.to_string_lossy()).unwrap();
+        let store_id = store.id.clone();
+        let loaded_store = restored_db
+            .call(move |c| crate::store::find_by_id(c, &store_id))
+            .await
+            .unwrap()
+            .expect("restored store");
+        let decrypted = crate::secrets::get()
+            .decrypt(&loaded_store.webhook_secret_hash, &loaded_store.id)
+            .unwrap();
+        assert_eq!(decrypted, wh_secret);
+
+        // 5. A bundle with a *different* ebp.key is refused on an env-key server,
+        //    while a bundle whose ebp.key matches the active env key is accepted.
+        let other_key = "b".repeat(64);
+        let active_key = crate::secrets::get().key_hex();
+        let different_key = if other_key == active_key {
+            "c".repeat(64)
+        } else {
+            other_key
+        };
+        let dst_mismatch = tmpdir("env-key-mismatch");
+        let mismatch_entries = vec![
+            Entry {
+                name: "ebp.sqlite3".into(),
+                data: raw_db.clone(),
+            },
+            Entry {
+                name: "ebp.key".into(),
+                data: different_key.into_bytes(),
+            },
+        ];
+        assert!(
+            stage_restore_with_env_key(&mismatch_entries, &dst_mismatch, true).is_err(),
+            "mismatched ebp.key must be refused when EBP_KEY_ENCRYPTION_KEY is set"
+        );
+        let matching_entries = vec![
+            Entry {
+                name: "ebp.sqlite3".into(),
+                data: raw_db.clone(),
+            },
+            Entry {
+                name: "ebp.key".into(),
+                data: active_key.into_bytes(),
+            },
+        ];
+        stage_restore_with_env_key(&matching_entries, &dst_mismatch, true).unwrap();
+        assert!(!dst_mismatch.join(PENDING_DIR).join("ebp.key").exists());
+        assert!(dst_mismatch
+            .join(PENDING_DIR)
+            .join(ENV_KEY_MARKER)
+            .is_file());
+
+        // 6. A keyless bundle whose DB contains a secret encrypted with a WRONG key
+        //    is rejected immediately at staging time (before restart).
+        let bad_dir = tmpdir("env-key-wrong-secret");
+        let bad_db_path = bad_dir.join("ebp.sqlite3");
+        let bad_db = crate::db::Db::open(&bad_db_path.to_string_lossy()).unwrap();
+        bad_db
+            .call(|c| {
+                let (s, _, _) = crate::store::create(c, "WrongKey Shop", None)?;
+                c.execute(
+                    "UPDATE stores SET webhook_secret_hash = 'enc:v1:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' WHERE id = ?1",
+                    [&s.id],
+                )?;
+                c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(bad_db);
+        let bad_raw = std::fs::read(&bad_db_path).unwrap();
+        let bad_entries = vec![Entry {
+            name: "ebp.sqlite3".into(),
+            data: bad_raw,
+        }];
+        let err = stage_restore_with_env_key(&bad_entries, &bad_dir, true).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("could not unlock the secrets"),
+            "{err:?}"
+        );
+        assert!(!bad_dir.join(PENDING_DIR).exists());
+
+        for d in [src_dir, dst_dir, dst_mismatch, bad_dir] {
+            let _ = std::fs::remove_dir_all(d);
         }
     }
 }

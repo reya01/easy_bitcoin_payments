@@ -569,6 +569,7 @@ async fn encrypted_backup_download_needs_session_admin_password_and_decrypts() {
 
 #[tokio::test]
 async fn backup_omits_ebp_key_when_env_encryption_key_is_configured() {
+    let _one_backup_at_a_time = BACKUP_LOCK.lock().await;
     let config = Config {
         password_hash_iterations: 1_000,
         key_encryption_key_configured: true,
@@ -610,6 +611,7 @@ async fn backup_omits_ebp_key_when_env_encryption_key_is_configured() {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.headers()["x-ebp-key-included"], "false");
     let bytes = r.bytes().await.unwrap();
     let entries = easy_bitcoin_payments::backup::open(&bytes, "a good long password").unwrap();
     assert!(

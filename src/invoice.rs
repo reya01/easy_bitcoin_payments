@@ -1036,7 +1036,16 @@ pub fn any_legacy_vtxo_recorded(
                JOIN invoices i ON i.id = p.invoice_id
           LEFT JOIN ln_invoices l ON l.invoice_id = i.id
               WHERE p.vtxo_id = ?1
-                AND (i.ark_address = ?2 OR l.bolt11 = ?2)
+                AND (
+                    i.ark_address = ?2
+                    OR l.bolt11 = ?2
+                    OR EXISTS (
+                        SELECT 1
+                          FROM ln_invoice_history h
+                         WHERE h.invoice_id = i.id
+                           AND h.bolt11 = ?2
+                    )
+                )
          )",
     )?;
     let mut stmt_unmatched = conn.prepare_cached(

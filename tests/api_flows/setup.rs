@@ -309,6 +309,115 @@ async fn wizard_backup_restore_needs_the_words_first_and_refuses_bad_files() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[tokio::test]
+async fn wizard_backup_restore_supports_env_key_mode_and_rejects_mismatched_keys() {
+    use easy_bitcoin_payments::backup::{seal_with, Entry};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ebp-api-env-restore-{}",
+        easy_bitcoin_payments::util::random_hex(6)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = Config {
+        database_path: dir.join("ebp.sqlite3").to_string_lossy().to_string(),
+        key_encryption_key_configured: true,
+        ..Config::default()
+    };
+    let (base, state, _store_id, _key) = serve_with(config).await;
+    state
+        .db
+        .call(|c| {
+            easy_bitcoin_payments::settings::set(c, "setup_complete", "false")?;
+            easy_bitcoin_payments::settings::set(c, "setup_wallet_restored", "true")
+        })
+        .await
+        .unwrap();
+
+    let client = reqwest::Client::new();
+    let pw = "a good long password";
+    let body_for = |password: &str, file: &[u8]| {
+        let mut b = (password.len() as u32).to_be_bytes().to_vec();
+        b.extend_from_slice(password.as_bytes());
+        b.extend_from_slice(file);
+        b
+    };
+    let post = |body: Vec<u8>| {
+        client
+            .post(format!("{base}/setup/restore-backup"))
+            .header("host", "localhost")
+            .header("content-type", "application/octet-stream")
+            .body(body)
+            .send()
+    };
+
+    // 1. A keyless backup whose DB has an undecryptable secret is rejected with a
+    //    specific key-mismatch error (proving the old blanket env-key refusal is gone).
+    let bad_db_path = dir.join("bad-src.sqlite3");
+    let bad_db = easy_bitcoin_payments::db::Db::open(&bad_db_path.to_string_lossy()).unwrap();
+    bad_db
+        .call(|c| {
+            let (s, _, _) = easy_bitcoin_payments::store::create(c, "OtherKey Shop", None)?;
+            c.execute(
+                "UPDATE stores SET webhook_secret_hash = 'enc:v1:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' WHERE id = ?1",
+                [&s.id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let bad_db_bytes = std::fs::read(&bad_db_path).unwrap();
+    let keyless_wrong_secret = seal_with(
+        &[Entry {
+            name: "ebp.sqlite3".into(),
+            data: bad_db_bytes.clone(),
+        }],
+        pw,
+        1_000,
+    )
+    .unwrap();
+    let r = post(body_for(pw, &keyless_wrong_secret)).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    let text = r.text().await.unwrap();
+    assert!(
+        text.contains("could not unlock the secrets"),
+        "expected wrong-env-key secret decryption error, got: {text}"
+    );
+    assert!(!dir.join("restore-pending").exists());
+
+    // 2. A backup containing a different `ebp.key` is rejected with a key-mismatch error.
+    let active = easy_bitcoin_payments::secrets::get().key_hex();
+    let other_key = if active == "b".repeat(64) {
+        "c".repeat(64)
+    } else {
+        "b".repeat(64)
+    };
+    let mismatched_key_backup = seal_with(
+        &[
+            Entry {
+                name: "ebp.sqlite3".into(),
+                data: bad_db_bytes,
+            },
+            Entry {
+                name: "ebp.key".into(),
+                data: other_key.into_bytes(),
+            },
+        ],
+        pw,
+        1_000,
+    )
+    .unwrap();
+    let r = post(body_for(pw, &mismatched_key_backup)).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    let text = r.text().await.unwrap();
+    assert!(
+        text.contains("does not match the encryption key"),
+        "expected mismatched ebp.key error, got: {text}"
+    );
+    assert!(!dir.join("restore-pending").exists());
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A tiny barkd stand-in for the wallet step: the create is refused (a wallet
 /// is already there), the balance probe answers, and ark-info says signet.
 async fn wallet_already_there_barkd() -> String {

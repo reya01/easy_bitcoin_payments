@@ -82,8 +82,8 @@ def step(name):
     return deco
 
 
-def env_for(data, port):
-    return {
+def env_for(data, port, extra_env=None):
+    env = {
         "PATH": os.environ["PATH"],
         "EBP_BIND_ADDR": f"127.0.0.1:{port}",
         "EBP_PUBLIC_BASE_URL": f"http://localhost:{port}",
@@ -95,11 +95,20 @@ def env_for(data, port):
         "EBP_WEBHOOK_ALLOW_PRIVATE": "1",
         "EBP_UPDATE_CHECK": "false",
     }
+    if extra_env:
+        env.update(extra_env)
+    return env
 
 
-def serve(binary, data, port, name):
+def serve(binary, data, port, name, extra_env=None):
     f = open(os.path.join(tmp, f"{name}.log"), "w")
-    p = subprocess.Popen([binary, "serve"], stdout=f, stderr=subprocess.STDOUT, env=env_for(data, port), cwd=tmp)
+    p = subprocess.Popen(
+        [binary, "serve"],
+        stdout=f,
+        stderr=subprocess.STDOUT,
+        env=env_for(data, port, extra_env=extra_env),
+        cwd=tmp,
+    )
     procs.append(p)
     wait_for(lambda: http("GET", f"http://127.0.0.1:{port}/api/v1/health")[0] in (200, 503), f"{name} to answer")
     return p
@@ -585,8 +594,129 @@ def main():
         signed = f"{parts['t']}.".encode() + got["body"]
         expected_v1 = hmac.new(state["custom_wh_secret"].encode(), signed, hashlib.sha256).hexdigest()
         assert hmac.compare_digest(parts.get("v1", ""), expected_v1), (parts, expected_v1)
-        hook_srv.shutdown()
         stop(s)
+
+    @step("EBP_KEY_ENCRYPTION_KEY backup omits ebp.key and restores through the setup wizard")
+    def _():
+        env_key = open(os.path.join(restored, "ebp.key")).read().strip()
+        assert len(env_key) == 64, env_key
+        wrong_key = ("b" if env_key[0] != "b" else "c") * 64
+        # Remove ebp.key from the source folder so it runs strictly on EBP_KEY_ENCRYPTION_KEY.
+        os.remove(os.path.join(restored, "ebp.key"))
+        env_src = serve(
+            NEW,
+            restored,
+            PORT2,
+            "env-src",
+            extra_env={"EBP_KEY_ENCRYPTION_KEY": env_key},
+        )
+        b_env = f"http://127.0.0.1:{PORT2}"
+        c_l, hdr_l, body_l = jhttp("POST", f"{b_env}/admin/login", {"password": ADMIN_PW})
+        assert c_l == 200, (c_l, body_l)
+        cookie_l = {k.lower(): v for k, v in hdr_l.items()}.get("set-cookie", "").split(";")[0]
+        h_l = {"cookie": cookie_l, "x-ebp-csrf": body_l["csrf"]}
+        c_bk, hdr_bk, raw_env_bk = http("POST", f"{b_env}/admin/backup", {"admin_password": ADMIN_PW}, headers=h_l)
+        hdr_bk_l = {k.lower(): v for k, v in hdr_bk.items()}
+        assert c_bk == 200 and hdr_bk_l.get("x-ebp-key-included") == "false", (c_bk, hdr_bk_l)
+        env_backup_path = os.path.join(tmp, "env-key.ebpbackup")
+        open(env_backup_path, "wb").write(raw_env_bk)
+        ver = subprocess.run([NEW, "backup", "verify", env_backup_path], input=ADMIN_PW + "\n", capture_output=True, text=True)
+        assert ver.returncode == 0 and "ebp.sqlite3" in ver.stdout and "ebp.key" not in ver.stdout, ver.stdout + ver.stderr
+        stop(env_src)
+
+        # Fresh server directory for setup-wizard restore.
+        env_dst = os.path.join(tmp, "env-restored")
+        os.makedirs(env_dst)
+        setup_tok = "upgrade-env-setup-token"
+        pw_bytes = ADMIN_PW.encode()
+        upload_payload = len(pw_bytes).to_bytes(4, "big") + pw_bytes + raw_env_bk
+
+        # 1) Wrong EBP_KEY_ENCRYPTION_KEY must be refused BEFORE staging anything.
+        s_wrong = serve(
+            NEW,
+            env_dst,
+            PORT2,
+            "env-wrong",
+            extra_env={"EBP_KEY_ENCRYPTION_KEY": wrong_key, "EBP_SETUP_TOKEN": setup_tok},
+        )
+        db_w = sqlite3.connect(os.path.join(env_dst, "ebp.sqlite3"))
+        db_w.execute(
+            "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('setup_wallet_restored','true',strftime('%s','now'))"
+        )
+        db_w.commit()
+        db_w.close()
+        req_wrong = urllib.request.Request(
+            f"{b_env}/setup/restore-backup",
+            data=upload_payload,
+            method="POST",
+            headers={
+                "content-type": "application/octet-stream",
+                "x-ebp-setup-token": setup_tok,
+                "host": f"localhost:{PORT2}",
+            },
+        )
+        try:
+            urllib.request.urlopen(req_wrong, timeout=15)
+            raise AssertionError("wrong EBP_KEY_ENCRYPTION_KEY must be rejected")
+        except urllib.error.HTTPError as err:
+            err_body = err.read().decode(errors="replace")
+            assert err.code == 400 and "could not unlock the secrets" in err_body, (err.code, err_body)
+        assert not os.path.exists(os.path.join(env_dst, "restore-pending"))
+        stop(s_wrong)
+
+        # 2) Matching EBP_KEY_ENCRYPTION_KEY stages cleanly via the wizard, restarts,
+        #    applies on startup, and decrypts all stored secrets without writing ebp.key.
+        s_stage = serve(
+            NEW,
+            env_dst,
+            PORT2,
+            "env-stage",
+            extra_env={"EBP_KEY_ENCRYPTION_KEY": env_key, "EBP_SETUP_TOKEN": setup_tok},
+        )
+        req_ok = urllib.request.Request(
+            f"{b_env}/setup/restore-backup",
+            data=upload_payload,
+            method="POST",
+            headers={
+                "content-type": "application/octet-stream",
+                "x-ebp-setup-token": setup_tok,
+                "host": f"localhost:{PORT2}",
+            },
+        )
+        with urllib.request.urlopen(req_ok, timeout=20) as r_ok:
+            res_ok = json.loads(r_ok.read())
+            assert r_ok.status == 200 and res_ok.get("ok") and res_ok.get("restarting"), res_ok
+        # Wait for the staged server to finish its scheduled restart exit (or stop it).
+        try:
+            s_stage.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            stop(s_stage)
+
+        s_applied = serve(
+            NEW,
+            env_dst,
+            PORT2,
+            "env-applied",
+            extra_env={"EBP_KEY_ENCRYPTION_KEY": env_key},
+        )
+        assert not os.path.exists(os.path.join(env_dst, "ebp.key")), "env-key restore must not write ebp.key"
+        c_a, hdr_a, b_a = jhttp("POST", f"{b_env}/admin/login", {"password": ADMIN_PW})
+        assert c_a == 200, (c_a, b_a)
+        cookie_a = {k.lower(): v for k, v in hdr_a.items()}.get("set-cookie", "").split(";")[0]
+        h_a = {"cookie": cookie_a, "x-ebp-csrf": b_a["csrf"]}
+        c_wl2, _, wl2 = jhttp("GET", f"{b_env}/api/v1/admin/pay-links/{state['ship_pl_id']}/waitlist", headers={"cookie": cookie_a})
+        assert c_wl2 == 200 and wl2.get("count") == 1 and wl2["entries"][0].get("email") == "waitlist@example.com", (c_wl2, wl2)
+        received_hooks.clear()
+        c_wh, _, tres2 = jhttp("POST", f"{b_env}/api/v1/admin/webhook-endpoints/{state['custom_wh_id']}/test", {}, headers=h_a)
+        assert c_wh == 200 and tres2.get("queued"), (c_wh, tres2)
+        wait_for(lambda: len(received_hooks) > 0, "env-key restored custom webhook delivery", timeout=20, every=0.25)
+        got2 = received_hooks[-1]
+        parts2 = dict(p.split("=", 1) for p in got2["sig"].split(",") if "=" in p)
+        signed2 = f"{parts2['t']}.".encode() + got2["body"]
+        expected_v1_2 = hmac.new(state["custom_wh_secret"].encode(), signed2, hashlib.sha256).hexdigest()
+        assert hmac.compare_digest(parts2.get("v1", ""), expected_v1_2), (parts2, expected_v1_2)
+        hook_srv.shutdown()
+        stop(s_applied)
 
 
 try:
@@ -600,7 +730,7 @@ finally:
             p.terminate()
     failed = [n for n, ok in results if not ok]
     if failed:
-        for n in ("old", "new", "restored", "fake"):
+        for n in ("old", "new", "restored", "env-src", "env-wrong", "env-stage", "env-applied", "fake"):
             f = os.path.join(tmp, f"{n}.log")
             if os.path.exists(f):
                 print(f"--- {n}.log (tail)\n" + open(f).read()[-2000:])

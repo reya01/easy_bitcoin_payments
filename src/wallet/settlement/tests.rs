@@ -2381,7 +2381,9 @@ async fn an_emergency_withdrawal_pauses_sweeps() {
 async fn a_started_withdrawal_stays_paused_when_barkd_cannot_say_and_flags_claimable() {
     let state = Arc::new(std::sync::Mutex::new((404u16, "{}".to_string())));
     let s2 = state.clone();
-    let (base, recorded) = spawn_settlement(move |req| match req.route() {
+    // Use mock::spawn directly so our explicit 404 on /exits/status/live is not
+    // rewritten to 200 [] by spawn_settlement's default-route helper.
+    let (base, recorded) = mock::spawn(move |req| match req.route() {
         "/api/v1/exits/status/live" => s2.lock().unwrap().clone(),
         "/api/v1/wallet/vtxos" => (200, "[]".to_string()),
         "/api/v1/wallet/balance" => (200, r#"{"spendable_sat": 0}"#.to_string()),
